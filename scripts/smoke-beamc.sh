@@ -43,7 +43,8 @@ echo "dynamic libraries: $deps"
 case "$deps" in *crypto* | *ssl*) fail "libcrypto is not linked in: $deps" ;; esac
 
 # crypto, ssh_sftp, ssl, the stateless control plane and documents over OtpSsh
-(cd "$ISOLATED" && "${native[@]}" timeout 60 ./kozo smoke) | tee "$WORK/smoke.log"
+# perl's alarm is the portable `timeout` (macOS has none).
+(cd "$ISOLATED" && "${native[@]}" perl -e 'alarm shift; exec @ARGV or die' 60 ./kozo smoke) | tee "$WORK/smoke.log"
 if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$EXE")" "$WORK/smoke.log"; then
   fail "the checks did not run in the isolated executable"
 fi

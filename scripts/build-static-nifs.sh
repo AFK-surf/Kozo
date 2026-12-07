@@ -12,6 +12,7 @@
 # AR (default ar), KOZO_OPENSSL_INCLUDE (OpenSSL or LibreSSL headers, if not on the default
 # include path). Needs Erlang/OTP 29 on PATH (its erl_nif.h and erlc).
 set -euo pipefail
+# Also macOS /bin/bash 3.2: an empty array is expanded as ${a[@]+"${a[@]}"} under set -u.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="${1:?usage: build-static-nifs.sh OUT_DIR}"
@@ -35,12 +36,12 @@ crypto=(crypto dh digest dss ec ecdh eddsa engine evp fips hash hmac info mac ma
   crypto_callback)
 pids=()
 for name in "${crypto[@]}"; do
-  "$CC" "${target_flags[@]}" "${cflags[@]}" -c -o "$OUT/obj/crypto_$name.o" "$SRC/lib/crypto/c_src/$name.c" &
+  "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/crypto_$name.o" "$SRC/lib/crypto/c_src/$name.c" &
   pids+=("$!")
 done
-"$CC" "${target_flags[@]}" "${cflags[@]}" -c -o "$OUT/obj/asn1_erl_nif.o" "$SRC/lib/asn1/c_src/asn1_erl_nif.c" &
+"$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/asn1_erl_nif.o" "$SRC/lib/asn1/c_src/asn1_erl_nif.c" &
 pids+=("$!")
-"$CC" "${target_flags[@]}" "${cflags[@]}" -c -o "$OUT/link/kozo_static_nifs.o" "$ROOT/server/native/kozo_static_nifs.c" &
+"$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/link/kozo_static_nifs.o" "$ROOT/server/native/kozo_static_nifs.c" &
 pids+=("$!")
 for pid in "${pids[@]}"; do
   wait "$pid"
