@@ -198,8 +198,8 @@ fn sets_made(paper : Paper, t : Type, block : kozo_core::Block, shown : String) 
 ///| How far under what covers the page's top a block brought into sight stands (ListPlace::bring's `offset`).
 pub let page_bring_offset : Double = -24.0
 
-///| A block's height before it is first laid out, as the page's list counts it (a paragraph of a line or two).
-let block_est : Double = 52.0
+///| A block's height before it is first laid out, as the page's list counts it (a paragraph of two lines and its space).
+let block_est : Double = 96.0
 
 ///| The page: a full-height sheet of paper with the column of blocks centred on it, as a list windowed to what is in
 ///| sight: only the blocks in sight (and a little past it) are made, so a document of 1,000 blocks opens, scrolls and
