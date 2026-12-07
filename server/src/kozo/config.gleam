@@ -3,9 +3,11 @@
 
 import envoy
 import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kozo/storage/s3
 
 pub type Config {
   Config(
@@ -13,14 +15,21 @@ pub type Config {
     bind: String,
     /// `KOZO_PORT`, default 8080.
     port: Int,
-    /// `KOZO_STORAGE`: `local:///path` or `ssh://user@host[:port]/path`
-    /// (see `kozo/storage/instance`).  Default `local://$HOME/.kozo`.
+    /// `KOZO_STORAGE`: `local:///path`, `ssh://user@host[:port]/path` or
+    /// `s3://bucket[/prefix]` (see `kozo/storage/instance`).  Default
+    /// `local://$HOME/.kozo`.
     storage: String,
     /// `KOZO_SSH_KEY` (the key text) or the file `KOZO_SSH_KEY_FILE`.
     ssh_key: Option(String),
     ssh_key_file: Option(String),
     /// `KOZO_SSH_HOST_KEY_FP`: `SHA256:...` of the storage server.
     ssh_host_key_fp: Option(String),
+    /// For `s3://`: `KOZO_S3_ENDPOINT` (else `AWS_ENDPOINT_URL_S3`,
+    /// `AWS_ENDPOINT_URL`), `KOZO_S3_REGION` (else `AWS_REGION`,
+    /// `AWS_DEFAULT_REGION`), `KOZO_S3_ACCESS_KEY_ID`,
+    /// `KOZO_S3_SECRET_ACCESS_KEY`, `KOZO_S3_SESSION_TOKEN` (else their
+    /// `AWS_*` names), `KOZO_S3_PATH_STYLE` and `KOZO_S3_PART_SIZE`.
+    s3: s3.Settings,
     /// `KOZO_PUBLIC_URL`, default `http://<bind>:<port>`: where browsers
     /// reach this server (the OAuth redirect URI is derived from it).
     public_url: String,
@@ -47,6 +56,19 @@ pub fn load() -> Config {
     ssh_key: optional("KOZO_SSH_KEY"),
     ssh_key_file: optional("KOZO_SSH_KEY_FILE"),
     ssh_host_key_fp: optional("KOZO_SSH_HOST_KEY_FP"),
+    s3: s3.Settings(
+      endpoint: first_of([
+        "KOZO_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL",
+      ]),
+      region: first_of(["KOZO_S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"]),
+      access_key_id: first_of(["KOZO_S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"]),
+      secret_access_key: first_of([
+        "KOZO_S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY",
+      ]),
+      session_token: first_of(["KOZO_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"]),
+      path_style: optional("KOZO_S3_PATH_STYLE"),
+      part_size: optional("KOZO_S3_PART_SIZE"),
+    ),
     public_url: env(
       "KOZO_PUBLIC_URL",
       "http://" <> bind <> ":" <> int.to_string(port),
@@ -72,6 +94,12 @@ fn optional(name: String) -> Option(String) {
     Ok("") | Error(_) -> None
     Ok(v) -> Some(v)
   }
+}
+
+/// The first of these variables that is set and not empty.
+fn first_of(names: List(String)) -> Option(String) {
+  list.find_map(names, fn(name) { optional(name) |> option.to_result(Nil) })
+  |> option.from_result
 }
 
 fn trim_trailing_slash(url: String) -> String {

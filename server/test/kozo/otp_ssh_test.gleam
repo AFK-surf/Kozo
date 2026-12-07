@@ -13,6 +13,7 @@ import kozo/storage/otp_ssh
 import kozo/storage/port.{
   ConnectionFailed, Entry, HostKeyMismatch, NotFound, Stat,
 }
+import kozo/storage/s3
 import kozo/support
 import simplifile
 
@@ -188,7 +189,6 @@ pub fn instance_storage_urls_test() {
     == Ok(Ssh("u1", "de1.rsync.net", 2222, "kozo"))
   assert instance.parse("ssh://u@[2001:db8::1]:22/data")
     == Ok(Ssh("u", "2001:db8::1", 22, "/data"))
-  let assert Error(_) = instance.parse("s3://bucket")
   let assert Error(_) = instance.parse("ssh://example.com/x")
   let assert Error(_) = instance.parse("ssh://u@h:99999/x")
   let assert Error(_) = instance.parse("ssh://u@h")
@@ -200,15 +200,19 @@ pub fn instance_ssh_storage_test() {
   let assert Ok(spec) =
     instance.parse("ssh://kozo@127.0.0.1:" <> int_text(s.port) <> "/srv/kozo")
   // The fingerprint and the key are required; a wrong pin stops the start.
-  let assert Error(_) = instance.open(spec, Some(s.key_text), None)
-  let assert Error(_) = instance.open(spec, None, Some(s.host_fp))
+  let assert Error(_) =
+    instance.open(spec, Some(s.key_text), None, s3.no_settings)
+  let assert Error(_) =
+    instance.open(spec, None, Some(s.host_fp), s3.no_settings)
   let assert Error(_) =
     instance.open(
       spec,
       Some(s.key_text),
       Some("SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+      s3.no_settings,
     )
-  let assert Ok(st) = instance.open(spec, Some(s.key_text), Some(s.host_fp))
+  let assert Ok(st) =
+    instance.open(spec, Some(s.key_text), Some(s.host_fp), s3.no_settings)
   let assert Ok(Nil) = st.write_atomic("x.md", <<"x">>)
   let assert Ok(<<"x">>) = simplifile.read_bits(s.root <> "/srv/kozo/x.md")
   sshd.stop(s)

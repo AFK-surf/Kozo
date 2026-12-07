@@ -2,8 +2,8 @@
 
 Kozo（楮纸）是一款极简、沉浸式、Agent-First 的多租户写作应用：
 - **前端**：Pion + Invar（Web `wasm32` + WebGL2，实色纸面 + 悬浮液态玻璃岛，中英文顶级排版）
-- **后端**：Gleam + `beamc`（单原生可执行文件，零外部数据库/缓存/对象存储）
-- **存储**：本地文件系统 & OTP 原生 `ssh_sftp`（兼容普通 Linux/macOS 与 `rsync.net`），开放 Markdown + 内容寻址媒体目录即真相源
+- **后端**：Gleam + `beamc`（单原生可执行文件，零外部数据库/缓存，无状态进程）
+- **存储**：本地文件系统、OTP 原生 `ssh_sftp`（兼容普通 Linux/macOS 与 `rsync.net`）或 S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO；纯 Gleam SigV4，无 SDK），开放 Markdown + 内容寻址媒体目录即真相源
 - **认证与多租户**：GitHub OAuth + 多 Workspace（`owner` / `admin` / `member`）
 - **Agent-First**：`ops.gleam` 单一操作注册表自动投影 REST / OpenAPI / MCP，人类与 Agent 100% 能力对等
 
@@ -39,16 +39,41 @@ export KOZO_SSH_HOST_KEY_FP=SHA256:...                     # pin it; a different
 kozo serve
 ```
 
-Any number of `kozo serve` replicas may share one storage. `kozo smoke` checks the executable on this machine (crypto, SSH/SFTP, TLS, documents); `kozo version` prints its version. SIGTERM stops it with status 0.
+**Cloudflare R2** (any S3-compatible store: a custom endpoint means region `auto` and path-style requests)
+
+```sh
+export KOZO_STORAGE=s3://kozo-data/prod                    # bucket, then an optional key prefix
+export KOZO_S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
+export KOZO_S3_ACCESS_KEY_ID=... KOZO_S3_SECRET_ACCESS_KEY=...   # an R2 API token's S3 credentials
+kozo serve                                                 # a wrong key or bucket refuses to start
+```
+
+**AWS S3** (the standard `AWS_*` variables work too)
+
+```sh
+export KOZO_STORAGE=s3://kozo-data
+export AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # AWS_SESSION_TOKEN for STS credentials
+kozo serve
+```
+
+The bucket holds objects only (`<prefix>/.kozo/…`, `<prefix>/workspaces/<id>/…`); folders are the key prefixes. Uploads above `KOZO_S3_PART_SIZE` go up as multipart uploads in constant memory; abandoned ones are aborted, but a lifecycle rule that aborts incomplete multipart uploads after a day is still a good idea. The IAM policy needs `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the bucket.
+
+Any number of `kozo serve` replicas may share one storage. `kozo smoke` checks the executable on this machine (crypto, SSH/SFTP, TLS, S3 SigV4, documents); `kozo version` prints its version. SIGTERM stops it with status 0.
 
 | Variable | Default | |
 |---|---|---|
-| `KOZO_STORAGE` | `local://$HOME/.kozo` | `local:///path` or `ssh://user@host[:port]/path` |
+| `KOZO_STORAGE` | `local://$HOME/.kozo` | `local:///path`, `ssh://user@host[:port]/path` or `s3://bucket[/prefix]` |
 | `KOZO_BIND` / `KOZO_PORT` | `127.0.0.1` / `8080` | where it listens (put TLS in front: a reverse proxy) |
 | `KOZO_PUBLIC_URL` | `http://<bind>:<port>` | the URL browsers use; OAuth callbacks and share links are built from it |
 | `KOZO_GITHUB_CLIENT_ID` / `KOZO_GITHUB_CLIENT_SECRET` | — | GitHub sign-in; off without them |
 | `KOZO_SSH_KEY_FILE` or `KOZO_SSH_KEY` | — | the operator's key for `ssh://` (file, or the key text) |
 | `KOZO_SSH_HOST_KEY_FP` | — | required for `ssh://`: the server's `SHA256:` fingerprint |
+| `KOZO_S3_ACCESS_KEY_ID` / `KOZO_S3_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | required for `s3://` |
+| `KOZO_S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | temporary (STS) credentials: sent as `x-amz-security-token` |
+| `KOZO_S3_ENDPOINT` | `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, else `https://s3.<region>.amazonaws.com` | `http(s)://host[:port]` of R2, MinIO or another S3-compatible API |
+| `KOZO_S3_REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION`, else `auto` with an endpoint, `us-east-1` without | the SigV4 signing region |
+| `KOZO_S3_PATH_STYLE` | `true` with an endpoint or a bucket with a `.`, else `false` | `https://endpoint/bucket/key` instead of `https://bucket.endpoint/key` |
+| `KOZO_S3_PART_SIZE` | `8388608` (8 MiB) | uploads up to this size are one `PUT`, larger ones multipart in parts of this size (at least 5 MiB) |
 
 **GitHub sign-in**: create an OAuth app (GitHub → Settings → Developer settings → OAuth Apps) with *Homepage URL* = `KOZO_PUBLIC_URL` and *Authorization callback URL* = `KOZO_PUBLIC_URL/auth/github/callback`, then set its client id and secret. The first sign-in of an account creates its user and a personal workspace.
 
