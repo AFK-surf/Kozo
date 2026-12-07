@@ -12,6 +12,9 @@
 pub struct Provider {
   pub id : String
   pub label : String
+  ///| `oauth` (a button to `login_url`) or `password` (a password field, `POST login_url`); a server that does not say
+  ///| it means `oauth`.
+  pub kind : String
   pub login_url : String
 }
 
@@ -241,6 +244,8 @@ pub enum ApiCmd {
   Me
   ///| `POST /auth/logout`: ends the web session (both cookies).
   SignOut
+  ///| `POST <login_url>` of a `password` provider with the instance's password: a web session (both cookies).
+  PasswordSignIn(String, String)
   // personal access tokens
   ListTokens
   ///| Name, scopes.
@@ -320,6 +325,10 @@ pub enum ApiEvent {
   SignedOut
   ///| No session (or it could not be renewed): the sign-in page.
   Unauthenticated
+  ///| A sign-in on this page was taken (a password): who it is follows from `auth.me`.
+  SignInTaken
+  ///| A sign-in on this page was refused, and why, in words for the person.
+  SignInRefused(String)
   Tokens(Array[Token])
   ///| The token, and its secret: shown once, now, and never again.
   TokenCreated(Token, String)
@@ -488,6 +497,7 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::Providers => get("/api/v1/auth/providers")
     ApiCmd::Me => get("/api/v1/auth/me")
     ApiCmd::SignOut => post("/auth/logout", "")
+    ApiCmd::PasswordSignIn(url, password) => post(url, "{\"password\":\{q(password)}}")
     ApiCmd::ListTokens => get("/api/v1/tokens")
     ApiCmd::CreateToken(name, scopes) => post("/api/v1/tokens", "{\"name\":\{q(name)},\"scopes\":\{str_array(scopes)}}")
     ApiCmd::RevokeToken(id) => del("/api/v1/tokens/\{url_encode(id)}")
@@ -543,6 +553,7 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::Providers => "auth.providers"
     ApiCmd::Me => "auth.me"
     ApiCmd::SignOut => "auth.logout"
+    ApiCmd::PasswordSignIn(_, _) => "auth.password"
     ApiCmd::ListTokens => "token.list"
     ApiCmd::CreateToken(_, _) => "token.create"
     ApiCmd::RevokeToken(_) => "token.revoke"

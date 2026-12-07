@@ -296,3 +296,92 @@ test "token, member and invite rows say one fact per line" {
   debug_assert(token_detail(tok) == "Read, write and share. Never expires.", token_detail(tok))
   debug_assert(scope_phrase(["admin"]) == "Admin" && scope_phrase([]) == "No scopes", scope_phrase(["admin"]))
 }
+
+let password_ways : Array[kozo_core::Provider] = [
+  kozo_core::Provider::{ id: "password", label: "Password", kind: "password", login_url: "/auth/password" },
+  kozo_core::Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" },
+]
+
+fn sign_in_tester(app : App, w : Double, h : Double) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
+  t.frames(20)
+  t
+}
+
+test "a native app asks for its server first, then shows that server's ways, an API token and the server to change" {
+  for size in [(390.0, 844.0), (1440.0, 900.0)] {
+    let (app, _) = mock_app(origin="", signed_in=false, choose_server=true)
+    let told : Array[String] = []
+    app.use_server.v = fn(o : String) { told.push(o) }
+    let t = sign_in_tester(app, size.0, size.1)
+    debug_assert(app.auth.untracked() == AuthState::SignedOut && app.server.untracked() == "", "asked for a server")
+    debug_assert(lg::count_liquid_glass(t) == 0, "no glass: \{lg::count_liquid_glass(t)}")
+    lg::assert_apple_ui(t, label="kozo_native_server")
+    app.connect("ftp://kozo.example.com")
+    t.frames(5)
+    debug_assert(app.sign_in_error.untracked() != "" && told.length() == 0, "refused: \{app.sign_in_error.untracked()}")
+    lg::assert_apple_ui(t, label="kozo_native_server_error")
+    app.connect("Kozo.Example.com/?invite=s3cr3t")
+    t.frames(20)
+    debug_assert(app.origin == "https://kozo.example.com" && told == ["https://kozo.example.com"], app.origin)
+    debug_assert(app.pending_invite.v == "s3cr3t", "the link's invite kept for after signing in")
+    debug_assert(app.providers.untracked().length() == 1 && app.sign_in_error.untracked() == "", "the server's ways")
+    lg::assert_apple_ui(t, label="kozo_native_ways")
+    app.sign_in_way.set(SignInWay::Token)
+    t.frames(10)
+    lg::assert_apple_ui(t, label="kozo_native_token")
+    app.change_server()
+    t.frames(10)
+    debug_assert(app.server.untracked() == "" && app.server_field.text() == "https://kozo.example.com", "back to the address")
+    t.dispose()
+  }
+}
+
+test "an API token signs in; one refused says so under its field and is forgotten" {
+  let (app, server) = mock_app(origin="https://kozo.example.com", signed_in=false, choose_server=true)
+  let tokens : Array[String] = []
+  app.use_token.v = fn(tok : String) {
+    tokens.push(tok)
+    server.set_signed_in(tok == "kozo_pat_good")
+  }
+  let t = sign_in_tester(app, 390.0, 844.0)
+  app.sign_in_way.set(SignInWay::Token)
+  app.token_field.set("kozo_pat_wrong")
+  app.sign_in_with_token()
+  t.frames(10)
+  debug_assert(app.auth.untracked() == AuthState::SignedOut, "still signed out")
+  debug_assert(app.sign_in_error.untracked() == "That token was not accepted.", app.sign_in_error.untracked())
+  debug_assert(tokens == ["kozo_pat_wrong", ""], "the refused token handed back: \{tokens.length()}")
+  lg::assert_apple_ui(t, label="kozo_native_token_refused")
+  app.token_field.set("  kozo_pat_good ")
+  app.sign_in_with_token()
+  t.frames(20)
+  debug_assert(app.auth.untracked() == AuthState::SignedIn && app.workspaces.untracked().length() == 2, "signed in with the token")
+  debug_assert(app.token_field.text() == "" && app.sign_in_error.untracked() == "", "the field emptied")
+  t.dispose()
+}
+
+test "a password provider: one masked field, Incorrect password., then in; OAuth buttons beside it" {
+  for native in [false, true] {
+    let (app, _) = mock_app(signed_in=false, choose_server=native, providers=password_ways)
+    let t = sign_in_tester(app, 390.0, 844.0)
+    debug_assert(app.providers.untracked().length() == 2 && app.providers.untracked()[0].kind == "password", "ways")
+    debug_assert(lg::count_liquid_glass(t) == 0, "no glass: \{lg::count_liquid_glass(t)}")
+    for p in kozo_core::paper_themes {
+      app.theme.set(p)
+      t.frames(10)
+      lg::assert_apple_ui(t, label="kozo_password_\{theme_label(p)}")
+    }
+    app.password_field.set("wrong")
+    app.sign_in_with_password(app.providers.untracked()[0])
+    t.frames(10)
+    debug_assert(app.sign_in_error.untracked() == "Incorrect password." && app.auth.untracked() == AuthState::SignedOut, "refused")
+    lg::assert_apple_ui(t, label="kozo_password_refused")
+    app.password_field.set(kozo_core::mock_password)
+    app.sign_in_with_password(app.providers.untracked()[0])
+    t.frames(20)
+    debug_assert(app.auth.untracked() == AuthState::SignedIn && app.workspaces.untracked().length() == 2, "signed in")
+    debug_assert(app.password_field.text() == "", "the password not kept")
+    t.dispose()
+  }
+}

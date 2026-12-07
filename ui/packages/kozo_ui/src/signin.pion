@@ -1,9 +1,13 @@
 // The sign-in page: nothing but the paper, the word Kozo set in the serif, one line under it, and one quiet button
-// for each way the server offers to sign in (`auth.providers`: GitHub today; another needs no change here). No glass
-// (there is no chrome to float yet), no illustration, no form.
+// for each way the server offers to sign in (`auth.providers`: GitHub today; another needs no change here), or one
+// field where the way is a password. No glass (there is no chrome to float yet), no illustration.
+//
+// A native app (App::choose_server) asks first for its server's address, and offers an API token beside the
+// server's ways; the web page is its server's own and shows neither.
 
 import "kozo_core"
 import "lg"
+import "ui"
 import "signals"
 import "text"
 import "view"
@@ -33,26 +37,29 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
         .ink(fn() { paper_of(app.theme.get()).soft })
       })
       col.box(fn(gap : view::View) -> Unit { gap.height(44.0) })
-      // One button a way; the first is the prominent one. Room for one is kept while they are asked for.
-      col.box(fn(ways : view::View) -> Unit {
-        ways.gap(10.0).min_height(44.0).align_items(view::Along::Middle)
-        ways.each(
-          fn() { app.providers.get() },
-          fn(p : kozo_core::Provider) -> String { p.id },
-          fn(slot : view::View, p : signals::Signal[kozo_core::Provider]) -> Unit {
-            let way = p.untracked()
-            let all = app.providers.untracked()
-            let first = all.length() == 0 || all[0].id == way.id
-            // Ink, not the system blue: the one solid mark on the page, in the paper's own darkest tone.
-            slot.pick(fn() { app.theme.get() }, fn(b : view::View, theme : kozo_core::PaperTheme) -> Unit {
-              <lg::Button in={b} flat prominent={first} tint={if first { button_ink(theme) } else { lg::clear }} height={44.0} pad_x={26.0} label="Continue with \{way.label}" on_press=>{
-                (app.sign_in.v)(way.login_url)
-              } />
-            }, at_once=true)
-          },
-          at_once=true,
-        )
-      })
+      if app.choose_server {
+        // A native app: the server first (its address), then its ways, or an API token.
+        col.box(fn(area : view::View) -> Unit {
+          area.width_share(1.0).align_items(view::Along::Middle)
+          area.pick(
+            fn() { (app.server.get() == "", app.sign_in_way.get()) },
+            fn(v : view::View, at : (Bool, SignInWay)) -> Unit {
+              match at {
+                (true, _) => build_server_form(v, app)
+                (false, SignInWay::Token) => build_token_form(v, app)
+                (false, SignInWay::Ways) => {
+                  build_ways(v, app)
+                  build_native_links(v, app)
+                }
+              }
+            },
+            at_once=true,
+          )
+        })
+        ()
+      } else {
+        build_ways(col, app)
+      }
       col.box(fn(gap : view::View) -> Unit { gap.height(16.0) })
       col.box(fn(w : view::View) -> Unit {
         w
@@ -78,4 +85,141 @@ fn button_ink(theme : kozo_core::PaperTheme) -> Int64 {
     kozo_core::PaperTheme::Dark => 0x3A3631FFL
     _ => paper_of(theme).ink
   }
+}
+
+///| One button a way, and the password's field where the server signs in with one. The first is the prominent one.
+fn build_ways(col : view::View, app : App) -> Unit {
+  // One button a way; the first is the prominent one. Room for one is kept while they are asked for.
+  col.box(fn(ways : view::View) -> Unit {
+    ways.gap(10.0).min_height(44.0).align_items(view::Along::Middle)
+    ways.each(
+      fn() { app.providers.get() },
+      fn(p : kozo_core::Provider) -> String { p.id },
+      fn(slot : view::View, p : signals::Signal[kozo_core::Provider]) -> Unit {
+        let way = p.untracked()
+        let all = app.providers.untracked()
+        if way.kind == "password" {
+          build_password_form(slot, app, way)
+          return
+        }
+        // With a password field on the page, its button is the prominent one.
+        let first = (all.length() == 0 || all[0].id == way.id) && !has_password(all)
+        // Ink, not the system blue: the one solid mark on the page, in the paper's own darkest tone.
+        slot.pick(fn() { app.theme.get() }, fn(b : view::View, theme : kozo_core::PaperTheme) -> Unit {
+          <lg::Button in={b} flat prominent={first} tint={if first { button_ink(theme) } else { lg::clear }} height={44.0} pad_x={26.0} label="Continue with \{way.label}" on_press=>{
+            (app.sign_in.v)(way.login_url)
+          } />
+        }, at_once=true)
+      },
+      at_once=true,
+    )
+  })
+}
+
+fn has_password(ways : Array[kozo_core::Provider]) -> Bool {
+  for w in ways {
+    if w.kind == "password" {
+      return true
+    }
+  }
+  false
+}
+
+///| The instance's password: one masked field (Return signs in) and its button; what went wrong under the field.
+fn build_password_form(slot : view::View, app : App, way : kozo_core::Provider) -> Unit {
+  slot.width_share(1.0).gap(10.0).align_items(view::Along::Middle)
+  form_field(slot, app.password_field, "Password", secret=true, fn(_s : String) { app.sign_in_with_password(way) })
+  error_line(slot, app)
+  ink_button(slot, app, "Sign in", fn() { app.password_field.text() == "" }, fn() { app.sign_in_with_password(way) })
+}
+
+///| A native app's first question: where its server is (an address, or an invite link to it).
+fn build_server_form(v : view::View, app : App) -> Unit {
+  v.width_share(1.0).gap(10.0).align_items(view::Along::Middle)
+  form_field(v, app.server_field, "Server, e.g. kozo.example.com", fn(_s : String) { app.connect(app.server_field.text()) })
+  error_line(v, app)
+  ink_button(v, app, "Continue", fn() { kozo_core::trim(app.server_field.text()) == "" }, fn() {
+    app.connect(app.server_field.text())
+  })
+  v.box(fn(gap : view::View) -> Unit { gap.height(6.0) })
+  v.box(fn(w : view::View) -> Unit {
+    w
+    .words("Your own Kozo server, or the link you were invited with.", look=view::WordsLook::of(12.5, line=18.0))
+    .ink(fn() { paper_of(app.theme.get()).faint })
+  })
+}
+
+///| An API token (`kozo_pat_…`, made on the web under Tokens) instead of the server's ways: an agent's key, for any
+///| Kozo server, nothing to set up there.
+fn build_token_form(v : view::View, app : App) -> Unit {
+  v.width_share(1.0).gap(10.0).align_items(view::Along::Middle)
+  form_field(v, app.token_field, "kozo_pat_…", secret=true, fn(_s : String) { app.sign_in_with_token() })
+  error_line(v, app)
+  ink_button(v, app, "Sign in with token", fn() { kozo_core::trim(app.token_field.text()) == "" }, fn() {
+    app.sign_in_with_token()
+  })
+  quiet_link(v, app, "Back", fn() {
+    app.sign_in_error.set("")
+    app.sign_in_way.set(SignInWay::Ways)
+  })
+}
+
+///| Under a native app's ways: the API token, and the server in use (changed with a tap).
+fn build_native_links(v : view::View, app : App) -> Unit {
+  v.box(fn(links : view::View) -> Unit {
+    links.width_share(1.0).gap(2.0).align_items(view::Along::Middle).padding((0.0, 8.0, 0.0, 0.0))
+    // (a password's field says its own)
+    error_line(links, app, when=fn() { !has_password(app.providers.get()) })
+    quiet_link(links, app, "Sign in with an API token", fn() {
+      app.sign_in_error.set("")
+      app.sign_in_way.set(SignInWay::Token)
+    })
+    quiet_link(links, app, "\{kozo_core::host_of(app.origin)} · Change server", fn() { app.change_server() })
+  })
+}
+
+fn form_field(parent : view::View, field : ui::Field, placeholder : String, secret? : Bool, submitted : (String) -> Unit) -> Unit {
+  parent.box(fn(row : view::View) -> Unit {
+    row.width_share(1.0)
+    ignore(lg::liquid_text_field_node(row, field, placeholder~, secret=secret.unwrap_or(false), flat=true, submitted~))
+  })
+}
+
+///| What went wrong, in the paper's soft ink under the field: no red, no icon; no room taken when there is nothing.
+fn error_line(parent : view::View, app : App, when? : () -> Bool) -> Unit {
+  let shown = when.unwrap_or(fn() { true })
+  parent.box(fn(w : view::View) -> Unit {
+    w.show(fn() { app.sign_in_error.get() != "" && shown() }, fn(e : view::View) -> Unit {
+      e
+      .words(fn() { app.sign_in_error.get() }, look=view::WordsLook::of(13.0, line=18.0))
+      .ink(fn() { paper_of(app.theme.get()).soft })
+    })
+  })
+}
+
+///| The page's one solid button, in the paper's ink; waits while something is being tried.
+fn ink_button(parent : view::View, app : App, label : String, empty : () -> Bool, press : () -> Unit) -> Unit {
+  parent.box(fn(b : view::View) -> Unit {
+    b.pick(fn() { app.theme.get() }, fn(slot : view::View, theme : kozo_core::PaperTheme) -> Unit {
+      <lg::Button in={slot} flat prominent tint={button_ink(theme)} height={44.0} pad_x={26.0} label={label} disabled_by=>{
+        empty() || app.trying.get()
+      } on_press=>{ press() } />
+    }, at_once=true)
+  })
+}
+
+fn quiet_link(parent : view::View, app : App, label : String, press : () -> Unit) -> Unit {
+  // Words in the paper's soft ink, a 36pt row to tap: a link, not one more button on the page.
+  parent.box(fn(b : view::View) -> Unit {
+    b
+    .min_height(36.0)
+    .padding((12.0, 0.0, 12.0, 0.0))
+    .lies_along(view::Lies::Middle)
+    .lines_up(Some(view::Along::Middle))
+    .says(Some(view::said(view::Role::Button, label~)))
+    .on_press(fn() { press() })
+    b.box(fn(w : view::View) -> Unit {
+      w.words(label, look=view::WordsLook::of(14.0, line=20.0)).ink(fn() { paper_of(app.theme.get()).soft }).points(false)
+    })
+  })
 }

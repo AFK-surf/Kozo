@@ -202,7 +202,7 @@ pub fn asset_of(v : json::Json) -> Asset {
 }
 
 ///| The sign-in a server without `auth.providers` offers.
-pub let github_only : Array[Provider] = [Provider::{ id: "github", label: "GitHub", login_url: "/auth/github" }]
+pub let github_only : Array[Provider] = [Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" }]
 
 fn with_obj(cmd : ApiCmd, v : json::Json, key : String, make : (json::Json) -> ApiEvent) -> Array[ApiEvent] {
   match obj(v, key) {
@@ -213,6 +213,22 @@ fn with_obj(cmd : ApiCmd, v : json::Json, key : String, make : (json::Json) -> A
 
 ///| The events a command's answer (`status`, JSON `body`) brings.
 pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEvent] {
+  // A password is the sign-in itself: its 401 is the password refused, not a session that ended.
+  match cmd {
+    ApiCmd::PasswordSignIn(_, _) =>
+    return if status >= 200 && status < 300 {
+      [ApiEvent::SignInTaken]
+    } else if status == 401 || status == 403 {
+      [ApiEvent::SignInRefused("Incorrect password.")]
+    } else if status == 429 {
+      [ApiEvent::SignInRefused("Too many tries. Wait a minute and try again.")]
+    } else if status == 0 {
+      [ApiEvent::SignInRefused("The server could not be reached.")]
+    } else {
+      [ApiEvent::SignInRefused("Signing in failed (HTTP \{status}).")]
+    }
+    _ => ()
+  }
   // Signed out (or the session could not be renewed by the page): the sign-in page, whatever was asked.
   if status == 401 {
     return [ApiEvent::Unauthenticated]
@@ -254,7 +270,8 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     ApiCmd::Providers => {
       let out : Array[Provider] = []
       for p in items(v, "providers") {
-        out.push(Provider::{ id: s(p, "id"), label: s(p, "label"), login_url: s(p, "login_url") })
+        let kind = s(p, "kind")
+        out.push(Provider::{ id: s(p, "id"), label: s(p, "label"), kind: if kind == "" { "oauth" } else { kind }, login_url: s(p, "login_url") })
       }
       [ApiEvent::Providers(out)]
     }
@@ -264,6 +281,7 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       None => [ApiEvent::Unauthenticated]
     }
     ApiCmd::SignOut => [ApiEvent::SignedOut]
+    ApiCmd::PasswordSignIn(_, _) => [ApiEvent::SignInTaken]
     ApiCmd::ListTokens => {
       let out : Array[Token] = []
       for t in items(v, "tokens") {

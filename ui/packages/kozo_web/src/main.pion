@@ -22,140 +22,15 @@
 
 import "hostapi"
 import "host_web"
-import "json"
 import "kozo_core"
 import "kozo_ui"
 import "lg"
 import "ui"
 import "view"
 
-///| Commands sent and not yet answered, by request id, and where their events go.
-struct Transport {
-  pending : Map[Int, kozo_core::ApiCmd]
-  mut next : Int
-  mut emit : Option[(kozo_core::ApiEvent) -> Unit]
-  mut workspace : String
-}
-
-fn quote(s : String) -> String {
-  let sb = StringBuilder::new()
-  sb.write_string("\"")
-  for i in 0..<s.length() {
-    let c = s.code_unit_at(i)
-    if c == 34 {
-      sb.write_string("\\\"")
-    } else if c == 92 {
-      sb.write_string("\\\\")
-    } else if c == 10 {
-      sb.write_string("\\n")
-    } else if c == 13 {
-      sb.write_string("\\r")
-    } else if c == 9 {
-      sb.write_string("\\t")
-    } else if c < 32 {
-      sb.write_string(" ")
-    } else {
-      sb.write_byte(c.to_byte())
-    }
-  }
-  sb.write_string("\"")
-  sb.to_string()
-}
-
-fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-  self.emit = Some(emit)
-  match cmd {
-    kozo_core::ApiCmd::Subscribe(ws) => {
-      self.workspace = ws
-      hostapi::app_tell("kozo.subscribe", ws)
-    }
-    _ => {
-      self.next += 1
-      let id = self.next
-      self.pending.set(id, cmd)
-      let r = cmd.route()
-      hostapi::app_tell(
-        "kozo.request",
-        "{\"id\":\{id},\"method\":\{quote(r.method)},\"path\":\{quote(r.path)},\"body\":\{quote(r.body)},\"save\":\{cmd.is_download()}}",
-      )
-    }
-  }
-}
-
-///| What the page has answered since the last frame.
-fn Transport::poll(self : Transport) -> Unit {
-  let said = hostapi::app_said("kozo.answers")
-  if said == "" || said == "[]" {
-    return
-  }
-  let emit = match self.emit {
-    Some(e) => e
-    None => return
-  }
-  let list = match json::parse(said) {
-    Ok(v) =>
-    match v.as_array() {
-      Some(a) => a
-      None => return
-    }
-    Err(_) => return
-  }
-  for a in list {
-    let status = match a.get_i64("status") {
-      Some(s) => s.to_int()
-      None => 0
-    }
-    let body = match a.get_str("body") {
-      Some(s) => s
-      None => ""
-    }
-    match a.get_bool("unauthenticated") {
-      Some(true) => {
-        emit(kozo_core::ApiEvent::Unauthenticated)
-        continue
-      }
-      _ => ()
-    }
-    match a.get_str("sse") {
-      Some(data) => {
-        let event = match a.get_str("event") {
-          Some(e) => e
-          None => ""
-        }
-        match kozo_core::decode_sse(self.workspace, event, data) {
-          Some(ev) => emit(ev)
-          None => ()
-        }
-        continue
-      }
-      None => ()
-    }
-    let cmd = match (a.get_i64("id"), a.get_str("upload"), a.get_str("import")) {
-      (Some(id), _, _) =>
-      match self.pending.get(id.to_int()) {
-        Some(c) => {
-          self.pending.remove(id.to_int())
-          c
-        }
-        None => continue
-      }
-      (_, Some(name), _) => kozo_core::ApiCmd::UploadAsset(self.workspace, name, "")
-      (_, _, Some(name)) => kozo_core::ApiCmd::Import(self.workspace, name, "")
-      _ => continue
-    }
-    for ev in kozo_core::decode_answer(cmd, status, body) {
-      emit(ev)
-    }
-    match cmd {
-      kozo_core::ApiCmd::AcceptInvite(_) => if status != 401 { hostapi::app_tell("kozo.invite_taken", "") }
-      _ => ()
-    }
-  }
-}
-
 fn main() -> Unit {
   host_web::install()
-  let transport = Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "" }
+  let transport = kozo_ui::Transport::new()
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
     transport.handle(cmd, emit)
   })

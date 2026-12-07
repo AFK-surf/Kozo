@@ -1,0 +1,25 @@
+import "host"
+import "hostapi"
+import "kozo_core"
+import "kozo_ui"
+import "lg"
+import "ui"
+import "view"
+
+pub fn main() -> Unit {
+  host::install()
+  let transport = kozo_ui::Transport::new()
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  ignore(ui::on_before_frame(fn() { transport.poll() }))
+  let app = kozo_ui::App::new(worker, origin=hostapi::app_said("kozo.origin"))
+  ui::run(
+    "Kozo",
+    fn(root : view::View) {
+      kozo_ui::build_app(root, app)
+      app.start()
+    },
+    theme=lg::ui_theme,
+  )
+}

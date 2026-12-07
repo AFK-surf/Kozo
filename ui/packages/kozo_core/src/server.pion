@@ -1,0 +1,135 @@
+///| A native app's server, as the person types it: `kozo.example.com`, `https://kozo.example.com/`, an invite link
+///| (`https://kozo.example.com/?invite=…`) or a LAN address (`http://192.168.1.20:8080`). The web page needs none of
+///| this: it is its server's own.
+
+///| The origin (`scheme://host[:port]`, no path) of what was typed, or why it is not a server's address. A bare host
+///| is `https`; only `http` and `https` are taken.
+pub fn server_origin(input : String) -> Result[String, String] {
+  let t = trim(input)
+  if t == "" {
+    return Err("Enter your Kozo server's address.")
+  }
+  let lower = ascii_lower(t)
+  let (scheme, rest) = if lower.starts_with("https://") {
+    ("https", t.slice(8, t.length()))
+  } else if lower.starts_with("http://") {
+    ("http", t.slice(7, t.length()))
+  } else if has_scheme(t) {
+    return Err("Use an https:// (or http://) address.")
+  } else {
+    ("https", t)
+  }
+  // The authority: up to the path, query or fragment.
+  let mut end = rest.length()
+  for i in 0..<rest.length() {
+    let c = rest.code_unit_at(i)
+    if c == 47 || c == 63 || c == 35 {
+      end = i
+      break
+    }
+  }
+  let authority = ascii_lower(rest.slice(0, end))
+  if authority == "" {
+    return Err("That address has no host.")
+  }
+  for i in 0..<authority.length() {
+    let c = authority.code_unit_at(i)
+    let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 58 || c == 91 || c == 93 || c == 95
+    if !ok {
+      return Err("That is not a server's address.")
+    }
+  }
+  // The host, then a port if any: digits. An IPv6 literal keeps its own colons inside brackets.
+  let port_at = if authority.code_unit_at(0) == 91 {
+    let close = last_index(authority, 93)
+    if close < 2 {
+      return Err("That is not a server's address.")
+    }
+    if close + 1 < authority.length() && authority.code_unit_at(close + 1) != 58 {
+      return Err("That is not a server's address.")
+    }
+    close + 1
+  } else {
+    let colon = index_of(authority, ":")
+    if colon == 0 || authority.code_unit_at(0) == 46 {
+      return Err("That address has no host.")
+    }
+    if colon < 0 { authority.length() } else { colon }
+  }
+  if port_at < authority.length() {
+    let port = authority.slice(port_at + 1, authority.length())
+    if port == "" || !all_digits(port) || port.length() > 5 {
+      return Err("That address's port is not a number.")
+    }
+  }
+  Ok("\{scheme}://\{authority}")
+}
+
+///| The invite secret in an invite link (`…?invite=<secret>`), or "".
+pub fn invite_of_link(input : String) -> String {
+  let t = trim(input)
+  let at = index_of(t, "invite=")
+  if at < 0 {
+    return ""
+  }
+  // only as a query parameter of its own (`?invite=` or `&invite=`)
+  if at == 0 || (t.code_unit_at(at - 1) != 63 && t.code_unit_at(at - 1) != 38) {
+    return ""
+  }
+  let start = at + 7
+  let mut end = t.length()
+  for i in start..<t.length() {
+    let c = t.code_unit_at(i)
+    if c == 38 || c == 35 {
+      end = i
+      break
+    }
+  }
+  t.slice(start, end)
+}
+
+///| The host of an origin, as the sign-in page shows it (`kozo.example.com`, `192.168.1.20:8080`).
+pub fn host_of(origin : String) -> String {
+  let at = index_of(origin, "://")
+  if at < 0 { origin } else { origin.slice(at + 3, origin.length()) }
+}
+
+fn has_scheme(t : String) -> Bool {
+  let at = index_of(t, "://")
+  if at <= 0 {
+    return false
+  }
+  for i in 0..<at {
+    let c = t.code_unit_at(i)
+    if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) {
+      return false
+    }
+  }
+  true
+}
+
+fn last_index(s : String, unit : Int) -> Int {
+  let mut i = s.length() - 1
+  while i >= 0 {
+    if s.code_unit_at(i) == unit {
+      return i
+    }
+    i -= 1
+  }
+  -1
+}
+
+fn index_of(s : String, needle : String) -> Int {
+  let n = needle.length()
+  if n == 0 {
+    return 0
+  }
+  let mut i = 0
+  while i + n <= s.length() {
+    if s.slice(i, i + n) == needle {
+      return i
+    }
+    i += 1
+  }
+  -1
+}
