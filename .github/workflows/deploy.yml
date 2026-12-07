@@ -1,0 +1,202 @@
+name: deploy
+
+# https://kozo.afk.surf on Railway: every push to main (and any manual run) builds the
+# single-file `kozo` exactly as ci.yml does, checks it alone in an empty directory, and
+# uploads only that file with deploy/railway/{Dockerfile,railway.toml} to the `kozo`
+# service. RAILWAY_TOKEN is the project token of kozo / production. Forks never deploy.
+#
+# A deployment, not CI: never on pull requests, may run past 3 minutes, and is checked by
+# scripts/ci-policy/kozo_rules.py instead of the Pion CI linter (AGENTS.md §1.7).
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "android/**"
+      - "LICENSE"
+      - "README.md"
+      - "DESIGN.md"
+      - "AGENTS.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-railway
+  cancel-in-progress: false
+
+env:
+  OTP_VERSION: "29.1.2"
+  GLEAM_VERSION: "1.19.2"
+  REBAR3_VERSION: "3.27.3"
+  RAILWAY_VERSION: "5.75.0"
+  RAILWAY_NO_TELEMETRY: "1"
+  KOZO_URL: https://kozo.afk.surf
+
+jobs:
+  deploy:
+    if: github.repository == 'AFK-surf/Kozo'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # --- the same toolchains and build caches as ci.yml, restored only (ci.yml saves them)
+      - name: Restore OTP, Gleam and rebar3
+        id: beam
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/.setup-beam
+          key: beam-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
+
+      - name: Install OTP, Gleam and rebar3 (cache miss only)
+        if: steps.beam.outputs.cache-hit != 'true'
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          version-type: strict
+          otp-version: ${{ env.OTP_VERSION }}
+          gleam-version: ${{ env.GLEAM_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - name: Put OTP, Gleam and rebar3 on PATH
+        run: |
+          for tool in otp gleam rebar3; do
+            echo "$RUNNER_TEMP/.setup-beam/$tool/bin" >> "$GITHUB_PATH"
+          done
+
+      - name: Restore beamc
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/beamc-*
+          key: beamc-v1-${{ runner.os }}-${{ hashFiles('scripts/fetch-beamc.sh') }}
+
+      - name: Restore OTP source (static crypto/asn1 NIFs)
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/otp-src-*
+          key: otp-src-v1-${{ hashFiles('scripts/fetch-otp-src.sh') }}
+
+      - name: Restore pionc and invar
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/kozo/pion-*
+            ~/.cache/kozo/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      - name: Restore web fonts
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/fonts-v1
+          key: fonts-v1-${{ hashFiles('scripts/fetch-fonts.sh', 'scripts/fonts-css.py') }}
+
+      - name: Restore Gleam packages, Gleam build and beamc objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            server/build/packages
+            server/build/dev
+            server/build/beamc-cache
+            ~/.cache/gleam
+            ~/.cache/rebar3
+          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml') }}
+          restore-keys: |
+            server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
+
+      - name: Restore Pion object cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/cas
+          key: pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-${{ hashFiles('ui/**/pion.toml', 'ui/**/pion.lock', 'ui/**/*.pion') }}
+          restore-keys: |
+            pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-
+
+      - name: Linux packages (static OpenSSL)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libssl-dev libzstd-dev zlib1g-dev
+
+      - name: Build the single-file kozo
+        run: |
+          export PION_CACHE_DIR="$HOME/.cache/kozo/cas"
+          export KOZO_VERSION="v$(sed -n 's/^version = "\(.*\)"$/\1/p' server/gleam.toml)-${GITHUB_SHA::7}"
+          export KOZO_OUT="$RUNNER_TEMP/kozo"
+          scripts/fetch-pion.sh > /dev/null
+          scripts/fetch-fonts.sh > /dev/null
+          scripts/build-web.sh "$RUNNER_TEMP/web"
+          KOZO_WEB_DIR="$RUNNER_TEMP/web" scripts/build-server-beamc.sh
+          echo "KOZO_BIN=$KOZO_OUT" >> "$GITHUB_ENV"
+          echo "KOZO_VERSION=$KOZO_VERSION" >> "$GITHUB_ENV"
+
+      - name: Gate - the file alone in an empty directory
+        run: |
+          gate="$(mktemp -d)" work="$(mktemp -d)"
+          cd "$gate"
+          native=(env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin)
+          version="$("${native[@]}" "$KOZO_BIN" version)"
+          echo "$version"
+          if [ "$version" != "kozo ${KOZO_VERSION#v}" ]; then
+            echo "::error::kozo version printed '$version', expected $KOZO_VERSION"
+            exit 1
+          fi
+          "${native[@]}" "$KOZO_BIN" smoke
+          if [ -n "$(ls -A)" ]; then echo "::error::kozo wrote beside itself: $(ls -A)"; exit 1; fi
+
+      - name: Assemble the Railway upload (kozo, Dockerfile, railway.toml only)
+        run: |
+          mkdir deploy-ctx
+          cp "$KOZO_BIN" deploy-ctx/kozo
+          cp deploy/railway/Dockerfile deploy/railway/railway.toml deploy-ctx/
+          ls -l deploy-ctx
+
+      - name: Install the Railway CLI
+        run: |
+          curl -fsSL https://railway.com/install.sh -o "$RUNNER_TEMP/railway-install.sh"
+          RAILWAY_BIN_DIR="$HOME/.railway/bin" sh "$RUNNER_TEMP/railway-install.sh" --yes
+          echo "$HOME/.railway/bin" >> "$GITHUB_PATH"
+          "$HOME/.railway/bin/railway" --version
+
+      # --ci streams the build and exits with the deployment's verdict (SUCCESS, which
+      # includes Railway's /healthz check, or FAILED/CRASHED).
+      - name: Deploy to Railway
+        working-directory: deploy-ctx
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+        run: railway up --ci --service kozo --no-gitignore --message "${GITHUB_SHA::7} $KOZO_VERSION"
+
+      - name: Check ${{ env.KOZO_URL }}
+        run: |
+          code=000
+          deadline=$((SECONDS + 60))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$KOZO_URL/healthz")" || code=000
+            if [ "$code" = 200 ]; then break; fi
+            echo "healthz: $code"
+            sleep 2
+          done
+          if [ "$code" != 200 ]; then echo "::error::$KOZO_URL/healthz answered $code"; exit 1; fi
+          curl -fsS --max-time 10 "$KOZO_URL/api/v1/auth/providers" > "$RUNNER_TEMP/providers.json"
+          python3 -I - "$RUNNER_TEMP/providers.json" <<'PY'
+          import json, sys
+          ids = [p["id"] for p in json.load(open(sys.argv[1]))["providers"]]
+          print("providers:", ids)
+          if "github" not in ids or "password" in ids:
+              print("::error::production must offer GitHub sign-in and no password sign-in")
+              sys.exit(1)
+          PY
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job deploy duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::deploy took ${ELAPSED}s (a deployment, not CI)"
+          fi

@@ -6,6 +6,7 @@ import sys
 
 CI = ".github/workflows/ci.yml"
 RELEASE = ".github/workflows/release.yml"
+DEPLOY = ".github/workflows/deploy.yml"
 LANES = "scripts/ci-lanes.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
@@ -14,7 +15,7 @@ UI = "ui/pion.toml"
 WEB = "ui/packages/kozo_web/pion.toml"
 ANDROID = "ui/packages/kozo_android/pion.toml"
 AGENTS = "AGENTS.md"
-FILES = [CI, RELEASE, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, AGENTS]
+FILES = [CI, RELEASE, DEPLOY, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, AGENTS]
 
 LANE_COMMANDS = [
     "gleam format --check src test",
@@ -44,12 +45,27 @@ def check(files):
 
     ci, lanes = files[CI], files[LANES]
     workflows = [f for f in files if f.startswith(".github/workflows/")]
-    need(sorted(workflows) == [CI, RELEASE], f"the workflows must be {CI} and {RELEASE}, found {workflows}")
+    need(sorted(workflows) == [CI, DEPLOY, RELEASE],
+         f"the workflows must be {CI}, {RELEASE} and {DEPLOY}, found {workflows}")
     # The release workflow never runs for a branch or a pull request: PR CI is ci.yml alone.
     release_on = files[RELEASE].split("\non:\n", 1)[-1].split("\n\n", 1)[0]
     need(re.findall(r"^  ([\w-]+):", release_on, re.M) == ["push", "workflow_dispatch"]
          and re.findall(r"^    ([\w-]+):", release_on, re.M) == ["tags", "inputs"],
          f"{RELEASE} must trigger only on tags and workflow_dispatch")
+    # The deployment runs for main and manual runs only, from AFK-surf/Kozo alone, one at a
+    # time without cancelling a rollout; its Pion-linter exemption covers nothing more.
+    deploy = files[DEPLOY]
+    deploy_on = deploy.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
+    need(re.findall(r"^  ([\w-]+):", deploy_on, re.M) == ["push", "workflow_dispatch"]
+         and re.findall(r"^    ([\w-]+):", deploy_on, re.M) == ["branches", "paths-ignore"]
+         and "    branches: [main]\n" in deploy_on,
+         f"{DEPLOY} must trigger only on push to main and workflow_dispatch")
+    need(re.findall(r"^  ([\w-]+):\s*$", deploy.split("\njobs:\n", 1)[-1], re.M) == ["deploy"],
+         f"{DEPLOY} must have the single job `deploy`")
+    need("    if: github.repository == 'AFK-surf/Kozo'\n" in deploy, f"{DEPLOY}: forks must never deploy")
+    need("cancel-in-progress: false" in deploy, f"{DEPLOY}: never cancel a deployment in progress")
+    need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
+    need("cargo" not in deploy, f"{DEPLOY}: beamc is never built from source")
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
     need(jobs == ["ci"], f"ci.yml must have the single job `ci`, found {jobs}")
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
@@ -97,6 +113,11 @@ def load(root):
 def self_test(files):
     mutations = [
         ("second job", CI, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("deploy on pull requests", DEPLOY, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
+        ("deploy from any branch", DEPLOY, "    branches: [main]\n", "    branches: ['**']\n"),
+        ("deploy from forks", DEPLOY, "    if: github.repository == 'AFK-surf/Kozo'\n", ""),
+        ("deploy cancelled midway", DEPLOY, "cancel-in-progress: false", "cancel-in-progress: true"),
+        ("second deploy job", DEPLOY, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
         ("release on pull requests", RELEASE, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
         ("release on branches", RELEASE, '    tags: ["', '    branches: [main]\n    tags: ["'),
         ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
