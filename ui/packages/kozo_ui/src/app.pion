@@ -164,6 +164,9 @@ pub struct App {
   pub query : ui::Field
   pub hits : signals::Signal[Array[kozo_core::SearchHit]]
   pub share : signals::Signal[Option[kozo_core::Share]]
+  ///| The public link turned on (`Some(true)`) or off (`Some(false)`) and not yet answered: the switch shows it at
+  ///| once, and is still until the answer (or its failure) comes; `None` shows `share` as it is.
+  pub share_want : signals::Signal[Option[Bool]]
   pub notice : signals::Signal[String]
   ///| The notice stays until it is dismissed.
   pub lasting : signals::Ref[Bool]
@@ -316,6 +319,7 @@ pub fn App::new(
     query,
     hits,
     share: signals::signal(None),
+    share_want: signals::signal(None),
     notice: signals::signal(""),
     lasting: signals::ref_new(false),
     doc: kozo_core::EditDoc::open(""),
@@ -500,6 +504,7 @@ fn App::leave_here(self : App) -> Unit {
 fn App::told_out(self : App) -> Unit {
   self.leaving.v = false
   self.offline.set(false)
+  self.share_want.set(None)
   self.keep_no_one("")
   if self.providers.get().length() == 0 {
     self.send(kozo_core::ApiCmd::Providers)
@@ -583,6 +588,7 @@ fn App::store_said(self : App, k : Int, l : kozo_core::LocalEvent) -> Unit {
 fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
   let was = self.auth.get() == AuthState::SignedIn
   self.after_save.v = None
+  self.share_want.set(None)
   self.opening.v = ""
   self.offline.set(false)
   if was {
@@ -629,6 +635,7 @@ fn App::clear_desk(self : App) -> Unit {
   self.bump()
   self.trash.set([])
   self.share.set(None)
+  self.share_want.set(None)
   self.close_doc()
 }
 
@@ -640,6 +647,7 @@ fn App::close_doc(self : App) -> Unit {
   }
   self.entry.v = None
   self.meta.set(None)
+  self.share_want.set(None)
   self.tree.active = ""
   self.doc.load("")
   self.captured.v = self.doc.version
@@ -699,6 +707,51 @@ pub fn App::invite_url(self : App, secret : String) -> String {
 
 pub fn App::send(self : App, cmd : kozo_core::ApiCmd) -> Unit {
   self.worker.send(cmd)
+}
+
+///| The operations `ApiEvent::Failed` names for a public link that could not be made or taken away (the same on every
+///| host: `kozo_core::decode_answer` names them).
+pub let share_create_op : String = "share.create"
+
+pub let share_revoke_op : String = "share.revoke"
+
+///| Whether the open document's public link is on, as its switch shows it: what was asked for until it is answered.
+pub fn App::share_on(self : App) -> Bool {
+  match self.share_want.get() {
+    Some(w) => w
+    None => self.share.get() is Some(_)
+  }
+}
+
+///| The public link is turned on or off: shown so at once and asked for. Nothing while one is on its way (the switch
+///| stays as it shows) or with no document open.
+pub fn App::set_shared(self : App, on : Bool) -> Unit {
+  if self.share_want.get() is Some(_) {
+    return
+  }
+  match self.meta.get() {
+    Some(m) =>
+    if on {
+      self.share_want.set(Some(true))
+      self.send(kozo_core::ApiCmd::CreateShare(self.workspace.get(), m.path))
+    } else {
+      match self.share.get() {
+        Some(s) => {
+          self.share_want.set(Some(false))
+          self.send(kozo_core::ApiCmd::RevokeShare(self.workspace.get(), s.token))
+        }
+        None => ()
+      }
+    }
+    None => ()
+  }
+}
+
+///| A public link asked to be on (`on`) or off is answered, done or not: the switch shows the link as it is.
+fn App::share_answered(self : App, on : Bool) -> Unit {
+  if self.share_want.get() == Some(on) {
+    self.share_want.set(None)
+  }
 }
 
 ///| The view's copy of the document follows it.
@@ -1095,6 +1148,7 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
         // Its public link was the document's it was.
         if e.pending_create {
           self.share.set(None)
+          self.share_want.set(None)
         }
       } else if self.tree.active == to {
         self.tree.active = self.open_path()
@@ -1183,6 +1237,7 @@ fn App::show_entry(self : App, e : kozo_core::Entry) -> Unit {
     None => ()
   }
   self.share.set(None)
+  self.share_want.set(None)
   self.keep_session()
 }
 
@@ -1797,6 +1852,7 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   self.opening.v = ""
   self.workspace.set(id)
   self.share.set(None)
+  self.share_want.set(None)
   self.members.set([])
   self.invites.set([])
   self.tree.reset()
@@ -1898,6 +1954,11 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       _ => self.sync.v.store_said(l)
     }
     kozo_core::ApiEvent::Offline(cmd) => {
+      match cmd {
+        kozo_core::ApiCmd::CreateShare(_, _) => self.share_answered(true)
+        kozo_core::ApiCmd::RevokeShare(_, _) => self.share_answered(false)
+        _ => ()
+      }
       self.out_of_reach()
       self.without_server(cmd)
     }
@@ -2163,19 +2224,29 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.share.set(found)
       }
     }
-    kozo_core::ApiEvent::ShareCreated(sh) =>
-    match self.meta.get() {
-      Some(m) => if m.path == sh.path { self.share.set(Some(sh)) }
-      None => ()
+    kozo_core::ApiEvent::ShareCreated(sh) => {
+      match self.meta.get() {
+        Some(m) => if m.path == sh.path { self.share.set(Some(sh)) }
+        None => ()
+      }
+      self.share_answered(true)
     }
-    kozo_core::ApiEvent::ShareRevoked(_, token) =>
-    match self.share.get() {
-      Some(sh) => if sh.token == token { self.share.set(None) }
-      None => ()
+    kozo_core::ApiEvent::ShareRevoked(_, token) => {
+      match self.share.get() {
+        Some(sh) => if sh.token == token { self.share.set(None) }
+        None => ()
+      }
+      self.share_answered(false)
     }
     kozo_core::ApiEvent::WorkspaceChanged(ws) => if ws == self.workspace.get() { self.refresh_tree() }
     kozo_core::ApiEvent::DocChanged(ws, path, rev) => self.sync.v.heard(ws, path, rev)
     kozo_core::ApiEvent::Failed(op, why) => {
+      // The switch goes back to the link as it is (and is said why).
+      if op == share_create_op {
+        self.share_answered(true)
+      } else if op == share_revoke_op {
+        self.share_answered(false)
+      }
       // A native app's server that does not answer: said on the sign-in page, where its address can be changed.
       if self.choose_server && (op == "auth.providers" || op == "auth.me") && self.auth.get() != AuthState::SignedIn {
         self.trying.set(false)
