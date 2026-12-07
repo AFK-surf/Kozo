@@ -2,62 +2,105 @@
 ///| uses, plus the SSE subscription) and every event it can receive. The UI only ever talks in these: a worker turns a
 ///| command into a request to `/api/v1/…` (`ApiCmd::route`) on the web, and `MockServer` answers them in memory for
 ///| tests, offscreen shots and working without a server.
+///|
+///| Storage is the instance's (one per deployment, chosen by its operator): nothing here names a disk or a server.
+///| A document is named by its readable path in the workspace (`notes/paper-and-ink.md`), nothing else.
 
+///| One way to sign in (`auth.providers`): the page goes to `login_url` (`/auth/github`, …), so a provider the server
+///| adds (Google, Apple, OIDC, a passkey) needs nothing new here.
 #derive(Eq)
-pub enum WorkspaceKind {
-  Personal
-  Team
+pub struct Provider {
+  pub id : String
+  pub label : String
+  pub login_url : String
 }
 
+///| A way a user signs in (`{ provider }`: `github`, …).
 #derive(Eq)
-pub struct SshTarget {
-  pub host : String
-  pub port : Int
-  pub user : String
-  pub base_path : String
+pub struct Identity {
+  pub provider : String
 }
 
+///| `auth.me`'s user, whatever they signed in with: nothing here is a provider's own (no GitHub id), and there is no
+///| unique user name: a person is shown by their `name` (not unique), or their email when they have none.
 #derive(Eq)
-pub enum Storage {
-  Local
-  Ssh(SshTarget)
+pub struct User {
+  pub id : String
+  pub name : String
+  pub email : String
+  pub avatar_url : String
+  pub identities : Array[Identity]
 }
 
+///| `workspace_schema`: `role` is the caller's, `owner`, `admin` or `member`.
 #derive(Eq)
 pub struct Workspace {
   pub id : String
   pub name : String
-  pub kind : WorkspaceKind
-  pub storage : Storage
-  ///| `owner`, `editor` or `viewer`.
   pub role : String
+  ///| Unix milliseconds.
+  pub created_at : Int64
 }
 
-///| A workspace's deploy key: the server made it; only the public half is ever shown.
+///| `member_schema`.
 #derive(Eq)
-pub struct DeployKey {
-  pub public_key : String
-  pub fingerprint : String
-  pub created : String
+pub struct Member {
+  pub user_id : String
+  ///| What to call them: their `name` (the server's `login` when it has no name).
+  pub name : String
+  pub avatar_url : String
+  pub role : String
+  pub joined_at : Int64
 }
 
-///| The SSH server's host key as first seen, to be checked by the person before it is pinned (TOFU).
+///| `invite_schema` (never its secret: that is answered once, by `workspace.invites.create`).
 #derive(Eq)
-pub struct HostKey {
-  pub algorithm : String
-  pub fingerprint : String
-  pub pinned : Bool
+pub struct Invite {
+  pub id : String
+  pub workspace_id : String
+  pub role : String
+  pub created_by : String
+  pub created_at : Int64
+  pub expires_at : Int64
 }
+
+///| `token_schema`: a personal access token for agents (never its secret). `expires_at` 0: never.
+#derive(Eq)
+pub struct Token {
+  pub id : String
+  pub name : String
+  pub prefix : String
+  pub scopes : Array[String]
+  pub created_at : Int64
+  pub expires_at : Int64
+}
+
+///| The scopes a token can carry, weakest first.
+pub let token_scopes : Array[String] = ["read", "write", "share", "admin"]
 
 #derive(Eq)
 pub struct DocMeta {
-  pub id : String
+  ///| The document's name: its readable path in the workspace, `<folder>/<slug>.md`.
   pub path : String
   pub title : String
-  pub folder : String
-  ///| ISO 8601.
-  pub updated : String
   pub rev : String
+  ///| Unix milliseconds (the file's mtime).
+  pub updated_at : Int64
+}
+
+///| The folder part of `path` ("" at the workspace's top).
+pub fn DocMeta::folder(self : DocMeta) -> String {
+  folder_of(self.path)
+}
+
+pub fn folder_of(path : String) -> String {
+  let mut at = -1
+  for i in 0..<path.length() {
+    if path.code_unit_at(i) == 47 {
+      at = i
+    }
+  }
+  if at < 0 { "" } else { path.slice(0, at) }
 }
 
 #derive(Eq)
@@ -68,7 +111,7 @@ pub struct SearchHit {
 
 #derive(Eq)
 pub struct Share {
-  pub doc_id : String
+  pub path : String
   pub enabled : Bool
   pub token : String
 }
@@ -89,40 +132,57 @@ pub struct Asset {
 }
 
 #derive(Eq)
-pub struct User {
-  pub login : String
-  pub name : String
-}
-
-#derive(Eq)
 pub enum ExportFormat {
   Markdown
   Zip
 }
 
 pub enum ApiCmd {
+  ///| The ways to sign in (public: asked before anyone is).
+  Providers
   Me
+  ///| `POST /auth/logout`: ends the web session (both cookies).
   SignOut
+  // personal access tokens
+  ListTokens
+  ///| Name, scopes.
+  CreateToken(String, Array[String])
+  ///| Token id.
+  RevokeToken(String)
+  // workspaces
   ListWorkspaces
-  ///| Name, kind, storage.
-  CreateWorkspace(String, WorkspaceKind, Storage)
+  ///| Name: all a workspace needs.
+  CreateWorkspace(String)
+  ///| Workspace, new name.
+  RenameWorkspace(String, String)
   ///| Workspace.
-  DeployKeyOf(String)
-  RotateDeployKey(String)
-  ///| Workspace, target: connect, report the host key.
-  TestSsh(String, SshTarget)
-  ///| Workspace, fingerprint the person checked.
-  TrustHost(String, String)
+  ListMembers(String)
+  ///| Workspace, user id, role.
+  SetRole(String, String, String)
+  ///| Workspace, user id (your own: leave).
+  RemoveMember(String, String)
+  ListInvites(String)
+  ///| Workspace, role on joining.
+  CreateInvite(String, String)
+  ///| Workspace, invite id.
+  RevokeInvite(String, String)
+  ///| Invite secret.
+  AcceptInvite(String)
+  // documents, by path
   ///| Workspace.
   ListDocs(String)
   ListTrash(String)
-  ///| Workspace, doc.
+  ///| Workspace, path.
   OpenDoc(String, String)
-  ///| Workspace, doc, Markdown, the rev it was based on.
+  ///| Workspace, path, Markdown, the rev it was based on.
   WriteDoc(String, String, String, String)
   ///| Workspace, folder, title.
   CreateDoc(String, String, String)
+  ///| Workspace, path, new path.
+  MoveDoc(String, String, String)
+  ///| Workspace, path: to the trash.
   TrashDoc(String, String)
+  ///| Workspace, the path it had.
   RestoreDoc(String, String)
   ///| Workspace, query.
   Search(String, String)
@@ -130,28 +190,43 @@ pub enum ApiCmd {
   UploadAsset(String, String, String)
   ///| Workspace, file name, Markdown or ZIP bytes (as `UploadAsset`).
   Import(String, String, String)
-  ///| Workspace, doc, format.
+  ///| Workspace, path, format.
   Export(String, String, ExportFormat)
-  ///| Workspace, doc.
+  ///| Workspace, path.
   ShareOf(String, String)
-  ///| Workspace, doc, on.
+  ///| Workspace, path, on.
   SetShare(String, String, Bool)
   ///| Workspace: follow its `doc.changed` events.
   Subscribe(String)
 }
 
 pub enum ApiEvent {
-  SignedIn(User)
+  Providers(Array[Provider])
+  ///| The user, and the scopes of the credential (a web session has them all).
+  SignedIn(User, Array[String])
   SignedOut
+  ///| No session (or it could not be renewed): the sign-in page.
+  Unauthenticated
+  Tokens(Array[Token])
+  ///| The token, and its secret: shown once, now, and never again.
+  TokenCreated(Token, String)
+  TokenRevoked(String)
   Workspaces(Array[Workspace])
-  ///| The new workspace, and its deploy key when it stores over SSH.
-  WorkspaceCreated(Workspace, Option[DeployKey])
-  DeployKeyIs(String, DeployKey)
-  ///| Workspace, the host key it saw.
-  SshReached(String, HostKey)
-  ///| Workspace, why not.
-  SshFailed(String, String)
-  HostTrusted(String, HostKey)
+  WorkspaceCreated(Workspace)
+  WorkspaceUpdated(Workspace)
+  ///| Workspace, members.
+  Members(String, Array[Member])
+  ///| Workspace, user id, role.
+  RoleSet(String, String, String)
+  ///| Workspace, user id.
+  MemberRemoved(String, String)
+  Invites(String, Array[Invite])
+  ///| The invite and its secret (shown once).
+  InviteCreated(Invite, String)
+  ///| Workspace, invite id.
+  InviteRevoked(String, String)
+  ///| The workspace joined.
+  Joined(Workspace)
   ///| Workspace, docs.
   Docs(String, Array[DocMeta])
   Trash(String, Array[DocMeta])
@@ -161,6 +236,9 @@ pub enum ApiEvent {
   ///| Our write was based on an old rev: the doc as it is now.
   DocConflict(DocMeta, String)
   DocCreated(DocMeta)
+  ///| The path it had, the doc where it is now.
+  DocMoved(String, DocMeta)
+  ///| Its path.
   DocTrashed(String)
   ///| Query, hits.
   Found(String, Array[SearchHit])
@@ -170,9 +248,9 @@ pub enum ApiEvent {
   ///| File name, where to download it.
   Exported(String, String)
   ShareIs(Share)
-  ///| SSE: workspace, doc, its new rev.
+  ///| SSE: workspace, path, its new rev.
   DocChanged(String, String, String)
-  ///| What failed, why.
+  ///| What failed (the operation's name), why.
   Failed(String, String)
 }
 
@@ -183,7 +261,7 @@ pub struct Route {
   pub body : String
 }
 
-fn q(s : String) -> String {
+pub fn q(s : String) -> String {
   let sb = StringBuilder::new()
   sb.write_string("\"")
   for i in 0..<s.length() {
@@ -233,78 +311,97 @@ pub fn url_encode(s : String) -> String {
   sb.to_string()
 }
 
-fn storage_json(s : Storage) -> String {
-  match s {
-    Storage::Local => "{\"kind\":\"local\"}"
-    Storage::Ssh(t) =>
-    "{\"kind\":\"ssh\",\"host\":\{q(t.host)},\"port\":\{t.port},\"user\":\{q(t.user)},\"base_path\":\{q(t.base_path)}}"
+fn str_array(items : Array[String]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<items.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(q(items[i]))
   }
+  sb.write_string("]")
+  sb.to_string()
 }
 
-///| The `/api/v1` request for a command, by its `ops.gleam` operation. (Upload and import send their bytes as the
-///| body itself, `body` empty.)
+///| The `/api/v1` request for a command, by its `ops.gleam` operation. A document's path travels as the `path` query
+///| or body argument (it holds `/`, so it is never a URL segment). Upload and import send their bytes as the body
+///| itself, `body` empty.
 pub fn ApiCmd::route(self : ApiCmd) -> Route {
   let ws = fn(id : String) -> String { "/api/v1/workspaces/\{url_encode(id)}" }
+  let get = fn(path : String) -> Route { Route::{ method: "GET", path, body: "" } }
+  let del = fn(path : String) -> Route { Route::{ method: "DELETE", path, body: "" } }
+  let post = fn(path : String, body : String) -> Route { Route::{ method: "POST", path, body } }
   match self {
-    ApiCmd::Me => Route::{ method: "GET", path: "/api/v1/me", body: "" }
-    ApiCmd::SignOut => Route::{ method: "POST", path: "/api/v1/auth/sign_out", body: "" }
-    ApiCmd::ListWorkspaces => Route::{ method: "GET", path: "/api/v1/workspaces", body: "" }
-    ApiCmd::CreateWorkspace(name, kind, storage) => {
-      let k = if kind == WorkspaceKind::Team { "team" } else { "personal" }
-      Route::{
-        method: "POST",
-        path: "/api/v1/workspaces",
-        body: "{\"name\":\{q(name)},\"kind\":\"\{k}\",\"storage\":\{storage_json(storage)}}",
-      }
-    }
-    ApiCmd::DeployKeyOf(w) => Route::{ method: "GET", path: ws(w) + "/ssh/key", body: "" }
-    ApiCmd::RotateDeployKey(w) => Route::{ method: "POST", path: ws(w) + "/ssh/key/rotate", body: "" }
-    ApiCmd::TestSsh(w, t) => Route::{ method: "POST", path: ws(w) + "/ssh/test", body: storage_json(Storage::Ssh(t)) }
-    ApiCmd::TrustHost(w, fp) => Route::{ method: "POST", path: ws(w) + "/ssh/trust", body: "{\"fingerprint\":\{q(fp)}}" }
-    ApiCmd::ListDocs(w) => Route::{ method: "GET", path: ws(w) + "/docs", body: "" }
-    ApiCmd::ListTrash(w) => Route::{ method: "GET", path: ws(w) + "/trash", body: "" }
-    ApiCmd::OpenDoc(w, d) => Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}", body: "" }
-    ApiCmd::WriteDoc(w, d, md, rev) =>
+    ApiCmd::Providers => get("/api/v1/auth/providers")
+    ApiCmd::Me => get("/api/v1/auth/me")
+    ApiCmd::SignOut => post("/auth/logout", "")
+    ApiCmd::ListTokens => get("/api/v1/tokens")
+    ApiCmd::CreateToken(name, scopes) => post("/api/v1/tokens", "{\"name\":\{q(name)},\"scopes\":\{str_array(scopes)}}")
+    ApiCmd::RevokeToken(id) => del("/api/v1/tokens/\{url_encode(id)}")
+    ApiCmd::ListWorkspaces => get("/api/v1/workspaces")
+    ApiCmd::CreateWorkspace(name) => post("/api/v1/workspaces", "{\"name\":\{q(name)}}")
+    ApiCmd::RenameWorkspace(w, name) => Route::{ method: "PATCH", path: ws(w), body: "{\"name\":\{q(name)}}" }
+    ApiCmd::ListMembers(w) => get(ws(w) + "/members")
+    ApiCmd::SetRole(w, user, role) =>
+    Route::{ method: "PATCH", path: ws(w) + "/members/\{url_encode(user)}", body: "{\"role\":\{q(role)}}" }
+    ApiCmd::RemoveMember(w, user) => del(ws(w) + "/members/\{url_encode(user)}")
+    ApiCmd::ListInvites(w) => get(ws(w) + "/invites")
+    ApiCmd::CreateInvite(w, role) => post(ws(w) + "/invites", "{\"role\":\{q(role)}}")
+    ApiCmd::RevokeInvite(w, id) => del(ws(w) + "/invites/\{url_encode(id)}")
+    ApiCmd::AcceptInvite(secret) => post("/api/v1/invites/accept", "{\"secret\":\{q(secret)}}")
+    ApiCmd::ListDocs(w) => get(ws(w) + "/docs")
+    ApiCmd::ListTrash(w) => get(ws(w) + "/trash")
+    ApiCmd::OpenDoc(w, p) => get(ws(w) + "/doc?path=\{url_encode(p)}")
+    ApiCmd::WriteDoc(w, p, md, rev) =>
     Route::{
       method: "PUT",
-      path: ws(w) + "/docs/\{url_encode(d)}",
-      body: "{\"markdown\":\{q(md)},\"base_rev\":\{q(rev)}}",
+      path: ws(w) + "/doc",
+      body: "{\"path\":\{q(p)},\"markdown\":\{q(md)},\"base_rev\":\{q(rev)}}",
     }
-    ApiCmd::CreateDoc(w, folder, title) =>
-    Route::{ method: "POST", path: ws(w) + "/docs", body: "{\"folder\":\{q(folder)},\"title\":\{q(title)}}" }
-    ApiCmd::TrashDoc(w, d) => Route::{ method: "DELETE", path: ws(w) + "/docs/\{url_encode(d)}", body: "" }
-    ApiCmd::RestoreDoc(w, d) => Route::{ method: "POST", path: ws(w) + "/trash/\{url_encode(d)}/restore", body: "" }
-    ApiCmd::Search(w, query) => Route::{ method: "GET", path: ws(w) + "/search?q=\{url_encode(query)}", body: "" }
+    ApiCmd::CreateDoc(w, folder, title) => post(ws(w) + "/docs", "{\"folder\":\{q(folder)},\"title\":\{q(title)}}")
+    ApiCmd::MoveDoc(w, from, to) => post(ws(w) + "/doc/move", "{\"path\":\{q(from)},\"new_path\":\{q(to)}}")
+    ApiCmd::TrashDoc(w, p) => del(ws(w) + "/doc?path=\{url_encode(p)}")
+    ApiCmd::RestoreDoc(w, p) => post(ws(w) + "/trash/restore", "{\"path\":\{q(p)}}")
+    ApiCmd::Search(w, query) => get(ws(w) + "/search?q=\{url_encode(query)}")
     ApiCmd::UploadAsset(w, name, _) => Route::{ method: "PUT", path: ws(w) + "/assets?name=\{url_encode(name)}", body: "" }
-    ApiCmd::Import(w, name, _) => Route::{ method: "POST", path: ws(w) + "/import?name=\{url_encode(name)}", body: "" }
-    ApiCmd::Export(w, d, f) => {
-      let ext = if f == ExportFormat::Zip { "zip" } else { "md" }
-      Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}/export.\{ext}", body: "" }
+    ApiCmd::Import(w, name, _) => post(ws(w) + "/import?name=\{url_encode(name)}", "")
+    ApiCmd::Export(w, p, f) => {
+      let format = if f == ExportFormat::Zip { "zip" } else { "md" }
+      get(ws(w) + "/doc/export?path=\{url_encode(p)}&format=\{format}")
     }
-    ApiCmd::ShareOf(w, d) => Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "" }
-    ApiCmd::SetShare(w, d, on) =>
-    Route::{ method: "PUT", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "{\"enabled\":\{on}}" }
-    ApiCmd::Subscribe(w) => Route::{ method: "GET", path: ws(w) + "/events", body: "" }
+    ApiCmd::ShareOf(w, p) => get(ws(w) + "/share?path=\{url_encode(p)}")
+    ApiCmd::SetShare(w, p, on) => Route::{ method: "PUT", path: ws(w) + "/share", body: "{\"path\":\{q(p)},\"enabled\":\{on}}" }
+    ApiCmd::Subscribe(w) => get(ws(w) + "/events")
   }
 }
 
-///| The operation's name, for messages.
+///| The operation's name (`ops.gleam`), for messages.
 pub fn ApiCmd::name(self : ApiCmd) -> String {
   match self {
+    ApiCmd::Providers => "auth.providers"
     ApiCmd::Me => "auth.me"
-    ApiCmd::SignOut => "auth.sign_out"
+    ApiCmd::SignOut => "auth.logout"
+    ApiCmd::ListTokens => "token.list"
+    ApiCmd::CreateToken(_, _) => "token.create"
+    ApiCmd::RevokeToken(_) => "token.revoke"
     ApiCmd::ListWorkspaces => "workspace.list"
-    ApiCmd::CreateWorkspace(_, _, _) => "workspace.create"
-    ApiCmd::DeployKeyOf(_) => "workspace.ssh_key"
-    ApiCmd::RotateDeployKey(_) => "workspace.rotate_ssh_key"
-    ApiCmd::TestSsh(_, _) => "workspace.test_ssh"
-    ApiCmd::TrustHost(_, _) => "workspace.trust_host"
+    ApiCmd::CreateWorkspace(_) => "workspace.create"
+    ApiCmd::RenameWorkspace(_, _) => "workspace.update"
+    ApiCmd::ListMembers(_) => "workspace.members.list"
+    ApiCmd::SetRole(_, _, _) => "workspace.members.update_role"
+    ApiCmd::RemoveMember(_, _) => "workspace.members.remove"
+    ApiCmd::ListInvites(_) => "workspace.invites.list"
+    ApiCmd::CreateInvite(_, _) => "workspace.invites.create"
+    ApiCmd::RevokeInvite(_, _) => "workspace.invites.revoke"
+    ApiCmd::AcceptInvite(_) => "workspace.invites.accept"
     ApiCmd::ListDocs(_) => "doc.list"
-    ApiCmd::ListTrash(_) => "doc.trash_list"
+    ApiCmd::ListTrash(_) => "doc.trash.list"
     ApiCmd::OpenDoc(_, _) => "doc.read"
     ApiCmd::WriteDoc(_, _, _, _) => "doc.write"
     ApiCmd::CreateDoc(_, _, _) => "doc.create"
-    ApiCmd::TrashDoc(_, _) => "doc.trash"
+    ApiCmd::MoveDoc(_, _, _) => "doc.move"
+    ApiCmd::TrashDoc(_, _) => "doc.delete"
     ApiCmd::RestoreDoc(_, _) => "doc.restore"
     ApiCmd::Search(_, _) => "doc.search"
     ApiCmd::UploadAsset(_, _, _) => "asset.upload"
@@ -314,4 +411,31 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::SetShare(_, _, _) => "share.set"
     ApiCmd::Subscribe(_) => "events.subscribe"
   }
+}
+
+///| How a user is shown: their name, else their email.
+pub fn User::display(self : User) -> String {
+  if self.name != "" { self.name } else { self.email }
+}
+
+///| The MCP client configuration for a token: Kozo's `/mcp` (Streamable HTTP) with the token as its bearer.
+pub fn mcp_config(origin : String, secret : String) -> String {
+  "{\n  \"mcpServers\": {\n    \"kozo\": {\n      \"type\": \"http\",\n      \"url\": \{q(origin + "/mcp")},\n      \"headers\": { \"Authorization\": \{q("Bearer " + secret)} }\n    }\n  }\n}"
+}
+
+///| A day as `YYYY-MM-DD` (UTC) from Unix milliseconds.
+pub fn day_of_ms(ms : Int64) -> String {
+  let days = (ms / 86400000L).to_int()
+  // Howard Hinnant's civil_from_days.
+  let z = days + 719468
+  let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+  let doe = z - era * 146097
+  let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+  let mp = (5 * doy + 2) / 153
+  let d = doy - (153 * mp + 2) / 5 + 1
+  let m = if mp < 10 { mp + 3 } else { mp - 9 }
+  let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+  let two = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { n.to_string() } }
+  "\{y}-\{two(m)}-\{two(d)}"
 }

@@ -2,40 +2,79 @@ fn first(events : Array[ApiEvent]) -> ApiEvent {
   events[0]
 }
 
-test "commands map onto their /api/v1 routes" {
-  let r = ApiCmd::WriteDoc("ws 1", "d/1", "a\"b\n", "r0").route()
-  debug_assert(r.method == "PUT" && r.path == "/api/v1/workspaces/ws%201/docs/d%2F1", r.path)
-  debug_assert(r.body == "{\"markdown\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}", r.body)
+test "commands map onto their ops.gleam routes" {
+  let r = ApiCmd::WriteDoc("ws 1", "notes/a b.md", "a\"b\n", "r0").route()
+  debug_assert(r.method == "PUT" && r.path == "/api/v1/workspaces/ws%201/doc", r.path)
+  debug_assert(r.body == "{\"path\":\"notes/a b.md\",\"markdown\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}", r.body)
+  let o = ApiCmd::OpenDoc("w", "notes/paper-and-ink.md").route()
+  debug_assert(o.path == "/api/v1/workspaces/w/doc?path=notes%2Fpaper-and-ink.md", o.path)
   let s = ApiCmd::Search("w", "纸 字").route()
   debug_assert(s.path == "/api/v1/workspaces/w/search?q=%E7%BA%B8%20%E5%AD%97", s.path)
-  let c = ApiCmd::CreateWorkspace("Team", WorkspaceKind::Team, Storage::Ssh(SshTarget::{ host: "h", port: 2222, user: "u", base_path: "/p" })).route()
-  debug_assert(
-    c.body == "{\"name\":\"Team\",\"kind\":\"team\",\"storage\":{\"kind\":\"ssh\",\"host\":\"h\",\"port\":2222,\"user\":\"u\",\"base_path\":\"/p\"}}",
-    c.body,
-  )
+  // The control plane, exactly as ops.gleam declares it.
+  let pr = ApiCmd::Providers.route()
+  debug_assert(pr.method == "GET" && pr.path == "/api/v1/auth/providers", pr.path)
+  let me = ApiCmd::Me.route()
+  debug_assert(me.method == "GET" && me.path == "/api/v1/auth/me", me.path)
+  let out = ApiCmd::SignOut.route()
+  debug_assert(out.method == "POST" && out.path == "/auth/logout", out.path)
+  let c = ApiCmd::CreateWorkspace("Team").route()
+  debug_assert(c.method == "POST" && c.path == "/api/v1/workspaces" && c.body == "{\"name\":\"Team\"}", c.body)
+  let t = ApiCmd::CreateToken("agent", ["read", "write"]).route()
+  debug_assert(t.method == "POST" && t.path == "/api/v1/tokens", t.path)
+  debug_assert(t.body == "{\"name\":\"agent\",\"scopes\":[\"read\",\"write\"]}", t.body)
+  let rv = ApiCmd::RevokeToken("tok_1").route()
+  debug_assert(rv.method == "DELETE" && rv.path == "/api/v1/tokens/tok_1", rv.path)
+  let role = ApiCmd::SetRole("w", "u_2", "admin").route()
+  debug_assert(role.method == "PATCH" && role.path == "/api/v1/workspaces/w/members/u_2" && role.body == "{\"role\":\"admin\"}", role.path)
+  let inv = ApiCmd::CreateInvite("w", "member").route()
+  debug_assert(inv.method == "POST" && inv.path == "/api/v1/workspaces/w/invites", inv.path)
+  let acc = ApiCmd::AcceptInvite("s3").route()
+  debug_assert(acc.path == "/api/v1/invites/accept" && acc.body == "{\"secret\":\"s3\"}", acc.body)
+  let rinv = ApiCmd::RevokeInvite("w", "inv_1").route()
+  debug_assert(rinv.method == "DELETE" && rinv.path == "/api/v1/workspaces/w/invites/inv_1", rinv.path)
+  let mv = ApiCmd::MoveDoc("w", "a.md", "notes/a.md").route()
+  debug_assert(mv.path == "/api/v1/workspaces/w/doc/move" && mv.body == "{\"path\":\"a.md\",\"new_path\":\"notes/a.md\"}", mv.body)
+  debug_assert(ApiCmd::TrashDoc("w", "a.md").route().method == "DELETE", "delete")
+  let up = ApiCmd::UploadAsset("w", "a.png", "").route()
+  debug_assert(up.method == "PUT" && up.path == "/api/v1/workspaces/w/assets?name=a.png", up.path)
 }
 
-test "the mock server lists, opens, writes and refuses stale writes" {
+test "the mock server lists, opens, writes and refuses stale writes, by path" {
   let m = MockServer::new()
   match first(m.handle(ApiCmd::ListDocs("ws_personal"))) {
     ApiEvent::Docs(_, docs) => debug_assert(docs.length() == 4 && docs[0].title == "纸与字 · Paper and Ink", "docs")
     _ => debug_assert(false, "docs")
   }
-  let (meta, body) = match first(m.handle(ApiCmd::OpenDoc("ws_personal", "doc_paper"))) {
+  let path = "notes/paper-and-ink.md"
+  let (meta, body) = match first(m.handle(ApiCmd::OpenDoc("ws_personal", path))) {
     ApiEvent::DocOpened(meta, body, assets) => {
       debug_assert(assets.length() == 2, "asset sizes")
+      debug_assert(meta.folder() == "notes", meta.folder())
       (meta, body)
     }
     _ => return debug_assert(false, "open")
   }
   debug_assert(parse(body).serialize() == body, "showcase reads back")
-  match first(m.handle(ApiCmd::WriteDoc("ws_personal", "doc_paper", body + "more\n", meta.rev))) {
-    ApiEvent::DocSaved(saved) => debug_assert(saved.rev == content_rev(body + "more\n"), "saved")
+  debug_assert(!body.contains("\nid:"), "no frontmatter id is needed")
+  match first(m.handle(ApiCmd::WriteDoc("ws_personal", path, body + "more\n", meta.rev))) {
+    ApiEvent::DocSaved(saved) => debug_assert(saved.rev == content_rev(body + "more\n") && saved.path == path, "saved")
     _ => debug_assert(false, "write")
   }
-  match first(m.handle(ApiCmd::WriteDoc("ws_personal", "doc_paper", "stale\n", meta.rev))) {
+  match first(m.handle(ApiCmd::WriteDoc("ws_personal", path, "stale\n", meta.rev))) {
     ApiEvent::DocConflict(_, now) => debug_assert(now == body + "more\n", "conflict carries the current body")
     _ => debug_assert(false, "stale write refused")
+  }
+  match first(m.handle(ApiCmd::MoveDoc("ws_personal", path, "essays/paper-and-ink.md"))) {
+    ApiEvent::DocMoved(from, moved) => debug_assert(from == path && moved.path == "essays/paper-and-ink.md", moved.path)
+    _ => debug_assert(false, "move")
+  }
+  match first(m.handle(ApiCmd::MoveDoc("ws_personal", "ideas.md", "journal/kyoto.md"))) {
+    ApiEvent::Failed(op, _) => debug_assert(op == "doc.move", op)
+    _ => debug_assert(false, "move onto a taken path")
+  }
+  match first(m.handle(ApiCmd::CreateDoc("ws_personal", "", "Ideas"))) {
+    ApiEvent::DocCreated(d) => debug_assert(d.path == "ideas-2.md", d.path)
+    _ => debug_assert(false, "create")
   }
 }
 
@@ -47,59 +86,166 @@ test "the showcase document uses every block type" {
   debug_assert(seen.length() == 11, "\{seen.length()} block types")
 }
 
-test "search, share, trash and ssh in the mock" {
+test "search, share and trash in the mock" {
   let m = MockServer::new()
   match first(m.handle(ApiCmd::Search("ws_personal", "京都"))) {
-    ApiEvent::Found(_, hits) => debug_assert(hits.length() == 1 && hits[0].doc.id == "doc_trip", "found")
+    ApiEvent::Found(_, hits) => debug_assert(hits.length() == 1 && hits[0].doc.path == "journal/kyoto.md", "found")
     _ => debug_assert(false, "search")
   }
-  match first(m.handle(ApiCmd::SetShare("ws_personal", "doc_paper", true))) {
+  match first(m.handle(ApiCmd::SetShare("ws_personal", "notes/paper-and-ink.md", true))) {
     ApiEvent::ShareIs(s) => {
-      debug_assert(s.enabled && s.token != "", "shared")
+      debug_assert(s.enabled && s.token != "" && s.path == "notes/paper-and-ink.md", "shared")
       debug_assert(s.url("https://kozo.example") == "https://kozo.example/s/\{s.token}", "url")
       debug_assert(s.markdown_url("https://kozo.example").ends_with(".md"), "md url")
     }
     _ => debug_assert(false, "share")
   }
-  ignore(m.handle(ApiCmd::TrashDoc("ws_personal", "doc_ideas")))
+  ignore(m.handle(ApiCmd::TrashDoc("ws_personal", "ideas.md")))
   match first(m.handle(ApiCmd::ListTrash("ws_personal"))) {
     ApiEvent::Trash(_, docs) => debug_assert(docs.length() == 2, "trash")
     _ => debug_assert(false, "trash")
   }
-  match first(m.handle(ApiCmd::TestSsh("ws_team", SshTarget::{ host: "nope.invalid", port: 22, user: "u", base_path: "/" }))) {
-    ApiEvent::SshFailed(_, why) => debug_assert(why.contains("resolve"), why)
-    _ => debug_assert(false, "ssh fail")
+  match first(m.handle(ApiCmd::Export("ws_personal", "notes/reading-list.md", ExportFormat::Zip))) {
+    ApiEvent::Exported(name, _) => debug_assert(name == "reading-list.zip", name)
+    _ => debug_assert(false, "export")
   }
-  match first(m.handle(ApiCmd::CreateWorkspace("Remote", WorkspaceKind::Team, Storage::Ssh(SshTarget::{ host: "h", port: 22, user: "u", base_path: "/n" })))) {
-    ApiEvent::WorkspaceCreated(w, Some(k)) => debug_assert(w.role == "owner" && k.public_key.starts_with("ssh-ed25519 "), "key")
-    _ => debug_assert(false, "create ssh workspace")
+}
+
+test "tokens, workspaces, members and invites in the mock" {
+  let m = MockServer::new()
+  let secret = match first(m.handle(ApiCmd::CreateToken("Claude Desktop", ["read", "write", "share"]))) {
+    ApiEvent::TokenCreated(t, secret) => {
+      debug_assert(t.prefix == secret.slice(0, 14) && t.scopes.length() == 3, t.prefix)
+      secret
+    }
+    _ => return debug_assert(false, "token")
+  }
+  debug_assert(secret.starts_with("kozo_pat_"), secret)
+  match first(m.handle(ApiCmd::ListTokens)) {
+    ApiEvent::Tokens(ts) => debug_assert(ts.length() == 2 && ts[0].name == "Claude Desktop", "newest first")
+    _ => debug_assert(false, "tokens")
+  }
+  match first(m.handle(ApiCmd::CreateToken("none", []))) {
+    ApiEvent::Failed(op, _) => debug_assert(op == "token.create", op)
+    _ => debug_assert(false, "a token needs a scope")
+  }
+  match first(m.handle(ApiCmd::CreateWorkspace("  Drafts "))) {
+    ApiEvent::WorkspaceCreated(w) => debug_assert(w.name == "Drafts" && w.role == "owner", w.name)
+    _ => debug_assert(false, "create workspace")
+  }
+  match first(m.handle(ApiCmd::ListMembers("ws_team"))) {
+    ApiEvent::Members(_, ms) => debug_assert(ms.length() == 3, "members")
+    _ => debug_assert(false, "members")
+  }
+  match first(m.handle(ApiCmd::CreateInvite("ws_team", "member"))) {
+    ApiEvent::InviteCreated(i, s) => debug_assert(i.workspace_id == "ws_team" && s.starts_with("kozo_inv_"), s)
+    _ => debug_assert(false, "invite")
+  }
+  ignore(m.handle(ApiCmd::SignOut))
+  match first(m.handle(ApiCmd::Me)) {
+    ApiEvent::Unauthenticated => ()
+    _ => debug_assert(false, "signed out: every command is refused")
+  }
+  match first(m.handle(ApiCmd::Providers)) {
+    ApiEvent::Providers(ps) => debug_assert(ps.length() == 1 && ps[0].id == "github", "but the ways to sign in are public")
+    _ => debug_assert(false, "providers")
   }
 }
 
 test "server answers decode into events" {
   let open = decode_answer(
-    ApiCmd::OpenDoc("w", "d1"),
+    ApiCmd::OpenDoc("w", "a.md"),
     200,
-    "{\"doc\":{\"id\":\"d1\",\"path\":\"a.md\",\"title\":\"A\",\"folder\":\"\",\"updated\":\"t\",\"rev\":\"r1\"},\"markdown\":\"# A\\n\",\"assets\":[{\"src\":\"assets/x.png\",\"width\":4,\"height\":3}]}",
+    "{\"doc\":{\"path\":\"a.md\",\"title\":\"A\",\"updated_at\":1796637600000,\"rev\":\"r1\"},\"markdown\":\"# A\\n\",\"assets\":[{\"src\":\"assets/x.png\",\"width\":4,\"height\":3}]}",
   )
   match open[0] {
-    ApiEvent::DocOpened(m, md, assets) => debug_assert(m.rev == "r1" && md == "# A\n" && assets[0].width == 4, "open")
+    ApiEvent::DocOpened(m, md, assets) =>
+    debug_assert(m.rev == "r1" && m.updated_at == 1796637600000L && md == "# A\n" && assets[0].width == 4, "open")
     _ => debug_assert(false, "open")
   }
-  match decode_answer(ApiCmd::WriteDoc("w", "d1", "x", "r0"), 409, "{\"doc\":{\"id\":\"d1\",\"rev\":\"r2\"},\"markdown\":\"y\"}")[0] {
+  match decode_answer(ApiCmd::WriteDoc("w", "a.md", "x", "r0"), 409, "{\"doc\":{\"path\":\"a.md\",\"rev\":\"r2\"},\"markdown\":\"y\"}")[0] {
     ApiEvent::DocConflict(m, md) => debug_assert(m.rev == "r2" && md == "y", "conflict")
     _ => debug_assert(false, "conflict")
   }
-  match decode_answer(ApiCmd::ListDocs("w"), 500, "{\"error\":{\"message\":\"disk full\"}}")[0] {
-    ApiEvent::Failed(op, why) => debug_assert(op == "doc.list" && why == "disk full", why)
+  // ops.gleam's problem shape.
+  match decode_answer(ApiCmd::ListDocs("w"), 503, "{\"code\":\"unavailable\",\"message\":\"storage unreachable\"}")[0] {
+    ApiEvent::Failed(op, why) => debug_assert(op == "doc.list" && why == "storage unreachable", why)
     _ => debug_assert(false, "failure")
   }
-  match decode_answer(ApiCmd::ListWorkspaces, 200, "{\"workspaces\":[{\"id\":\"w\",\"name\":\"N\",\"kind\":\"team\",\"storage\":{\"kind\":\"ssh\",\"host\":\"h\",\"port\":22,\"user\":\"u\",\"base_path\":\"/p\"},\"role\":\"owner\"}]}")[0] {
-    ApiEvent::Workspaces(ws) => debug_assert(ws[0].kind == WorkspaceKind::Team && ws[0].storage != Storage::Local, "ws")
+  match decode_answer(ApiCmd::ListWorkspaces, 401, "{\"code\":\"unauthenticated\",\"message\":\"sign in\"}")[0] {
+    ApiEvent::Unauthenticated => ()
+    _ => debug_assert(false, "401 is the sign-in page")
+  }
+  match decode_answer(ApiCmd::ListWorkspaces, 200, "{\"workspaces\":[{\"id\":\"ws_1\",\"name\":\"N\",\"role\":\"owner\",\"created_at\":1796000000000}]}")[0] {
+    ApiEvent::Workspaces(ws) => debug_assert(ws[0].role == "owner" && ws[0].created_at == 1796000000000L, "ws")
     _ => debug_assert(false, "ws")
   }
-  match decode_sse("{\"type\":\"doc.changed\",\"workspace\":\"w\",\"doc_id\":\"d\",\"rev\":\"r\"}") {
-    Some(ApiEvent::DocChanged(w, d, r)) => debug_assert(w == "w" && d == "d" && r == "r", "sse")
+  match decode_answer(
+    ApiCmd::Me,
+    200,
+    "{\"user\":{\"id\":\"u_1\",\"github_id\":42,\"login\":\"lin\",\"name\":\"Lin\",\"email\":\"lin@example.com\",\"avatar_url\":\"\"},\"scopes\":[\"read\",\"write\",\"share\",\"admin\"],\"token_kind\":\"session\"}",
+  )[0] {
+    ApiEvent::SignedIn(u, scopes) => debug_assert(u.display() == "Lin" && u.id == "u_1" && scopes.length() == 4, u.name)
+    _ => debug_assert(false, "me (today's server: login)")
+  }
+  match decode_answer(
+    ApiCmd::Me,
+    200,
+    "{\"user\":{\"id\":\"u_1\",\"name\":\"\",\"email\":\"lin@example.com\",\"avatar_url\":\"\",\"identities\":[{\"provider\":\"github\"},{\"provider\":\"google\"}]},\"scopes\":[\"read\"]}",
+  )[0] {
+    ApiEvent::SignedIn(u, _) => debug_assert(u.display() == "lin@example.com" && u.identities.length() == 2 && u.identities[1].provider == "google", u.display())
+    _ => debug_assert(false, "me (no name: shown by email; identities)")
+  }
+  match decode_answer(
+    ApiCmd::Providers,
+    200,
+    "{\"providers\":[{\"id\":\"github\",\"label\":\"GitHub\",\"login_url\":\"/auth/github\"},{\"id\":\"oidc\",\"label\":\"Acme SSO\",\"login_url\":\"/auth/oidc\"}]}",
+  )[0] {
+    ApiEvent::Providers(ps) => debug_assert(ps.length() == 2 && ps[1].label == "Acme SSO" && ps[0].login_url == "/auth/github", "providers")
+    _ => debug_assert(false, "providers")
+  }
+  match decode_answer(
+    ApiCmd::CreateToken("a", ["read"]),
+    200,
+    "{\"token\":{\"id\":\"tok_1\",\"name\":\"a\",\"prefix\":\"kozo_pat_abcde\",\"scopes\":[\"read\"],\"created_at\":1,\"expires_at\":0},\"secret\":\"kozo_pat_abcdefg\"}",
+  )[0] {
+    ApiEvent::TokenCreated(t, s) => debug_assert(t.id == "tok_1" && t.scopes == ["read"] && t.expires_at == 0L && s == "kozo_pat_abcdefg", s)
+    _ => debug_assert(false, "token")
+  }
+  match decode_answer(
+    ApiCmd::ListMembers("w"),
+    200,
+    "{\"members\":[{\"user_id\":\"u_1\",\"login\":\"lin\",\"name\":\"Lin\",\"avatar_url\":\"\",\"role\":\"owner\",\"joined_at\":5}]}",
+  )[0] {
+    ApiEvent::Members(w, ms) => debug_assert(w == "w" && ms[0].user_id == "u_1" && ms[0].name == "Lin" && ms[0].joined_at == 5L, "members")
+    _ => debug_assert(false, "members")
+  }
+  match decode_answer(
+    ApiCmd::CreateInvite("w", "member"),
+    200,
+    "{\"invite\":{\"id\":\"inv_1\",\"workspace_id\":\"w\",\"role\":\"member\",\"created_by\":\"u_1\",\"created_at\":1,\"expires_at\":2},\"secret\":\"sec\"}",
+  )[0] {
+    ApiEvent::InviteCreated(i, s) => debug_assert(i.id == "inv_1" && i.expires_at == 2L && s == "sec", s)
+    _ => debug_assert(false, "invite")
+  }
+  match decode_answer(ApiCmd::SignOut, 200, "{\"ok\":true}")[0] {
+    ApiEvent::SignedOut => ()
+    _ => debug_assert(false, "logout")
+  }
+  match decode_answer(ApiCmd::ShareOf("w", "a.md"), 200, "{\"share\":{\"path\":\"a.md\",\"enabled\":true,\"token\":\"t\"}}")[0] {
+    ApiEvent::ShareIs(s) => debug_assert(s.path == "a.md" && s.enabled, "share")
+    _ => debug_assert(false, "share")
+  }
+  match decode_sse("{\"type\":\"doc.changed\",\"workspace_id\":\"w\",\"path\":\"notes/a.md\",\"rev\":\"r\"}") {
+    Some(ApiEvent::DocChanged(w, p, r)) => debug_assert(w == "w" && p == "notes/a.md" && r == "r", "sse")
     _ => debug_assert(false, "sse")
   }
+}
+
+test "small helpers" {
+  debug_assert(day_of_ms(mock_now) == "2026-12-07", day_of_ms(mock_now))
+  debug_assert(day_of_ms(0L) == "1970-01-01", "epoch")
+  debug_assert(folder_of("a/b/c.md") == "a/b" && folder_of("c.md") == "", "folder")
+  let cfg = mcp_config("https://kozo.example", "kozo_pat_x")
+  debug_assert(cfg.contains("\"url\": \"https://kozo.example/mcp\"") && cfg.contains("Bearer kozo_pat_x"), cfg)
 }

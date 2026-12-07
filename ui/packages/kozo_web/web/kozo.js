@@ -8,26 +8,80 @@
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const answer = (a) => { answers.push(a); ready(); };
 
+  // --- the session: a 15-minute access cookie, renewed with the refresh cookie (Path=/auth) ---------------
+  // Every request that comes back 401 is tried once more after one POST /auth/refresh. Requests (and tabs' worth of
+  // requests) that fail together share that one refresh: a second rotation of the same refresh token would be its
+  // reuse. 409 from it means another tab rotated it a moment ago and the cookies are already new. A refresh that
+  // fails is the end of the session: the program is told (`{ unauthenticated }`) and shows the sign-in page.
+  let refreshing = null;
+  const refresh = () => {
+    if (!refreshing) {
+      refreshing = fetch('/auth/refresh', { method: 'POST', credentials: 'same-origin' })
+        .then((r) => r.ok || r.status === 409, () => false)
+        .then((ok) => {
+          if (!ok) answer({ unauthenticated: true });
+          return ok;
+        })
+        .finally(() => { setTimeout(() => { refreshing = null; }, 0); });
+    }
+    return refreshing;
+  };
+  // fetch, renewing the session once on a 401 (never for /auth/* itself).
+  const authed = async (path, init) => {
+    const r = await fetch(path, { credentials: 'same-origin', ...init });
+    if (r.status !== 401 || path.startsWith('/auth/')) return r;
+    return (await refresh()) ? fetch(path, { credentials: 'same-origin', ...init }) : r;
+  };
+
   // --- requests -----------------------------------------------------------------------------------------
+  const offline = (e) => JSON.stringify({ code: 'offline', message: `Offline: ${e && e.message || e}` });
   const request = ({ id, method, path, body }) => {
-    fetch(path, {
+    authed(path, {
       method,
-      credentials: 'same-origin',
       headers: body ? { 'content-type': 'application/json' } : {},
       body: body || undefined,
     }).then(async (r) => answer({ id, status: r.status, body: await r.text() }),
-      (e) => answer({ id, status: 0, body: JSON.stringify({ error: { message: `Offline: ${e && e.message || e}` } }) }));
+      (e) => answer({ id, status: 0, body: offline(e) }));
+  };
+
+  // --- signing in: to the provider's login_url, back to this page (with its invite, if any) ------------------
+  const signIn = (url) => {
+    if (!url || !url.startsWith('/')) return; // same-site paths only (auth.providers gives them)
+    const back = location.pathname + location.search;
+    location.assign(`${url}${url.includes('?') ? '&' : '?'}return_to=${encodeURIComponent(back)}`);
+  };
+  // An invite link (`/?invite=<secret>`): handed to the program once and taken out of the address bar.
+  // It stays in the address until it is used (a sign-in on the way brings it back by return_to).
+  const params = new URLSearchParams(location.search);
+  const invite = params.get('invite') || '';
+  const inviteTaken = () => {
+    if (!params.has('invite')) return;
+    params.delete('invite');
+    const rest = params.toString();
+    history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
   };
 
   // --- the workspace's events ------------------------------------------------------------------------------
   let events = null;
+  let following = '';
   const subscribe = (ws) => {
+    following = ws;
     if (events) events.close();
     events = null;
     if (!ws || typeof EventSource !== 'function') return;
-    events = new EventSource(`/api/v1/workspaces/${encodeURIComponent(ws)}/events`, { withCredentials: true });
-    events.onmessage = (m) => answer({ sse: String(m.data) });
-    events.addEventListener('doc.changed', (m) => answer({ sse: String(m.data) }));
+    const source = new EventSource(`/api/v1/workspaces/${encodeURIComponent(ws)}/events`, { withCredentials: true });
+    events = source;
+    source.onmessage = (m) => answer({ sse: String(m.data) });
+    source.addEventListener('doc.changed', (m) => answer({ sse: String(m.data) }));
+    // The browser retries a dropped stream itself, but not one refused (an expired access cookie: 401): renew the
+    // session and follow again, a moment later.
+    source.onerror = () => {
+      if (source.readyState !== EventSource.CLOSED || events !== source) return;
+      setTimeout(() => {
+        if (events !== source || following !== ws) return;
+        refresh().then((ok) => { if (ok && events === source) subscribe(ws); });
+      }, 1000);
+    };
   };
 
   // --- files: picked or dropped go straight to the server (their bytes never enter the program) -------------
@@ -40,10 +94,10 @@
     const kind = isMedia(f) ? 'upload' : isImport(f) ? 'import' : '';
     if (!kind) return;
     const path = kind === 'upload' ? `${base}/assets?name=${encodeURIComponent(f.name)}` : `${base}/import?name=${encodeURIComponent(f.name)}`;
-    fetch(path, { method: kind === 'upload' ? 'PUT' : 'POST', credentials: 'same-origin', body: f,
+    authed(path, { method: kind === 'upload' ? 'PUT' : 'POST', body: f,
       headers: { 'content-type': f.type || 'application/octet-stream' } })
       .then(async (r) => answer({ [kind]: f.name, status: r.status, body: await r.text() }),
-        (e) => answer({ [kind]: f.name, status: 0, body: JSON.stringify({ error: { message: String(e && e.message || e) } }) }));
+        (e) => answer({ [kind]: f.name, status: 0, body: offline(e) }));
   };
   const pick = (ws) => {
     workspace = ws || workspace;
@@ -74,6 +128,7 @@
     said(name) {
       if (name === 'kozo.answers') return answers.length ? JSON.stringify(answers.splice(0)) : '';
       if (name === 'kozo.origin') return location.origin;
+      if (name === 'kozo.invite') return invite;
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
@@ -81,6 +136,8 @@
       if (name === 'kozo.subscribe') { workspace = arg; return subscribe(arg); }
       if (name === 'kozo.pick') return pick(arg);
       if (name === 'kozo.download') return download(arg);
+      if (name === 'kozo.sign_in') return signIn(arg);
+      if (name === 'kozo.invite_taken') return inviteTaken();
       if (prior.tell) prior.tell(name, arg);
     },
   };

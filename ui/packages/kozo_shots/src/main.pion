@@ -22,6 +22,8 @@ struct Shot {
   later : (kozo_ui::App) -> Unit
   ///| Steps driven through the real input path before the picture (ui's drive script).
   script : String
+  ///| No session: the sign-in page.
+  signed_out : Bool
 }
 
 fn plain(_app : kozo_ui::App) -> Unit {
@@ -37,27 +39,47 @@ fn shot(
   set~ : (kozo_ui::App) -> Unit = plain,
   later~ : (kozo_ui::App) -> Unit = plain,
   script~ : String = "",
+  signed_out~ : Bool = false,
 ) -> Shot {
-  Shot::{ name, w, h, theme, font, set, later, script }
+  Shot::{ name, w, h, theme, font, set, later, script, signed_out }
 }
 
-fn open_ssh(app : kozo_ui::App) -> Unit {
+fn open_tokens(app : kozo_ui::App) -> Unit {
+  app.open_sheet(kozo_ui::SheetKind::Tokens)
+  app.token_name.set("Claude Code")
+  app.token_scopes.set(["read", "write", "share"])
+}
+
+fn issue_token(app : kozo_ui::App) -> Unit {
+  app.open_sheet(kozo_ui::SheetKind::Tokens)
+  app.send(kozo_core::ApiCmd::CreateToken("Claude Code", ["read", "write", "share"]))
+}
+
+fn open_members(app : kozo_ui::App) -> Unit {
   app.switch_workspace("ws_team")
-  app.send(kozo_core::ApiCmd::DeployKeyOf("ws_team"))
-  app.ssh_host.set("files.example.com")
-  app.ssh_user.set("kozo")
-  app.ssh_path.set("/home/kozo/notes")
-  let t = kozo_core::SshTarget::{ host: "files.example.com", port: 22, user: "kozo", base_path: "/home/kozo/notes" }
-  app.send(kozo_core::ApiCmd::TestSsh("ws_team", t))
 }
 
-fn show_ssh(app : kozo_ui::App) -> Unit {
-  app.sheet.set(kozo_ui::SheetKind::Ssh)
+fn show_members(app : kozo_ui::App) -> Unit {
+  app.open_sheet(kozo_ui::SheetKind::Members)
+}
+
+fn make_invite(app : kozo_ui::App) -> Unit {
+  app.open_sheet(kozo_ui::SheetKind::Members)
+  app.send(kozo_core::ApiCmd::CreateInvite("ws_team", "member"))
+}
+
+fn new_workspace(app : kozo_ui::App) -> Unit {
+  app.open_sheet(kozo_ui::SheetKind::NewWorkspace)
+  app.new_ws_name.set("Studio Notes")
+}
+
+fn open_move(app : kozo_ui::App) -> Unit {
+  app.open_sheet(kozo_ui::SheetKind::Move)
 }
 
 fn open_share(app : kozo_ui::App) -> Unit {
   match app.meta.get() {
-    Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.id, true))
+    Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.path, true))
     None => ()
   }
   app.sharing.set(true)
@@ -89,19 +111,32 @@ fn shots() -> Array[Shot] {
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
   out.push(shot("drawer", 1440.0, 900.0, light, serif, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("drawer-dark", 1440.0, 900.0, dark, serif, set=fn(app) { app.drawer.set(true) }))
-  out.push(shot("ssh", 1440.0, 900.0, light, sans, set=open_ssh, later=show_ssh))
+  out.push(shot("drawer-team", 1440.0, 900.0, light, sans, set=open_members, later=fn(app) { app.drawer.set(true) }))
+  out.push(shot("members", 1440.0, 900.0, light, sans, set=open_members, later=show_members))
+  out.push(shot("invite-link", 1440.0, 900.0, dark, sans, set=open_members, later=make_invite))
+  out.push(shot("tokens", 1440.0, 900.0, light, serif, set=open_tokens))
+  out.push(shot("tokens-issued", 1440.0, 900.0, light, serif, set=issue_token))
+  out.push(shot("tokens-issued-Dark", 1440.0, 900.0, dark, sans, set=issue_token))
+  out.push(shot("move", 1440.0, 900.0, sepia, serif, set=open_move))
   out.push(shot("share", 1440.0, 900.0, light, serif, set=open_share))
   out.push(shot("typography", 1440.0, 900.0, sepia, serif, set=fn(app) { app.typography.set(true) }))
-  out.push(shot("new-workspace", 1440.0, 900.0, dark, sans, set=fn(app) {
-    app.new_ws_ssh.set(true)
-    app.sheet.set(kozo_ui::SheetKind::NewWorkspace)
-  }))
+  out.push(shot("new-workspace", 1440.0, 900.0, dark, sans, set=new_workspace))
+  // Signed out: the sign-in page.
+  out.push(shot("sign-in-Light", 1440.0, 900.0, light, serif, signed_out=true))
+  out.push(shot("sign-in-Dark", 1440.0, 900.0, dark, serif, signed_out=true))
+  out.push(shot("sign-in-Sepia", 1440.0, 900.0, sepia, serif, signed_out=true))
+  out.push(shot("phone-sign-in-Light", 390.0, 844.0, light, serif, signed_out=true))
+  out.push(shot("phone-sign-in-Dark", 390.0, 844.0, dark, serif, signed_out=true))
   // Phone.
   out.push(shot("phone-Light", 390.0, 844.0, light, serif))
   out.push(shot("phone-Dark-lower", 390.0, 844.0, dark, sans, script="wait 400\nwheel 1500\nwait 900"))
   out.push(shot("phone-palette", 390.0, 844.0, sepia, serif, script="wait 300\nkey cmd+k\nwait 900"))
   out.push(shot("phone-drawer", 390.0, 844.0, light, sans, set=fn(app) { app.drawer.set(true) }))
-  out.push(shot("phone-ssh", 390.0, 844.0, light, sans, set=open_ssh, later=show_ssh))
+  out.push(shot("phone-new-workspace", 390.0, 844.0, light, sans, set=new_workspace))
+  out.push(shot("phone-tokens", 390.0, 844.0, light, serif, set=open_tokens))
+  out.push(shot("phone-tokens-issued", 390.0, 844.0, light, serif, set=issue_token))
+  out.push(shot("phone-tokens-issued-Dark", 390.0, 844.0, dark, sans, set=issue_token))
+  out.push(shot("phone-members", 390.0, 844.0, dark, sans, set=open_members, later=show_members))
   out.push(shot("phone-share", 390.0, 844.0, dark, serif, set=open_share))
   out
 }
@@ -109,7 +144,7 @@ fn shots() -> Array[Shot] {
 fn take(dir : String, media : String, s : Shot) -> Bool {
   let ok = film::picture(
     fn(root : view::View) -> Unit {
-      let (app, _) = kozo_ui::mock_app(media_root=media)
+      let (app, _) = kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out)
       kozo_ui::build_app(root, app)
       // After the document has opened (its frontmatter names a font of its own).
       ignore(ui::after(root, 60.0, fn() {
