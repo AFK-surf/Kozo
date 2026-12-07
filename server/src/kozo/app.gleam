@@ -85,7 +85,7 @@ pub fn providers(cfg: Config) -> List(provider.AuthProvider) {
 pub fn open_storage(cfg: Config) -> Result(Storage, String) {
   use spec <- result.try(instance.parse(cfg.storage))
   use key <- result.try(ssh_key(cfg))
-  instance.open(spec, key, cfg.ssh_host_key_fp)
+  instance.open(spec, key, cfg.ssh_host_key_fp, cfg.s3)
 }
 
 /// The `SHA256:` host key fingerprint the `ssh://` storage server presents

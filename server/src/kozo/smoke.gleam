@@ -27,6 +27,9 @@ import kozo/media/zip
 import kozo/share/share
 import kozo/share/store as share_store
 import kozo/storage/otp_ssh
+import kozo/storage/port.{type Storage}
+import kozo/storage/s3
+import kozo/storage/s3_loopback
 import kozo/store/control
 import kozo/store/model
 import kozo/workspace/workspace
@@ -44,6 +47,7 @@ pub fn run() -> Bool {
     Check("ssl", ssl),
     Check("control_plane", control_plane),
     Check("documents", documents),
+    Check("s3", s3_storage),
   ]
   |> list.map(fn(check) {
     let #(ms, outcome) = timed(check.run)
@@ -65,7 +69,7 @@ pub fn run() -> Bool {
 /// Documents, media, ZIP transfer, a public share and events on `OtpSsh`.
 fn documents() -> Result(String, String) {
   let #(server, port, fp, key) = sftp_server()
-  let outcome = documents_on(port, fp, key)
+  let outcome = documents_on(sftp_root("smoke-docs", port, fp, key))
   otp_ssh.stop_all()
   stop_sftp_server(server)
   outcome
@@ -77,23 +81,26 @@ const png = <<
   0x52, 0, 0, 0, 3, 0, 0, 0, 2, 8, 6, 0, 0, 0,
 >>
 
-fn documents_on(
+fn sftp_root(
+  name: String,
   port: Int,
   fp: String,
   key: otp_ssh.PrivateKey,
-) -> Result(String, String) {
-  let root =
-    otp_ssh.storage(
-      "smoke-docs",
-      otp_ssh.config(
-        host: "127.0.0.1",
-        port:,
-        user: "kozo",
-        base_path: "/kozo",
-        pinned_fingerprint: Some(fp),
-        private_key: key,
-      ),
-    )
+) -> Storage {
+  otp_ssh.storage(
+    name,
+    otp_ssh.config(
+      host: "127.0.0.1",
+      port:,
+      user: "kozo",
+      base_path: "/kozo",
+      pinned_fingerprint: Some(fp),
+      private_key: key,
+    ),
+  )
+}
+
+fn documents_on(root: Storage) -> Result(String, String) {
   use started <- result.try(hub.start(8) |> describe)
   let events = process.new_subject()
   hub.subscribe(started.data, process.self(), process.send(events, _), None)
@@ -226,29 +233,13 @@ fn drain(inbox: process.Subject(a)) -> List(a) {
 /// storage honours the session, refresh token and PAT.
 fn control_plane() -> Result(String, String) {
   let #(server, port, fp, key) = sftp_server()
-  let outcome = control_plane_on(port, fp, key)
+  let outcome = control_plane_on(sftp_root("smoke", port, fp, key), "OtpSsh")
   otp_ssh.stop_all()
   stop_sftp_server(server)
   outcome
 }
 
-fn control_plane_on(
-  port: Int,
-  fp: String,
-  key: otp_ssh.PrivateKey,
-) -> Result(String, String) {
-  let storage =
-    otp_ssh.storage(
-      "smoke",
-      otp_ssh.config(
-        host: "127.0.0.1",
-        port:,
-        user: "kozo",
-        base_path: "/kozo",
-        pinned_fingerprint: Some(fp),
-        private_key: key,
-      ),
-    )
+fn control_plane_on(storage: Storage, label: String) -> Result(String, String) {
   use _ <- result.try(storage.test_connection() |> describe)
   let cfg = config.load()
   use services <- result.try(app.services(storage, cfg))
@@ -320,9 +311,80 @@ fn control_plane_on(
     )
     |> describe,
   )
-  "sign-in, workspace, PAT, streamed write over OtpSsh; restart honoured them ("
+  "sign-in, workspace, PAT, streamed write over "
+  <> label
+  <> "; restart honoured them ("
   <> int.to_string(list.length(listed))
   <> " workspaces)"
+}
+
+/// `S3` against the loopback S3, which checks every SigV4 signature: the
+/// primitives (Chinese paths, Range, paged listing, a 64 KiB multipart
+/// upload in 16 KiB parts and an aborted one), then the control plane and
+/// documents (moves, media, shares) on it.
+fn s3_storage() -> Result(String, String) {
+  let lb = s3_loopback.start("kozo/smoke", 2, 16_384)
+  let outcome = s3_on(lb)
+  s3_loopback.stop(lb.server)
+  outcome
+}
+
+fn s3_on(lb: s3_loopback.Loopback) -> Result(String, String) {
+  let root = s3.storage(lb.cfg)
+  use _ <- result.try(root.test_connection() |> describe)
+  let p = "笔记/纸 与 墨.md"
+  use _ <- result.try(root.write_atomic(p, <<"hello, 世界":utf8>>) |> describe)
+  use _ <- result.try(case root.read_range(p, 7, 100) {
+    Ok(<<"世界":utf8>>) -> Ok(Nil)
+    other -> Error("pread: " <> string.inspect(other))
+  })
+  use _ <- result.try(
+    list.try_each(["a", "b", "c", "d", "e"], fn(n) {
+      root.write_atomic("笔记/" <> n <> ".md", <<n:utf8>>)
+    })
+    |> describe,
+  )
+  use listed <- result.try(root.list("笔记") |> describe)
+  use _ <- result.try(case list.length(listed) {
+    6 -> Ok(Nil)
+    n -> Error("paged list: " <> int.to_string(n) <> " entries")
+  })
+  use h <- result.try(root.open_temp_write("uploads") |> describe)
+  let chunk = <<0:size(8192)-unit(8)>>
+  use _ <- result.try(
+    list.try_each([1, 2, 3, 4, 5, 6, 7, 8], fn(_) { h.write(chunk) })
+    |> describe,
+  )
+  use _ <- result.try(h.commit("assets/ab/大.bin") |> describe)
+  use _ <- result.try(case root.stat("assets/ab/大.bin") {
+    Ok(port.Stat(size: 65_536, is_dir: False, ..)) -> Ok(Nil)
+    other -> Error("multipart: " <> string.inspect(other))
+  })
+  use h <- result.try(root.open_temp_write("uploads") |> describe)
+  use _ <- result.try(
+    list.try_each([1, 2, 3], fn(_) { h.write(chunk) }) |> describe,
+  )
+  h.abort()
+  use _ <- result.try(root.delete(p) |> describe)
+  use _ <- result.try(case root.read_all(p) {
+    Error(port.NotFound) -> Ok(Nil)
+    other -> Error("deleted: " <> string.inspect(other))
+  })
+  use plane <- result.try(control_plane_on(root, "S3"))
+  use docs <- result.try(documents_on(root))
+  let stats = s3_loopback.stats(lb.server)
+  case stats.uploads, stats.bad_signatures {
+    0, 0 ->
+      Ok(
+        "SigV4 write/pread/list (paged)/multipart/abort/delete, "
+        <> int.to_string(stats.requests)
+        <> " signed requests; "
+        <> plane
+        <> "; "
+        <> docs,
+      )
+    _, _ -> Error("loopback S3: " <> string.inspect(stats))
+  }
 }
 
 fn describe(r: Result(a, e)) -> Result(a, String) {

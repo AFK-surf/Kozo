@@ -1,8 +1,8 @@
 """End-to-end run of the single-file executable, copied alone into an empty directory.
 
-    python3 -I scripts/e2e-single-file.py server/build/native/kozo [local|ssh ...]
+    python3 -I scripts/e2e-single-file.py server/build/native/kozo [local|ssh|s3 ...]
 
-For each storage (default: both) it starts `kozo serve` from that directory with an
+For each storage (default: all three) it starts `kozo serve` from that directory with an
 empty environment and walks what a person and an agent do: the embedded web app and
 fonts, GitHub sign-in (against a stand-in GitHub on loopback), a workspace, doc.write and
 doc.edit, a streamed media upload read back with Range, a public share page and its
@@ -10,9 +10,15 @@ Markdown, a personal access token and MCP doc.list / doc.get.
 
 `ssh` runs an OpenSSH sshd as this user on a loopback port (sshd and ssh-keygen must be
 installed) and points KOZO_STORAGE at it, pinned with `kozo ssh-fingerprint`.
+`s3` runs a loopback S3 here (path-style, region `auto` as Cloudflare R2) that checks
+every request's SigV4 signature itself, points KOZO_STORAGE=s3://kozo-test/prefix at it
+with the standard AWS_* credentials and 5 MiB parts, and uploads an image larger than a
+part so that it travels as a multipart upload.
 Standard library only.
 """
 
+import hashlib
+import hmac
 import http.client
 import http.server
 import json
@@ -78,6 +84,162 @@ class GitHub(http.server.BaseHTTPRequestHandler):
         if self.path == "/api/user/emails":
             return self.reply(200, [{"email": "lin@example.com", "primary": True, "verified": True}])
         self.reply(404, {})
+
+
+class S3(http.server.BaseHTTPRequestHandler):
+    """Path-style S3 in memory: objects, Range, ListObjectsV2, CopyObject, multipart.
+
+    Every request must carry a valid SigV4 signature (recomputed here from the raw
+    request) for ACCESS_KEY / SECRET_KEY in region `auto`, else 403."""
+
+    protocol_version = "HTTP/1.1"
+    BUCKET, ACCESS_KEY, SECRET_KEY = "kozo-test", "AKIDE2EEXAMPLE", "e2e/secret+KEY/EXAMPLE"
+    lock = threading.Lock()
+    objects = {}  # key -> (bytes, mtime)
+    uploads = {}  # upload id -> (key, {part number: bytes})
+    stats = {"requests": 0, "bad": 0, "multipart": 0, "copies": 0}
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, body=b"", headers=None, head=False):
+        self.send_response(status)
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.send_header("content-length", str(len(body) if not head else (headers or {}).get("x-size", 0)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(body)
+
+    def error(self, status, code):
+        self.reply(status, f"<Error><Code>{code}</Code><Message>{code}</Message></Error>".encode())
+
+    def verified(self, body):
+        q = lambda s, safe: urllib.parse.quote(s, safe=safe)
+        auth = self.headers.get("authorization", "")
+        m = re.fullmatch(r"AWS4-HMAC-SHA256 Credential=([^/]+)/(\d{8})/auto/s3/aws4_request, "
+                         r"SignedHeaders=([^,]+), Signature=([0-9a-f]{64})", auth)
+        if not m or m.group(1) != self.ACCESS_KEY:
+            return False
+        date, signed, signature = m.group(2), m.group(3).split(";"), m.group(4)
+        payload = self.headers.get("x-amz-content-sha256", "")
+        amz_date = self.headers.get("x-amz-date", "")
+        if payload != hashlib.sha256(body).hexdigest() or not amz_date.startswith(date):
+            return False
+        if not {"host", "x-amz-date", "x-amz-content-sha256"} <= set(signed):
+            return False
+        path, _, raw_query = self.path.partition("?")
+        query = sorted((q(k, "-_.~"), q(v, "-_.~"))
+                       for k, v in urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
+        canonical = "\n".join([
+            self.command, q(urllib.parse.unquote(path), "/-_.~"),
+            "&".join(f"{k}={v}" for k, v in query),
+            "".join(f"{h}:{' '.join(self.headers.get(h, '').split())}\n" for h in signed),
+            ";".join(signed), payload])
+        scope = f"{date}/auto/s3/aws4_request"
+        to_sign = f"AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{hashlib.sha256(canonical.encode()).hexdigest()}"
+        key = ("AWS4" + self.SECRET_KEY).encode()
+        for part in (date, "auto", "s3", "aws4_request"):
+            key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+        return hmac.compare_digest(hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest(), signature)
+
+    def handle_one(self):
+        body = self.rfile.read(int(self.headers.get("content-length", "0") or 0))
+        with self.lock:
+            self.stats["requests"] += 1
+            if not self.verified(body):
+                self.stats["bad"] += 1
+                return self.error(403, "SignatureDoesNotMatch")
+        path, _, raw_query = self.path.partition("?")
+        query = dict(urllib.parse.parse_qsl(raw_query, keep_blank_values=True))
+        bucket, _, key = urllib.parse.unquote(path)[1:].partition("/")
+        if bucket != self.BUCKET:
+            return self.error(404, "NoSuchBucket")
+        with self.lock:
+            if not key:
+                return self.list(query)
+            return self.object(key, query, body)
+
+    def list(self, query):
+        prefix, delim = query.get("prefix", ""), query.get("delimiter", "")
+        names = {}
+        for key, (data, mtime) in self.objects.items():
+            if not key.startswith(prefix):
+                continue
+            cut = key.find(delim, len(prefix)) if delim else -1
+            if cut >= 0:
+                names[key[:cut + 1]] = None
+            else:
+                names[key] = (data, mtime)
+        after = bytes.fromhex(query.get("continuation-token", "")).decode()
+        rest = [n for n in sorted(names) if n > after]
+        page, more = rest[:min(int(query.get("max-keys", "1000")), 3)], rest[3:]
+        esc = lambda s: s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        out = ["<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>",
+               f"<IsTruncated>{'true' if more else 'false'}</IsTruncated>"]
+        for n in page:
+            if names[n] is None:
+                out.append(f"<CommonPrefixes><Prefix>{esc(n)}</Prefix></CommonPrefixes>")
+            else:
+                data, mtime = names[n]
+                stamp = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(mtime))
+                out.append(f"<Contents><Key>{esc(n)}</Key><LastModified>{stamp}</LastModified>"
+                           f"<Size>{len(data)}</Size></Contents>")
+        if more:
+            out.append(f"<NextContinuationToken>{page[-1].encode().hex()}</NextContinuationToken>")
+        out.append("</ListBucketResult>")
+        self.reply(200, "".join(out).encode())
+
+    def object(self, key, query, body):
+        method = self.command
+        if method == "POST" and "uploads" in query:
+            upload = os.urandom(8).hex()
+            self.uploads[upload] = (key, {})
+            return self.reply(200, f"<InitiateMultipartUploadResult><UploadId>{upload}</UploadId>"
+                                   f"</InitiateMultipartUploadResult>".encode())
+        if method == "POST" and "uploadId" in query:
+            target, parts = self.uploads.pop(query["uploadId"])
+            numbers = [int(n) for n in re.findall(rb"<PartNumber>(\d+)</PartNumber>", body)]
+            if target != key or numbers != list(range(1, len(parts) + 1)):
+                return self.error(400, "InvalidPart")
+            self.objects[key] = (b"".join(parts[n] for n in numbers), time.time())
+            self.stats["multipart"] += 1
+            return self.reply(200, b"<CompleteMultipartUploadResult></CompleteMultipartUploadResult>")
+        if method == "PUT" and "uploadId" in query:
+            self.uploads[query["uploadId"]][1][int(query["partNumber"])] = body
+            return self.reply(200, headers={"etag": f'"{hashlib.md5(body).hexdigest()}"'})
+        if method == "DELETE" and "uploadId" in query:
+            self.uploads.pop(query["uploadId"], None)
+            return self.reply(204)
+        if method == "PUT" and self.headers.get("x-amz-copy-source"):
+            source = urllib.parse.unquote(self.headers["x-amz-copy-source"])
+            found = self.objects.get(source.removeprefix(f"/{self.BUCKET}/"))
+            if found is None:
+                return self.error(404, "NoSuchKey")
+            self.objects[key] = (found[0], time.time())
+            self.stats["copies"] += 1
+            return self.reply(200, b"<CopyObjectResult></CopyObjectResult>")
+        if method == "PUT":
+            self.objects[key] = (body, time.time())
+            return self.reply(200, headers={"etag": f'"{hashlib.md5(body).hexdigest()}"'})
+        if method == "DELETE":
+            self.objects.pop(key, None)
+            return self.reply(204)
+        if key not in self.objects:
+            return self.reply(404) if method == "HEAD" else self.error(404, "NoSuchKey")
+        data, mtime = self.objects[key]
+        meta = {"last-modified": time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime(mtime))}
+        if method == "HEAD":
+            return self.reply(200, headers=dict(meta, **{"x-size": len(data)}), head=True)
+        m = re.fullmatch(r"bytes=(\d+)-(\d+)", self.headers.get("range", ""))
+        if not m:
+            return self.reply(200, data, meta)
+        start, end = int(m.group(1)), min(int(m.group(2)), len(data) - 1)
+        if start >= len(data):
+            return self.error(416, "InvalidRange")
+        self.reply(206, data[start:end + 1], dict(meta, **{"content-range": f"bytes {start}-{end}/{len(data)}"}))
+
+    do_GET = do_PUT = do_HEAD = do_DELETE = do_POST = handle_one
 
 
 class Client:
@@ -157,7 +319,7 @@ def web_app(c, label):
        f"{font} {len(woff)} B immutable + 304, app pages fall back to index")
 
 
-def walk(port, label):
+def walk(port, label, image_side=700):
     c = Client(port)
     web_app(c, label)
     providers = c.json("GET", "/api/v1/auth/providers")
@@ -181,7 +343,7 @@ def walk(port, label):
     doc = c.json("POST", f"{base}/doc/edit", {"path": path, "base_rev": doc["rev"],
                                               "edits": [{"old_text": "First draft.", "new_text": "纸与墨，第二稿。"}]})["doc"]
     # Raw media: a streamed upload, read back whole and by Range.
-    image = png(700, 700)
+    image = png(image_side, image_side)
     status, _, body = c.request("PUT", f"{base}/assets", body=image, headers={"content-type": "image/png"})
     if status != 201:
         fail(f"{label} asset upload: {status} {body[:300]!r}")
@@ -220,7 +382,7 @@ def walk(port, label):
     ok(f"{label} PAT + MCP doc_list / doc_get")
 
 
-def serve(work, env, label):
+def serve(work, env, label, image_side=700):
     port = free_port()
     env = dict(env, KOZO_PORT=str(port))
     log = open(os.path.join(os.path.dirname(work), label.rstrip(":/") + ".log"), "wb")
@@ -237,7 +399,7 @@ def serve(work, env, label):
         if proc.poll() is not None:
             log.close()
             fail(f"{label} kozo serve exited: {open(log.name, 'rb').read()[-2000:]!r}")
-        walk(port, label)
+        walk(port, label, image_side)
         proc.terminate()
         if proc.wait(10) != 0:
             fail(f"{label} SIGTERM exit status {proc.returncode}")
@@ -288,7 +450,7 @@ Subsystem sftp internal-sftp
 
 def main():
     exe = os.path.abspath(sys.argv[1])
-    storages = sys.argv[2:] or ["local", "ssh"]
+    storages = sys.argv[2:] or ["local", "ssh", "s3"]
     top = tempfile.mkdtemp(prefix="kozo-e2e-")
     work = os.path.join(top, "kozo-isolated-test")
     os.makedirs(work)
@@ -329,6 +491,32 @@ def main():
                 serve(work, dict(env, KOZO_SSH_HOST_KEY_FP=fp.stdout.strip()), "ssh://")
                 if not os.path.exists(f"{top}/ssh-storage/.kozo/signing_key.json"):
                     fail("ssh:// wrote nothing to the storage")
+            elif storage == "s3":
+                s3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), S3)
+                threading.Thread(target=s3.serve_forever, daemon=True).start()
+                env = dict(base_env, KOZO_STORAGE="s3://kozo-test/kozo/e2e",
+                           KOZO_S3_ENDPOINT=f"http://127.0.0.1:{s3.server_address[1]}",
+                           AWS_ACCESS_KEY_ID=S3.ACCESS_KEY, AWS_SECRET_ACCESS_KEY=S3.SECRET_KEY,
+                           KOZO_S3_PART_SIZE=str(5 * 1024 * 1024))
+                # A wrong secret stops the start.
+                bad = subprocess.run(["./kozo", "serve"], cwd=work, capture_output=True, text=True, timeout=30,
+                                     env=dict(env, AWS_SECRET_ACCESS_KEY="wrong", KOZO_PORT=str(free_port())))
+                if bad.returncode == 0 or "SignatureDoesNotMatch" not in bad.stdout + bad.stderr:
+                    fail(f"s3:// with a wrong secret: {bad.returncode} {bad.stdout[-500:]} {bad.stderr[-500:]}")
+                ok("s3:// with a wrong secret stops the start (SignatureDoesNotMatch)")
+                S3.stats["bad"] = 0
+                # 1500 x 1500 PNG: about 6.4 MiB, more than one 5 MiB part.
+                serve(work, env, "s3://", image_side=1500)
+                keys = sorted(S3.objects)
+                if not any(k.startswith("kozo/e2e/.kozo/signing_key.json") for k in keys):
+                    fail(f"s3:// wrote no signing key under the prefix: {keys[:10]}")
+                if any(not k.startswith("kozo/e2e/") or "/.uploads/" in k for k in keys):
+                    fail(f"s3:// left keys outside the prefix or staging objects: {keys}")
+                if S3.stats["bad"] or S3.uploads or S3.stats["multipart"] < 1 or S3.stats["copies"] < 1:
+                    fail(f"s3:// loopback: {S3.stats}, open uploads {len(S3.uploads)}")
+                ok(f"s3:// {S3.stats['requests']} SigV4 requests all verified, {len(keys)} objects under "
+                   f"kozo/e2e/, {S3.stats['multipart']} multipart upload(s) completed and copied, none left open")
+                s3.shutdown()
             else:
                 fail(f"unknown storage {storage}")
         if os.listdir(work) != ["kozo"]:
