@@ -3,7 +3,8 @@
 #
 #   server: gleam format, build, test; the single-file executable (beamc, static crypto NIFs,
 #           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
-#   ui:     pionc fmt, check, test; golden corpus; wasm32 web build with fonts; zero `Glass::liquid`
+#   ui:     pionc fmt, check, test; golden corpus; wasm32 web build with fonts; zero `Glass::liquid`; the Android
+#           entry checked for android_arm64 and the Android bridge's pure-Java tests (android/bridge-test.sh)
 #
 # Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
 # parent waits for whichever finishes first and on a failure kills the other's process tree.
@@ -50,17 +51,20 @@ ui_lane() {
   fi
   step scripts/fetch-fonts.sh &
   local fonts=$!
+  step android/bridge-test.sh > "$LANE_DIR/bridge.log" 2>&1 &
+  local bridge=$!
   step scripts/fetch-pion.sh
   source scripts/pion-env.sh
   export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
   local pkg
-  for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web; do
+  for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web kozo_android; do
     step "$PIONC" fmt --check "ui/packages/$pkg"
   done
   for pkg in kozo_core kozo_golden kozo_ui kozo_shots; do
     step "$PIONC" check --locked "ui/packages/$pkg"
   done
   step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
+  step "$PIONC" check --locked --target android_arm64 ui/packages/kozo_android
   wait "$fonts"
   (step scripts/build-web.sh "$LANE_DIR/web" && touch "$LANE_DIR/web.ready") &
   local web=$!
@@ -68,6 +72,8 @@ ui_lane() {
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
   step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
   wait "$web"
+  if ! wait "$bridge"; then cat "$LANE_DIR/bridge.log"; return 1; fi
+  tail -1 "$LANE_DIR/bridge.log"
 }
 
 # Terminate a process and all its descendants (children first, by parent PID).

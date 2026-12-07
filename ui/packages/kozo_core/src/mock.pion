@@ -5,7 +5,7 @@ pub struct MockServer {
   ///| Whether a web session is there (false: every command answers `Unauthenticated`, as the server's 401).
   mut signed_in : Bool
   user : User
-  providers : Array[Provider]
+  mut providers : Array[Provider]
   tokens : Array[Token]
   workspaces : Array[Workspace]
   members : Map[String, Array[Member]]
@@ -104,7 +104,7 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
   MockServer::{
     signed_in,
     user,
-    providers: [Provider::{ id: "github", label: "GitHub", login_url: "/auth/github" }],
+    providers: [Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" }],
     tokens: [
       Token::{
         id: "tok_01",
@@ -205,17 +205,33 @@ fn MockServer::free_path(self : MockServer, ws : String, folder : String, slug :
   path
 }
 
+///| The ways to sign in it offers from now on.
+pub fn MockServer::set_providers(self : MockServer, list : Array[Provider]) -> Unit {
+  self.providers = list
+}
+
+///| The password a mock instance with a `password` provider signs in with.
+pub let mock_password : String = "paper and ink"
+
 ///| The events that answer `cmd`.
 pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::Providers => return [ApiEvent::Providers(self.providers.copy())]
+    // The instance's password here is `mock_password`.
+    ApiCmd::PasswordSignIn(_, password) =>
+    return if password == mock_password {
+      self.signed_in = true
+      [ApiEvent::SignInTaken]
+    } else {
+      [ApiEvent::SignInRefused("Incorrect password.")]
+    }
     _ => ()
   }
   if !self.signed_in {
     return [ApiEvent::Unauthenticated]
   }
   match cmd {
-    ApiCmd::Providers => [ApiEvent::Providers(self.providers.copy())]
+    ApiCmd::Providers | ApiCmd::PasswordSignIn(_, _) => []
     ApiCmd::Me => [ApiEvent::SignedIn(self.user, token_scopes.copy())]
     ApiCmd::SignOut => {
       self.signed_in = false

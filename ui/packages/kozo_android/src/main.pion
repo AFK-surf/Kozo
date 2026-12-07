@@ -1,0 +1,82 @@
+// Kozo on Android: the same program as the web's (kozo_ui over kozo_core), drawn by Invar's native host (EGL/GLES3,
+// android_host.c) instead of WebGL2. The app's Java side (ui/packages/kozo_android/android, surf.afk.kozo.Bridge)
+// does what the web page's kozo.js does, on its own threads: the program never waits for it.
+//
+//   tell kozo.request    { id, method, path, body, save }   as on the web (HTTP on a background pool, the session's
+//                                                       cookies or the API token; an export is saved with the
+//                                                       system's file picker, answering `{ name }` only)
+//   tell kozo.subscribe  workspace id                 its SSE stream, on a thread of its own
+//   tell kozo.pick       workspace id                 the system's document picker: media streamed to `PUT …/assets`,
+//                                                     .md / .zip imported
+//   tell kozo.sign_in    login_url                    the server's sign-in page in a login screen, its cookies kept
+//   tell kozo.server     origin                       the server chosen (kept for the next start)
+//   tell kozo.token      token                        the API token to sign in with ("": none)
+//   tell kozo.invite_taken                            the invite the app was opened with was used
+//   said kozo.answers    as on the web, and `{ host: "signed_in" | "invite", value }` (a login screen's sign-in, an
+//                        invite link opened while running)
+//   said kozo.origin     the server chosen ("": none yet)
+//   said kozo.invite     an invite secret the app was opened with, or ""
+//   said kozo.media_root where media files are read from (the app's own loopback reader, which signs its requests)
+//   said kozo.fonts      the folder of the bundled fonts
+
+import "host"
+import "hostapi"
+import "kozo_core"
+import "kozo_ui"
+import "lg"
+import "ui"
+import "view"
+
+///| The bundled faces, as kozo.js registers the web's: 1 the app's words (Inter), 8 the serif (Source Serif 4), 3 code
+///| (JetBrains Mono). Variable fonts: one file serves every weight. Han and the rest fall back to the system's Noto CJK.
+fn add_fonts(dir : String) -> Unit {
+  if dir == "" {
+    return
+  }
+  ignore(hostapi::face_add(1, "\{dir}/Inter.ttf", 0))
+  ignore(hostapi::face_add(8, "\{dir}/SourceSerif4.ttf", 0))
+  ignore(hostapi::face_add(3, "\{dir}/JetBrainsMono.ttf", 0))
+}
+
+pub fn main() -> Unit {
+  host::install()
+  add_fonts(hostapi::app_said("kozo.fonts"))
+  let transport = kozo_ui::Transport::new()
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  ignore(ui::on_before_frame(fn() { transport.poll() }))
+  let app = kozo_ui::App::new(
+    worker,
+    origin=hostapi::app_said("kozo.origin"),
+    media_root=hostapi::app_said("kozo.media_root"),
+    choose_server=true,
+  )
+  app.pick_media.v = fn() { hostapi::app_tell("kozo.pick", app.workspace.untracked()) }
+  app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
+  app.use_server.v = fn(origin : String) { hostapi::app_tell("kozo.server", origin) }
+  app.use_token.v = fn(token : String) { hostapi::app_tell("kozo.token", token) }
+  app.pending_invite.v = hostapi::app_said("kozo.invite")
+  transport.host_said = Some(fn(name : String, value : String) {
+    match name {
+      // The login screen came back with a session: who it is.
+      "signed_in" => app.start()
+      // An invite link opened while running: taken now if signed in, else once signed in.
+      "invite" =>
+      if app.auth.untracked() == kozo_ui::AuthState::SignedIn {
+        app.send(kozo_core::ApiCmd::AcceptInvite(value))
+      } else {
+        app.pending_invite.v = value
+      }
+      _ => ()
+    }
+  })
+  ui::run(
+    "Kozo",
+    fn(root : view::View) {
+      kozo_ui::build_app(root, app)
+      app.start()
+    },
+    theme=lg::ui_theme,
+  )
+}

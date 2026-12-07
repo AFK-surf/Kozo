@@ -8,6 +8,7 @@ kozo_core = { path = "../kozo_core" }
 headless = { workspace = true }
 hostapi = { workspace = true }
 icons = { workspace = true }
+json = { workspace = true }
 motion = { workspace = true }
 player = { workspace = true }
 lg = { workspace = true }

@@ -11,7 +11,8 @@ else
   # The Pion ecosystem's rules: <= 3 minutes, timing steps, push trigger, no shards. Only the
   # release jobs may run longer, in steps gated on a tag or a manual run.
   sh "$ROOT/scripts/ci-policy/pion-check-ci-policy.sh" \
-    --allow-notarize-timeout release.yml:web --allow-notarize-timeout release.yml:build "$ROOT"
+    --allow-notarize-timeout release.yml:web --allow-notarize-timeout release.yml:build \
+    --allow-notarize-timeout release.yml:android "$ROOT"
 fi
 # Kozo's own: one job, both lanes complete, every pin equal to AGENTS.md's.
 exec python3 "$ROOT/scripts/ci-policy/kozo_rules.py" "$ROOT" "$@"

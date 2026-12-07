@@ -39,10 +39,37 @@ pub enum AuthState {
   SignedIn
 }
 
+///| What the sign-in page offers: the server's ways (buttons, a password), or an API token (a native app's).
+#derive(Eq)
+pub enum SignInWay {
+  Ways
+  Token
+}
+
 pub struct App {
   pub worker : ui::Worker[kozo_core::ApiCmd, kozo_core::ApiEvent]
-  ///| Where the page is served from (for share links).
-  pub origin : String
+  ///| Where the server is (for share links): the page's own origin on the web; chosen by the person in a native app
+  ///| (`choose_server`).
+  pub mut origin : String
+  ///| A native app: the person says which server (`server`) and may sign in with an API token. The web page is its
+  ///| server's own and has neither.
+  pub choose_server : Bool
+  ///| The server in use as the sign-in page shows it ("": none chosen yet, the address is asked for).
+  pub server : signals::Signal[String]
+  pub server_field : ui::Field
+  pub token_field : ui::Field
+  pub password_field : ui::Field
+  pub sign_in_way : signals::Signal[SignInWay]
+  ///| Why the last sign-in or server did not work, under its field ("": nothing to say).
+  pub sign_in_error : signals::Signal[String]
+  ///| A server, a password or a token being tried: its button waits.
+  pub trying : signals::Signal[Bool]
+  ///| A token being tried (its `auth.me`'s 401 is the token refused).
+  token_trying : signals::Ref[Bool]
+  ///| Tells the host the server chosen (its origin; the host keeps it and sends everything there).
+  pub use_server : signals::Ref[(String) -> Unit]
+  ///| Tells the host the API token to sign in with ("": none).
+  pub use_token : signals::Ref[(String) -> Unit]
   ///| Where media files are read from directly (a local folder for native hosts and offscreen shots; "" on the web,
   ///| where the server serves them).
   pub media_root : String
@@ -125,10 +152,22 @@ pub fn App::new(
   worker : ui::Worker[kozo_core::ApiCmd, kozo_core::ApiEvent],
   origin~ : String = "",
   media_root~ : String = "",
+  choose_server~ : Bool = false,
 ) -> App {
   let app = App::{
     worker,
     origin,
+    choose_server,
+    server: signals::signal(origin),
+    server_field: ui::Field::new(),
+    token_field: ui::Field::new(),
+    password_field: ui::Field::new(),
+    sign_in_way: signals::signal(SignInWay::Ways),
+    sign_in_error: signals::signal(""),
+    trying: signals::signal(false),
+    token_trying: signals::ref_new(false),
+    use_server: signals::ref_new(fn(_origin : String) { () }),
+    use_token: signals::ref_new(fn(_token : String) { () }),
     media_root,
     font: signals::signal(kozo_core::FontPreset::Sans),
     theme: signals::signal(kozo_core::PaperTheme::Light),
@@ -188,10 +227,68 @@ pub fn App::new(
   app
 }
 
-///| Starts the session: who is signed in (then their workspaces, or the sign-in page).
+///| Starts the session: who is signed in (then their workspaces, or the sign-in page). A native app with no server
+///| chosen yet asks for one first.
 pub fn App::start(self : App) -> Unit {
+  if self.choose_server && self.origin == "" {
+    self.auth.set(AuthState::SignedOut)
+    return
+  }
   self.send(kozo_core::ApiCmd::Providers)
   self.send(kozo_core::ApiCmd::Me)
+}
+
+///| The server the person typed (an address, or an invite link to it): used from now on, and asked how to sign in.
+pub fn App::connect(self : App, input : String) -> Unit {
+  match kozo_core::server_origin(input) {
+    Err(why) => self.sign_in_error.set(why)
+    Ok(origin) => {
+      let invite = kozo_core::invite_of_link(input)
+      if invite != "" {
+        self.pending_invite.v = invite
+      }
+      self.origin = origin
+      self.server.set(origin)
+      self.providers.set([])
+      self.sign_in_error.set("")
+      self.sign_in_way.set(SignInWay::Ways)
+      (self.use_server.v)(origin)
+      self.trying.set(true)
+      self.start()
+    }
+  }
+}
+
+///| Back to the server's address, to change it (the one in use stays until another answers).
+pub fn App::change_server(self : App) -> Unit {
+  self.server_field.set(self.origin)
+  self.server.set("")
+  self.sign_in_error.set("")
+  self.trying.set(false)
+}
+
+///| Signs in with the API token typed (a native app's): who it is, asked with it.
+pub fn App::sign_in_with_token(self : App) -> Unit {
+  let token = kozo_core::trim(self.token_field.text())
+  if token == "" {
+    return
+  }
+  self.sign_in_error.set("")
+  self.token_trying.v = true
+  self.trying.set(true)
+  (self.use_token.v)(token)
+  self.send(kozo_core::ApiCmd::Me)
+}
+
+///| Signs in with the instance's password (a `password` provider).
+pub fn App::sign_in_with_password(self : App, way : kozo_core::Provider) -> Unit {
+  let password = self.password_field.text()
+  if password == "" {
+    return
+  }
+  self.sign_in_error.set("")
+  self.trying.set(true)
+  self.send(kozo_core::ApiCmd::PasswordSignIn(way.login_url, password))
 }
 
 ///| Ends the web session; the sign-in page follows.
@@ -422,6 +519,12 @@ pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
 pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   match ev {
     kozo_core::ApiEvent::SignedIn(u, scopes) => {
+      if self.token_trying.v {
+        self.token_trying.v = false
+        self.token_field.set("")
+      }
+      self.trying.set(false)
+      self.sign_in_error.set("")
       let first = self.auth.get() != AuthState::SignedIn
       self.user.set(Some(u))
       self.scopes.set(scopes)
@@ -437,8 +540,28 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.send(kozo_core::ApiCmd::ListTokens)
       }
     }
-    kozo_core::ApiEvent::Providers(list) => self.providers.set(list)
-    kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated => self.forget()
+    kozo_core::ApiEvent::Providers(list) => {
+      self.providers.set(list)
+      self.trying.set(false)
+    }
+    kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated => {
+      self.forget()
+      if self.token_trying.v {
+        self.token_trying.v = false
+        self.trying.set(false)
+        (self.use_token.v)("")
+        self.sign_in_error.set("That token was not accepted.")
+      }
+    }
+    kozo_core::ApiEvent::SignInTaken => {
+      self.password_field.set("")
+      self.sign_in_error.set("")
+      self.send(kozo_core::ApiCmd::Me)
+    }
+    kozo_core::ApiEvent::SignInRefused(why) => {
+      self.trying.set(false)
+      self.sign_in_error.set(why)
+    }
     // The same answer again changes nothing (no row is made anew under an open sheet).
     kozo_core::ApiEvent::Tokens(list) => if list != self.tokens.get() { self.tokens.set(list) }
     kozo_core::ApiEvent::TokenCreated(t, secret) => {
@@ -722,6 +845,14 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       }
     }
     kozo_core::ApiEvent::Failed(op, why) => {
+      // A native app's server that does not answer: said on the sign-in page, where its address can be changed.
+      if self.choose_server && (op == "auth.providers" || op == "auth.me") && self.auth.get() != AuthState::SignedIn {
+        self.trying.set(false)
+        self.token_trying.v = false
+        self.auth.set(AuthState::SignedOut)
+        self.sign_in_error.set("No Kozo server answered at \{kozo_core::host_of(self.origin)}.")
+        return
+      }
       if op == "doc.write" {
         self.pending.v = None
         self.save.set(SaveState::Failed)
@@ -774,14 +905,20 @@ pub fn mock_app(
   origin~ : String = "https://kozo.example",
   media_root~ : String = "",
   signed_in~ : Bool = true,
+  choose_server~ : Bool = false,
+  providers? : Array[kozo_core::Provider],
 ) -> (App, kozo_core::MockServer) {
   let server = kozo_core::MockServer::new(signed_in~)
+  match providers {
+    Some(list) => server.set_providers(list)
+    None => ()
+  }
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
     for ev in server.handle(cmd) {
       emit(ev)
     }
   })
-  let app = App::new(worker, origin~, media_root~)
+  let app = App::new(worker, origin~, media_root~, choose_server~)
   // Signing in, here, is the mock's session coming back.
   app.sign_in.v = fn(_url : String) {
     server.set_signed_in(true)

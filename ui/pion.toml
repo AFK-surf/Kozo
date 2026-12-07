@@ -5,6 +5,7 @@
 # - packages/kozo_ui      views, on lg components only
 # - packages/kozo_shots   offscreen PNG evidence of the views (film::picture)
 # - packages/kozo_web     wasm32 entry point; not a member, its WebGL2 externs exist only in a browser
+# - packages/kozo_android Android entry point; not a member, its host links the NDK's EGL/GLES3 and JNI
 
 [workspace]
 members = [

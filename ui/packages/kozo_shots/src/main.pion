@@ -24,6 +24,11 @@ struct Shot {
   script : String
   ///| No session: the sign-in page.
   signed_out : Bool
+  ///| The Android app's sign-in: its server asked for (`origin` "" none yet), an API token beside the ways.
+  native : Bool
+  origin : String
+  ///| The server signs in with a password (and GitHub).
+  password : Bool
 }
 
 fn plain(_app : kozo_ui::App) -> Unit {
@@ -40,8 +45,30 @@ fn shot(
   later~ : (kozo_ui::App) -> Unit = plain,
   script~ : String = "",
   signed_out~ : Bool = false,
+  native~ : Bool = false,
+  origin~ : String = "https://kozo.example",
+  password~ : Bool = false,
 ) -> Shot {
-  Shot::{ name, w, h, theme, font, set, later, script, signed_out }
+  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password }
+}
+
+let password_ways : Array[kozo_core::Provider] = [
+  kozo_core::Provider::{ id: "password", label: "Password", kind: "password", login_url: "/auth/password" },
+  kozo_core::Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" },
+]
+
+fn token_way(app : kozo_ui::App) -> Unit {
+  app.sign_in_way.set(kozo_ui::SignInWay::Token)
+  app.token_field.set("kozo_pat_8Jq2mVt0")
+}
+
+fn wrong_password(app : kozo_ui::App) -> Unit {
+  app.password_field.set("not it")
+  app.sign_in_with_password(password_ways[0])
+}
+
+fn typed_server(app : kozo_ui::App) -> Unit {
+  app.server_field.set("kozo.example.com")
 }
 
 fn open_tokens(app : kozo_ui::App) -> Unit {
@@ -128,6 +155,12 @@ fn shots() -> Array[Shot] {
   out.push(shot("phone-sign-in-Light", 390.0, 844.0, light, serif, signed_out=true))
   out.push(shot("phone-sign-in-Dark", 390.0, 844.0, dark, serif, signed_out=true))
   // Phone.
+  out.push(shot("android-server-Light", 390.0, 844.0, light, serif, signed_out=true, native=true, origin="", set=typed_server))
+  out.push(shot("android-server-Dark", 390.0, 844.0, dark, serif, signed_out=true, native=true, origin=""))
+  out.push(shot("android-ways-Light", 390.0, 844.0, light, serif, signed_out=true, native=true, origin="https://kozo.example.com"))
+  out.push(shot("android-token-Light", 390.0, 844.0, light, serif, signed_out=true, native=true, origin="https://kozo.example.com", set=token_way))
+  out.push(shot("android-password-Sepia", 390.0, 844.0, sepia, serif, signed_out=true, native=true, origin="https://kozo.example.com", password=true, set=wrong_password))
+  out.push(shot("phone-password-Light", 390.0, 844.0, light, serif, signed_out=true, password=true))
   out.push(shot("phone-Light", 390.0, 844.0, light, serif))
   out.push(shot("phone-Dark-lower", 390.0, 844.0, dark, sans, script="wait 400\nwheel 1500\nwait 900"))
   out.push(shot("phone-palette", 390.0, 844.0, sepia, serif, script="wait 300\nkey cmd+k\nwait 900"))
@@ -144,7 +177,11 @@ fn shots() -> Array[Shot] {
 fn take(dir : String, media : String, s : Shot) -> Bool {
   let ok = film::picture(
     fn(root : view::View) -> Unit {
-      let (app, _) = kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out)
+      let (app, _) = if s.password {
+        kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, providers=password_ways)
+      } else {
+        kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin)
+      }
       kozo_ui::build_app(root, app)
       // After the document has opened (its frontmatter names a font of its own).
       ignore(ui::after(root, 60.0, fn() {

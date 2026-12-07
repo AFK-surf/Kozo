@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Kozo's icon ground: warm paper (kozo, 楮: the mulberry bark washi is made of). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="#F4EFE4" />
+</shape>

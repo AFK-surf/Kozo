@@ -2,7 +2,7 @@
 
 ## 1. Product Goal
 Kozo is a minimalist, distraction-free, multi-tenant, agent-first writing app:
-- **Web frontend**: Pion + Invar (`wasm32` + WebGL2)
+- **Web frontend**: Pion + Invar (`wasm32` + WebGL2); the same program natively on Android (Invar's EGL/GLES3 host, `kozo-android.apk`)
 - **Backend**: Gleam + `beamc` (`v2026.12.7` AOT native binary), **zero external services**, **stateless process** (all state in the instance storage)
 - **Storage**: one instance storage per deployment: local filesystem, OTP native `ssh_sftp` (Linux, macOS, `rsync.net`) or an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) over OTP `httpc` + `ssl` with pure-Gleam SigV4
 - **Auth & Tenancy**: pluggable sign-in providers (GitHub today) + one instance password (on by default when no provider is configured) + Monoid-style multi-tenant Workspaces
@@ -30,6 +30,9 @@ ui/                     # Pion + Invar Web frontend (wasm32 + WebGL2)
     kozo_ui/            # Paper canvas, vanishing Liquid Glass chrome, RichDoc editor, media player
     kozo_shots/         # Offscreen PNG evidence (film::picture)
     kozo_web/           # wasm32 entrypoint + self-hosted sliced WOFF2 fonts
+    kozo_android/       # Android entrypoint (android_arm64/android_x64) + native/kozo_bridge.c (app calls -> Java)
+android/                # Gradle app surf.afk.kozo: Invar's Java host (pinned invar) + Kozo's bridge (surf.afk.kozo.net:
+                        #   HTTP, cookies, 401 refresh, API token, SSE, streamed uploads, loopback media reader), tests
 spec/
   markdown-golden/      # Shared Markdown <-> block-tree JSON corpus verified by both Gleam and Pion
 scripts/
@@ -42,6 +45,7 @@ scripts/
   fetch-pion.sh         # Installs the pinned pionc and invar
   fetch-fonts.sh        # Fetches the self-hosted font presets (pinned, SHA-256 checked) + fonts-css.py
   build-web.sh          # wasm32 web app + kozo.js page bridge + fonts
+  build-android-apk.sh  # kozo-android.apk: pionc staticlibs -> NDK-linked libinvar_android.so x2 ABIs, Gradle, apksigner
   ci-lanes.sh           # The two CI lanes (server, ui)
   check-ci-policy.sh    # Enforces single-job <= 3m CI policy
 ```

@@ -1,0 +1,70 @@
+fn origin_is(input : String, want : String) -> Unit {
+  match server_origin(input) {
+    Ok(o) => debug_assert(o == want, "\{input}: \{o}")
+    Err(why) => debug_assert(false, "\{input}: refused: \{why}")
+  }
+}
+
+fn refused(input : String) -> Unit {
+  match server_origin(input) {
+    Ok(o) => debug_assert(false, "\{input}: taken as \{o}")
+    Err(why) => debug_assert(why != "", "\{input}: a reason")
+  }
+}
+
+test "a typed server address becomes its origin" {
+  origin_is("kozo.example.com", "https://kozo.example.com")
+  origin_is("  https://Kozo.Example.com/  ", "https://kozo.example.com")
+  origin_is("HTTPS://kozo.example.com/notes/a.md?x=1#y", "https://kozo.example.com")
+  origin_is("http://192.168.1.20:8080", "http://192.168.1.20:8080")
+  origin_is("kozo.example.com:8443/", "https://kozo.example.com:8443")
+  origin_is("https://[::1]:4000/", "https://[::1]:4000")
+  origin_is("https://kozo.example.com/?invite=s3cr3t", "https://kozo.example.com")
+  refused("")
+  refused("   ")
+  refused("ftp://kozo.example.com")
+  refused("javascript://alert(1)")
+  refused("https://")
+  refused("https://:8080")
+  refused("kozo.example.com:port")
+  refused("kozo example.com")
+  refused("https://lin@kozo.example.com")
+  refused("https://[::1")
+}
+
+test "an invite link's secret, its server's origin" {
+  debug_assert(invite_of_link("https://kozo.example.com/?invite=s3cr3t") == "s3cr3t", "invite")
+  debug_assert(invite_of_link("https://kozo.example.com/?a=1&invite=s3&b=2") == "s3", "among others")
+  debug_assert(invite_of_link("https://kozo.example.com/?invite=s3#top") == "s3", "before a fragment")
+  debug_assert(invite_of_link("https://kozo.example.com/") == "", "none")
+  debug_assert(invite_of_link("https://kozo.example.com/?noinvite=s3") == "", "not its own parameter")
+  debug_assert(host_of("https://kozo.example.com") == "kozo.example.com", "host")
+  debug_assert(host_of("http://192.168.1.20:8080") == "192.168.1.20:8080", "host and port")
+}
+
+test "a password is the sign-in itself: its 401 is the password refused" {
+  let cmd = ApiCmd::PasswordSignIn("/auth/password", "pa\"ss")
+  let r = cmd.route()
+  debug_assert(r.method == "POST" && r.path == "/auth/password" && r.body == "{\"password\":\"pa\\\"ss\"}", r.body)
+  match first(decode_answer(cmd, 200, "{\"ok\":true}")) {
+    ApiEvent::SignInTaken => ()
+    _ => debug_assert(false, "taken")
+  }
+  match first(decode_answer(cmd, 401, "{\"code\":\"unauthenticated\"}")) {
+    ApiEvent::SignInRefused(why) => debug_assert(why == "Incorrect password.", why)
+    _ => debug_assert(false, "refused")
+  }
+  match first(decode_answer(ApiCmd::Providers, 200, "{\"providers\":[{\"id\":\"password\",\"label\":\"Password\",\"kind\":\"password\",\"login_url\":\"/auth/password\"},{\"id\":\"github\",\"label\":\"GitHub\",\"login_url\":\"/auth/github\"}]}")) {
+    ApiEvent::Providers(ps) => debug_assert(ps.length() == 2 && ps[0].kind == "password" && ps[1].kind == "oauth", "kinds")
+    _ => debug_assert(false, "providers")
+  }
+  let m = MockServer::new(signed_in=false)
+  match first(m.handle(ApiCmd::PasswordSignIn("/auth/password", "wrong"))) {
+    ApiEvent::SignInRefused(_) => ()
+    _ => debug_assert(false, "mock refuses")
+  }
+  match first(m.handle(ApiCmd::PasswordSignIn("/auth/password", mock_password))) {
+    ApiEvent::SignInTaken => ()
+    _ => debug_assert(false, "mock takes")
+  }
+}
