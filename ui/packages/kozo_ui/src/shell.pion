@@ -496,8 +496,9 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
   ))
 }
 
-fn shared(app : App) -> Bool {
-  app.share.get() is Some(_)
+///| The links are shown only for a link there is and not being taken away.
+fn share_shown(app : App) -> Bool {
+  app.share.get() is Some(_) && app.share_want.get() != Some(false)
 }
 
 fn share_content(c : view::View, app : App) -> Unit {
@@ -512,26 +513,13 @@ fn share_content(c : view::View, app : App) -> Unit {
       })
       words.box(fn(w : view::View) -> Unit {
         w
-        .words(fn() { if shared(app) { "Anyone with the link can read it." } else { "Only workspace members can read it." } }, look=lg::words_at(12.0))
+        .words(fn() { if app.share_on() { "Anyone with the link can read it." } else { "Only workspace members can read it." } }, look=lg::words_at(12.0))
         .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
       })
     })
-    <lg::Toggle in={row} on_by=>{shared(app)} on_change={fn(on : Bool) -> Unit {
-      match app.meta.get() {
-        Some(m) =>
-        if on {
-          app.send(kozo_core::ApiCmd::CreateShare(app.workspace.get(), m.path))
-        } else {
-          match app.share.get() {
-            Some(s) => app.send(kozo_core::ApiCmd::RevokeShare(app.workspace.get(), s.token))
-            None => ()
-          }
-        }
-        None => ()
-      }
-    }} label="Public link" />
+    <lg::Toggle in={row} on_by=>{app.share_on()} on_change={fn(on : Bool) -> Unit { app.set_shared(on) }} label="Public link" />
   })
-  c.show(fn() { shared(app) }, fn(links : view::View) -> Unit {
+  c.show(fn() { share_shown(app) }, fn(links : view::View) -> Unit {
     links.gap(8.0)
     link_row(links, app, "Page", fn() {
       match app.share.get() {
@@ -545,7 +533,7 @@ fn share_content(c : view::View, app : App) -> Unit {
         None => ""
       }
     })
-  }, at_once=true)
+  })
   c.box(fn(row : view::View) -> Unit {
     row.row(true).gap(8.0)
     <lg::Button in={row} flat height={28.0} label="Export .md" on_press=>{ export(app, kozo_core::ExportFormat::Markdown) } />

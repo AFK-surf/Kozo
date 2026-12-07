@@ -385,3 +385,128 @@ test "a password provider: one masked field, Incorrect password., then in; OAuth
     t.dispose()
   }
 }
+
+///| The open showcase document with its Share popover shown, whose public-link commands wait in `held` until the test
+///| answers them (the server's answer, a failure, or none).
+fn share_tester() -> (ui::Tester, App, kozo_core::MockServer, Array[kozo_core::ApiCmd]) {
+  let server = kozo_core::MockServer::new(signed_in=true)
+  let held : Array[kozo_core::ApiCmd] = []
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    match cmd {
+      kozo_core::ApiCmd::CreateShare(_, _) | kozo_core::ApiCmd::RevokeShare(_, _) => held.push(cmd)
+      _ => {
+        for ev in server.handle(cmd) {
+          emit(ev)
+        }
+      }
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.open_first.v = "notes/paper-and-ink.md"
+  app.start()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(20)
+  app.sharing.set(true)
+  t.frames(30)
+  (t, app, server, held)
+}
+
+///| A tap on the Public link switch as a finger makes it: down, a slip of `dx`, `dy` (still on the switch), up there.
+fn tap_share_switch(t : ui::Tester, dx~ : Double = 2.0, dy~ : Double = 7.0) -> Unit {
+  let (x, y, w, h) = t.get(view::Role::Switch, label="Public link").rect
+  let cx = x + w / 2.0
+  let cy = y + h / 2.0 - dy / 2.0
+  t.press_at(cx, cy)
+  t.move_to(cx + dx, cy + dy)
+  t.release(cx + dx, cy + dy)
+  t.frames(60)
+}
+
+fn share_switch_on(t : ui::Tester) -> Bool {
+  t.get(view::Role::Switch, label="Public link").check == Some(view::Check::On)
+}
+
+///| The held command `i` answered by the server, as it would have been.
+fn answer_held(app : App, server : kozo_core::MockServer, held : Array[kozo_core::ApiCmd], i : Int) -> Unit {
+  for ev in server.handle(held[i]) {
+    app.on_event(ev)
+  }
+}
+
+test "share: a tap that slips a little turns the public link on at once, and it stays on once made" {
+  let (t, app, server, held) = share_tester()
+  debug_assert(!share_switch_on(t) && held.length() == 0, "off to begin with")
+  tap_share_switch(t)
+  debug_assert(held.length() == 1 && held[0] is kozo_core::ApiCmd::CreateShare(_, "notes/paper-and-ink.md"), "share.create asked: \{held.length()}")
+  debug_assert(app.share_want.untracked() == Some(true) && share_switch_on(t), "on at once")
+  debug_assert(!share_shown(app), "no link before there is one")
+  answer_held(app, server, held, 0)
+  t.frames(30)
+  debug_assert(app.share_want.untracked() is None && app.share.untracked() is Some(_), "made")
+  debug_assert(share_switch_on(t) && share_shown(app), "on, with its links")
+  lg::assert_apple_ui(t, label="kozo_share_slip_on", allow_large_overlay=true)
+  t.dispose()
+}
+
+test "share: a link that could not be made, or with no server, goes back off and can be asked for again" {
+  let (t, app, _, held) = share_tester()
+  tap_share_switch(t)
+  debug_assert(held.length() == 1 && share_switch_on(t), "asked, on")
+  app.on_event(kozo_core::ApiEvent::Failed(share_create_op, "HTTP 500"))
+  t.frames(60)
+  debug_assert(app.share_want.untracked() is None && !share_switch_on(t) && !share_shown(app), "back off")
+  debug_assert(app.notice.untracked() == "HTTP 500", "said why: \{app.notice.untracked()}")
+  tap_share_switch(t, dx=0.0, dy=7.0)
+  debug_assert(held.length() == 2 && share_switch_on(t), "asked again")
+  app.on_event(kozo_core::ApiEvent::Offline(held[1]))
+  t.frames(60)
+  debug_assert(app.share_want.untracked() is None && !share_switch_on(t), "no server: back off")
+  t.dispose()
+}
+
+test "share: with no document open a tap asks nothing and the switch stays off" {
+  let (t, app, _, held) = share_tester()
+  app.meta.set(None)
+  t.frames(10)
+  tap_share_switch(t)
+  debug_assert(held.length() == 0 && app.share_want.untracked() is None && !share_switch_on(t), "nothing asked, off")
+  t.dispose()
+}
+
+test "share: turning it off shows off at once, goes back on if refused, and stays off once taken away" {
+  let (t, app, server, held) = share_tester()
+  tap_share_switch(t)
+  answer_held(app, server, held, 0)
+  t.frames(30)
+  debug_assert(share_switch_on(t) && share_shown(app), "on")
+  tap_share_switch(t)
+  debug_assert(held.length() == 2 && held[1] is kozo_core::ApiCmd::RevokeShare(_, _), "share.revoke asked")
+  debug_assert(app.share_want.untracked() == Some(false) && !share_switch_on(t) && !share_shown(app), "off at once, its links gone")
+  app.on_event(kozo_core::ApiEvent::Failed(share_revoke_op, "HTTP 500"))
+  t.frames(60)
+  debug_assert(app.share_want.untracked() is None && share_switch_on(t) && share_shown(app), "back on")
+  tap_share_switch(t)
+  debug_assert(held.length() == 3 && !share_switch_on(t), "asked again")
+  answer_held(app, server, held, 2)
+  t.frames(30)
+  debug_assert(app.share_want.untracked() is None && app.share.untracked() is None && !share_switch_on(t), "taken away")
+  t.dispose()
+}
+
+test "share: taps while the answer is on its way ask nothing more" {
+  let (t, app, server, held) = share_tester()
+  tap_share_switch(t)
+  tap_share_switch(t)
+  tap_share_switch(t, dx=0.0, dy=0.0)
+  debug_assert(held.length() == 1 && app.share_want.untracked() == Some(true) && share_switch_on(t), "one asked, still on")
+  answer_held(app, server, held, 0)
+  t.frames(30)
+  debug_assert(share_switch_on(t) && app.share.untracked() is Some(_), "made")
+  // Opening another document forgets one on its way.
+  tap_share_switch(t)
+  debug_assert(app.share_want.untracked() == Some(false), "on its way")
+  app.open_doc("journal/kyoto.md")
+  t.frames(10)
+  debug_assert(app.share_want.untracked() is None, "forgotten with its document")
+  t.dispose()
+}
