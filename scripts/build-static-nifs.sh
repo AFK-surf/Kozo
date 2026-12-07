@@ -49,7 +49,7 @@ done
 # standard_error's supervisor returns before the process it spawned has registered its name.
 # kernel_sup goes on to user_drv, whose io:setopts(standard_error, _) then finds no such
 # process, and its crash report lands on stdout (no logger handler is up yet). Seen with
-# beamc v2026.12.8 on Linux (1 in ~5 starts in CI), not on macOS. Return only once the name
+# beamc v2026.12.9 on Linux (1 in ~5 starts in CI), not on macOS. Return only once the name
 # is registered; a source that does not hold the old text exactly once fails the build.
 python3 -I - "$SRC/lib/kernel/src/standard_error.erl" "$OUT/obj/standard_error.erl" <<'PY'
 import sys
