@@ -28,7 +28,7 @@ print(f"wasm {r['raw_bytes']} B ({r['brotli_bytes']} B brotli), {r['imports_tota
 PY
 rm -f "$OUT.build.json"
 
-cp "$ROOT/ui/packages/kozo_web/web/kozo.js" "$OUT/kozo.js"
+cp "$ROOT/ui/packages/kozo_web/web/kozo.js" "$ROOT/ui/packages/kozo_web/web/sw.js" "$OUT/"
 rm -rf "$OUT/fonts"
 cp -R "$FONTS_DIR/fonts" "$OUT/fonts"
 # kozo.js runs right after host.js, before the program starts.

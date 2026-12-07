@@ -9,7 +9,7 @@ fn writing(md : String) -> (ui::Tester, App) {
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
   t.frames(20)
   app.doc.load(md)
-  app.sync()
+  app.refresh()
   t.frames(5)
   app.doc.set_caret(0, 100000)
   app.settle()

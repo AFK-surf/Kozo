@@ -31,6 +31,56 @@ struct Shot {
   password : Bool
   ///| Documents put on the mock server before the app lists its workspace.
   seed : (kozo_core::MockServer) -> Unit
+  ///| What happens to the network and the server's files, and what is written meanwhile (offline, a conflict): one step
+  ///| after another, each once the one before is answered.
+  story : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit]
+}
+
+let essay : String = "notes/essays/on-quiet-tools.md"
+
+///| A paragraph written over another's, at the end of the open document's `i`th block.
+fn write_in(app : kozo_ui::App, i : Int, words : String) -> Unit {
+  app.doc.type_text(i, app.doc.blocks[i].text() + words, 0)
+  app.settle()
+  app.keep()
+}
+
+fn opens(path : String) -> (kozo_ui::App, kozo_core::MockServer) -> Unit {
+  fn(app : kozo_ui::App, _server : kozo_core::MockServer) { app.open_doc(path) }
+}
+
+fn network_goes(app : kozo_ui::App, server : kozo_core::MockServer) -> Unit {
+  server.net = false
+  app.host_said("offline")
+}
+
+///| Some of the workspace read, then no network: one document written in.
+let offline_story : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit] = [
+  opens("ideas.md"), opens("projects/kozo/release-notes.md"), opens("notes/reading-list.md"), opens("notes/paper-and-ink.md"), network_goes,
+  fn(app : kozo_ui::App, _server : kozo_core::MockServer) { write_in(app, 1, "这一句是在没有网络的飞机上写的。") },
+]
+
+///| The same line rewritten here offline and by someone else on the server; then the network is back.
+let conflict_story : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit] = [
+  opens(essay), network_goes,
+  fn(app : kozo_ui::App, server : kozo_core::MockServer) {
+    write_in(app, 1, "离线时我把这一段的结尾改成了这样：工具越安静，句子越响亮。")
+    ignore(server.write_elsewhere("ws_personal", essay, essay_text("同一时间，有人在云端把结尾改成了那样。")))
+  },
+  fn(app : kozo_ui::App, server : kozo_core::MockServer) {
+    server.net = true
+    app.host_said("online")
+  },
+]
+
+fn essay_text(end : String) -> String {
+  "# 论安静的工具\n\n好的工具在用的时候是看不见的。\{end}\n\nA quiet tool asks for nothing while you work, and loses nothing when the connection goes.\n\n- 写下的字先在手边\n- 再去云端\n"
+}
+
+fn seed_stories(server : kozo_core::MockServer) -> Unit {
+  seed_folders(server)
+  server.seed("ws_personal", "notes/essays/a-margin-of-ones-own.md", "# A margin of one's own\n")
+  ignore(server.write_elsewhere("ws_personal", essay, essay_text("")))
 }
 
 fn no_seed(_server : kozo_core::MockServer) -> Unit {
@@ -109,8 +159,9 @@ fn shot(
   origin~ : String = "https://kozo.example",
   password~ : Bool = false,
   seed~ : (kozo_core::MockServer) -> Unit = no_seed,
+  story~ : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit] = [],
 ) -> Shot {
-  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed }
+  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed, story }
 }
 
 let password_ways : Array[kozo_core::Provider] = [
@@ -215,6 +266,18 @@ fn shots() -> Array[Shot] {
     app.toggle_folder("inbox")
   }, script="wait 900\nwheel 3500\nwait 1200"))
   out.push(shot("tree-10k-phone", 390.0, 844.0, light, sans, seed=seed_10k, set=open_10k))
+  // No server in reach: written all the same, what is on the device marked by what is not; then a conflict, kept twice.
+  let drawer = fn(app : kozo_ui::App) -> Unit { app.drawer.set(true) }
+  let hover = "wait 900\nmove 720 20\nwait 900"
+  out.push(shot("offline-editing", 1440.0, 900.0, light, serif, seed=seed_stories, story=offline_story, script=hover))
+  out.push(shot("offline-drawer", 1440.0, 900.0, light, serif, seed=seed_stories, story=offline_story, later=drawer, script=hover))
+  out.push(shot("offline-drawer-dark", 1440.0, 900.0, dark, sans, seed=seed_stories, story=offline_story, later=drawer, script=hover))
+  out.push(shot("offline-phone", 390.0, 844.0, light, serif, seed=seed_stories, story=offline_story))
+  out.push(shot("offline-phone-drawer", 390.0, 844.0, light, sans, seed=seed_stories, story=offline_story, later=drawer))
+  out.push(shot("conflict-copy", 1440.0, 900.0, light, serif, seed=seed_stories, story=conflict_story, script=hover))
+  out.push(shot("conflict-copy-drawer", 1440.0, 900.0, light, serif, seed=seed_stories, story=conflict_story, later=drawer, script=hover))
+  out.push(shot("conflict-copy-dark", 1440.0, 900.0, dark, sans, seed=seed_stories, story=conflict_story, script=hover))
+  out.push(shot("conflict-copy-phone", 390.0, 844.0, light, serif, seed=seed_stories, story=conflict_story))
   out.push(shot("drawer-dark", 1440.0, 900.0, dark, serif, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("drawer-team", 1440.0, 900.0, light, sans, set=open_members, later=fn(app) { app.drawer.set(true) }))
   out.push(shot("members", 1440.0, 900.0, light, sans, set=open_members, later=show_members))
@@ -276,6 +339,12 @@ fn take(dir : String, media : String, s : Shot) -> Bool {
         app.font.set(s.font)
         (s.set)(app)
       }))
+      for i in 0..<s.story.length() {
+        ignore(ui::after(root, 80.0 + 30.0 * i.to_double(), fn() {
+          s.story[i](app, server)
+          app.font.set(s.font)
+        }))
+      }
       ignore(ui::after(root, 300.0, fn() { (s.later)(app) }))
     },
     path="\{dir}/\{s.name}.png",

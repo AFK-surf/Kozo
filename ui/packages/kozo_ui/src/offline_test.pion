@@ -1,0 +1,197 @@
+// The app with no server in reach, started again on the same device, and back: what a person sees and does.
+
+import "kozo_core"
+import "lg"
+import "signals"
+import "ui"
+
+let essay : String = "essays/on-quiet-tools.md"
+
+fn essay_body(end : String) -> String {
+  "# 论安静的工具\n\n好的工具是看不见的。\{end}\n\nA quiet tool asks for nothing.\n\n最后一段。\n"
+}
+
+fn Rig::words(self : Rig) -> String {
+  self.app.doc.to_markdown()
+}
+
+///| A server with an essay on it, and the app open at it.
+fn essay_rig() -> Rig {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", essay, essay_body(""))
+  let r = rig(server~, first=essay)
+  debug_assert(r.app.open_path() == essay, r.app.open_path())
+  r
+}
+
+///| The app closed, and started again on the same device.
+fn Rig::again(self : Rig, page : String) -> Rig {
+  self.t.dispose()
+  rig(server=self.server, page~, first="")
+}
+
+fn Rig::back(self : Rig) -> Unit {
+  self.server.net = true
+  self.app.host_said("online")
+  self.t.frames(30)
+}
+
+test "started with no server in reach: the last document, its drawer, words written, a new document, then all of it sent" {
+  let a = essay_rig()
+  a.app.open_doc("ideas.md")
+  a.t.frames(20)
+  a.app.open_doc(essay)
+  a.t.frames(20)
+  a.server.net = false
+  let r = a.again("page2")
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn && r.app.offline.untracked(), "in, offline")
+  debug_assert(r.app.open_path() == essay && r.words() == essay_body(""), "where they were: \{r.app.open_path()}")
+  debug_assert(save_label(r.app.save.untracked()) == "Offline · Saved locally", save_label(r.app.save.untracked()))
+  r.type_in(1, "飞机上写的。")
+  r.autosave()
+  debug_assert(!r.app.at_risk() && save_label(r.app.save.untracked()) == "Offline · Saved locally", "on the device")
+  lg::assert_apple_ui(r.t, label="kozo_offline_editing")
+  // The drawer, as last listed: what is here opens, what is not says so and changes nothing.
+  r.app.drawer.set(true)
+  r.t.frames(60)
+  debug_assert(r.app.available("ideas.md") && !r.app.available("journal/kyoto.md"), "which are here")
+  lg::assert_apple_ui(r.t, label="kozo_offline_drawer")
+  r.app.drawer.set(false)
+  r.t.frames(60)
+  r.app.open_doc("journal/kyoto.md")
+  r.t.frames(20)
+  debug_assert(r.app.open_path() == essay && r.app.notice.untracked() == needs_server, "said: \{r.app.notice.untracked()}")
+  debug_assert(r.words() == essay_body("飞机上写的。"), "the page as it was")
+  r.app.notice.set("")
+  r.app.open_doc("ideas.md")
+  r.t.frames(20)
+  debug_assert(r.app.open_path() == "ideas.md" && r.words().contains("half-formed"), "one that is here")
+  // A new document.
+  r.app.new_doc()
+  r.t.frames(20)
+  r.type_in(0, "# Cloud notes")
+  r.autosave()
+  // The app goes, and starts again, offline still.
+  let b = r.again("page3")
+  debug_assert(b.words().contains("Cloud notes"), "the new document, where they were: \{b.words()}")
+  b.app.open_doc(essay)
+  b.t.frames(20)
+  debug_assert(b.words() == essay_body("飞机上写的。"), b.words())
+  b.back()
+  debug_assert(!b.app.offline.untracked() && b.app.sync.v.unsent() == 0, "all sent")
+  debug_assert(b.body_on_server("ws_personal", essay) == essay_body("飞机上写的。"), "the essay")
+  debug_assert(b.body_on_server("ws_personal", "cloud-notes.md").contains("Cloud notes"), "the new one, named by its words")
+  debug_assert(b.app.save.untracked() == SaveState::Saved, "saved")
+  b.t.dispose()
+}
+
+test "back in reach, someone changed another paragraph meanwhile: both are there, on the page and on the server" {
+  let r = essay_rig()
+  r.server.net = false
+  r.type_in(1, "我写的。")
+  r.autosave()
+  ignore(r.server.write_elsewhere("ws_personal", essay, essay_body("").split("最后一段").join("他改的最后一段")))
+  r.back()
+  let both = essay_body("我写的。").split("最后一段").join("他改的最后一段")
+  debug_assert(r.words() == both && r.body_on_server("ws_personal", essay) == both, r.words())
+  debug_assert(r.app.notice.untracked() == "" && r.app.open_path() == essay, "nothing to say")
+  // The fields on the page hold the merged words: typing in theirs keeps them.
+  r.type_in(3, "再加。")
+  r.autosave()
+  debug_assert(r.body_on_server("ws_personal", essay).contains("他改的最后一段。再加。"), r.body_on_server("ws_personal", essay))
+  r.t.dispose()
+}
+
+test "back in reach, someone changed the same line: theirs at its path, ours on the page as a conflict copy, and it says so" {
+  let r = essay_rig()
+  r.server.net = false
+  r.type_in(1, "我写的。")
+  r.autosave()
+  ignore(r.server.write_elsewhere("ws_personal", essay, essay_body("他写的。")))
+  r.back()
+  let copy = r.app.open_path()
+  debug_assert(copy.starts_with("essays/on-quiet-tools-conflict-"), copy)
+  debug_assert(r.words() == essay_body("我写的。") && r.body_on_server("ws_personal", copy) == r.words(), "ours, whole")
+  debug_assert(r.body_on_server("ws_personal", essay) == essay_body("他写的。"), "theirs, whole")
+  debug_assert(save_label(r.app.save.untracked()) == "Conflict copy saved" && r.app.notice.untracked().contains("conflict copy"), r.app.notice.untracked())
+  lg::assert_apple_ui(r.t, label="kozo_conflict_copy")
+  r.app.open_doc(essay)
+  r.t.frames(20)
+  debug_assert(r.words() == essay_body("他写的。"), "the original opens as theirs")
+  r.t.dispose()
+}
+
+test "no store on the device: online as ever, and offline words are known to be only here" {
+  let server = kozo_core::MockServer::new()
+  server.store.broken = true
+  let r = rig(server~)
+  r.type_in(1, " ONLINE")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saved && !r.app.at_risk(), "saved on the server")
+  server.net = false
+  r.type_in(1, " OFFLINE")
+  r.autosave()
+  debug_assert(r.app.at_risk() && save_label(r.app.save.untracked()) == "Offline · Not saved", save_label(r.app.save.untracked()))
+  r.back()
+  debug_assert(r.body_on_server("ws_personal", "notes/paper-and-ink.md").contains("ONLINE OFFLINE"), "sent")
+  r.t.dispose()
+}
+
+fn other_person() -> kozo_core::User {
+  kozo_core::User::{ id: "u_2002", name: "Mira", email: "mira@example.com", avatar_url: "", identities: [] }
+}
+
+test "the session ends with words unsent, someone else signs in: nothing of them is shown, sent or lost" {
+  let r = essay_rig()
+  r.server.set_signed_in(false)
+  r.type_in(1, "我写的。")
+  r.autosave()
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut, "the sign-in page")
+  // Mira signs in on the same page.
+  r.server.set_signed_in(true)
+  r.app.on_event(kozo_core::ApiEvent::SignedIn(other_person(), ["read", "write"]))
+  r.t.frames(30)
+  debug_assert(!r.words().contains("我写的") && r.app.sync.v.unsent() == 0, "nothing of it: \{r.words()}")
+  debug_assert(!r.body_on_server("ws_personal", essay).contains("我写的"), "not sent as hers")
+  r.app.sign_out()
+  r.t.frames(30)
+  // And Lin again, on a page of its own (the sign-in left this one).
+  r.server.set_signed_in(true)
+  let b = r.again("page2")
+  debug_assert(b.body_on_server("ws_personal", essay) == essay_body("我写的。"), "there, and sent")
+  b.t.dispose()
+}
+
+test "the session ends with nothing unsent: no one gets in offline by it" {
+  let r = essay_rig()
+  r.app.on_event(kozo_core::ApiEvent::Unauthenticated)
+  r.t.frames(10)
+  r.server.net = false
+  let b = r.again("page2")
+  debug_assert(b.app.auth.untracked() == AuthState::SignedOut && b.app.sign_in_error.untracked().contains("offline"), b.app.sign_in_error.untracked())
+  b.t.dispose()
+}
+
+test "hidden in the middle of a word: kept and sent in that very event" {
+  let r = essay_rig()
+  r.type_in(1, "半句")
+  r.t.app_state(false, false)
+  debug_assert(r.body_on_server("ws_personal", essay).contains("半句"), "sent")
+  r.t.app_state(true, true)
+  r.t.dispose()
+}
+
+test "words on the device within a blink of being typed, however long the typing goes on" {
+  let r = essay_rig()
+  r.hold.v = true
+  for k in 0..<12 {
+    r.type_in(1, "x")
+    r.t.frames(6, ms=16.0)
+    ignore(k)
+  }
+  match r.server.store.doc(r.app.sync.v.store_key("ws_personal", essay)) {
+    Some(d) => debug_assert(d.dirty && d.body.contains("xxxxxxxx"), d.body)
+    None => debug_assert(false, "no record")
+  }
+  r.t.dispose()
+}

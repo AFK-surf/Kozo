@@ -583,7 +583,7 @@ fn Sync::part(self : Sync, e : Entry, o : Entry) -> Unit {
   self.out.push(SyncOut::Renamed(e, at, e.path))
   self.out.push(SyncOut::Listed(o.ws, o.meta()))
   self.out.push(SyncOut::Listed(e.ws, e.meta()))
-  self.out.push(SyncOut::Say("Edited in two places: your version is kept as a conflict copy."))
+  self.out.push(SyncOut::Say("Edited in two places: yours is kept as a conflict copy."))
 }
 
 ///| From now on a document of its own, not on the server.
@@ -662,9 +662,45 @@ pub fn Sync::lost(self : Sync) -> Unit {
   }
 }
 
-///| The session ended: the write out was not taken.
+///| The session ended: the write out was not taken, and nothing goes until `back`.
 pub fn Sync::unsigned(self : Sync) -> Unit {
-  self.flight = None
+  self.lost()
+}
+
+///| Everything unsent goes now, also what was left to another page or to a later moment.
+pub fn Sync::hurry(self : Sync) -> Unit {
+  for e in self.all() {
+    e.stuck = ""
+    e.hold = 0L
+    e.due = e.dirty
+  }
+  self.pump()
+}
+
+///| Whether the words of `e` (with `all`: everyone's) are on the server, and whether that is not to be expected soon.
+pub fn Sync::settled_for(self : Sync, all : Bool, e : Option[Entry]) -> (Bool, Bool) {
+  let list = if all {
+    self.all()
+  } else {
+    match e {
+      Some(x) => [x]
+      None => []
+    }
+  }
+  let mut done = true
+  let mut hopeless = false
+  for x in list {
+    if x.dirty {
+      done = false
+      hopeless = hopeless || x.stuck != "" || x.hold > self.now
+    }
+  }
+  (done, hopeless)
+}
+
+///| How many documents the device has.
+pub fn Sync::cached_count(self : Sync) -> Int {
+  self.cached.length()
 }
 
 ///| The server answers again: everything unsent may go.

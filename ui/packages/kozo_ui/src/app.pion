@@ -6,13 +6,25 @@ import "signals"
 import "ui"
 import "view"
 
+///| Where the open document's words are.
 #derive(Eq)
 pub enum SaveState {
+  ///| On the server.
   Saved
+  ///| Only in the editor (or the device keeps nothing).
   Unsaved
+  ///| On this device, and to be sent.
+  Local
+  ///| A write is out.
   Saving
-  ///| The last write failed; it is tried again with the next change.
+  ///| On this device; the server refused them.
   Failed
+  ///| No server in reach: on this device.
+  OfflineLocal
+  ///| No server in reach, and the device keeps nothing: only here.
+  OfflineOnly
+  ///| Just made a conflict copy, on the server.
+  Conflict
 }
 
 ///| Which sheet is up (at most one).
@@ -59,16 +71,6 @@ pub enum AuthState {
 pub enum SignInWay {
   Ways
   Token
-}
-
-///| A save sent and not answered: the workspace and path it goes to ("" with `create`: the first draft's
-///| `CreateDoc`), the document's version it carries and its blocks' sources (the next merge base).
-struct InFlight {
-  ws : String
-  path : String
-  create : Bool
-  version : Int
-  sources : Array[String]
 }
 
 pub struct App {
@@ -177,14 +179,37 @@ pub struct App {
   pub fields : Map[Int, ui::Field]
   ///| The block to focus once it is built, and where (bytes; -1: its end).
   pub focus_next : signals::Ref[(Int, Int)]
-  ///| A save in flight (a write, or the create of a first draft): where it goes and what it carries.
-  pending : signals::Ref[Option[InFlight]]
-  ///| What waits for the open document to be saved (opening another, a new one, another workspace, signing out).
-  after_save : signals::Ref[Option[() -> Unit]]
+  ///| Keeps the words between the editor, the device and the server (kozo_core::Sync): the signed-in person's.
+  pub sync : signals::Ref[kozo_core::Sync]
+  ///| The open document's entry in it (none on an empty page nothing was typed in).
+  pub entry : signals::Ref[Option[kozo_core::Entry]]
+  ///| The editor's version `sync` has the words of.
+  captured : signals::Ref[Int]
+  ///| `sync`'s wishes are being seen to (what comes of them meanwhile waits its turn).
+  turning : signals::Ref[Bool]
+  ///| Others who were signed in on this page, with words the device would not keep.
+  books : Map[String, kozo_core::Sync]
+  ///| No server in reach, as far as known.
+  pub offline : signals::Signal[Bool]
+  ///| Something waits for a moment or for the server: `tick` is wanted.
+  pub restless : signals::Signal[Bool]
+  ///| How long until the server is tried again.
+  pub probe_ms : signals::Ref[Double]
+  ///| Bumped as what the device has changes (which rows can be opened offline).
+  kept_rev : signals::Signal[Int]
+  kept_count : signals::Ref[Int]
+  ///| Who was last signed in here, as the device remembers (`None` too until it answered: `snap_known`).
+  snap : signals::Ref[Option[kozo_core::SessionSnap]]
+  snap_known : signals::Ref[Bool]
+  ///| The first `auth.me` found no server.
+  no_server : signals::Ref[Bool]
+  ///| What waits for words to be on the server (moving, trashing, signing out): the open document's or everyone's, what
+  ///| runs then, what is said if it cannot be.
+  after_save : signals::Ref[Option[(Bool, () -> Unit, String)]]
   ///| The document last asked for (`OpenDoc`): an answer for any other is an old one, dropped.
   opening : signals::Ref[String]
-  ///| `OpenDoc` sent because the file changed elsewhere (merge rather than replace).
-  remote_reload : signals::Ref[Bool]
+  ///| It is the one to open first: if it is gone, another opens.
+  opening_first : signals::Ref[Bool]
   // forms
   pub new_ws_name : ui::Field
   pub token_name : ui::Field
@@ -277,10 +302,22 @@ pub fn App::new(
     sized: signals::signal(0),
     fields: Map::new(),
     focus_next: signals::ref_new((-1, 0)),
-    pending: signals::ref_new(None),
+    sync: signals::ref_new(kozo_core::Sync::new("")),
+    entry: signals::ref_new(None),
+    captured: signals::ref_new(0),
+    turning: signals::ref_new(false),
+    books: Map::new(),
+    offline: signals::signal(false),
+    restless: signals::signal(false),
+    probe_ms: signals::ref_new(probe_first_ms),
+    kept_rev: signals::signal(0),
+    kept_count: signals::ref_new(0),
+    snap: signals::ref_new(None),
+    snap_known: signals::ref_new(false),
+    no_server: signals::ref_new(false),
     after_save: signals::ref_new(None),
     opening: signals::ref_new(""),
-    remote_reload: signals::ref_new(false),
+    opening_first: signals::ref_new(false),
     new_ws_name: ui::Field::new(),
     token_name: ui::Field::new(),
     invite_role: signals::signal("member"),
@@ -292,7 +329,8 @@ pub fn App::new(
     palette_at: signals::signal(0),
   }
   app.pick_media.v = fn() { app.notice.set("Drop an image or a video on the page to add it.") }
-  app.sync()
+  app.captured.v = app.doc.version
+  app.refresh()
   worker.bind(fn(ev : kozo_core::ApiEvent) -> Unit { app.on_event(ev) })
   app
 }
@@ -304,6 +342,11 @@ pub fn App::start(self : App) -> Unit {
     self.auth.set(AuthState::SignedOut)
     return
   }
+  self.snap.v = None
+  self.snap_known.v = false
+  self.no_server.v = false
+  // Who was here last (the app starts from that with no server in reach), then who is.
+  self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(kozo_core::url_encode(self.origin))))
   self.send(kozo_core::ApiCmd::Providers)
   self.send(kozo_core::ApiCmd::Me)
 }
@@ -363,32 +406,33 @@ pub fn App::sign_in_with_password(self : App, way : kozo_core::Provider) -> Unit
 
 ///| Ends the web session; the sign-in page follows.
 pub fn App::sign_out(self : App) -> Unit {
-  // Never with words unsaved: once they are written (a failed write keeps the person signed in, and says so).
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::SignOut) })
+  // Never with words the server does not have, of any document: once they are written (where they cannot be, the person
+  // stays signed in, and is told).
+  self.sync.v.hurry()
+  self.when_saved(
+    fn() { self.send(kozo_core::ApiCmd::SignOut) },
+    all=true,
+    if_not="Not signed out: some words are only on this device. They are sent as soon as the server is in reach.",
+  )
 }
 
 ///| Back to nothing: what is shown once no one is signed in.
-fn App::forget(self : App) -> Unit {
-  self.pending.v = None
+fn App::forget(self : App, ended : Bool) -> Unit {
+  let was = self.auth.get() == AuthState::SignedIn
   self.after_save.v = None
   self.opening.v = ""
-  // Signed out by the server (the session could not be renewed) with words not yet saved: they stay, with the
-  // workspace and document they belong to, and are written once the person signs in again.
-  if self.doc.dirty() && self.workspace.get() != "" && self.auth.get() == AuthState::SignedIn {
-    self.auth.set(AuthState::SignedOut)
-    self.user.set(None)
-    self.scopes.set([])
-    self.tokens.set([])
-    self.issued.set(None)
-    self.members.set([])
-    self.invites.set([])
-    self.invite_link.set("")
-    self.workspaces.set([])
-    self.hits.set([])
-    self.save.set(SaveState::Failed)
-    self.close_overlays()
-    return
+  self.offline.set(false)
+  if was {
+    if ended {
+      // Nothing opens by itself on this device until they sign in again.
+      self.keep_session(ended=true)
+    } else {
+      // Signed out: what the server has goes from the device; words it does not have (another page's) stay, for them.
+      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), "")))
+      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::ForgetClean(self.sync.v.owner)))
+    }
   }
+  self.sync.v.unsigned()
   self.auth.set(AuthState::SignedOut)
   self.user.set(None)
   self.scopes.set([])
@@ -398,19 +442,45 @@ fn App::forget(self : App) -> Unit {
   self.invites.set([])
   self.invite_link.set("")
   self.workspaces.set([])
+  self.hits.set([])
+  self.close_overlays()
+  // Signed out by the server (the session could not be renewed) with words not yet sent: they stay where they are, on
+  // the device too, and are sent once the same person signs in again. Anyone else finds nothing of them (`signed_in`).
+  if ended && was && self.sync.v.unsent() > 0 && self.workspace.get() != "" {
+    self.turn()
+    return
+  }
+  self.clear_desk()
+  if was && !ended {
+    self.sync.v = kozo_core::Sync::new("")
+  }
+  self.turn()
+}
+
+///| No workspace, no document, nothing of either in the drawer.
+fn App::clear_desk(self : App) -> Unit {
   self.workspace.set("")
   self.tree.reset()
+  self.seeking.v = ""
   self.bump()
   self.trash.set([])
-  self.hits.set([])
   self.share.set(None)
+  self.close_doc()
+}
+
+///| The editor's page empty, with no document.
+fn App::close_doc(self : App) -> Unit {
+  match self.entry.v {
+    Some(e) => self.sync.v.show(e, false)
+    None => ()
+  }
+  self.entry.v = None
   self.meta.set(None)
+  self.tree.active = ""
   self.doc.load("")
+  self.captured.v = self.doc.version
   self.fields.clear()
-  self.pending.v = None
-  self.save.set(SaveState::Saved)
-  self.close_overlays()
-  self.sync()
+  self.refresh()
 }
 
 pub fn App::close_overlays(self : App) -> Unit {
@@ -468,7 +538,7 @@ pub fn App::send(self : App, cmd : kozo_core::ApiCmd) -> Unit {
 }
 
 ///| The view's copy of the document follows it.
-pub fn App::sync(self : App) -> Unit {
+pub fn App::refresh(self : App) -> Unit {
   self.blocks.set(self.doc.blocks.copy())
   let mut n = 0
   for b in self.doc.blocks {
@@ -476,8 +546,31 @@ pub fn App::sync(self : App) -> Unit {
   }
   self.words.set(n)
   self.rev.set(self.doc.version)
-  if self.doc.dirty() && self.save.get() != SaveState::Saving {
-    self.save.set(SaveState::Unsaved)
+  self.save.set(self.save_now())
+}
+
+///| Where the words are now.
+fn App::save_now(self : App) -> SaveState {
+  let sync = self.sync.v
+  let typed = self.doc.version != self.captured.v
+  match self.entry.v {
+    None => if self.offline.untracked() { SaveState::OfflineLocal } else if typed { SaveState::Unsaved } else { SaveState::Saved }
+    Some(e) => {
+      let kept = sync.keeps && e.kept_n >= 0
+      if self.offline.untracked() {
+        if kept || (!typed && !e.dirty) { SaveState::OfflineLocal } else { SaveState::OfflineOnly }
+      } else if sync.sending(e) {
+        SaveState::Saving
+      } else if !typed && !e.dirty {
+        if e.conflict { SaveState::Conflict } else { SaveState::Saved }
+      } else if e.stuck != "" {
+        SaveState::Failed
+      } else if kept {
+        SaveState::Local
+      } else {
+        SaveState::Unsaved
+      }
+    }
   }
 }
 
@@ -533,7 +626,7 @@ pub fn App::settle(self : App) -> Unit {
       self.focus_next.v = (b.id, c.offset)
     }
   }
-  self.sync()
+  self.refresh()
 }
 
 ///| The focus asked for block `id` by `settle`, given as its field is built.
@@ -578,69 +671,231 @@ pub fn App::reveal(self : App) -> Unit {
 
 // --- documents -----------------------------------------------------------------
 
-pub fn App::open_doc(self : App, path : String) -> Unit {
-  self.when_saved(fn() {
-    self.opening.v = path
-    self.send(kozo_core::ApiCmd::OpenDoc(self.workspace.get(), path))
-  })
+///| What `sync` goes by.
+fn App::clock(self : App) -> Unit {
+  self.sync.v.now = signals::untracked(fn() { ui::wall_ms() }).to_int64()
 }
 
-///| Saves now if anything is unsaved and nothing is in flight. Words written with no document open (a new
-///| workspace's empty page, after the last one went to the trash) make one: `CreateDoc`, then the words written to it.
-pub fn App::flush(self : App) -> Unit {
-  if !self.doc.dirty() || self.pending.v is Some(_) {
+///| The editor's words, as they are, are `sync`'s. Words typed with no document open (a new workspace's empty page, after
+///| the last one went to the trash) are a new one's.
+fn App::capture(self : App) -> Unit {
+  self.clock()
+  if self.doc.version == self.captured.v {
     return
   }
-  let ws = self.workspace.get()
-  if ws == "" || self.auth.get() != AuthState::SignedIn {
-    return
-  }
-  match self.meta.get() {
-    Some(m) => {
-      self.pending.v = Some(InFlight::{ ws, path: m.path, create: false, version: self.doc.version, sources: self.doc.block_sources() })
-      self.save.set(SaveState::Saving)
-      self.send(kozo_core::ApiCmd::WriteDoc(ws, m.path, self.doc.to_markdown(), m.rev))
-    }
+  let words = self.doc.to_markdown()
+  match self.entry.v {
+    Some(e) => self.sync.v.edited(e, words, self.doc.title())
     None => {
+      let ws = self.workspace.untracked()
       // Nothing written (an empty page typed in and emptied again) makes no document.
-      if kozo_core::trim(self.doc.to_markdown()) == "" {
-        self.doc.mark_saved()
-        self.save.set(SaveState::Saved)
+      if kozo_core::trim(words) != "" && ws != "" && self.sync.v.owner != "" {
+        let e = self.sync.v.make(ws, "", self.doc.title(), words)
+        self.sync.v.show(e, true)
+        self.entry.v = Some(e)
+        self.tree.active = e.path
+      } else if kozo_core::trim(words) != "" {
         return
       }
-      self.pending.v = Some(InFlight::{ ws, path: "", create: true, version: self.doc.version, sources: self.doc.block_sources() })
-      self.save.set(SaveState::Saving)
-      self.send(kozo_core::ApiCmd::CreateDoc(ws, "", self.doc.title()))
     }
   }
+  self.captured.v = self.doc.version
 }
 
-///| Runs `then` once everything typed is saved: at once when it is, else after the write (or writes: words typed
-///| while one is in flight are written next) is answered. A failed write drops it, so the words are never left.
-pub fn App::when_saved(self : App, then : () -> Unit) -> Unit {
-  self.after_save.v = Some(then)
-  self.flush()
-  if self.pending.v is None && !self.doc.dirty() {
-    match self.after_save.v {
-      Some(f) => {
-        self.after_save.v = None
-        f()
-      }
-      None => ()
-    }
-  }
-}
-
-///| A save was answered: words typed meanwhile are written next, else what waited for it runs.
-fn App::saved_then(self : App) -> Unit {
-  if self.doc.dirty() {
-    self.flush()
+///| Sees to what `sync` wants, and to what comes of it, until nothing is left; then shows where things stand.
+fn App::turn(self : App) -> Unit {
+  if self.turning.v {
     return
   }
+  self.turning.v = true
+  self.sync.v.pump()
+  let mut out = self.sync.v.take_out()
+  while out.length() > 0 {
+    for o in out {
+      self.see_to(o)
+    }
+    out = self.sync.v.take_out()
+  }
+  self.turning.v = false
+  match self.entry.v {
+    Some(e) => {
+      let m = e.meta()
+      match self.meta.untracked() {
+        Some(x) => if x.path != m.path || x.title != m.title || x.rev != m.rev { self.meta.set(Some(m)) }
+        None => self.meta.set(Some(m))
+      }
+      if !e.dirty && self.doc.version == self.captured.v {
+        self.doc.mark_saved()
+      }
+      if !e.dirty && self.tree.set_title(m.path, m.title) {
+        self.bump()
+      }
+    }
+    None => ()
+  }
+  self.save.set(self.save_now())
+  let kept = self.sync.v.cached_count()
+  if kept != self.kept_count.v {
+    self.kept_count.v = kept
+    self.kept_rev.set(self.kept_rev.untracked() + 1)
+  }
+  self.restless.set(self.offline.untracked() || self.sync.v.waits())
+  self.saved_then()
+}
+
+fn App::shows(self : App, e : kozo_core::Entry) -> Bool {
+  match self.entry.v {
+    Some(x) => x.id == e.id
+    None => false
+  }
+}
+
+fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
+  match o {
+    kozo_core::SyncOut::Send(cmd) => self.send(cmd)
+    kozo_core::SyncOut::Text(e) =>
+    if self.shows(e) {
+      // Every field shown holds the merged words (else the next keystroke writes its old words over theirs).
+      self.doc.take(e.local_body)
+      self.captured.v = self.doc.version
+      self.settle()
+    }
+    kozo_core::SyncOut::Instead(e, x) => if self.shows(e) { self.show_entry(x) }
+    kozo_core::SyncOut::Renamed(e, from, to) =>
+    if e.ws == self.workspace.untracked() {
+      self.tree.move_doc(from, to)
+      if self.shows(e) {
+        self.tree.active = to
+        // Its public link was the document's it was.
+        if e.pending_create {
+          self.share.set(None)
+        }
+      } else if self.tree.active == to {
+        self.tree.active = self.open_path()
+      }
+      self.bump()
+    }
+    kozo_core::SyncOut::Listed(ws, m) =>
+    if ws == self.workspace.untracked() {
+      let folder = kozo_core::folder_of(m.path)
+      if folder != "" {
+        self.tree.add_folder(kozo_core::FolderMeta::{ path: folder, name: kozo_core::base_of(folder) })
+      }
+      self.tree.add_doc(m)
+      self.bump()
+    }
+    kozo_core::SyncOut::Say(words) => self.notice.set(words)
+  }
+}
+
+///| Opens a document. The one left needs no waiting for: its words are `sync`'s, on the device and on their way.
+pub fn App::open_doc(self : App, path : String) -> Unit {
+  self.flush()
+  self.opening_first.v = false
+  let ws = self.workspace.untracked()
+  match self.sync.v.find(ws, path) {
+    Some(e) => {
+      // Here already, with words the server may not have: shown at once, and what the server has is asked for.
+      self.opening.v = ""
+      if !self.shows(e) {
+        self.show_entry(e)
+      }
+      self.sync.v.ask(e)
+      self.turn()
+    }
+    None =>
+    if self.offline.untracked() {
+      self.open_kept(path)
+    } else {
+      self.opening.v = path
+      self.send(kozo_core::ApiCmd::OpenDoc(ws, path))
+    }
+  }
+}
+
+///| What is said of anything that needs the server while there is none.
+pub let needs_server : String = "Available when online."
+
+///| Opens a document from the device.
+fn App::open_kept(self : App, path : String) -> Unit {
+  let ws = self.workspace.untracked()
+  if self.sync.v.has(ws, path) {
+    self.opening.v = path
+    self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::GetDoc(self.sync.v.store_key(ws, path))))
+  } else {
+    self.opening.v = ""
+    self.notice.set(needs_server)
+  }
+}
+
+///| The editor shows `e`.
+fn App::show_entry(self : App, e : kozo_core::Entry) -> Unit {
+  match self.entry.v {
+    Some(old) => if old.id != e.id { self.sync.v.show(old, false) }
+    None => ()
+  }
+  self.entry.v = Some(e)
+  self.sync.v.show(e, true)
+  self.opening.v = ""
+  self.doc.load(e.local_body)
+  self.captured.v = self.doc.version
+  self.fields.clear()
+  self.meta.set(Some(e.meta()))
+  self.refresh()
+  // Its line in the drawer: its folders opened, marked, titled as it is titled, and brought into sight.
+  self.tree.active = e.path
+  self.bring_next.v = "d:" + e.path
+  ignore(self.tree.set_title(e.path, e.title))
+  self.reveal_path(e.path)
+  match self.doc.font() {
+    Some(f) => self.font.set(f)
+    None => ()
+  }
+  self.share.set(None)
+  self.keep_session()
+}
+
+///| The words typed are put on the device (a moment after they are typed; at once as the page is left).
+pub fn App::keep(self : App) -> Unit {
+  self.capture()
+  self.turn()
+}
+
+///| Keeps and sends what is unsent in the editor.
+pub fn App::flush(self : App) -> Unit {
+  self.capture()
+  match self.entry.v {
+    // (words another page of this browser typed are that page's to send for a while)
+    Some(e) => if e.hold <= self.sync.v.now { self.sync.v.push(e) }
+    None => ()
+  }
+  self.turn()
+}
+
+///| Whether words would be lost with the page: typed and not on the server, nor on the device.
+pub fn App::at_risk(self : App) -> Bool {
+  self.sync.v.unkept() || (self.doc.version != self.captured.v && (self.entry.v is Some(_) || self.words.untracked() > 0))
+}
+
+///| Runs `then` once everything typed in the open document (with `all`: in any) is on the server: at once when it is,
+///| else after the writes that are to come. Where they cannot be made it does not run, and `if_not` is said.
+pub fn App::when_saved(self : App, then : () -> Unit, all~ : Bool = false, if_not~ : String = needs_server) -> Unit {
+  self.after_save.v = Some((all, then, if_not))
+  self.flush()
+}
+
+///| What waits for words to be on the server runs once they are.
+fn App::saved_then(self : App) -> Unit {
   match self.after_save.v {
-    Some(f) => {
-      self.after_save.v = None
-      f()
+    Some((all, then, if_not)) => {
+      let (done, hopeless) = self.sync.v.settled_for(all, self.entry.v)
+      if done && self.doc.version == self.captured.v && !self.offline.untracked() {
+        self.after_save.v = None
+        then()
+      } else if hopeless || self.offline.untracked() {
+        self.after_save.v = None
+        self.notice.set(if_not)
+      }
     }
     None => ()
   }
@@ -648,7 +903,236 @@ fn App::saved_then(self : App) -> Unit {
 
 ///| A new, empty document at the top, or in `folder`.
 pub fn App::new_doc(self : App, folder~ : String = "") -> Unit {
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), folder, "")) })
+  self.flush()
+  if self.offline.untracked() {
+    self.make_here(folder)
+  } else {
+    self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), folder, ""))
+  }
+}
+
+///| The same with no server in reach: made on the device, and on the server once there is one.
+fn App::make_here(self : App, folder : String) -> Unit {
+  self.capture()
+  let e = self.sync.v.make(self.workspace.untracked(), folder, "", "")
+  self.drawer.set(false)
+  self.palette.set(false)
+  self.show_entry(e)
+  self.turn()
+}
+
+// --- in and out of reach -------------------------------------------------------
+
+///| How soon the server is tried again at first, and at the longest.
+pub let probe_first_ms : Double = 2000.0
+
+pub let probe_most_ms : Double = 30000.0
+
+fn App::out_of_reach(self : App) -> Unit {
+  self.sync.v.lost()
+  if !self.offline.untracked() {
+    self.offline.set(true)
+    self.probe_ms.v = probe_first_ms
+  }
+  self.turn()
+}
+
+///| Asks whether the server is in reach again (`SignedIn` says it is).
+pub fn App::probe(self : App) -> Unit {
+  if self.offline.untracked() {
+    if self.auth.untracked() != AuthState::SignedIn && self.providers.untracked().length() == 0 {
+      self.send(kozo_core::ApiCmd::Providers)
+    }
+    self.send(kozo_core::ApiCmd::Me)
+  }
+}
+
+///| A moment passed with something still to do: the server tried again, or what waited for its moment sent.
+pub fn App::tick(self : App) -> Unit {
+  if self.offline.untracked() {
+    self.probe_ms.v = if self.probe_ms.v * 2.0 > probe_most_ms { probe_most_ms } else { self.probe_ms.v * 2.0 }
+    self.capture()
+    self.sync.v.offer()
+    self.turn()
+    self.probe()
+  } else {
+    self.capture()
+    self.sync.v.offer()
+    self.sync.v.pump()
+    self.turn()
+  }
+}
+
+///| What the host says of itself: the page hidden or going (`flush`), the network there or gone, the workspace's events
+///| followed again after a gap (`resumed`).
+pub fn App::host_said(self : App, name : String) -> Unit {
+  match name {
+    "flush" => self.flush()
+    "online" => {
+      self.probe_ms.v = probe_first_ms
+      self.probe()
+    }
+    "offline" => {
+      self.capture()
+      self.out_of_reach()
+    }
+    "resumed" => if self.auth.untracked() == AuthState::SignedIn && !self.offline.untracked() { self.catch_up() }
+    _ => ()
+  }
+}
+
+///| What may have changed unheard: the folders open, and the open document.
+fn App::catch_up(self : App) -> Unit {
+  self.capture()
+  self.refresh_tree()
+  match self.entry.v {
+    Some(e) => if !e.dirty { self.sync.v.ask(e) }
+    None => ()
+  }
+  self.turn()
+}
+
+///| The server answers again: everything unsent goes, what changed meanwhile comes.
+fn App::in_reach(self : App) -> Unit {
+  self.offline.set(false)
+  self.probe_ms.v = probe_first_ms
+  self.capture()
+  self.sync.v.back()
+  self.turn()
+  self.send(kozo_core::ApiCmd::ListWorkspaces)
+  let ws = self.workspace.untracked()
+  if ws != "" {
+    self.send(kozo_core::ApiCmd::ListMembers(ws))
+    self.send(kozo_core::ApiCmd::Subscribe(ws))
+    self.catch_up()
+  }
+}
+
+///| Someone is signed in (or was, and there is no server to ask): their `sync`, and nothing of anyone before them.
+fn App::is_person(self : App, u : kozo_core::User, scopes : Array[String]) -> Bool {
+  let owner = kozo_core::owner_of(self.origin, u.id)
+  let another = self.sync.v.owner != owner
+  if another {
+    self.capture()
+    self.turn()
+    let old = self.sync.v
+    old.unsigned()
+    self.clear_desk()
+    if old.unkept() {
+      // (words the device would not keep: here till they are back, or the page goes)
+      self.books.set(old.owner, old)
+    }
+    self.sync.v = match self.books.get(owner) {
+      Some(x) => x
+      None => kozo_core::Sync::new(owner)
+    }
+    self.books.remove(owner)
+    self.clock()
+  }
+  self.user.set(Some(u))
+  self.scopes.set(scopes)
+  another
+}
+
+///| No server, but someone was signed in here: their documents as this device has them. Else the sign-in page says why.
+fn App::start_offline(self : App) -> Unit {
+  if self.auth.get() == AuthState::SignedIn || !self.no_server.v || !self.snap_known.v {
+    return
+  }
+  match self.snap.v {
+    Some(snap) =>
+    if !snap.ended {
+      ignore(self.is_person(snap.user, snap.scopes))
+      self.sync.v.lost()
+      self.workspaces.set(snap.workspaces)
+      self.sign_in_error.set("")
+      self.trying.set(false)
+      self.auth.set(AuthState::SignedIn)
+      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::OpenBook(self.sync.v.owner)))
+      return
+    }
+    None => ()
+  }
+  self.trying.set(false)
+  self.token_trying.v = false
+  self.auth.set(AuthState::SignedOut)
+  self.sign_in_error.set(
+    if self.choose_server { "No Kozo server answered at \{kozo_core::host_of(self.origin)}." } else { "You are offline. Signing in needs a connection." },
+  )
+}
+
+///| What the app starts from next time, with a server in reach or not.
+fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
+  match self.user.untracked() {
+    Some(u) => {
+      let snap = kozo_core::SessionSnap::{
+        user: u,
+        scopes: self.scopes.untracked(),
+        workspaces: self.workspaces.untracked(),
+        workspace: self.workspace.untracked(),
+        path: self.open_path(),
+        ended,
+      }
+      self.snap.v = Some(snap)
+      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), snap.encode())))
+    }
+    None => ()
+  }
+}
+
+///| What the device has of the person is known: their workspaces, from the server or as last known.
+fn App::book_open(self : App) -> Unit {
+  if self.offline.untracked() {
+    self.enter_workspaces()
+    return
+  }
+  self.sync.v.back()
+  let invite = self.pending_invite.v
+  if invite != "" {
+    self.pending_invite.v = ""
+    self.send(kozo_core::ApiCmd::AcceptInvite(invite))
+  }
+  self.send(kozo_core::ApiCmd::ListWorkspaces)
+  // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
+  let ws = self.workspace.get()
+  if ws != "" {
+    self.load_folder("")
+    self.send(kozo_core::ApiCmd::ListMembers(ws))
+    self.send(kozo_core::ApiCmd::Subscribe(ws))
+    self.flush()
+  }
+  // Ready before its sheet is opened (which asks again), so the sheet never grows as it comes up.
+  self.send(kozo_core::ApiCmd::ListTokens)
+}
+
+///| No workspace open yet: the one they were last in, at the document they had open, else the first.
+fn App::enter_workspaces(self : App) -> Unit {
+  let list = self.workspaces.get()
+  if self.workspace.get() != "" || list.length() == 0 {
+    return
+  }
+  match (self.snap.v, self.user.get()) {
+    (Some(snap), Some(u)) =>
+    if snap.user.id == u.id {
+      for w in list {
+        if w.id == snap.workspace {
+          if self.open_first.v == "" && (!self.offline.get() || self.sync.v.has(w.id, snap.path)) {
+            self.open_first.v = snap.path
+          }
+          self.switch_workspace(w.id)
+          return
+        }
+      }
+    }
+    _ => ()
+  }
+  self.switch_workspace(list[0].id)
+}
+
+///| Whether a document can be opened now: any with a server in reach, else those the device has.
+pub fn App::available(self : App, path : String) -> Bool {
+  ignore(self.kept_rev.get())
+  !self.offline.get() || self.sync.v.has(self.workspace.get(), path)
 }
 
 // --- the folder tree -----------------------------------------------------------
@@ -723,15 +1207,65 @@ pub fn App::load_folder(self : App, folder : String, more~ : Bool = false) -> Un
   }
   match self.tree.begin_load(folder, more~) {
     Some(cursor) => {
-      self.send(kozo_core::ApiCmd::ListFolder(ws, folder, cursor, kozo_core::folder_page))
+      if self.offline.untracked() {
+        self.list_kept(ws, folder, cursor)
+      } else {
+        self.send(kozo_core::ApiCmd::ListFolder(ws, folder, cursor, kozo_core::folder_page))
+      }
       self.bump()
     }
     None => ()
   }
 }
 
+///| A folder as the device knows it, with no server to ask.
+fn App::list_kept(self : App, ws : String, folder : String, cursor : String) -> Unit {
+  match self.sync.v.folder(ws, folder) {
+    Some(f) =>
+    if cursor == "" {
+      // (the rest of a folder longer than what was listed of it comes with the server)
+      self.paged(folder, "", f.folders, f.docs, "", false)
+      return
+    }
+    None => ()
+  }
+  self.tree.load_failed(folder)
+  if cursor != "" {
+    self.notice.set(needs_server)
+  }
+}
+
+///| A page of `folder`: in the tree, with the documents made here that no server lists yet.
+fn App::paged(
+  self : App,
+  folder : String,
+  cursor : String,
+  folders : Array[kozo_core::FolderMeta],
+  docs : Array[kozo_core::DocMeta],
+  next : String,
+  more : Bool,
+) -> Unit {
+  self.tree.page(folder, cursor, folders, docs, next, more)
+  for m in self.sync.v.made_in(self.workspace.untracked()) {
+    let at = kozo_core::folder_of(m.path)
+    if at != "" {
+      self.tree.add_folder(kozo_core::FolderMeta::{ path: at, name: kozo_core::base_of(at) })
+    }
+    self.tree.add_doc(m)
+  }
+  self.bump()
+  if cursor == "" && (folder == "" || folder == self.seeking.v) {
+    self.open_something(folder)
+  }
+}
+
 ///| Opens or closes a folder in the drawer (listing it the first time).
 pub fn App::toggle_folder(self : App, folder : String) -> Unit {
+  let n = self.tree.node(folder)
+  if self.offline.untracked() && !n.expanded && !n.loaded && self.sync.v.folder(self.workspace.untracked(), folder) is None {
+    self.notice.set(needs_server)
+    return
+  }
   if self.tree.toggle(folder) {
     self.load_folder(folder)
   }
@@ -777,6 +1311,12 @@ pub fn App::loaded_docs(self : App) -> Array[kozo_core::DocMeta] {
 ///| What the tree shows again after the workspace changed elsewhere: every open folder, as much of it as is loaded.
 fn App::refresh_tree(self : App) -> Unit {
   let ws = self.workspace.get()
+  if ws == "" || self.offline.untracked() {
+    return
+  }
+  if !self.tree.node("").loaded {
+    self.load_folder("")
+  }
   for f in self.tree.open_folders() {
     let n = self.tree.loaded_count(f)
     let most = if n < kozo_core::folder_page { kozo_core::folder_page } else if n > 500 { 500 } else { n }
@@ -790,7 +1330,7 @@ fn App::refresh_tree(self : App) -> Unit {
 ///| Nothing open yet (a workspace just opened): the document asked for first, else the first in `folder` as listed,
 ///| else the first below its first folder (listed on the way).
 fn App::open_something(self : App, folder : String) -> Unit {
-  if self.meta.get() is Some(_) || self.doc.dirty() || self.pending.v is Some(_) || self.opening.v != "" {
+  if self.entry.v is Some(_) || self.doc.version != self.captured.v || self.opening.v != "" {
     self.seeking.v = ""
     return
   }
@@ -800,20 +1340,30 @@ fn App::open_something(self : App, folder : String) -> Unit {
     self.seeking.v = ""
     self.reveal_path(first)
     self.open_doc(first)
+    self.opening_first.v = self.opening.v == first
     return
   }
   match self.tree.find(folder) {
-    Some(n) =>
-    if n.docs.length() > 0 {
-      self.seeking.v = ""
-      self.open_doc(n.docs[0].path)
-    } else if n.folders.length() > 0 {
+    Some(n) => {
+      let here : Array[String] = []
+      for d in n.docs {
+        if here.length() == 0 && self.available(d.path) {
+          here.push(d.path)
+        }
+      }
+      if here.length() > 0 {
+        self.seeking.v = ""
+        self.open_doc(here[0])
+      } else if n.folders.length() > 0 {
       let next = n.folders[0].path
       self.seeking.v = next
-      ignore(self.tree.toggle(next))
+      if !self.tree.node(next).expanded {
+        ignore(self.tree.toggle(next))
+      }
       self.load_folder(next)
     } else {
       self.seeking.v = ""
+    }
     }
     None => ()
   }
@@ -851,13 +1401,15 @@ pub fn App::move_folder(self : App) -> Unit {
     self.sheet.set(SheetKind::NoSheet)
     return
   }
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::MoveFolder(self.workspace.get(), from, to)) })
+  self.sync.v.hurry()
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::MoveFolder(self.workspace.get(), from, to)) }, all=true)
 }
 
 ///| The folder the sheet is for, deleted: its documents to the trash (each restored from there to its folder).
 pub fn App::delete_folder(self : App) -> Unit {
   let at = self.folder_target.get()
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::DeleteFolder(self.workspace.get(), at, true)) })
+  self.sync.v.hurry()
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::DeleteFolder(self.workspace.get(), at, true)) }, all=true)
 }
 
 ///| Moves the open document to the trash, its last words written first (so restoring it brings them back).
@@ -880,25 +1432,23 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   if id == self.workspace.get() {
     return
   }
-  self.when_saved(fn() {
-    self.workspace.set(id)
-    self.meta.set(None)
-    self.opening.v = ""
-    // The page of the workspace left goes with it (its words are saved): an empty one is typed into anew.
-    self.doc.load("")
-    self.fields.clear()
-    self.save.set(SaveState::Saved)
-    self.sync()
-    self.share.set(None)
-    self.members.set([])
-    self.invites.set([])
-    self.tree.reset()
-    self.seeking.v = ""
-    self.bump()
-    self.load_folder("")
+  // (its words are on the device and on their way: they go on being sent from any workspace)
+  self.flush()
+  self.close_doc()
+  self.opening.v = ""
+  self.workspace.set(id)
+  self.share.set(None)
+  self.members.set([])
+  self.invites.set([])
+  self.tree.reset()
+  self.seeking.v = ""
+  self.bump()
+  self.load_folder("")
+  if !self.offline.untracked() {
     self.send(kozo_core::ApiCmd::ListMembers(id))
     self.send(kozo_core::ApiCmd::Subscribe(id))
-  })
+  }
+  self.keep_session()
 }
 
 pub fn App::current_workspace(self : App) -> Option[kozo_core::Workspace] {
@@ -914,13 +1464,20 @@ pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
   self.font.set(f)
   if self.meta.get() is Some(_) && self.doc.font() != Some(f) {
     self.doc.set_font(f)
-    self.sync()
+    self.refresh()
   }
 }
 
 // --- events --------------------------------------------------------------------
 
 pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
+  // What is typed by now is `sync`'s before anything is made of what came.
+  self.capture()
+  self.take_event(ev)
+  self.turn()
+}
+
+fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   match ev {
     kozo_core::ApiEvent::SignedIn(u, scopes) => {
       if self.token_trying.v {
@@ -930,34 +1487,55 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.trying.set(false)
       self.sign_in_error.set("")
       let first = self.auth.get() != AuthState::SignedIn
-      self.user.set(Some(u))
-      self.scopes.set(scopes)
-      self.auth.set(AuthState::SignedIn)
-      if first {
-        let invite = self.pending_invite.v
-        if invite != "" {
-          self.pending_invite.v = ""
-          self.send(kozo_core::ApiCmd::AcceptInvite(invite))
-        }
-        self.send(kozo_core::ApiCmd::ListWorkspaces)
-        // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
-        let ws = self.workspace.get()
-        if ws != "" {
-          self.load_folder("")
-          self.send(kozo_core::ApiCmd::ListMembers(ws))
-          self.send(kozo_core::ApiCmd::Subscribe(ws))
-          self.flush()
-        }
-        // Ready before its sheet is opened (which asks again), so the sheet never grows as it comes up.
-        self.send(kozo_core::ApiCmd::ListTokens)
+      let another = self.is_person(u, scopes)
+      if first || another {
+        self.offline.set(false)
+        self.auth.set(AuthState::SignedIn)
+        // What this device has of them first: words of theirs the server does not have may be among it.
+        self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::OpenBook(self.sync.v.owner)))
+      } else if self.offline.get() {
+        self.in_reach()
       }
+    }
+    kozo_core::ApiEvent::Local(l) =>
+    match l {
+      kozo_core::LocalEvent::Session(_, value) => {
+        self.snap.v = kozo_core::session_snap_of(value)
+        self.snap_known.v = true
+        self.start_offline()
+      }
+      kozo_core::LocalEvent::Book(owner, works, docs, folders) =>
+      if owner == self.sync.v.owner && self.auth.get() == AuthState::SignedIn {
+        self.sync.v.book(works, docs, folders)
+        self.book_open()
+      }
+      kozo_core::LocalEvent::Doc(key, found) =>
+      if self.opening.v != "" && key == self.sync.v.store_key(self.workspace.get(), self.opening.v) {
+        self.opening.v = ""
+        match found {
+          Some(r) =>
+          match self.sync.v.loaded(r) {
+            Some(e) => self.show_entry(e)
+            None => self.notice.set(needs_server)
+          }
+          None => self.notice.set(needs_server)
+        }
+      }
+      _ => self.sync.v.store_said(l)
+    }
+    kozo_core::ApiEvent::Offline(cmd) => {
+      self.out_of_reach()
+      self.without_server(cmd)
     }
     kozo_core::ApiEvent::Providers(list) => {
       self.providers.set(list)
       self.trying.set(false)
     }
     kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated => {
-      self.forget()
+      if self.sign_in_error.get() != "" && self.offline.get() {
+        self.sign_in_error.set("")
+      }
+      self.forget(ev is kozo_core::ApiEvent::Unauthenticated)
       if self.token_trying.v {
         self.token_trying.v = false
         self.trying.set(false)
@@ -997,9 +1575,8 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::Workspaces(list) => {
       self.workspaces.set(list)
-      if self.workspace.get() == "" && list.length() > 0 {
-        self.switch_workspace(list[0].id)
-      }
+      self.enter_workspaces()
+      self.keep_session()
     }
     kozo_core::ApiEvent::WorkspaceCreated(w) | kozo_core::ApiEvent::Joined(w) => {
       let list = self.workspaces.get().copy()
@@ -1034,13 +1611,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.workspaces.set(list)
         self.sheet.set(SheetKind::NoSheet)
         if self.workspace.get() == ws {
-          self.workspace.set("")
-          self.tree.reset()
-          self.bump()
-          self.meta.set(None)
-          self.doc.load("")
-          self.fields.clear()
-          self.sync()
+          self.clear_desk()
           if list.length() > 0 {
             self.switch_workspace(list[0].id)
           }
@@ -1070,11 +1641,10 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::Docs(_, _) => ()
     kozo_core::ApiEvent::FolderPage(ws, folder, cursor, folders, docs, next, more) =>
     if ws == self.workspace.get() {
-      self.tree.page(folder, cursor, folders, docs, next, more)
-      self.bump()
-      if cursor == "" && (folder == "" || folder == self.seeking.v) {
-        self.open_something(folder)
-      }
+      self.paged(folder, cursor, folders, docs, next, more)
+      // As much of it as is listed, for when there is no server to ask.
+      let n = self.tree.node(folder)
+      self.sync.v.listed(ws, folder, kozo_core::FolderSnap::{ folders: n.folders.copy(), docs: n.docs.copy(), more: n.has_more })
     }
     kozo_core::ApiEvent::FolderCreated(ws, f) =>
     if ws == self.workspace.get() {
@@ -1095,15 +1665,16 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::FolderDeleted(ws, path) =>
     if ws == self.workspace.get() {
+      let open = self.open_path()
+      self.sync.v.folder_deleted(ws, path)
       self.tree.remove_folder(path)
       self.bump()
       if self.sheet.get() == SheetKind::DeleteFolder {
         self.sheet.set(SheetKind::NoSheet)
         self.drawer.set(true)
       }
-      let open = self.open_path()
       if open.starts_with(path + "/") {
-        self.gone(open, "This document's folder was deleted elsewhere: your unsaved words are kept in a new one.")
+        self.gone(open)
       }
       self.send(kozo_core::ApiCmd::ListTrash(ws))
     }
@@ -1121,122 +1692,31 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
           }
         }
       }
-      let same = match self.meta.get() {
-        Some(cur) => cur.path == m.path
-        None => false
-      }
-      if same && self.remote_reload.v {
-        self.remote_reload.v = false
-        match self.doc.remote_changed(body) {
-          kozo_core::RemoteOutcome::Conflicted(copy) => {
-            self.send(kozo_core::ApiCmd::Import(self.workspace.get(), "\{m.title} (conflict copy).md", copy))
-            self.notice.set("Edited elsewhere at the same time: their version is saved as a conflict copy.")
-          }
-          _ => ()
-        }
-        self.meta.set(Some(m))
-        // Every field shown holds the merged words (else the next keystroke writes its old words over theirs).
-        self.settle()
-        self.flush()
-      } else {
-        self.remote_reload.v = false
-        // An answer for a document asked for before another (fast switching): dropped.
-        if m.path != self.opening.v {
+      let ws = self.workspace.get()
+      match self.entry.v {
+        Some(e) =>
+        if e.ws == ws && e.path == m.path && self.opening.v != m.path {
+          // The open document's file read again: merged with what is here.
+          self.sync.v.reread(e, m, body)
+          self.send(kozo_core::ApiCmd::ListShares(ws))
           return
         }
-        // Words typed in the one being left since it was asked for: written to it first, and the document asked
-        // for again once they are (a write of it may be in flight still: loading now would lose what came after).
-        if self.doc.dirty() || self.pending.v is Some(_) {
-          self.open_doc(m.path)
-          return
-        }
-        self.opening.v = ""
-        self.doc.load(body)
-        self.fields.clear()
-        self.save.set(SaveState::Saved)
-        self.meta.set(Some(m))
-        self.sync()
-      }
-      // Its line in the drawer: its folders opened, marked, titled as it is titled, and brought into sight.
-      self.tree.active = m.path
-      self.bring_next.v = "d:" + m.path
-      ignore(self.tree.set_title(m.path, m.title))
-      self.reveal_path(m.path)
-      match self.doc.font() {
-        Some(f) => self.font.set(f)
         None => ()
       }
-      self.sync()
-      if !same {
-        self.share.set(None)
+      // An answer for a document asked for before another (fast switching): dropped.
+      if m.path != self.opening.v {
+        return
       }
-      self.send(kozo_core::ApiCmd::ListShares(self.workspace.get()))
+      self.show_entry(self.sync.v.opened(ws, m, body))
+      self.send(kozo_core::ApiCmd::ListShares(ws))
     }
-    kozo_core::ApiEvent::DocSaved(m) =>
-    match self.pending.v {
-      Some(p) =>
-      if !p.create && p.path == m.path {
-        self.pending.v = None
-        if p.ws == self.workspace.get() {
-          self.update_meta(m.path, m)
-        }
-        // Only the document it was written for takes its revision (never one opened since).
-        if p.ws == self.workspace.get() && self.open_path() == p.path {
-          if self.doc.version == p.version {
-            self.doc.saved_version = p.version
-          }
-          self.doc.base = p.sources
-          self.meta.set(Some(m))
-          self.save.set(if self.doc.dirty() { SaveState::Unsaved } else { SaveState::Saved })
-        }
-        self.saved_then()
-      }
-      None => self.update_meta(m.path, m)
-    }
-    kozo_core::ApiEvent::DocConflict(path, rev, body) => {
-      // Our write was based on an old revision: merge theirs in and write again.
-      match self.pending.v {
-        Some(p) => if !p.create && p.path == path { self.pending.v = None } else { return }
-        None => return
-      }
-      let m = match self.meta.get() {
-        Some(cur) => if cur.path == path { cur.with_rev(rev) } else { return }
-        None => return
-      }
-      self.meta.set(Some(m))
-      match self.doc.remote_changed(body) {
-        kozo_core::RemoteOutcome::Conflicted(copy) => {
-          self.send(kozo_core::ApiCmd::Import(self.workspace.get(), "\{m.title} (conflict copy).md", copy))
-          self.notice.set("Edited elsewhere at the same time: their version is saved as a conflict copy.")
-        }
-        _ => ()
-      }
-      self.settle()
-      self.flush()
-    }
+    kozo_core::ApiEvent::DocSaved(m) => self.sync.v.saved(m)
+    kozo_core::ApiEvent::DocConflict(path, rev, body) => self.sync.v.conflicted(path, rev, body)
+    kozo_core::ApiEvent::WriteRefused(path, status, why) => self.sync.v.refused(path, status, why)
     kozo_core::ApiEvent::EditRefused(_, why) => self.notice.set(why)
     kozo_core::ApiEvent::DocCreated(m) => {
       self.tree.add_doc(m)
       self.bump()
-      match self.pending.v {
-        Some(p) =>
-        if p.create {
-          // The document made for words typed with none open: it is theirs now, and they are written to it as they
-          // are now (whatever was typed while it was made included), not replaced by its empty body.
-          self.pending.v = None
-          if p.ws == self.workspace.get() {
-            if self.meta.get() is None {
-              self.meta.set(Some(m))
-              self.tree.active = m.path
-              self.bump()
-            }
-          }
-          self.save.set(SaveState::Unsaved)
-          self.saved_then()
-          return
-        }
-        None => ()
-      }
       self.drawer.set(false)
       self.palette.set(false)
       self.open_doc(m.path)
@@ -1250,10 +1730,12 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::PathMoved(ws, from, to) => if ws == self.workspace.get() { self.follow_move(from, to) }
     kozo_core::ApiEvent::DocTrashed(path) => {
+      let open = self.open_path()
+      let kept = self.sync.v.deleted(self.workspace.get(), path)
       self.tree.remove_doc(path)
       self.bump()
-      if self.open_path() == path {
-        self.gone(path, "This document went to the trash elsewhere: your unsaved words are kept in a new one.")
+      if open == path && !kept {
+        self.gone(path)
       }
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
@@ -1316,16 +1798,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       None => ()
     }
     kozo_core::ApiEvent::WorkspaceChanged(ws) => if ws == self.workspace.get() { self.refresh_tree() }
-    kozo_core::ApiEvent::DocChanged(ws, path, rev) => {
-      match self.meta.get() {
-        Some(m) =>
-        if ws == self.workspace.get() && m.path == path && m.rev != rev && self.pending.v is None {
-          self.remote_reload.v = true
-          self.send(kozo_core::ApiCmd::OpenDoc(ws, path))
-        }
-        None => ()
-      }
-    }
+    kozo_core::ApiEvent::DocChanged(ws, path, rev) => self.sync.v.heard(ws, path, rev)
     kozo_core::ApiEvent::Failed(op, why) => {
       // A native app's server that does not answer: said on the sign-in page, where its address can be changed.
       if self.choose_server && (op == "auth.providers" || op == "auth.me") && self.auth.get() != AuthState::SignedIn {
@@ -1335,23 +1808,15 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.sign_in_error.set("No Kozo server answered at \{kozo_core::host_of(self.origin)}.")
         return
       }
-      if op == "doc.write" || op == "doc.create" {
-        // Only the failure of the save in flight is ours to take: a write's answer arriving after that write was
-        // given up (its document gone, a new one being made for the words) is not the create's.
-        match self.pending.v {
-          Some(p) => if p.create != (op == "doc.create") { return }
-          None => ()
-        }
-        // Not saved: said so, the words kept here (what waited for the save does not happen), written again with
-        // the next change, ⌘S, or the next try to leave.
-        self.pending.v = None
-        self.after_save.v = None
-        self.save.set(SaveState::Failed)
-        self.notice.set("Not saved: \{why}")
-        return
-      }
       if op == "doc.get" {
+        self.sync.v.unread()
         self.opening.v = ""
+        if self.opening_first.v {
+          // The one they had open last time is gone: another.
+          self.opening_first.v = false
+          self.open_something("")
+          return
+        }
       }
       if op == "doc.list" {
         // A page that did not come may be asked for again (its folder's row says it is no longer on its way).
@@ -1376,11 +1841,11 @@ pub fn App::open_path(self : App) -> String {
 
 ///| A document moved (ours or anyone's): the drawer, and the open one, follow it.
 fn App::follow_move(self : App, from : String, to : String) -> Unit {
+  self.sync.v.moved(self.workspace.get(), from, to)
   self.tree.move_doc(from, to)
   self.bump()
-  match self.meta.get() {
-    Some(cur) => if cur.path == from { self.meta.set(Some(cur.at(to))) }
-    None => ()
+  if self.opening.v == from {
+    self.opening.v = to
   }
   match self.share.get() {
     Some(sh) =>
@@ -1395,19 +1860,11 @@ fn App::follow_move(self : App, from : String, to : String) -> Unit {
 ///| it. A write in flight keeps the path it was sent to: its answer names that path (as after a document's move); the
 ///| next write goes to where the document is now.
 fn App::follow_folder(self : App, from : String, to : String) -> Unit {
+  self.sync.v.folder_moved(self.workspace.get(), from, to)
   self.tree.move_folder(from, to)
   self.bump()
-  match self.meta.get() {
-    Some(cur) => {
-      let at = kozo_core::rebase_path(cur.path, from, to)
-      if at != cur.path {
-        self.meta.set(Some(cur.at(at)))
-        if self.opening.v == cur.path {
-          self.opening.v = at
-        }
-      }
-    }
-    None => ()
+  if self.opening.v != "" {
+    self.opening.v = kozo_core::rebase_path(self.opening.v, from, to)
   }
   match self.share.get() {
     Some(sh) => {
@@ -1420,40 +1877,60 @@ fn App::follow_folder(self : App, from : String, to : String) -> Unit {
   }
 }
 
-///| The open document is gone (to the trash, or with its folder) elsewhere: words here not yet in it are kept, as a
-///| new document of their own; else another opens.
-fn App::gone(self : App, path : String, why : String) -> Unit {
-  let in_flight = match self.pending.v {
-    Some(p) => p.path == path
-    None => false
+///| The open document is gone (to the trash, or with its folder), with nothing here the server did not have: another
+///| opens. (Words it did not have are in a new document by now, open in its place: `Sync::deleted`.)
+fn App::gone(self : App, path : String) -> Unit {
+  match self.entry.v {
+    Some(e) => if e.pending_create { return }
+    None => ()
   }
-  if in_flight {
-    self.pending.v = None
-  }
-  self.meta.set(None)
-  self.tree.active = ""
-  self.bump()
-  if self.doc.dirty() || in_flight {
-    self.doc.saved_version = -1
-    self.notice.set(why)
-    self.sync()
-    self.flush()
-  } else {
-    self.doc.load("")
-    self.fields.clear()
-    self.save.set(SaveState::Saved)
-    self.sync()
-    match self.tree.first_doc(kozo_core::folder_of(path)) {
-      Some(d) => self.open_doc(d.path)
-      None => ()
-    }
+  self.close_doc()
+  match self.tree.first_doc(kozo_core::folder_of(path)) {
+    Some(d) => if self.available(d.path) { self.open_doc(d.path) }
+    None => ()
   }
 }
 
-///| `m` in the drawer where `path` was: its title as the document now says it.
-fn App::update_meta(self : App, path : String, m : kozo_core::DocMeta) -> Unit {
-  if path == m.path && self.tree.set_title(path, m.title) {
-    self.bump()
+///| What `cmd` wanted, with no server in reach: from the device where it has it, else said (but for what was asked
+///| without anyone asking).
+fn App::without_server(self : App, cmd : kozo_core::ApiCmd) -> Unit {
+  match cmd {
+    kozo_core::ApiCmd::Me => {
+      if self.token_trying.v {
+        // A token cannot be tried: not signed in with anything else meanwhile.
+        self.token_trying.v = false
+        self.trying.set(false)
+        self.sign_in_error.set("No Kozo server answered at \{kozo_core::host_of(self.origin)}.")
+        return
+      }
+      self.no_server.v = true
+      self.start_offline()
+    }
+    kozo_core::ApiCmd::OpenDoc(ws, path) => if path == self.opening.v && ws == self.workspace.get() { self.open_kept(path) }
+    kozo_core::ApiCmd::ListFolder(ws, folder, cursor, _) =>
+    if ws == self.workspace.get() {
+      // (one listed before stays as it is)
+      if self.tree.node(folder).loaded && cursor == "" {
+        self.tree.load_failed(folder)
+        self.bump()
+      } else {
+        self.list_kept(ws, folder, cursor)
+        self.bump()
+      }
+    }
+    kozo_core::ApiCmd::CreateDoc(ws, folder, _) => if ws == self.workspace.get() { self.make_here(folder) }
+    kozo_core::ApiCmd::AssetInfo(_, hash) => {
+      // Asked for again as the document is opened again.
+      for src in self.assets.v.keys() {
+        if kozo_core::asset_hash(src) == hash && self.assets.v.get(src) == Some((0, 0)) {
+          self.assets.v.remove(src)
+        }
+      }
+    }
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _) | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::ListWorkspaces => ()
+    kozo_core::ApiCmd::ListTokens | kozo_core::ApiCmd::ListMembers(_) | kozo_core::ApiCmd::ListInvites(_) | kozo_core::ApiCmd::ListShares(_) => ()
+    kozo_core::ApiCmd::ListTrash(_) | kozo_core::ApiCmd::Search(_, _) | kozo_core::ApiCmd::Subscribe(_) | kozo_core::ApiCmd::Local(_) => ()
+    _ => self.notice.set(needs_server)
   }
 }
 
