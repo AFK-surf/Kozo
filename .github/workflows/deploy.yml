@@ -142,7 +142,7 @@ jobs:
           native=(env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin)
           version="$("${native[@]}" "$KOZO_BIN" version)"
           echo "$version"
-          if [ "$version" != "kozo ${KOZO_VERSION#v}" ]; then
+          if [ "$version" != "kozo $KOZO_VERSION" ]; then
             echo "::error::kozo version printed '$version', expected $KOZO_VERSION"
             exit 1
           fi
