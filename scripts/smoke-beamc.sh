@@ -48,14 +48,14 @@ case "$deps" in *crypto* | *ssl*) fail "libcrypto is not linked in: $deps" ;; es
 # on stdout and nothing on stderr (a process that loses a race while OTP boots reports there).
 version="${KOZO_VERSION:-v$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/server/gleam.toml")}"
 echo "kozo $version" > "$WORK/version.want"
-for run in $(seq 1 100); do
+for run in $(seq 1 300); do
   (cd "$ISOLATED" && "${native[@]}" ./kozo version) > "$WORK/version.out" 2> "$WORK/version.err" \
     || fail "kozo version, run $run: exit $?: $(cat "$WORK/version.out" "$WORK/version.err")"
   if ! cmp -s "$WORK/version.want" "$WORK/version.out" || [ -s "$WORK/version.err" ]; then
     fail "kozo version, run $run: want only 'kozo $version', got stdout: $(cat "$WORK/version.out") stderr: $(cat "$WORK/version.err")"
   fi
 done
-echo "PASS kozo $version, 100 of 100 starts with nothing else on stdout or stderr"
+echo "PASS kozo $version, 300 of 300 starts with nothing else on stdout or stderr"
 
 # crypto, ssh_sftp, ssl, the stateless control plane and documents over OtpSsh
 # perl's alarm is the portable `timeout` (macOS has none).

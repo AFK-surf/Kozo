@@ -46,42 +46,4 @@ done
 "$AR" rcs "$OUT/libkozo_nifs.a" "$OUT"/obj/*.o
 
 
-# standard_error's supervisor returns before the process it spawned has registered its name.
-# kernel_sup goes on to user_drv, whose io:setopts(standard_error, _) then finds no such
-# process, and its crash report lands on stdout (no logger handler is up yet). Seen with
-# beamc v2026.12.8 on Linux (1 in ~5 starts in CI), not on macOS. Return only once the name
-# is registered; a source that does not hold the old text exactly once fails the build.
-python3 -I - "$SRC/lib/kernel/src/standard_error.erl" "$OUT/obj/standard_error.erl" <<'PY'
-import sys
-source, out = sys.argv[1:]
-old = """start() ->
-    spawn(fun server/0).
-
-server() ->
-    process_flag(trap_exit, true),
-    register(?NAME, self()),
-"""
-new = """start() ->
-    Parent = self(),
-    {Pid, Ref} = spawn_monitor(fun() -> server(Parent) end),
-    receive
-        {?NAME, Pid, ready} ->
-            erlang:demonitor(Ref, [flush]),
-            Pid;
-        {'DOWN', Ref, process, Pid, Reason} ->
-            exit(Reason)
-    end.
-
-server(Parent) ->
-    process_flag(trap_exit, true),
-    register(?NAME, self()),
-    Parent ! {?NAME, self(), ready},
-"""
-text = open(source, encoding="utf-8").read()
-if text.count(old) != 1:
-    sys.exit(f"build-static-nifs: expected exactly one match in {source} of:\n{old}")
-open(out, "w", encoding="utf-8").write(text.replace(old, new))
-PY
-erlc +deterministic -o "$OUT/beams" "$OUT/obj/standard_error.erl"
-
 echo "static nifs $OUT"
