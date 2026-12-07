@@ -271,3 +271,18 @@ test "a new document's first words name it in the list once saved" {
   debug_assert(named == "Morning notes on paper", "listed as: \{named} (\{path})")
   t.dispose()
 }
+
+test "# heading, Enter, Backspace: typing goes on at the heading's end" {
+  let (t, app) = writing("# 标题\n")
+  t.key(ui::key_enter)
+  t.frames(3)
+  debug_assert(focused_block(app) == 1, "in the new paragraph")
+  t.key(ui::key_code_backspace)
+  t.frames(3)
+  debug_assert(app.doc.blocks.length() == 1, "joined back: \{kinds(app)}")
+  debug_assert(focused_block(app) == 0, "the focus back in the heading")
+  t.type_text("续写")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(1, "标题续写"), app.doc.blocks[0].edit_text())
+  t.dispose()
+}

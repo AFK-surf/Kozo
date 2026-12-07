@@ -34,14 +34,20 @@
   };
 
   // --- requests -----------------------------------------------------------------------------------------
+  // keepalive only while the page is going (a save sent on `pagehide`/hidden must outlive it), and only under the
+  // browser's 64 KiB cap counted in UTF-8 bytes (a Chinese character is 3): an ordinary write never carries it, so a
+  // long document is never refused by that cap.
+  let leaving = false;
+  const keepalive = (method, body) =>
+    leaving && method !== 'GET' && new TextEncoder().encode(body || '').length < 60000;
+  H.kozoKeepalive = (method, body, going) => { const was = leaving; leaving = going; const k = keepalive(method, body); leaving = was; return k; };
   const offline = (e) => JSON.stringify({ code: 'offline', message: `Offline: ${e && e.message || e}` });
   const request = ({ id, method, path, body, save }) => {
     authed(path, {
       method,
       headers: body ? { 'content-type': 'application/json' } : {},
       body: body || undefined,
-      // A write sent as the page goes (a save on `pagehide`) still reaches the server (keepalive's 64 KiB limit).
-      keepalive: method !== 'GET' && (body || '').length < 60000,
+      keepalive: keepalive(method, body),
     }).then(async (r) => {
       const text = await r.text();
       // An export (`export.doc`, `export.workspace`) answers { name, content_type, data_base64 }: saved here, and only
@@ -168,9 +174,13 @@
 
   // --- unsaved words: written as the page is hidden or goes; leaving it while any are not yet saved is asked ---
   let unsaved = false;
-  const flushNow = () => { if (unsaved) answer({ host: 'flush', value: '' }); };
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
+  const flushNow = () => { leaving = true; if (unsaved) answer({ host: 'flush', value: '' }); };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flushNow();
+    else leaving = false;
+  });
   window.addEventListener('pagehide', flushNow);
+  window.addEventListener('pageshow', () => { leaving = false; });
   window.addEventListener('beforeunload', (e) => {
     if (!unsaved) return;
     flushNow();

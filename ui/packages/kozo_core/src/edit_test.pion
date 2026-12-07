@@ -307,3 +307,21 @@ test "a document is named by its title, else its first heading, else its first w
   debug_assert(cut.ends_with("…") && cut.length() == 60 * 3 + "…".length(), cut)
   debug_assert(EditDoc::open("---\n\n- item\n").title() == "", "nothing to name it by")
 }
+
+test "Backspace at the start of the block after a heading joins it with the caret at the seam, after the marks" {
+  let doc = EditDoc::open("# 标题\n")
+  doc.enter(0, "# 标题".length())
+  doc.type_text(1, "续", "续".length())
+  doc.set_caret(1, 0)
+  doc.backspace_at_start(1)
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].block == Block::Heading(1, "标题续"), doc.blocks[0].edit_text())
+  debug_assert(doc.caret == Caret::{ block: 0, offset: "# 标题".length() }, "caret at the seam: \{doc.caret.offset}")
+}
+
+test "a character typed into a paragraph with a soft break never splits it" {
+  let doc = EditDoc::open("first\nsecond\n")
+  doc.type_text(0, "first\nsecond字", "first\nsecond字".length())
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].text() == "first\nsecond字", "one paragraph")
+  doc.type_text(0, "first\n\nsecond字", 6)
+  debug_assert(doc.blocks.length() == 1, "a soft break typed is not a paste")
+}

@@ -3,7 +3,7 @@
 #
 #   server: gleam format, build, test; the single-file executable (beamc, static crypto NIFs,
 #           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
-#   ui:     pionc fmt, check, test; golden corpus; wasm32 web build with fonts; zero `Glass::liquid`; the Android
+#   ui:     pionc fmt, check, test; golden corpus; kozo.js's own test (node); wasm32 web build with fonts; zero `Glass::liquid`; the Android
 #           entry checked for android_arm64 and the Android bridge's pure-Java tests (android/bridge-test.sh)
 #
 # Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
@@ -71,6 +71,7 @@ ui_lane() {
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
   step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
+  step node ui/packages/kozo_web/test/kozo_js_test.mjs
   wait "$web"
   if ! wait "$bridge"; then cat "$LANE_DIR/bridge.log"; return 1; fi
   tail -1 "$LANE_DIR/bridge.log"
