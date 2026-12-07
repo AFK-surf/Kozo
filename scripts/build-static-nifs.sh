@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # OTP's crypto and asn1rt_nif NIF libraries, built from the pinned OTP source as one static
 # archive for the single-file executable (beamc finds their `<name>_nif_init` in it when it is
-# given with --link-extra: no registration code), and OTP's standard_error made to start in order.
+# given with --link-extra: no registration code), OTP's standard_error made to start in order,
+# and (until beamc v2026.12.9) OTP's inet_udp/inet6_udp sending to a connected socket's peer.
 #
 #   scripts/build-static-nifs.sh OUT_DIR
 #     OUT_DIR/libkozo_nifs.a             crypto + asn1rt_nif, -DSTATIC_ERLANG_NIF
 #     OUT_DIR/beams/standard_error.beam
+#     OUT_DIR/beams/inet_udp.beam        temporary (beamc v2026.12.8 on Linux): see below
+#     OUT_DIR/beams/inet6_udp.beam
 #
 # Environment: CC (default cc) with KOZO_NIF_CFLAGS (a cross target's --target/--sysroot),
 # AR (default ar), KOZO_OPENSSL_INCLUDE (OpenSSL or LibreSSL headers, if not on the default
@@ -83,4 +86,36 @@ if text.count(old) != 1:
 open(out, "w", encoding="utf-8").write(text.replace(old, new))
 PY
 erlc +deterministic -o "$OUT/beams" "$OUT/obj/standard_error.erl"
+
+# TEMPORARY: remove this patch once beamc v2026.12.9 (inet_drv passing NULL/0 to sendto(2)
+# for a connected UDP socket's {any, 0}) is pinned. gen_udp:send/2 on a connected socket
+# (inet_res's DNS queries) is prim_inet:sendto(S, {any, 0}, [], Data); beamc v2026.12.8's
+# inet_drv hands 0.0.0.0:0 to sendto(2), which Linux refuses with EINVAL, so every name
+# lookup on Linux ends in nxdomain (an S3/R2 endpoint never connects). On Linux, send to the
+# socket's peer instead. scripts/e2e-single-file.py resolves its S3 endpoint over UDP DNS.
+for mod in inet_udp inet6_udp; do
+  python3 -I - "$SRC/lib/kernel/src/$mod.erl" "$OUT/obj/$mod.erl" <<'PY'
+import sys
+source, out = sys.argv[1:]
+old = """send(S, Data) ->
+    prim_inet:sendto(S, {any, 0}, [], Data).
+"""
+new = """send(S, Data) ->
+    case os:type() of
+        {unix, linux} ->
+            case prim_inet:peername(S) of
+                {ok, {IP, Port}} -> prim_inet:sendto(S, {IP, Port}, [], Data);
+                _ -> prim_inet:sendto(S, {any, 0}, [], Data)
+            end;
+        _ ->
+            prim_inet:sendto(S, {any, 0}, [], Data)
+    end.
+"""
+text = open(source, encoding="utf-8").read()
+if text.count(old) != 1:
+    sys.exit(f"build-static-nifs: expected exactly one match in {source} of:\n{old}")
+open(out, "w", encoding="utf-8").write(text.replace(old, new))
+PY
+  erlc +deterministic -I "$SRC/lib/kernel/src" -I "$SRC/lib/kernel/include" -o "$OUT/beams" "$OUT/obj/$mod.erl"
+done
 echo "static nifs $OUT"

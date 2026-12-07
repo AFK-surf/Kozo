@@ -106,7 +106,7 @@ jobs:
             server/build/beamc-cache
             ~/.cache/gleam
             ~/.cache/rebar3
-          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml') }}
+          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh') }}
           restore-keys: |
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
