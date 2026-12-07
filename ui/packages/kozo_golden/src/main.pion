@@ -1,6 +1,6 @@
 // Reads every case of the shared Markdown corpus with kozo_core:
 //   pionc run ui/packages/kozo_golden -- spec/markdown-golden
-// Each tree must satisfy the closed schema and serialize to its .md, and together they must use all 11 block types.
+// Each tree must satisfy the closed schema and serialize to its .md, kozo_core::parse must read exactly that tree, and together they must use all 11 block types.
 
 import "kozo_core"
 
@@ -10,6 +10,12 @@ fn check_case(world : World, dir : String, name : String, seen : Map[String, Boo
   let doc = kozo_core::document_of_json(tree)?
   if doc.serialize() != source {
     return Err("the blocks' `raw` do not add up to the .md file")
+  }
+  // The Pion reader must find exactly this tree, and give the file back byte for byte.
+  let parsed = kozo_core::parse(source)
+  kozo_core::compare_documents(parsed, doc)?
+  if parsed.serialize() != source {
+    return Err("serialize(parse(md)) != md")
   }
   for b in doc.blocks {
     seen.set(b.block.type_name(), true)

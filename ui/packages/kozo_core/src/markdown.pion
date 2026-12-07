@@ -1,0 +1,607 @@
+///| The Markdown reader: the same line-based, lossless reading as the server's `doc/markdown.gleam`, checked against
+///| the shared corpus in `spec/markdown-golden/` (`spec/README.md` is the contract). Every line goes to exactly one
+///| block, so `parse(md).serialize() == md` for any text.
+
+///| A line of the source: `raw` with its line feed, `text` without it (nor the `\r` of a CRLF).
+struct Line {
+  raw : String
+  text : String
+}
+
+///| What the first line of a block says it is.
+enum Start {
+  Single(Block)
+  ///| Until a closing fence of the same character, at least as long.
+  Fence(Int, Int, String)
+  Quote
+  ///| Indent width, content column, kind (0 bullet, 1 unchecked, 2 checked, 3 ordered), number, text.
+  Item(Int, Int, Int, Int, String)
+  ///| Raw lines up to and including the one containing the marker.
+  RawUntil(String)
+  ///| Raw lines up to the next blank line.
+  RawRun
+  Text
+}
+
+pub fn parse(source : String) -> Document {
+  let all = split_lines(source)
+  let (frontmatter, body_at) = take_frontmatter(all)
+  let mut first = body_at
+  while first < all.length() && is_blank(all[first]) {
+    first += 1
+  }
+  let leading = raw_of(all, body_at, first)
+  let blocks : Array[SourcedBlock] = []
+  if first == all.length() {
+    if leading != "" {
+      blocks.push(SourcedBlock::{ block: Block::Paragraph(""), raw: leading })
+    }
+  } else {
+    read_blocks(all, first, blocks)
+    blocks[0] = SourcedBlock::{ block: blocks[0].block, raw: leading + blocks[0].raw }
+  }
+  Document::{ frontmatter, blocks }
+}
+
+// --- lines -------------------------------------------------------------------
+
+///| Split after every line feed, keeping it (bytes: a CRLF splits after its LF).
+fn split_lines(source : String) -> Array[Line] {
+  let out : Array[Line] = []
+  let n = source.length()
+  let mut start = 0
+  let mut i = 0
+  while i < n {
+    if source.code_unit_at(i) == 10 {
+      out.push(line_of(source.slice(start, i + 1)))
+      start = i + 1
+    }
+    i += 1
+  }
+  if start < n {
+    out.push(line_of(source.slice(start, n)))
+  }
+  out
+}
+
+fn line_of(raw : String) -> Line {
+  let n = raw.length()
+  let text = if raw.ends_with("\r\n") {
+    raw.slice(0, n - 2)
+  } else if raw.ends_with("\n") {
+    raw.slice(0, n - 1)
+  } else {
+    raw
+  }
+  Line::{ raw, text }
+}
+
+fn raw_of(lines : Array[Line], from : Int, to : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in from..<to {
+    sb.write_string(lines[i].raw)
+  }
+  sb.to_string()
+}
+
+fn text_of(lines : Array[Line], from : Int, to : Int) -> String {
+  let sb = StringBuilder::new()
+  for i in from..<to {
+    if i > from {
+      sb.write_string("\n")
+    }
+    sb.write_string(lines[i].text)
+  }
+  sb.to_string()
+}
+
+fn is_blank(line : Line) -> Bool {
+  trim(line.text) == ""
+}
+
+fn is_space(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
+}
+
+///| Whitespace (ASCII) off both ends.
+pub fn trim(s : String) -> String {
+  let mut a = 0
+  let mut b = s.length()
+  while a < b && is_space(s.code_unit_at(a)) {
+    a += 1
+  }
+  while b > a && is_space(s.code_unit_at(b - 1)) {
+    b -= 1
+  }
+  if a == 0 && b == s.length() { s } else { s.slice(a, b) }
+}
+
+fn trim_start(s : String) -> String {
+  let mut a = 0
+  while a < s.length() && is_space(s.code_unit_at(a)) {
+    a += 1
+  }
+  if a == 0 { s } else { s.slice(a, s.length()) }
+}
+
+fn drop_start(s : String, n : Int) -> String {
+  if n >= s.length() { "" } else { s.slice(n, s.length()) }
+}
+
+///| The width of the leading whitespace (a tab counts as 4) and the rest.
+fn unindent(text : String) -> (Int, String) {
+  let mut width = 0
+  let mut i = 0
+  while i < text.length() {
+    let c = text.code_unit_at(i)
+    if c == 32 {
+      width += 1
+    } else if c == 9 {
+      width += 4
+    } else {
+      break
+    }
+    i += 1
+  }
+  (width, drop_start(text, i))
+}
+
+///| How many `c` begin `text`, and the rest.
+fn run_length(text : String, c : Int) -> (Int, String) {
+  let mut i = 0
+  while i < text.length() && text.code_unit_at(i) == c {
+    i += 1
+  }
+  (i, drop_start(text, i))
+}
+
+///| `(before, after)` around the first `sep`.
+fn split_once(s : String, sep : String) -> Option[(String, String)] {
+  let at = s.index_of(sep)
+  if at < 0 {
+    None
+  } else {
+    Some((s.slice(0, at), s.slice(at + sep.length(), s.length())))
+  }
+}
+
+fn ascii_lower(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+fn all_of(s : String, allowed : String) -> Bool {
+  for i in 0..<s.length() {
+    if allowed.index_of(s.slice(i, i + 1)) < 0 {
+      return false
+    }
+  }
+  true
+}
+
+// --- frontmatter -------------------------------------------------------------
+
+///| The frontmatter, if the file opens with one, and where the body starts.
+fn take_frontmatter(all : Array[Line]) -> (Option[Frontmatter], Int) {
+  if all.length() == 0 || all[0].text != "---" {
+    return (None, 0)
+  }
+  let mut close = 1
+  while close < all.length() && all[close].text != "---" {
+    close += 1
+  }
+  if close == all.length() {
+    return (None, 0)
+  }
+  let mut body = close + 1
+  while body < all.length() && is_blank(all[body]) {
+    body += 1
+  }
+  let fields : Array[Line] = []
+  for i in 1..<close {
+    fields.push(all[i])
+  }
+  (Some(read_frontmatter(fields, raw_of(all, 0, body))), body)
+}
+
+fn field_value(fields : Array[Line], key : String) -> Option[String] {
+  for l in fields {
+    match split_once(l.text, ":") {
+      Some((k, v)) => if k == key { return Some(trim(v)) }
+      None => ()
+    }
+  }
+  None
+}
+
+fn read_frontmatter(fields : Array[Line], raw : String) -> Frontmatter {
+  let scalar = fn(key : String) -> Option[String] {
+    match field_value(fields, key) {
+      Some(v) => Some(unquote(v))
+      None => None
+    }
+  }
+  let font = match scalar("font") {
+    Some(name) => FontPreset::of_name(name)
+    None => None
+  }
+  let tags = match field_value(fields, "tags") {
+    Some(v) => flow_list(v)
+    None => []
+  }
+  Frontmatter::{ id: scalar("id"), title: scalar("title"), font, tags, raw }
+}
+
+fn unquote(value : String) -> String {
+  if value.length() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+    value.slice(1, value.length() - 1)
+  } else {
+    value
+  }
+}
+
+fn flow_list(value : String) -> Array[String] {
+  let out : Array[String] = []
+  if value.starts_with("[") && value.ends_with("]") && value.length() >= 2 {
+    for tag in value.slice(1, value.length() - 1).split(",") {
+      let t = unquote(trim(tag))
+      if t != "" {
+        out.push(t)
+      }
+    }
+  }
+  out
+}
+
+// --- blocks ------------------------------------------------------------------
+
+///| Reads blocks from `at` (never a blank line) to the end. `columns` is the content column of each list item the
+///| next line could be nested in, innermost first.
+fn read_blocks(lines : Array[Line], at : Int, out : Array[SourcedBlock]) -> Unit {
+  let mut i = at
+  let mut columns : Array[Int] = []
+  let n = lines.length()
+  while i < n {
+    let first = lines[i]
+    let start_at = i
+    let mut next_columns : Array[Int] = []
+    let block = match start(first, lines, i + 1, columns) {
+      Start::Single(b) => {
+        i += 1
+        b
+      }
+      Start::Fence(c, length, lang) => {
+        let mut j = i + 1
+        while j < n && !closes(lines[j], c, length) {
+          j += 1
+        }
+        let code = text_of(lines, i + 1, j)
+        i = if j < n { j + 1 } else { j }
+        Block::CodeBlock(lang, code)
+      }
+      Start::Quote => {
+        // The first line always: an indented `>` starts a quote too.
+        let mut j = i + 1
+        while j < n && lines[j].text.starts_with(">") {
+          j += 1
+        }
+        let sb = StringBuilder::new()
+        for k in i..<j {
+          if k > i {
+            sb.write_string("\n")
+          }
+          sb.write_string(unquoted(lines[k]))
+        }
+        i = j
+        Block::Blockquote(sb.to_string())
+      }
+      Start::Item(width, content, kind, number, text) => {
+        let parents : Array[Int] = []
+        for c in columns {
+          if parents.length() > 0 || c <= width {
+            parents.push(c)
+          }
+        }
+        let mut j = i + 1
+        while j < n && continues(lines[j], true) {
+          j += 1
+        }
+        let sb = StringBuilder::new()
+        sb.write_string(text)
+        for k in (i + 1)..<j {
+          sb.write_string("\n")
+          sb.write_string(trim_start(lines[k].text))
+        }
+        i = j
+        next_columns = [content]
+        for p in parents {
+          next_columns.push(p)
+        }
+        let indent = parents.length()
+        let t = sb.to_string()
+        match kind {
+          0 => Block::BulletItem(indent, t)
+          1 => Block::CheckItem(indent, false, t)
+          2 => Block::CheckItem(indent, true, t)
+          _ => Block::OrderedItem(indent, number, t)
+        }
+      }
+      Start::RawUntil(until) => {
+        let after_first = drop_start(trim(first.text), 2)
+        if after_first.contains(until) {
+          i += 1
+        } else {
+          let mut j = i + 1
+          while j < n && !lines[j].text.contains(until) {
+            j += 1
+          }
+          i = if j < n { j + 1 } else { j }
+        }
+        Block::RawBlock
+      }
+      Start::RawRun => {
+        let mut j = i
+        while j < n && !is_blank(lines[j]) {
+          j += 1
+        }
+        i = j
+        Block::RawBlock
+      }
+      Start::Text => {
+        let mut j = i + 1
+        while j < n && continues(lines[j], false) {
+          j += 1
+        }
+        if j < n && is_setext(lines[j].text) {
+          i = j + 1
+          Block::RawBlock
+        } else {
+          let t = text_of(lines, i, j)
+          i = j
+          Block::Paragraph(t)
+        }
+      }
+    }
+    let body_end = i
+    while i < n && is_blank(lines[i]) {
+      i += 1
+    }
+    ignore(body_end)
+    out.push(SourcedBlock::{ block, raw: raw_of(lines, start_at, i) })
+    columns = next_columns
+  }
+}
+
+///| `rest` is where the lines after `line` start (for a table's delimiter row).
+fn start(line : Line, lines : Array[Line], rest : Int, columns : Array[Int]) -> Start {
+  let (width, text) = unindent(line.text)
+  // Four columns are indented code, unless they nest under a list item.
+  let nested = columns.length() > 0 && width < columns[0] + 4
+  if !(width < 4 || nested) {
+    return Start::RawRun
+  }
+  match fence(text) {
+    Some(s) => return s
+    None => ()
+  }
+  match heading(text) {
+    Some(s) => return s
+    None => ()
+  }
+  if is_divider(text) {
+    return Start::Single(Block::Divider)
+  }
+  match item(text, width) {
+    Some(s) => return s
+    None => ()
+  }
+  match media(text) {
+    Some(b) => return Start::Single(b)
+    None => ()
+  }
+  match raw(text, lines, rest) {
+    Some(s) => return s
+    None => ()
+  }
+  if text.starts_with(">") { Start::Quote } else { Start::Text }
+}
+
+///| Whether a line carries on the paragraph or list item before it.
+fn continues(line : Line, in_item : Bool) -> Bool {
+  if is_blank(line) || is_setext(line.text) {
+    return false
+  }
+  let (width, text) = unindent(line.text)
+  match start(Line::{ raw: line.raw, text }, [], 0, []) {
+    // Outside a list only an item numbered 1 interrupts (CommonMark 5.3), as prose often wraps onto a number.
+    Start::Item(_, _, kind, number, _) => kind == 3 && number != 1 && !in_item
+    Start::Text => true
+    Start::Single(Block::Image(_, _)) | Start::Single(Block::Video(_, _)) => true
+    // Indented code cannot interrupt.
+    _ => width >= 4
+  }
+}
+
+fn fence(text : String) -> Option[Start] {
+  for c in [96, 126] {
+    let (length, info) = run_length(text, c)
+    let inline_code = c == 96 && info.contains("`")
+    if length >= 3 && !inline_code {
+      let words = trim(info).split(" ")
+      let lang = if words.length() > 0 { words[0] } else { "" }
+      return Some(Start::Fence(c, length, lang))
+    }
+  }
+  None
+}
+
+fn closes(line : Line, c : Int, length : Int) -> Bool {
+  let (width, text) = unindent(line.text)
+  let (count, rest) = run_length(text, c)
+  width < 4 && count >= length && trim(rest) == ""
+}
+
+fn heading(text : String) -> Option[Start] {
+  let (level, rest) = run_length(text, 35)
+  if level >= 1 && level <= 6 && (rest == "" || rest.starts_with(" ")) {
+    Some(Start::Single(Block::Heading(level, drop_closing_hashes(trim(rest)))))
+  } else {
+    None
+  }
+}
+
+fn drop_closing_hashes(text : String) -> String {
+  let mut end = text.length()
+  while end > 0 && text.code_unit_at(end - 1) == 35 {
+    end -= 1
+  }
+  let count = text.length() - end
+  let before = text.slice(0, end)
+  if count > 0 && (before == "" || before.ends_with(" ")) { trim(before) } else { text }
+}
+
+fn is_divider(text : String) -> Bool {
+  let marks = text.replace(" ", "").replace("\t", "")
+  for c in [45, 42, 95] {
+    let (count, rest) = run_length(marks, c)
+    if count >= 3 && rest == "" {
+      return true
+    }
+  }
+  false
+}
+
+fn is_setext(text : String) -> Bool {
+  let marks = trim(text)
+  for c in [61, 45] {
+    let (count, rest) = run_length(marks, c)
+    if count >= 1 && rest == "" {
+      return true
+    }
+  }
+  false
+}
+
+fn item(text : String, width : Int) -> Option[Start] {
+  if text.starts_with("- ") || text.starts_with("* ") || text.starts_with("+ ") {
+    let rest = drop_start(text, 2)
+    let content = width + 2
+    if rest.starts_with("[ ] ") {
+      return Some(Start::Item(width, content, 1, 0, drop_start(rest, 4)))
+    }
+    if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+      return Some(Start::Item(width, content, 2, 0, drop_start(rest, 4)))
+    }
+    return Some(Start::Item(width, content, 0, 0, trim(rest)))
+  }
+  ordered_item(text, width)
+}
+
+fn ordered_item(text : String, width : Int) -> Option[Start] {
+  let (marker, rest) = match split_once(text, " ") {
+    Some(p) => p
+    None => return None
+  }
+  if !(marker.ends_with(".") || marker.ends_with(")")) {
+    return None
+  }
+  let digits = marker.slice(0, marker.length() - 1)
+  if digits == "" || digits.length() > 9 || !all_of(digits, "0123456789") {
+    return None
+  }
+  match digits.to_int() {
+    Some(number) => Some(Start::Item(width, width + marker.length() + 1, 3, number, trim(rest)))
+    None => None
+  }
+}
+
+let video_extensions : Array[String] = [".mp4", ".m4v", ".mov", ".webm"]
+
+///| Whether a media source names a video (by its extension, any case).
+pub fn is_video_src(src : String) -> Bool {
+  let path = ascii_lower(src)
+  for ext in video_extensions {
+    if path.ends_with(ext) {
+      return true
+    }
+  }
+  false
+}
+
+///| `![alt](src)` and nothing else on the line.
+fn media(text : String) -> Option[Block] {
+  let t = trim(text)
+  if !t.starts_with("![") {
+    return None
+  }
+  let (alt, rest) = match split_once(drop_start(t, 2), "](") {
+    Some(p) => p
+    None => return None
+  }
+  let (src, after) = match split_once(rest, ")") {
+    Some(p) => p
+    None => return None
+  }
+  if after != "" || src.contains(" ") {
+    return None
+  }
+  Some(if is_video_src(src) { Block::Video(alt, src) } else { Block::Image(alt, src) })
+}
+
+fn raw(text : String, lines : Array[Line], rest : Int) -> Option[Start] {
+  if text.starts_with("$$") {
+    return Some(Start::RawUntil("$$"))
+  }
+  if text.starts_with("<!--") {
+    return Some(Start::RawUntil("-->"))
+  }
+  if text.starts_with("<") {
+    return if is_tag(drop_start(text, 1)) { Some(Start::RawRun) } else { None }
+  }
+  let definition = text.starts_with("[") && text.contains("]: ")
+  if definition || is_table(text, lines, rest) { Some(Start::RawRun) } else { None }
+}
+
+///| After `<`: a tag, not an autolink such as `<https://example.com>`.
+fn is_tag(text : String) -> Bool {
+  let name = ascii_lower(if text.starts_with("/") { drop_start(text, 1) } else { text })
+  let letters = "abcdefghijklmnopqrstuvwxyz0123456789-"
+  let mut i = 0
+  while i < name.length() && letters.index_of(name.slice(i, i + 1)) >= 0 {
+    i += 1
+  }
+  if i == 0 {
+    return false
+  }
+  if i == name.length() {
+    return true
+  }
+  let next = name.code_unit_at(i)
+  next == 32 || next == 62 || next == 47
+}
+
+fn is_table(text : String, lines : Array[Line], rest : Int) -> Bool {
+  if rest >= lines.length() {
+    return false
+  }
+  let marks = trim(lines[rest].text)
+  text.contains("|") && marks.contains("|") && marks.contains("-") && all_of(marks, "|-: \t")
+}
+
+fn unquoted(line : Line) -> String {
+  if line.text.starts_with("> ") {
+    drop_start(line.text, 2)
+  } else if line.text.starts_with(">") {
+    drop_start(line.text, 1)
+  } else {
+    line.text
+  }
+}

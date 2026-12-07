@@ -83,3 +83,55 @@ pub fn Document::serialize(self : Document) -> String {
   }
   out.to_string()
 }
+
+///| The first way `got` differs from `want` (every field of the frontmatter and of each block, and each `raw`), or
+///| `Ok` when they are the same tree.
+pub fn compare_documents(got : Document, want : Document) -> Result[Unit, String] {
+  match (got.frontmatter, want.frontmatter) {
+    (None, None) => ()
+    (Some(g), Some(w)) => {
+      if !same_opt(g.id, w.id) || !same_opt(g.title, w.title) {
+        return Err("frontmatter id/title differ")
+      }
+      let gf = match g.font {
+        Some(f) => f.name()
+        None => ""
+      }
+      let wf = match w.font {
+        Some(f) => f.name()
+        None => ""
+      }
+      if gf != wf {
+        return Err("frontmatter font `\{gf}` != `\{wf}`")
+      }
+      if g.tags.join(",") != w.tags.join(",") || g.tags.length() != w.tags.length() {
+        return Err("frontmatter tags differ")
+      }
+      if g.raw != w.raw {
+        return Err("frontmatter raw differs")
+      }
+    }
+    _ => return Err("frontmatter present on one side only")
+  }
+  if got.blocks.length() != want.blocks.length() {
+    return Err("\{got.blocks.length()} blocks, want \{want.blocks.length()}")
+  }
+  for i in 0..<got.blocks.length() {
+    let (g, w) = (got.blocks[i], want.blocks[i])
+    if g.block != w.block {
+      return Err("block \{i}: \{g.block.type_name()} differs from the expected \{w.block.type_name()}")
+    }
+    if g.raw != w.raw {
+      return Err("block \{i}: raw differs")
+    }
+  }
+  Ok(())
+}
+
+fn same_opt(a : Option[String], b : Option[String]) -> Bool {
+  match (a, b) {
+    (None, None) => true
+    (Some(x), Some(y)) => x == y
+    _ => false
+  }
+}
