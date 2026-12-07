@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # OTP's crypto and asn1rt_nif NIF libraries, built from the pinned OTP source as one static
-# archive for the single-file executable. beamc finds their `<name>_nif_init` in it when it is
-# given with --link-extra: no registration code and no change to OTP's modules.
+# archive for the single-file executable (beamc finds their `<name>_nif_init` in it when it is
+# given with --link-extra: no registration code), and OTP's standard_error made to start in order.
 #
-#   scripts/build-static-nifs.sh OUT_DIR     # -> OUT_DIR/libkozo_nifs.a (-DSTATIC_ERLANG_NIF)
+#   scripts/build-static-nifs.sh OUT_DIR
+#     OUT_DIR/libkozo_nifs.a             crypto + asn1rt_nif, -DSTATIC_ERLANG_NIF
+#     OUT_DIR/beams/standard_error.beam
 #
 # Environment: CC (default cc) with KOZO_NIF_CFLAGS (a cross target's --target/--sysroot),
 # AR (default ar), KOZO_OPENSSL_INCLUDE (OpenSSL or LibreSSL headers, if not on the default
-# include path). Needs Erlang/OTP 29 on PATH (its erl_nif.h).
+# include path). Needs Erlang/OTP 29 on PATH (its erl_nif.h and erlc).
 set -euo pipefail
 # Also macOS /bin/bash 3.2: an empty array is expanded as ${a[@]+"${a[@]}"} under set -u.
 
@@ -20,7 +22,7 @@ read -r -a target_flags <<< "${KOZO_NIF_CFLAGS:-}"
 ERTS_INCLUDE="$(erl -noshell -eval 'io:put_chars(filename:join(code:root_dir(), "usr/include")), halt().')"
 
 rm -rf "$OUT"
-mkdir -p "$OUT/obj"
+mkdir -p "$OUT/obj" "$OUT/beams"
 
 # What lib/crypto/configure decides for OpenSSL 3 and LibreSSL (both have CRYPTO_memcmp).
 cflags=(-O2 -fPIC -D_GNU_SOURCE -DSTATIC_ERLANG_NIF -DDISABLE_EVP_DH=0 -DDISABLE_EVP_HMAC=0
@@ -43,4 +45,42 @@ for pid in "${pids[@]}"; do
 done
 "$AR" rcs "$OUT/libkozo_nifs.a" "$OUT"/obj/*.o
 
-echo "static nifs $OUT/libkozo_nifs.a"
+
+# standard_error's supervisor returns before the process it spawned has registered its name.
+# kernel_sup goes on to user_drv, whose io:setopts(standard_error, _) then finds no such
+# process, and its crash report lands on stdout (no logger handler is up yet). Seen with
+# beamc v2026.12.8 on Linux (1 in ~5 starts in CI), not on macOS. Return only once the name
+# is registered; a source that does not hold the old text exactly once fails the build.
+python3 -I - "$SRC/lib/kernel/src/standard_error.erl" "$OUT/obj/standard_error.erl" <<'PY'
+import sys
+source, out = sys.argv[1:]
+old = """start() ->
+    spawn(fun server/0).
+
+server() ->
+    process_flag(trap_exit, true),
+    register(?NAME, self()),
+"""
+new = """start() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() -> server(Parent) end),
+    receive
+        {?NAME, Pid, ready} ->
+            erlang:demonitor(Ref, [flush]),
+            Pid;
+        {'DOWN', Ref, process, Pid, Reason} ->
+            exit(Reason)
+    end.
+
+server(Parent) ->
+    process_flag(trap_exit, true),
+    register(?NAME, self()),
+    Parent ! {?NAME, self(), ready},
+"""
+text = open(source, encoding="utf-8").read()
+if text.count(old) != 1:
+    sys.exit(f"build-static-nifs: expected exactly one match in {source} of:\n{old}")
+open(out, "w", encoding="utf-8").write(text.replace(old, new))
+PY
+erlc +deterministic -o "$OUT/beams" "$OUT/obj/standard_error.erl"
+echo "static nifs $OUT"

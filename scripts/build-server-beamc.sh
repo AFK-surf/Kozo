@@ -50,8 +50,8 @@ nifs_pid=$!
 step "gleam export"
 if [ -n "$web_pid" ]; then wait "$web_pid"; fi
 [ -f "$web_dir/index.html" ] || { echo "build-server-beamc: $web_dir has no index.html" >&2; exit 1; }
-escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$WORK/release"
 wait "$nifs_pid"
+escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$WORK/nifs/beams" "$WORK/release"
 step "release inputs"
 
 libcrypto="${KOZO_LIBCRYPTO:-$(${CC:-cc} ${KOZO_NIF_CFLAGS:-} -print-file-name=libcrypto.a)}"
