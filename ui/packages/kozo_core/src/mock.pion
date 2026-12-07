@@ -11,7 +11,7 @@ pub struct MockServer {
   members : Map[String, Array[Member]]
   invites : Map[String, Array[Invite]]
   docs : Map[String, Array[MockDoc]]
-  shares : Map[String, Share]
+  shares : Array[Share]
   assets : Array[Asset]
   mut next : Int
 }
@@ -20,6 +20,8 @@ struct MockDoc {
   meta : DocMeta
   body : String
   trashed : Bool
+  ///| Its trash entry's name while trashed.
+  trash_name : String
 }
 
 ///| FNV-1a of `s`, as hex: the mock's `rev`.
@@ -60,33 +62,33 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
     name: "Lin",
     email: "lin@example.com",
     avatar_url: "",
-    identities: [Identity::{ provider: "github" }],
+    identities: [Identity::{ provider: "github", display: "lin", email: "lin@example.com", linked_at: mock_now - 30L * day_ms }],
   }
   let personal = Workspace::{ id: "ws_personal", name: "个人笔记", role: "owner", created_at: mock_now - 30L * day_ms }
   let team = Workspace::{ id: "ws_team", name: "Studio Notes", role: "admin", created_at: mock_now - 9L * day_ms }
   let docs : Map[String, Array[MockDoc]] = Map::new()
   let mine : Array[MockDoc] = []
   let add = fn(list : Array[MockDoc], path : String, body : String, days_ago : Int) {
-    list.push(MockDoc::{ meta: meta(path, body, mock_now - days_ago.to_int64() * day_ms), body, trashed: false })
+    list.push(MockDoc::{ meta: meta(path, body, mock_now - days_ago.to_int64() * day_ms), body, trashed: false, trash_name: "" })
   }
   add(mine, "notes/paper-and-ink.md", showcase_doc, 0)
   add(mine, "notes/reading-list.md", "# 阅读清单\n\n- [ ] 《字体排印》\n- [x] The Elements of Typographic Style\n", 1)
   add(mine, "journal/kyoto.md", "# 京都的雨\n\n雨落在石板上，像一行没写完的句子。\n", 4)
   add(mine, "ideas.md", "# Ideas\n\nA quiet place for half-formed thoughts.\n", 6)
-  mine.push(MockDoc::{ meta: meta("old-draft.md", "# Old draft\n", mock_now - 17L * day_ms), body: "# Old draft\n", trashed: true })
+  mine.push(MockDoc::{ meta: meta("old-draft.md", "# Old draft\n", mock_now - 17L * day_ms), body: "# Old draft\n", trashed: true, trash_name: "old-draft.md" })
   docs.set("ws_personal", mine)
   let theirs : Array[MockDoc] = []
   add(theirs, "brief.md", "# Studio brief\n\nShared notes for the team.\n", 2)
   docs.set("ws_team", theirs)
   let members : Map[String, Array[Member]] = Map::new()
   let me = fn(role : String, at : Int64) -> Member {
-    Member::{ user_id: user.id, name: user.name, avatar_url: "", role, joined_at: at }
+    Member::{ user_id: user.id, name: user.name, email: user.email, avatar_url: "", role, joined_at: at }
   }
   members.set("ws_personal", [me("owner", personal.created_at)])
   members.set("ws_team", [
-    Member::{ user_id: "u_1002", name: "Mira Chen", avatar_url: "", role: "owner", joined_at: team.created_at },
+    Member::{ user_id: "u_1002", name: "Mira Chen", email: "mira@example.com", avatar_url: "", role: "owner", joined_at: team.created_at },
     me("admin", team.created_at + day_ms),
-    Member::{ user_id: "u_1003", name: "Sato Ken", avatar_url: "", role: "member", joined_at: team.created_at + 3L * day_ms },
+    Member::{ user_id: "u_1003", name: "Sato Ken", email: "ken@example.com", avatar_url: "", role: "member", joined_at: team.created_at + 3L * day_ms },
   ])
   let invites : Map[String, Array[Invite]] = Map::new()
   invites.set("ws_team", [
@@ -117,7 +119,7 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
     members,
     invites,
     docs,
-    shares: Map::new(),
+    shares: [],
     assets: [
       Asset::{ src: "assets/7a/7a3f9c.jpg", width: 1600, height: 1000 },
       Asset::{ src: "assets/c1/c1d2e3.mp4", width: 1920, height: 1080 },
@@ -150,6 +152,15 @@ fn MockServer::find(self : MockServer, ws : String, path : String) -> Int {
     }
   }
   -1
+}
+
+fn MockServer::find_live(self : MockServer, ws : String, path : String) -> Bool {
+  for d in self.docs_of(ws) {
+    if !d.trashed && d.meta.path == path {
+      return true
+    }
+  }
+  false
 }
 
 fn MockServer::fresh_id(self : MockServer, prefix : String) -> String {
@@ -245,7 +256,7 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let w = Workspace::{ id: self.fresh_id("ws"), name: trim(name), role: "owner", created_at: mock_now }
       self.workspaces.push(w)
       self.members.set(w.id, [
-        Member::{ user_id: self.user.id, name: self.user.name, avatar_url: "", role: "owner", joined_at: mock_now },
+        Member::{ user_id: self.user.id, name: self.user.name, email: self.user.email, avatar_url: "", role: "owner", joined_at: mock_now },
       ])
       [ApiEvent::WorkspaceCreated(w)]
     }
@@ -273,7 +284,7 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
           for i in 0..<list.length() {
             let m = list[i]
             if m.user_id == user {
-              list[i] = Member::{ user_id: m.user_id, name: m.name, avatar_url: m.avatar_url, role, joined_at: m.joined_at }
+              list[i] = Member::{ user_id: m.user_id, name: m.name, email: m.email, avatar_url: m.avatar_url, role, joined_at: m.joined_at }
             }
           }
         }
@@ -368,10 +379,10 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::Docs(ws, out)]
     }
     ApiCmd::ListTrash(ws) => {
-      let out : Array[DocMeta] = []
+      let out : Array[Trashed] = []
       for d in self.docs_of(ws) {
         if d.trashed {
-          out.push(d.meta)
+          out.push(Trashed::{ name: d.trash_name, original_path: d.meta.path, size: d.body.length().to_int64(), deleted_at: mock_now })
         }
       }
       [ApiEvent::Trash(ws, out)]
@@ -382,7 +393,13 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         return [ApiEvent::Failed(cmd.name(), "no such document")]
       }
       let d = self.docs_of(ws)[i]
-      [ApiEvent::DocOpened(d.meta, d.body, self.assets.copy())]
+      let used : Array[Asset] = []
+      for a in self.assets {
+        if d.body.contains(a.src) {
+          used.push(Asset::{ src: a.src, width: 0, height: 0 })
+        }
+      }
+      [ApiEvent::DocOpened(d.meta, d.body, used)]
     }
     ApiCmd::WriteDoc(ws, path, md, base) => {
       let i = self.find(ws, path)
@@ -392,21 +409,54 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let list = self.docs_of(ws)
       let d = list[i]
       if d.meta.rev != base {
-        return [ApiEvent::DocConflict(d.meta, d.body)]
+        return [ApiEvent::DocConflict(path, d.meta.rev, d.body)]
       }
       let m = DocMeta::{ path: d.meta.path, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
-      list[i] = MockDoc::{ meta: m, body: md, trashed: false }
+      list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
+      [ApiEvent::DocSaved(m)]
+    }
+    ApiCmd::EditDoc(ws, path, edits, base) => {
+      let i = self.find(ws, path)
+      if i < 0 || self.docs_of(ws)[i].trashed {
+        return [ApiEvent::Failed(cmd.name(), "no such document")]
+      }
+      let list = self.docs_of(ws)
+      let d = list[i]
+      if base != "" && d.meta.rev != base {
+        return [ApiEvent::DocConflict(path, d.meta.rev, d.body)]
+      }
+      let mut md = d.body
+      for k in 0..<edits.length() {
+        let e = edits[k]
+        if e.old_text == "" {
+          return [ApiEvent::EditRefused("edit_empty", "edit \{k}: `old_text` is empty")]
+        }
+        let at = md.index_of(e.old_text)
+        if at < 0 {
+          return [ApiEvent::EditRefused("edit_no_match", "edit \{k}: `old_text` is not in the document")]
+        }
+        let rest = md.slice(at + e.old_text.length(), md.length())
+        if rest.index_of(e.old_text) >= 0 {
+          return [ApiEvent::EditRefused("edit_ambiguous", "edit \{k}: `old_text` occurs more than once")]
+        }
+        md = md.slice(0, at) + e.new_text + rest
+      }
+      let m = DocMeta::{ path, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
+      list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
       [ApiEvent::DocSaved(m)]
     }
     ApiCmd::CreateDoc(ws, folder, title) => {
       let body = if title == "" { "" } else { "# \{title}\n" }
       let m = meta(self.free_path(ws, folder, slug_of(title)), body, mock_now)
-      self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false })
+      self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false, trash_name: "" })
       [ApiEvent::DocCreated(m)]
     }
     ApiCmd::MoveDoc(ws, from, to) => {
       let i = self.find(ws, from)
-      let target = trim(to)
+      let mut target = trim(to)
+      if target == "" || target.ends_with("/") {
+        target = target + base_of(from)
+      }
       if i < 0 {
         return [ApiEvent::Failed(cmd.name(), "no such document")]
       }
@@ -418,25 +468,29 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       let list = self.docs_of(ws)
       let d = list[i]
-      let m = DocMeta::{ path: target, title: d.meta.title, rev: d.meta.rev, updated_at: d.meta.updated_at }
-      list[i] = MockDoc::{ meta: m, body: d.body, trashed: false }
-      [ApiEvent::DocMoved(from, m)]
+      list[i] = MockDoc::{ meta: d.meta.at(target), body: d.body, trashed: false, trash_name: "" }
+      [ApiEvent::DocMoved(from, target)]
     }
     ApiCmd::TrashDoc(ws, path) => {
       let i = self.find(ws, path)
       if i >= 0 {
         let list = self.docs_of(ws)
-        list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: true }
+        list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: true, trash_name: self.fresh_id("trash") + ".md" }
       }
       [ApiEvent::DocTrashed(path)]
     }
-    ApiCmd::RestoreDoc(ws, path) => {
-      let i = self.find(ws, path)
-      if i >= 0 {
-        let list = self.docs_of(ws)
-        list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: false }
+    ApiCmd::RestoreDoc(ws, name) => {
+      let list = self.docs_of(ws)
+      for i in 0..<list.length() {
+        let d = list[i]
+        if d.trashed && d.trash_name == name {
+          let free = if self.find_live(ws, d.meta.path) { self.free_path(ws, folder_of(d.meta.path), "restored") } else { d.meta.path }
+          let m = d.meta.at(free)
+          list[i] = MockDoc::{ meta: m, body: d.body, trashed: false, trash_name: "" }
+          return [ApiEvent::DocRestored(m)]
+        }
       }
-      self.handle(ApiCmd::ListTrash(ws))
+      [ApiEvent::Failed(cmd.name(), "no such document")]
     }
     ApiCmd::Search(ws, query) => {
       let hits : Array[SearchHit] = []
@@ -445,11 +499,39 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         for d in self.docs_of(ws) {
           let at = d.body.index_of(needle)
           if !d.trashed && (at >= 0 || d.meta.title.contains(needle)) {
-            hits.push(SearchHit::{ doc: d.meta, snippet: snippet(d.body, if at < 0 { 0 } else { at }) })
+            hits.push(SearchHit::{ doc: d.meta, snippet: snippet(d.body, if at < 0 { 0 } else { at }), count: if at < 0 { 0 } else { 1 } })
           }
         }
       }
       [ApiEvent::Found(query, hits)]
+    }
+    ApiCmd::AssetInfo(_, hash) => {
+      for a in self.assets {
+        if asset_hash(a.src) == hash {
+          return [ApiEvent::AssetSized(a)]
+        }
+      }
+      [ApiEvent::Failed(cmd.name(), "no such asset")]
+    }
+    ApiCmd::ListAssets(ws) => {
+      let out : Array[StoredAsset] = []
+      for a in self.assets {
+        let hash = asset_hash(a.src)
+        out.push(StoredAsset::{ hash, ext: a.src.slice(a.src.length() - 3, a.src.length()), path: a.src, size: 0L, updated_at: mock_now })
+      }
+      [ApiEvent::Assets(ws, out)]
+    }
+    ApiCmd::DeleteAsset(ws, hash, force) => {
+      let users : Array[String] = []
+      for d in self.docs_of(ws) {
+        if !d.trashed && d.body.contains(hash) {
+          users.push(d.meta.path)
+        }
+      }
+      if users.length() > 0 && !force {
+        return [ApiEvent::AssetInUse(hash, users)]
+      }
+      [ApiEvent::AssetDeleted(ws, hash)]
     }
     ApiCmd::UploadAsset(_, name, bytes) => {
       let ext = match name.split(".").pop() {
@@ -461,34 +543,61 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       self.assets.push(a)
       [ApiEvent::AssetUploaded(name, a)]
     }
-    ApiCmd::Import(ws, name, bytes) => {
+    ApiCmd::Import(ws, name, content) => {
       if !name.ends_with(".md") {
         return [ApiEvent::Failed(cmd.name(), "The mock server imports .md files only.")]
       }
-      let m = meta(self.free_path(ws, "", slug_of(name.slice(0, name.length() - 3))), bytes, mock_now)
-      self.docs_of(ws).push(MockDoc::{ meta: m, body: bytes, trashed: false })
-      [ApiEvent::Imported([m])]
+      let m = meta(self.free_path(ws, "", slug_of(name.slice(0, name.length() - 3))), content, mock_now)
+      self.docs_of(ws).push(MockDoc::{ meta: m, body: content, trashed: false, trash_name: "" })
+      [ApiEvent::Imported([m.path], [])]
     }
     ApiCmd::Export(ws, path, f) => {
       if self.find(ws, path) < 0 {
         return [ApiEvent::Failed(cmd.name(), "no such document")]
       }
-      [ApiEvent::Exported(export_name(path, f), cmd.route().path)]
+      [ApiEvent::Exported(export_name(path, f))]
     }
-    ApiCmd::ShareOf(ws, path) =>
-    match self.shares.get(ws + ":" + path) {
-      Some(s) => [ApiEvent::ShareIs(s)]
-      None => [ApiEvent::ShareIs(Share::{ path, enabled: false, token: "" })]
-    }
-    ApiCmd::SetShare(ws, path, on) => {
-      let key = ws + ":" + path
-      let token = match self.shares.get(key) {
-        Some(s) => s.token
-        None => "k" + content_rev(key).slice(0, 10)
+    ApiCmd::ExportWorkspace(ws) => [ApiEvent::Exported("\{ws}.zip")]
+    ApiCmd::ListShares(ws) => {
+      let out : Array[Share] = []
+      for sh in self.shares {
+        if sh.token.starts_with(ws + ".") {
+          out.push(sh)
+        }
       }
-      let s = Share::{ path, enabled: on, token }
-      self.shares.set(key, s)
-      [ApiEvent::ShareIs(s)]
+      [ApiEvent::Shares(ws, out)]
+    }
+    ApiCmd::CreateShare(ws, path) => {
+      if self.find(ws, path) < 0 {
+        return [ApiEvent::Failed(cmd.name(), "no such document")]
+      }
+      for sh in self.shares {
+        if sh.token.starts_with(ws + ".") && sh.path == path {
+          return [ApiEvent::ShareCreated(sh)]
+        }
+      }
+      // The mock's tokens name their workspace (the server's are random).
+      let token = ws + "." + content_rev(ws + ":" + path).slice(0, 10)
+      let url = "https://kozo.example/s/\{token}"
+      let sh = Share::{ token, path, url, markdown_url: url + ".md", created_at: mock_now }
+      self.shares.push(sh)
+      [ApiEvent::ShareCreated(sh)]
+    }
+    ApiCmd::RevokeShare(ws, token) => {
+      let kept : Array[Share] = []
+      for sh in self.shares {
+        if sh.token != token {
+          kept.push(sh)
+        }
+      }
+      if kept.length() == self.shares.length() {
+        return [ApiEvent::Failed(cmd.name(), "no such share")]
+      }
+      self.shares.clear()
+      for sh in kept {
+        self.shares.push(sh)
+      }
+      [ApiEvent::ShareRevoked(ws, token)]
     }
     ApiCmd::Subscribe(_) => []
   }
@@ -502,8 +611,8 @@ pub fn MockServer::write_elsewhere(self : MockServer, ws : String, path : String
   }
   let list = self.docs_of(ws)
   let d = list[i]
-  let m = DocMeta::{ path: d.meta.path, title: d.meta.title, rev: content_rev(md), updated_at: d.meta.updated_at }
-  list[i] = MockDoc::{ meta: m, body: md, trashed: false }
+  let m = d.meta.with_rev(content_rev(md))
+  list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
   [ApiEvent::DocChanged(ws, path, m.rev)]
 }
 

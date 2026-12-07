@@ -79,7 +79,7 @@ fn open_move(app : kozo_ui::App) -> Unit {
 
 fn open_share(app : kozo_ui::App) -> Unit {
   match app.meta.get() {
-    Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.path, true))
+    Some(m) => app.send(kozo_core::ApiCmd::CreateShare(app.workspace.get(), m.path))
     None => ()
   }
   app.sharing.set(true)

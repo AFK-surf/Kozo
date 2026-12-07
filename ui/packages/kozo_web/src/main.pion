@@ -3,13 +3,15 @@
 // from the browser to the server and never through the program), downloads, and the self-hosted fonts. The program
 // talks to it through the host's app calls:
 //
-//   tell kozo.request    { id, method, path, body }   a command's request (ApiCmd::route)
+//   tell kozo.request    { id, method, path, body, save }   a command's request (ApiCmd::route); `save`: an export,
+//                                                       whose `{ name, content_type, data_base64 }` the page saves
+//                                                       as a file, answering `{ name }` only
 //   tell kozo.subscribe  workspace id                 follow its SSE stream (one at a time)
-//   tell kozo.pick       workspace id                 pick images or videos and upload them
-//   tell kozo.download   path                         save an export
+//   tell kozo.pick       workspace id                 pick media (uploaded: `PUT …/assets`), .md or .zip files
+//                                                     (imported: `import.markdown` / `import.zip`, base64)
 //   tell kozo.sign_in    login_url                    go to a provider's sign-in (auth.providers), and back here
 //   tell kozo.invite_taken                            the invite in the address was used: take it out
-//   said kozo.answers    [{ id, status, body } | { sse } | { upload, status, body } | { import, status, body }
+//   said kozo.answers    [{ id, status, body } | { sse, event } | { upload, status, body } | { import, status, body }
 //                         | { unauthenticated }]
 //   said kozo.origin     the page's origin
 //   said kozo.invite     the invite secret the page was opened with (`/?invite=…`), or ""
@@ -67,13 +69,6 @@ fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo_cor
       self.workspace = ws
       hostapi::app_tell("kozo.subscribe", ws)
     }
-    kozo_core::ApiCmd::Export(_, _, _) => {
-      let r = cmd.route()
-      hostapi::app_tell("kozo.download", r.path)
-      for ev in kozo_core::decode_answer(cmd, 200, "") {
-        emit(ev)
-      }
-    }
     _ => {
       self.next += 1
       let id = self.next
@@ -81,7 +76,7 @@ fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo_cor
       let r = cmd.route()
       hostapi::app_tell(
         "kozo.request",
-        "{\"id\":\{id},\"method\":\{quote(r.method)},\"path\":\{quote(r.path)},\"body\":\{quote(r.body)}}",
+        "{\"id\":\{id},\"method\":\{quote(r.method)},\"path\":\{quote(r.path)},\"body\":\{quote(r.body)},\"save\":\{cmd.is_download()}}",
       )
     }
   }
@@ -123,7 +118,11 @@ fn Transport::poll(self : Transport) -> Unit {
     }
     match a.get_str("sse") {
       Some(data) => {
-        match kozo_core::decode_sse(data) {
+        let event = match a.get_str("event") {
+          Some(e) => e
+          None => ""
+        }
+        match kozo_core::decode_sse(self.workspace, event, data) {
           Some(ev) => emit(ev)
           None => ()
         }

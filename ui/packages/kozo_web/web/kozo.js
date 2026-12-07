@@ -35,13 +35,26 @@
 
   // --- requests -----------------------------------------------------------------------------------------
   const offline = (e) => JSON.stringify({ code: 'offline', message: `Offline: ${e && e.message || e}` });
-  const request = ({ id, method, path, body }) => {
+  const request = ({ id, method, path, body, save }) => {
     authed(path, {
       method,
       headers: body ? { 'content-type': 'application/json' } : {},
       body: body || undefined,
-    }).then(async (r) => answer({ id, status: r.status, body: await r.text() }),
-      (e) => answer({ id, status: 0, body: offline(e) }));
+    }).then(async (r) => {
+      const text = await r.text();
+      // An export (`export.doc`, `export.workspace`) answers { name, content_type, data_base64 }: saved here, and only
+      // its name goes on to the program.
+      if (save && r.ok) {
+        try {
+          const file = JSON.parse(text);
+          saveFile(file.name, file.content_type, file.data_base64);
+          return answer({ id, status: r.status, body: JSON.stringify({ name: file.name }) });
+        } catch (e) {
+          return answer({ id, status: 0, body: JSON.stringify({ code: 'bad_export', message: `The export could not be saved: ${e && e.message || e}` }) });
+        }
+      }
+      answer({ id, status: r.status, body: text });
+    }, (e) => answer({ id, status: 0, body: offline(e) }));
   };
 
   // --- signing in: to the provider's login_url, back to this page (with its invite, if any) ------------------
@@ -71,8 +84,10 @@
     if (!ws || typeof EventSource !== 'function') return;
     const source = new EventSource(`/api/v1/workspaces/${encodeURIComponent(ws)}/events`, { withCredentials: true });
     events = source;
-    source.onmessage = (m) => answer({ sse: String(m.data) });
-    source.addEventListener('doc.changed', (m) => answer({ sse: String(m.data) }));
+    // Each event by its `event:` name (server/src/kozo/events/event.gleam); its data is one JSON object.
+    for (const name of ['doc.changed', 'doc.moved', 'doc.deleted', 'workspace.changed']) {
+      source.addEventListener(name, (m) => answer({ sse: String(m.data), event: name }));
+    }
     // The browser retries a dropped stream itself, but not one refused (an expired access cookie: 401): renew the
     // session and follow again, a moment later.
     source.onerror = () => {
@@ -85,19 +100,40 @@
   };
 
   // --- files: picked or dropped go straight to the server (their bytes never enter the program) -------------
+  // Media: `PUT …/assets` of the raw bytes (streamed by the server, answered 201 with the asset). Markdown and ZIP:
+  // `import.markdown` { name, content } and `import.zip` { data_base64 }, as ops.gleam declares them.
   let workspace = '';
-  const isMedia = (f) => /^(image|video)\//.test(f.type) || /\.(png|jpe?g|gif|webp|avif|mp4|m4v|mov|webm)$/i.test(f.name);
-  const isImport = (f) => /\.(md|markdown|zip)$/i.test(f.name);
-  const send = (f) => {
+  const isMedia = (f) => /^(image|video)\//.test(f.type) || /\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm)$/i.test(f.name);
+  const isZip = (f) => /\.zip$/i.test(f.name);
+  const isMarkdown = (f) => /\.(md|markdown)$/i.test(f.name);
+  const base64Of = async (f) => {
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  };
+  const send = async (f) => {
     if (!workspace) return;
     const base = `/api/v1/workspaces/${encodeURIComponent(workspace)}`;
-    const kind = isMedia(f) ? 'upload' : isImport(f) ? 'import' : '';
+    const kind = isMedia(f) ? 'upload' : (isZip(f) || isMarkdown(f)) ? 'import' : '';
     if (!kind) return;
-    const path = kind === 'upload' ? `${base}/assets?name=${encodeURIComponent(f.name)}` : `${base}/import?name=${encodeURIComponent(f.name)}`;
-    authed(path, { method: kind === 'upload' ? 'PUT' : 'POST', body: f,
-      headers: { 'content-type': f.type || 'application/octet-stream' } })
-      .then(async (r) => answer({ [kind]: f.name, status: r.status, body: await r.text() }),
-        (e) => answer({ [kind]: f.name, status: 0, body: offline(e) }));
+    try {
+      let path, init;
+      if (kind === 'upload') {
+        path = `${base}/assets?name=${encodeURIComponent(f.name)}`;
+        init = { method: 'PUT', body: f, headers: { 'content-type': f.type || 'application/octet-stream' } };
+      } else if (isZip(f)) {
+        path = `${base}/import/zip`;
+        init = { method: 'POST', body: JSON.stringify({ data_base64: await base64Of(f) }), headers: { 'content-type': 'application/json' } };
+      } else {
+        path = `${base}/import/markdown`;
+        init = { method: 'POST', body: JSON.stringify({ name: f.name, content: await f.text() }), headers: { 'content-type': 'application/json' } };
+      }
+      const r = await authed(path, init);
+      answer({ [kind]: f.name, status: r.status, body: await r.text() });
+    } catch (e) {
+      answer({ [kind]: f.name, status: 0, body: offline(e) });
+    }
   };
   const pick = (ws) => {
     workspace = ws || workspace;
@@ -114,13 +150,18 @@
     for (const f of (e.dataTransfer && e.dataTransfer.files) || []) send(f);
   });
 
-  const download = (path) => {
+  const saveFile = (name, type, data) => {
+    const bin = atob(data || '');
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = URL.createObjectURL(new Blob([bytes], { type: type || 'application/octet-stream' }));
     const a = document.createElement('a');
-    a.href = path;
-    a.download = '';
+    a.href = url;
+    a.download = name || 'export';
     document.body.appendChild(a);
     a.click();
     a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const prior = H.appCalls || {};
@@ -135,7 +176,6 @@
       if (name === 'kozo.request') return request(JSON.parse(arg));
       if (name === 'kozo.subscribe') { workspace = arg; return subscribe(arg); }
       if (name === 'kozo.pick') return pick(arg);
-      if (name === 'kozo.download') return download(arg);
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken();
       if (prior.tell) prior.tell(name, arg);

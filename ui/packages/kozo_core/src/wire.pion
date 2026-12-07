@@ -2,13 +2,15 @@
 ///| request). Shapes, by operation, field for field as `server/src/kozo/ops.gleam` answers them (every object may carry
 ///| more fields; they are ignored):
 ///|
-///|   auth.providers (public)          { providers: [{ id, label, login_url }] }
+///|   auth.providers (public)          { providers: [{ id, label, login_url }] }       (404 from a server without it:
+///|                                                                                     GitHub, `/auth/github`)
 ///|   auth.me                          { user: User, scopes: [String], token_kind }
 ///|   token.list                       { tokens: [Token] }
 ///|   token.create                     { token: Token, secret }
 ///|   token.revoke, workspace.delete,
 ///|   workspace.members.remove,
-///|   workspace.invites.revoke         { ok: true }
+///|   workspace.invites.revoke,
+///|   asset.delete, share.revoke       { ok: true }
 ///|   workspace.list                   { workspaces: [Workspace] }
 ///|   workspace.create / get / update,
 ///|   workspace.invites.accept         { workspace: Workspace }
@@ -16,29 +18,43 @@
 ///|   workspace.members.update_role    { role }
 ///|   workspace.invites.list           { invites: [Invite] }
 ///|   workspace.invites.create         { invite: Invite, secret }
-///|   any failure (4xx/5xx)            { code, message }
+///|   any failure (4xx/5xx)            { code, message, details? }
 ///|
-///|   User      = { id, name, email, avatar_url, identities: [{ provider }] }    (no unique user name; other fields ignored)
+///|   User      = { id, name, email, avatar_url, identities: [{ provider, display, email, linked_at }] }
 ///|   Token     = { id, name, prefix, scopes: [String], created_at, expires_at }     (ms; expires_at 0: never)
 ///|   Workspace = { id, name, role, created_at }
-///|   Member    = { user_id, login, name, avatar_url, role, joined_at }
+///|   Member    = { user_id, name, email, avatar_url, role, joined_at }
 ///|   Invite    = { id, workspace_id, role, created_by, created_at, expires_at }
 ///|
 ///| Documents are named by their readable path (`notes/paper-and-ink.md`); there is no other id:
 ///|
-///|   doc.list / doc.trash.list        { docs: [DocMeta] }
-///|   doc.restore                      { docs: [DocMeta] } (the trash left)
-///|   doc.read                         { doc: DocMeta, markdown, assets: [{ src, width, height }] }
-///|   doc.write                        200 { doc: DocMeta } | 409 { doc: DocMeta, markdown }
-///|   doc.create / doc.move            { doc: DocMeta }
-///|   doc.delete                       { ok: true }
-///|   doc.search                       { hits: [{ doc: DocMeta, snippet }] }
-///|   asset.upload                     { src, width, height }
-///|   doc.import                       { docs: [DocMeta] }
-///|   share.get / share.set            { share: { path, enabled, token } }
+///|   doc.list                         { docs: [{ path, folder, title, font, tags, size, updated_at }] }
+///|   doc.get / write / edit / create /
+///|   doc.trash.restore                { doc: Doc }
+///|   doc.write, doc.edit 409          { code: "conflict", details: { current_rev, current_content } }
+///|   doc.edit 422                     { code: "edit_no_match" | "edit_ambiguous" | "edit_empty", message, details }
+///|   doc.move                         { from, to }
+///|   doc.delete                       { trashed: Trashed }
+///|   doc.trash.list                   { trash: [Trashed] }
+///|   doc.search                       { hits: [{ path, title, title_match, count, offsets, snippet, snippet_offset }] }
+///|   asset.info, asset upload (201)   { hash, ext, path, mime, size, width?, height?, markdown }
+///|   asset.list                       { assets: [{ hash, ext, path, size, updated_at }] }
+///|   asset.delete 409                 { code: "asset_in_use", details: { paths } }
+///|   import.markdown / import.zip     { docs: [path], assets, warnings: [String] }
+///|   export.doc / export.workspace    { name, content_type, data_base64 }     (the page saves it, then says { name })
+///|   share.create                     { share: Share }
+///|   share.list                       { shares: [Share] }
 ///|
-///|   DocMeta = { path, title, rev, updated_at }. SSE `doc.changed` data is
-///|   { type: "doc.changed", workspace_id, path, rev }.
+///|   Doc     = { path, folder, title, font, tags, rev, size, updated_at, assets: [path], content }
+///|   Trashed = { name, original_path, size, deleted_at }
+///|   Share   = { token, path, url, markdown_url, created_by, created_at }
+///|
+///| SSE (`/api/v1/workspaces/{id}/events`): the event's name is its `event:` line, its `data:` one JSON object:
+///|
+///|   doc.changed        { path, rev, actor, ts }
+///|   doc.moved          { from, to, rev, actor, ts }
+///|   doc.deleted        { path, actor, ts }
+///|   workspace.changed  { reason, actor, ts }
 
 import "json"
 
@@ -95,18 +111,21 @@ fn obj(v : json::Json, key : String) -> Option[json::Json] {
   }
 }
 
+pub fn identity_of(v : json::Json) -> Identity {
+  Identity::{
+    provider: s(v, "provider"),
+    display: s(v, "display"),
+    email: s(v, "email"),
+    linked_at: n64(v, "linked_at"),
+  }
+}
+
 pub fn user_of(v : json::Json) -> User {
   let ids : Array[Identity] = []
   for i in items(v, "identities") {
-    ids.push(Identity::{ provider: s(i, "provider") })
+    ids.push(identity_of(i))
   }
-  User::{
-    id: s(v, "id"),
-    name: s(v, "name"),
-    email: s(v, "email"),
-    avatar_url: s(v, "avatar_url"),
-    identities: ids,
-  }
+  User::{ id: s(v, "id"), name: s(v, "name"), email: s(v, "email"), avatar_url: s(v, "avatar_url"), identities: ids }
 }
 
 pub fn token_of(v : json::Json) -> Token {
@@ -127,7 +146,8 @@ pub fn workspace_of(v : json::Json) -> Workspace {
 pub fn member_of(v : json::Json) -> Member {
   Member::{
     user_id: s(v, "user_id"),
-    name: if s(v, "name") == "" { s(v, "login") } else { s(v, "name") },
+    name: s(v, "name"),
+    email: s(v, "email"),
     avatar_url: s(v, "avatar_url"),
     role: s(v, "role"),
     joined_at: n64(v, "joined_at"),
@@ -157,9 +177,32 @@ fn metas(v : json::Json) -> Array[DocMeta] {
   out
 }
 
-fn share_of(v : json::Json) -> Share {
-  Share::{ path: s(v, "path"), enabled: b(v, "enabled"), token: s(v, "token") }
+pub fn share_of(v : json::Json) -> Share {
+  Share::{
+    token: s(v, "token"),
+    path: s(v, "path"),
+    url: s(v, "url"),
+    markdown_url: s(v, "markdown_url"),
+    created_at: n64(v, "created_at"),
+  }
 }
+
+pub fn trashed_of(v : json::Json) -> Trashed {
+  Trashed::{
+    name: s(v, "name"),
+    original_path: s(v, "original_path"),
+    size: n64(v, "size"),
+    deleted_at: n64(v, "deleted_at"),
+  }
+}
+
+///| An asset as `asset.info` and an upload answer it: named by its `path` (what a document links to).
+pub fn asset_of(v : json::Json) -> Asset {
+  Asset::{ src: s(v, "path"), width: n(v, "width"), height: n(v, "height") }
+}
+
+///| The sign-in a server without `auth.providers` offers.
+pub let github_only : Array[Provider] = [Provider::{ id: "github", label: "GitHub", login_url: "/auth/github" }]
 
 fn with_obj(cmd : ApiCmd, v : json::Json, key : String, make : (json::Json) -> ApiEvent) -> Array[ApiEvent] {
   match obj(v, key) {
@@ -174,6 +217,11 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
   if status == 401 {
     return [ApiEvent::Unauthenticated]
   }
+  // A server from before `auth.providers` signs in with GitHub only.
+  match cmd {
+    ApiCmd::Providers => if status == 404 { return [ApiEvent::Providers(github_only.copy())] }
+    _ => ()
+  }
   let v = match json::parse(body) {
     Ok(v) => v
     Err(_) =>
@@ -183,17 +231,22 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       [ApiEvent::Failed(cmd.name(), "The server's answer could not be read (HTTP \{status}).")]
     }
   }
-  if status == 409 {
+  if status < 200 || status >= 300 {
+    let code = s(v, "code")
+    let details = match obj(v, "details") {
+      Some(d) => d
+      None => json::Json::Null
+    }
     match cmd {
-      ApiCmd::WriteDoc(_, _, _, _) =>
-      match obj(v, "doc") {
-        Some(d) => return [ApiEvent::DocConflict(doc_meta_of(d), s(v, "markdown"))]
-        None => ()
+      ApiCmd::WriteDoc(_, p, _, _) | ApiCmd::EditDoc(_, p, _, _) =>
+      if status == 409 && code == "conflict" {
+        return [ApiEvent::DocConflict(p, s(details, "current_rev"), s(details, "current_content"))]
+      } else if code.starts_with("edit_") {
+        return [ApiEvent::EditRefused(code, s(v, "message"))]
       }
+      ApiCmd::DeleteAsset(_, hash, _) => if code == "asset_in_use" { return [ApiEvent::AssetInUse(hash, strs(details, "paths"))] }
       _ => ()
     }
-  }
-  if status < 200 || status >= 300 {
     let why = s(v, "message")
     return [ApiEvent::Failed(cmd.name(), if why == "" { "HTTP \{status}" } else { why })]
   }
@@ -248,46 +301,79 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
     ApiCmd::CreateInvite(_, _) => with_obj(cmd, v, "invite", fn(i) { ApiEvent::InviteCreated(invite_of(i), s(v, "secret")) })
     ApiCmd::RevokeInvite(ws, id) => [ApiEvent::InviteRevoked(ws, id)]
-    ApiCmd::ListDocs(ws) => [ApiEvent::Docs(ws, metas(v))]
-    ApiCmd::ListTrash(ws) | ApiCmd::RestoreDoc(ws, _) => [ApiEvent::Trash(ws, metas(v))]
+    ApiCmd::ListDocs(ws) => {
+      let out : Array[DocMeta] = []
+      for d in items(v, "docs") {
+        out.push(doc_meta_of(d))
+      }
+      [ApiEvent::Docs(ws, out)]
+    }
+    ApiCmd::ListTrash(ws) => {
+      let out : Array[Trashed] = []
+      for t in items(v, "trash") {
+        out.push(trashed_of(t))
+      }
+      [ApiEvent::Trash(ws, out)]
+    }
     ApiCmd::OpenDoc(_, _) =>
     with_obj(cmd, v, "doc", fn(d) {
       let assets : Array[Asset] = []
-      for a in items(v, "assets") {
-        assets.push(Asset::{ src: s(a, "src"), width: n(a, "width"), height: n(a, "height") })
+      for a in strs(d, "assets") {
+        assets.push(Asset::{ src: a, width: 0, height: 0 })
       }
-      ApiEvent::DocOpened(doc_meta_of(d), s(v, "markdown"), assets)
+      ApiEvent::DocOpened(doc_meta_of(d), s(d, "content"), assets)
     })
-    ApiCmd::WriteDoc(_, _, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d)) })
+    ApiCmd::WriteDoc(_, _, _, _) | ApiCmd::EditDoc(_, _, _, _) =>
+    with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d)) })
     ApiCmd::CreateDoc(_, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(doc_meta_of(d)) })
-    ApiCmd::MoveDoc(_, from, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocMoved(from, doc_meta_of(d)) })
+    ApiCmd::MoveDoc(_, from, to) => {
+      let at = s(v, "to")
+      [ApiEvent::DocMoved(if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at })]
+    }
     ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
+    ApiCmd::RestoreDoc(_, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocRestored(doc_meta_of(d)) })
     ApiCmd::Search(_, query) => {
       let hits : Array[SearchHit] = []
       for h in items(v, "hits") {
-        match obj(h, "doc") {
-          Some(d) => hits.push(SearchHit::{ doc: doc_meta_of(d), snippet: s(h, "snippet") })
-          None => ()
-        }
+        let doc = DocMeta::{ path: s(h, "path"), title: s(h, "title"), rev: "", updated_at: 0L }
+        hits.push(SearchHit::{ doc, snippet: s(h, "snippet"), count: n(h, "count") })
       }
       [ApiEvent::Found(query, hits)]
     }
-    ApiCmd::UploadAsset(_, name, _) =>
-    [ApiEvent::AssetUploaded(name, Asset::{ src: s(v, "src"), width: n(v, "width"), height: n(v, "height") })]
-    ApiCmd::Import(_, _, _) => [ApiEvent::Imported(metas(v))]
-    ApiCmd::Export(_, _, _) => decode_empty(cmd)
-    ApiCmd::ShareOf(_, _) | ApiCmd::SetShare(_, _, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareIs(share_of(sh)) })
+    ApiCmd::AssetInfo(_, _) => [ApiEvent::AssetSized(asset_of(v))]
+    ApiCmd::ListAssets(ws) => {
+      let out : Array[StoredAsset] = []
+      for a in items(v, "assets") {
+        out.push(StoredAsset::{
+          hash: s(a, "hash"),
+          ext: s(a, "ext"),
+          path: s(a, "path"),
+          size: n64(a, "size"),
+          updated_at: n64(a, "updated_at"),
+        })
+      }
+      [ApiEvent::Assets(ws, out)]
+    }
+    ApiCmd::DeleteAsset(ws, hash, _) => [ApiEvent::AssetDeleted(ws, hash)]
+    ApiCmd::UploadAsset(_, name, _) => [ApiEvent::AssetUploaded(name, asset_of(v))]
+    ApiCmd::Import(_, _, _) => [ApiEvent::Imported(strs(v, "docs"), strs(v, "warnings"))]
+    ApiCmd::Export(_, _, _) | ApiCmd::ExportWorkspace(_) => [ApiEvent::Exported(s(v, "name"))]
+    ApiCmd::ListShares(ws) => {
+      let out : Array[Share] = []
+      for sh in items(v, "shares") {
+        out.push(share_of(sh))
+      }
+      [ApiEvent::Shares(ws, out)]
+    }
+    ApiCmd::CreateShare(_, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareCreated(share_of(sh)) })
+    ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
     ApiCmd::Subscribe(_) => []
   }
 }
 
-///| The file name an export of `path` downloads as.
+///| The file name an export of `path` downloads as (the server names it too; this is the mock's).
 pub fn export_name(path : String, f : ExportFormat) -> String {
-  let mut base = path
-  let slash = folder_of(path).length()
-  if slash > 0 {
-    base = path.slice(slash + 1, path.length())
-  }
+  let mut base = base_of(path)
   if base.ends_with(".md") {
     base = base.slice(0, base.length() - 3)
   }
@@ -298,20 +384,21 @@ fn decode_empty(cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::SignOut => [ApiEvent::SignedOut]
     ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
-    ApiCmd::Export(_, p, f) => [ApiEvent::Exported(export_name(p, f), cmd.route().path)]
     _ => []
   }
 }
 
-///| An SSE message's data as an event (only `doc.changed` is one the UI follows).
-pub fn decode_sse(data : String) -> Option[ApiEvent] {
-  match json::parse(data) {
-    Ok(v) =>
-    if s(v, "type") == "doc.changed" {
-      Some(ApiEvent::DocChanged(s(v, "workspace_id"), s(v, "path"), s(v, "rev")))
-    } else {
-      None
-    }
-    Err(_) => None
+///| An SSE message of workspace `ws` (its `event:` name and `data:`) as an event.
+pub fn decode_sse(ws : String, event : String, data : String) -> Option[ApiEvent] {
+  let v = match json::parse(data) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  match event {
+    "doc.changed" => Some(ApiEvent::DocChanged(ws, s(v, "path"), s(v, "rev")))
+    "doc.moved" => Some(ApiEvent::PathMoved(ws, s(v, "from"), s(v, "to")))
+    "doc.deleted" => Some(ApiEvent::DocTrashed(s(v, "path")))
+    "workspace.changed" => Some(ApiEvent::WorkspaceChanged(ws))
+    _ => None
   }
 }

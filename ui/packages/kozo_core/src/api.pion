@@ -15,10 +15,16 @@ pub struct Provider {
   pub login_url : String
 }
 
-///| A way a user signs in (`{ provider }`: `github`, …).
+///| A way a user signs in (`auth.me`'s `identities`: `{ provider, display, email, linked_at }`). A server
+///| that does not say them yet (one provider only) answers none.
 #derive(Eq)
 pub struct Identity {
   pub provider : String
+  ///| How the provider shows them (a GitHub login, a Google address, …).
+  pub display : String
+  pub email : String
+  ///| Unix milliseconds.
+  pub linked_at : Int64
 }
 
 ///| `auth.me`'s user, whatever they signed in with: nothing here is a provider's own (no GitHub id), and there is no
@@ -42,15 +48,20 @@ pub struct Workspace {
   pub created_at : Int64
 }
 
-///| `member_schema`.
+///| `member_schema`: `{ user_id, name, email, avatar_url, role, joined_at }` (no unique user name).
 #derive(Eq)
 pub struct Member {
   pub user_id : String
-  ///| What to call them: their `name` (the server's `login` when it has no name).
   pub name : String
+  pub email : String
   pub avatar_url : String
   pub role : String
   pub joined_at : Int64
+}
+
+///| How a member is shown: their name, else their email.
+pub fn Member::display(self : Member) -> String {
+  if self.name != "" { self.name } else { self.email }
 }
 
 ///| `invite_schema` (never its secret: that is answered once, by `workspace.invites.create`).
@@ -83,6 +94,7 @@ pub struct DocMeta {
   ///| The document's name: its readable path in the workspace, `<folder>/<slug>.md`.
   pub path : String
   pub title : String
+  ///| sha256 of the file (`doc.get`, `doc.write`, …); "" in a listing (`doc.list` does not read the files' bytes).
   pub rev : String
   ///| Unix milliseconds (the file's mtime).
   pub updated_at : Int64
@@ -103,32 +115,118 @@ pub fn folder_of(path : String) -> String {
   if at < 0 { "" } else { path.slice(0, at) }
 }
 
+///| The last part of `path` (after its folder).
+pub fn base_of(path : String) -> String {
+  let f = folder_of(path).length()
+  if f == 0 { path } else { path.slice(f + 1, path.length()) }
+}
+
+///| `meta` at `path` (moved or renamed: the rest is the file's).
+pub fn DocMeta::at(self : DocMeta, path : String) -> DocMeta {
+  DocMeta::{ path, title: self.title, rev: self.rev, updated_at: self.updated_at }
+}
+
+///| `meta` with the file's new `rev`.
+pub fn DocMeta::with_rev(self : DocMeta, rev : String) -> DocMeta {
+  DocMeta::{ path: self.path, title: self.title, rev, updated_at: self.updated_at }
+}
+
+///| `trashed_schema`: a deleted document in `.trash/`, named by its trash entry `name` (what `doc.trash.restore`
+///| takes) and the path it had.
+#derive(Eq)
+pub struct Trashed {
+  pub name : String
+  ///| "" when the server does not know it.
+  pub original_path : String
+  pub size : Int64
+  pub deleted_at : Int64
+}
+
+///| What a trashed document is called: the file name it had, without `.md`.
+pub fn Trashed::title(self : Trashed) -> String {
+  let base = base_of(if self.original_path != "" { self.original_path } else { self.name })
+  if base.ends_with(".md") { base.slice(0, base.length() - 3) } else { base }
+}
+
+///| `doc.search`'s hit: the document (`path`, `title`), how often it holds the text, and a line around the first.
 #derive(Eq)
 pub struct SearchHit {
   pub doc : DocMeta
   pub snippet : String
+  pub count : Int
 }
 
+///| `share_schema`: a public link to one document, live. Sharing a path again answers the same share.
 #derive(Eq)
 pub struct Share {
-  pub path : String
-  pub enabled : Bool
   pub token : String
+  pub path : String
+  ///| `<public_url>/s/<token>` as the server says it ("" from a server that does not: then `origin` is used).
+  pub url : String
+  pub markdown_url : String
+  pub created_at : Int64
 }
 
-pub fn Share::url(self : Share, origin : String) -> String {
-  "\{origin}/s/\{self.token}"
+pub fn Share::page_url(self : Share, origin : String) -> String {
+  if self.url != "" { self.url } else { "\{origin}/s/\{self.token}" }
 }
 
-pub fn Share::markdown_url(self : Share, origin : String) -> String {
-  "\{origin}/s/\{self.token}.md"
+pub fn Share::markdown_link(self : Share, origin : String) -> String {
+  if self.markdown_url != "" { self.markdown_url } else { "\{origin}/s/\{self.token}.md" }
 }
 
+///| An image or a video as a document names it (`assets/<sha256[0..2]>/<sha256>.<ext>`), and its pixel size when
+///| known (0: not yet: `asset.info` tells).
 #derive(Eq)
 pub struct Asset {
   pub src : String
   pub width : Int
   pub height : Int
+}
+
+///| `asset.list`'s entry.
+#derive(Eq)
+pub struct StoredAsset {
+  pub hash : String
+  pub ext : String
+  pub path : String
+  pub size : Int64
+  pub updated_at : Int64
+}
+
+///| The sha256 an asset path names (`assets/7a/7a3f….jpg` → `7a3f…`), or "" for anything else.
+pub fn asset_hash(src : String) -> String {
+  if !src.starts_with("assets/") {
+    return ""
+  }
+  let base = base_of(src)
+  let mut dot = base.length()
+  for i in 0..<base.length() {
+    if base.code_unit_at(i) == 46 {
+      dot = i
+      break
+    }
+  }
+  base.slice(0, dot)
+}
+
+///| Where the server streams a document's media from: `assets/<xx>/<hash>.<ext>` is
+///| `GET /api/v1/workspaces/{ws}/assets/{hash}.{ext}` (Range served). Anything else (an absolute URL) as it is.
+pub fn asset_url(origin : String, ws : String, src : String) -> String {
+  if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("/") {
+    src
+  } else if src.starts_with("assets/") {
+    "\{origin}/api/v1/workspaces/\{url_encode(ws)}/assets/\{url_encode(base_of(src))}"
+  } else {
+    "\{origin}/api/v1/workspaces/\{url_encode(ws)}/\{src}"
+  }
+}
+
+///| One `doc.edit` replacement: `old_text` must occur exactly once.
+#derive(Eq)
+pub struct Edit {
+  pub old_text : String
+  pub new_text : String
 }
 
 #derive(Eq)
@@ -174,29 +272,44 @@ pub enum ApiCmd {
   ListTrash(String)
   ///| Workspace, path.
   OpenDoc(String, String)
-  ///| Workspace, path, Markdown, the rev it was based on.
+  ///| Workspace, path, Markdown, the rev it was based on ("": only create).
   WriteDoc(String, String, String, String)
+  ///| Workspace, path, replacements, the rev it was based on ("": none).
+  EditDoc(String, String, Array[Edit], String)
   ///| Workspace, folder, title.
   CreateDoc(String, String, String)
-  ///| Workspace, path, new path.
+  ///| Workspace, path, a folder (ending in `/`) or a new path.
   MoveDoc(String, String, String)
   ///| Workspace, path: to the trash.
   TrashDoc(String, String)
-  ///| Workspace, the path it had.
+  ///| Workspace, the trash entry's `name`.
   RestoreDoc(String, String)
   ///| Workspace, query.
   Search(String, String)
+  // media
+  ///| Workspace, sha256: its type, size and pixel size.
+  AssetInfo(String, String)
+  ListAssets(String)
+  ///| Workspace, sha256, even if documents still use it.
+  DeleteAsset(String, String, Bool)
   ///| Workspace, file name, the file's bytes (held in a `String` so a command can cross to the worker's thread).
+  ///| On the web the page sends a picked file's bytes itself (`PUT` of the raw body).
   UploadAsset(String, String, String)
-  ///| Workspace, file name, Markdown or ZIP bytes (as `UploadAsset`).
+  // interchange
+  ///| Workspace, file name, its content: a `.md` file's text (`import.markdown`), or a `.zip` archive as base64
+  ///| (`import.zip`).
   Import(String, String, String)
   ///| Workspace, path, format.
   Export(String, String, ExportFormat)
+  ///| Workspace: every document and its media, one ZIP.
+  ExportWorkspace(String)
+  // public links
+  ListShares(String)
   ///| Workspace, path.
-  ShareOf(String, String)
-  ///| Workspace, path, on.
-  SetShare(String, String, Bool)
-  ///| Workspace: follow its `doc.changed` events.
+  CreateShare(String, String)
+  ///| Workspace, token.
+  RevokeShare(String, String)
+  ///| Workspace: follow its events.
   Subscribe(String)
 }
 
@@ -229,27 +342,48 @@ pub enum ApiEvent {
   Joined(Workspace)
   ///| Workspace, docs.
   Docs(String, Array[DocMeta])
-  Trash(String, Array[DocMeta])
-  ///| Doc, Markdown, the sizes of the media it shows (read from the files' headers: no layout jump as they load).
+  Trash(String, Array[Trashed])
+  ///| Doc, Markdown, the media it uses (sizes 0 until `AssetSized`).
   DocOpened(DocMeta, String, Array[Asset])
   DocSaved(DocMeta)
-  ///| Our write was based on an old rev: the doc as it is now.
-  DocConflict(DocMeta, String)
+  ///| Our write was based on an old rev: path, the current rev and content.
+  DocConflict(String, String, String)
+  ///| `doc.edit`: an `old_text` was not there once (`edit_no_match`, `edit_ambiguous`, `edit_empty`): code, message.
+  EditRefused(String, String)
   DocCreated(DocMeta)
-  ///| The path it had, the doc where it is now.
-  DocMoved(String, DocMeta)
+  ///| Our move: the path it had, the path it has now.
+  DocMoved(String, String)
   ///| Its path.
   DocTrashed(String)
+  ///| Back from the trash, where it is now.
+  DocRestored(DocMeta)
   ///| Query, hits.
   Found(String, Array[SearchHit])
+  ///| An asset's pixel size (`asset.info`).
+  AssetSized(Asset)
+  ///| Workspace, the stored media.
+  Assets(String, Array[StoredAsset])
+  ///| Workspace, sha256.
+  AssetDeleted(String, String)
+  ///| sha256, the documents that still mention it (`asset_in_use`).
+  AssetInUse(String, Array[String])
   ///| File name, the asset.
   AssetUploaded(String, Asset)
-  Imported(Array[DocMeta])
-  ///| File name, where to download it.
-  Exported(String, String)
-  ShareIs(Share)
-  ///| SSE: workspace, path, its new rev.
+  ///| The new documents' paths, and what the server warns about.
+  Imported(Array[String], Array[String])
+  ///| The file name it was saved as.
+  Exported(String)
+  ///| Workspace, its public links.
+  Shares(String, Array[Share])
+  ShareCreated(Share)
+  ///| Workspace, token.
+  ShareRevoked(String, String)
+  ///| SSE `doc.changed`: workspace, path, its new rev.
   DocChanged(String, String, String)
+  ///| SSE `doc.moved` (anyone's): workspace, from, to.
+  PathMoved(String, String, String)
+  ///| SSE `workspace.changed`: workspace (list again).
+  WorkspaceChanged(String)
   ///| What failed (the operation's name), why.
   Failed(String, String)
 }
@@ -324,9 +458,27 @@ fn str_array(items : Array[String]) -> String {
   sb.to_string()
 }
 
-///| The `/api/v1` request for a command, by its `ops.gleam` operation. A document's path travels as the `path` query
-///| or body argument (it holds `/`, so it is never a URL segment). Upload and import send their bytes as the body
-///| itself, `body` empty.
+fn edits_array(edits : Array[Edit]) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("[")
+  for i in 0..<edits.length() {
+    if i > 0 {
+      sb.write_string(",")
+    }
+    sb.write_string("{\"old_text\":\{q(edits[i].old_text)},\"new_text\":\{q(edits[i].new_text)}}")
+  }
+  sb.write_string("]")
+  sb.to_string()
+}
+
+///| `,"base_rev":"…"`, or nothing for "" (the argument is optional).
+fn base_rev_field(rev : String) -> String {
+  if rev == "" { "" } else { ",\"base_rev\":\{q(rev)}" }
+}
+
+///| The `/api/v1` request for a command, field for field as its `ops.gleam` operation declares it. A document's path
+///| travels as the `path` query or body argument (it holds `/`, so it is never a URL segment). An upload sends the
+///| file's bytes as the body itself (`body` empty here: the page sends them).
 pub fn ApiCmd::route(self : ApiCmd) -> Route {
   let ws = fn(id : String) -> String { "/api/v1/workspaces/\{url_encode(id)}" }
   let get = fn(path : String) -> Route { Route::{ method: "GET", path, body: "" } }
@@ -350,28 +502,37 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::CreateInvite(w, role) => post(ws(w) + "/invites", "{\"role\":\{q(role)}}")
     ApiCmd::RevokeInvite(w, id) => del(ws(w) + "/invites/\{url_encode(id)}")
     ApiCmd::AcceptInvite(secret) => post("/api/v1/invites/accept", "{\"secret\":\{q(secret)}}")
-    ApiCmd::ListDocs(w) => get(ws(w) + "/docs")
+    // Titles, fonts and tags too (the start of each file), so the list reads as titles.
+    ApiCmd::ListDocs(w) => get(ws(w) + "/docs?detail=true")
     ApiCmd::ListTrash(w) => get(ws(w) + "/trash")
     ApiCmd::OpenDoc(w, p) => get(ws(w) + "/doc?path=\{url_encode(p)}")
     ApiCmd::WriteDoc(w, p, md, rev) =>
-    Route::{
-      method: "PUT",
-      path: ws(w) + "/doc",
-      body: "{\"path\":\{q(p)},\"markdown\":\{q(md)},\"base_rev\":\{q(rev)}}",
-    }
+    Route::{ method: "PUT", path: ws(w) + "/doc", body: "{\"path\":\{q(p)},\"content\":\{q(md)}\{base_rev_field(rev)}}" }
+    ApiCmd::EditDoc(w, p, edits, rev) =>
+    post(ws(w) + "/doc/edit", "{\"path\":\{q(p)},\"edits\":\{edits_array(edits)}\{base_rev_field(rev)}}")
     ApiCmd::CreateDoc(w, folder, title) => post(ws(w) + "/docs", "{\"folder\":\{q(folder)},\"title\":\{q(title)}}")
-    ApiCmd::MoveDoc(w, from, to) => post(ws(w) + "/doc/move", "{\"path\":\{q(from)},\"new_path\":\{q(to)}}")
+    ApiCmd::MoveDoc(w, from, to) => post(ws(w) + "/doc/move", "{\"from\":\{q(from)},\"to\":\{q(to)}}")
     ApiCmd::TrashDoc(w, p) => del(ws(w) + "/doc?path=\{url_encode(p)}")
-    ApiCmd::RestoreDoc(w, p) => post(ws(w) + "/trash/restore", "{\"path\":\{q(p)}}")
+    ApiCmd::RestoreDoc(w, name) => post(ws(w) + "/trash/restore", "{\"name\":\{q(name)}}")
     ApiCmd::Search(w, query) => get(ws(w) + "/search?q=\{url_encode(query)}")
+    ApiCmd::AssetInfo(w, hash) => get(ws(w) + "/assets/\{url_encode(hash)}/info")
+    ApiCmd::ListAssets(w) => get(ws(w) + "/assets")
+    ApiCmd::DeleteAsset(w, hash, force) => del(ws(w) + "/assets/\{url_encode(hash)}" + (if force { "?force=true" } else { "" }))
     ApiCmd::UploadAsset(w, name, _) => Route::{ method: "PUT", path: ws(w) + "/assets?name=\{url_encode(name)}", body: "" }
-    ApiCmd::Import(w, name, _) => post(ws(w) + "/import?name=\{url_encode(name)}", "")
+    ApiCmd::Import(w, name, content) =>
+    if ascii_lower(name).ends_with(".zip") {
+      post(ws(w) + "/import/zip", "{\"data_base64\":\{q(content)}}")
+    } else {
+      post(ws(w) + "/import/markdown", "{\"name\":\{q(name)},\"content\":\{q(content)}}")
+    }
     ApiCmd::Export(w, p, f) => {
       let format = if f == ExportFormat::Zip { "zip" } else { "md" }
-      get(ws(w) + "/doc/export?path=\{url_encode(p)}&format=\{format}")
+      get(ws(w) + "/export/doc?path=\{url_encode(p)}&format=\{format}")
     }
-    ApiCmd::ShareOf(w, p) => get(ws(w) + "/share?path=\{url_encode(p)}")
-    ApiCmd::SetShare(w, p, on) => Route::{ method: "PUT", path: ws(w) + "/share", body: "{\"path\":\{q(p)},\"enabled\":\{on}}" }
+    ApiCmd::ExportWorkspace(w) => get(ws(w) + "/export/workspace")
+    ApiCmd::ListShares(w) => get(ws(w) + "/shares")
+    ApiCmd::CreateShare(w, p) => post(ws(w) + "/shares", "{\"path\":\{q(p)}}")
+    ApiCmd::RevokeShare(w, token) => del(ws(w) + "/shares/\{url_encode(token)}")
     ApiCmd::Subscribe(w) => get(ws(w) + "/events")
   }
 }
@@ -397,19 +558,33 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::AcceptInvite(_) => "workspace.invites.accept"
     ApiCmd::ListDocs(_) => "doc.list"
     ApiCmd::ListTrash(_) => "doc.trash.list"
-    ApiCmd::OpenDoc(_, _) => "doc.read"
+    ApiCmd::OpenDoc(_, _) => "doc.get"
     ApiCmd::WriteDoc(_, _, _, _) => "doc.write"
+    ApiCmd::EditDoc(_, _, _, _) => "doc.edit"
     ApiCmd::CreateDoc(_, _, _) => "doc.create"
     ApiCmd::MoveDoc(_, _, _) => "doc.move"
     ApiCmd::TrashDoc(_, _) => "doc.delete"
-    ApiCmd::RestoreDoc(_, _) => "doc.restore"
+    ApiCmd::RestoreDoc(_, _) => "doc.trash.restore"
     ApiCmd::Search(_, _) => "doc.search"
+    ApiCmd::AssetInfo(_, _) => "asset.info"
+    ApiCmd::ListAssets(_) => "asset.list"
+    ApiCmd::DeleteAsset(_, _, _) => "asset.delete"
     ApiCmd::UploadAsset(_, _, _) => "asset.upload"
-    ApiCmd::Import(_, _, _) => "doc.import"
-    ApiCmd::Export(_, _, _) => "doc.export"
-    ApiCmd::ShareOf(_, _) => "share.get"
-    ApiCmd::SetShare(_, _, _) => "share.set"
-    ApiCmd::Subscribe(_) => "events.subscribe"
+    ApiCmd::Import(_, name, _) => if ascii_lower(name).ends_with(".zip") { "import.zip" } else { "import.markdown" }
+    ApiCmd::Export(_, _, _) => "export.doc"
+    ApiCmd::ExportWorkspace(_) => "export.workspace"
+    ApiCmd::ListShares(_) => "share.list"
+    ApiCmd::CreateShare(_, _) => "share.create"
+    ApiCmd::RevokeShare(_, _) => "share.revoke"
+    ApiCmd::Subscribe(_) => "events"
+  }
+}
+
+///| Whether the page saves the answer as a file (`{ name, content_type, data_base64 }`) rather than handing it over.
+pub fn ApiCmd::is_download(self : ApiCmd) -> Bool {
+  match self {
+    ApiCmd::Export(_, _, _) | ApiCmd::ExportWorkspace(_) => true
+    _ => false
   }
 }
 
