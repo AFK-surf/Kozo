@@ -1,0 +1,155 @@
+// Frame budgets: what a frame costs on the native Tester for the editor and the drawer at their largest (a 200-block
+// mixed CJK/English document, the 10,000-document tree), gated in CI by scripts/check-frame-bench.py so a change
+// that brings back whole-document work per keystroke fails there, not in a browser weeks later.
+
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+///| `n` blocks: headings, list items, quotes, numbered items and paragraphs of mixed CJK and English.
+fn bench_doc(n : Int) -> String {
+  let words = ["The quick brown fox ", "纸面与墨水在安静的栏中沉淀，", "jumps over the lazy dog ", "排版引擎逐字测量每一行的宽度，", "while paper and ink settle "]
+  let out : Array[String] = ["# 长文档 A Long Document"]
+  for i in 1..<n {
+    let body : Array[String] = []
+    for j in 0..<4 {
+      body.push(words[(i + j) % 5])
+    }
+    let b = body.join("")
+    out.push(match i % 10 {
+      3 => "## 第 \{i} 节 Section \{i}"
+      5 => "- " + b
+      7 => "> " + b
+      9 => "1. " + b
+      _ => b
+    })
+  }
+  out.join("\n\n") + "\n"
+}
+
+fn bench_writing(md : String) -> (ui::Tester, App) {
+  let (app, _) = mock_app()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames_unjudged(true)
+  t.frames(20)
+  app.doc.load(md)
+  app.fields.clear()
+  app.refresh()
+  t.frames(5)
+  app.doc.set_caret(1, 100000)
+  app.settle()
+  t.frames(3)
+  (t, app)
+}
+
+bench "frame: keystroke, 200-block document" {
+  let (t, _) = bench_writing(bench_doc(200))
+  bench_loop {
+    t.type_text("a")
+    t.frames(1)
+  }
+}
+
+bench "frame: Enter then Backspace, 200-block document" {
+  let (t, _) = bench_writing(bench_doc(200))
+  bench_loop {
+    t.key(ui::key_enter)
+    t.frames(1)
+    t.key(ui::key_code_backspace)
+    t.frames(1)
+  }
+}
+
+bench "frame: theme switch, 200-block document" {
+  let (t, app) = bench_writing(bench_doc(200))
+  let mut dark = false
+  bench_loop {
+    dark = !dark
+    app.theme.set(if dark { kozo_core::PaperTheme::Dark } else { kozo_core::PaperTheme::Light })
+    t.frames(1)
+  }
+}
+
+bench "frame: font switch, 200-block document" {
+  let (t, app) = bench_writing(bench_doc(200))
+  let mut serif = false
+  bench_loop {
+    serif = !serif
+    app.set_font(if serif { kozo_core::FontPreset::Serif } else { kozo_core::FontPreset::Sans })
+    t.frames(1)
+  }
+}
+
+bench "frame: open a 200-block document" {
+  let (t, app) = bench_writing(bench_doc(200))
+  let a = bench_doc(200)
+  let b = bench_doc(199)
+  let mut flip = false
+  bench_loop {
+    flip = !flip
+    app.doc.load(if flip { b } else { a })
+    app.fields.clear()
+    app.refresh()
+    t.frames(1)
+  }
+}
+
+///| The drawer over 25 top folders each nesting 10 deep, 40 documents in each of the 250 (10,000), every one open.
+fn bench_drawer() -> (ui::Tester, App) {
+  let (app, server) = mock_app()
+  let pad2 = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { n.to_string() } }
+  for top in 0..<25 {
+    let mut folder = "t\{pad2(top)}"
+    for level in 0..<10 {
+      if level > 0 {
+        folder = folder + "/f\{pad2(level)}"
+      }
+      for d in 0..<40 {
+        server.seed("ws_personal", "\{folder}/note-\{pad2(d)}.md", "# n\n")
+      }
+    }
+  }
+  app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames_unjudged(true)
+  t.frames(20)
+  app.drawer.set(true)
+  t.frames(40)
+  for _ in 0..<40 {
+    let mut asked = false
+    for f in app.tree.open_folders() {
+      match app.tree.find(f) {
+        Some(n) => {
+          if n.has_more && !n.loading {
+            app.load_folder(f, more=true)
+            asked = true
+          }
+          for c in n.folders.copy() {
+            if !app.tree.node(c.path).expanded {
+              app.toggle_folder(c.path)
+              asked = true
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    t.frames(2)
+    if !asked {
+      break
+    }
+  }
+  (t, app)
+}
+
+bench "frame: fold and unfold a top folder, 10,000-document drawer" {
+  let (t, app) = bench_drawer()
+  t.frames(10)
+  bench_loop {
+    app.toggle_folder("t00")
+    t.frames(1)
+    app.toggle_folder("t00")
+    t.frames(1)
+  }
+}
