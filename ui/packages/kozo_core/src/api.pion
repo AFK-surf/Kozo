@@ -272,8 +272,17 @@ pub enum ApiCmd {
   ///| Invite secret.
   AcceptInvite(String)
   // documents, by path
-  ///| Workspace.
+  ///| Workspace: every document, titled (`doc.list` of the whole tree; the drawer lists a folder at a time instead).
   ListDocs(String)
+  ///| Workspace, folder ("" the top), cursor ("" its first page), most items: one page of the folder's own folders and
+  ///| documents (`doc.list` with `recursive=false`: one directory listing, no file read).
+  ListFolder(String, String, String, Int)
+  ///| Workspace, path: a new, empty folder.
+  CreateFolder(String, String)
+  ///| Workspace, from, to: a folder moved or renamed with everything in it.
+  MoveFolder(String, String, String)
+  ///| Workspace, path, its documents to the trash with it (else only an empty folder).
+  DeleteFolder(String, String, Bool)
   ListTrash(String)
   ///| Workspace, path.
   OpenDoc(String, String)
@@ -351,6 +360,15 @@ pub enum ApiEvent {
   Joined(Workspace)
   ///| Workspace, docs.
   Docs(String, Array[DocMeta])
+  ///| Workspace, folder, the cursor it was asked from, its folders, its documents (titled by file name), the next
+  ///| page's cursor ("" none), whether there is more.
+  FolderPage(String, String, String, Array[FolderMeta], Array[DocMeta], String, Bool)
+  ///| Workspace, the folder made.
+  FolderCreated(String, FolderMeta)
+  ///| A folder moved (ours, or SSE `folder.moved`): workspace, from, to.
+  FolderMoved(String, String, String)
+  ///| A folder deleted (ours, or SSE `folder.deleted`): workspace, path.
+  FolderDeleted(String, String)
   Trash(String, Array[Trashed])
   ///| Doc, Markdown, the media it uses (sizes 0 until `AssetSized`).
   DocOpened(DocMeta, String, Array[Asset])
@@ -514,6 +532,13 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::AcceptInvite(secret) => post("/api/v1/invites/accept", "{\"secret\":\{q(secret)}}")
     // Titles, fonts and tags too (the start of each file), so the list reads as titles.
     ApiCmd::ListDocs(w) => get(ws(w) + "/docs?detail=true")
+    ApiCmd::ListFolder(w, folder, cursor, limit) => {
+      let from = if cursor == "" { "" } else { "&cursor=\{url_encode(cursor)}" }
+      get(ws(w) + "/docs?folder=\{url_encode(folder)}&recursive=false&limit=\{limit}\{from}")
+    }
+    ApiCmd::CreateFolder(w, p) => post(ws(w) + "/folders", "{\"path\":\{q(p)}}")
+    ApiCmd::MoveFolder(w, from, to) => post(ws(w) + "/folders/move", "{\"from\":\{q(from)},\"to\":\{q(to)}}")
+    ApiCmd::DeleteFolder(w, p, recursive) => del(ws(w) + "/folders?path=\{url_encode(p)}&recursive=\{recursive}")
     ApiCmd::ListTrash(w) => get(ws(w) + "/trash")
     ApiCmd::OpenDoc(w, p) => get(ws(w) + "/doc?path=\{url_encode(p)}")
     ApiCmd::WriteDoc(w, p, md, rev) =>
@@ -568,6 +593,10 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::RevokeInvite(_, _) => "workspace.invites.revoke"
     ApiCmd::AcceptInvite(_) => "workspace.invites.accept"
     ApiCmd::ListDocs(_) => "doc.list"
+    ApiCmd::ListFolder(_, _, _, _) => "doc.list"
+    ApiCmd::CreateFolder(_, _) => "folder.create"
+    ApiCmd::MoveFolder(_, _, _) => "folder.move"
+    ApiCmd::DeleteFolder(_, _, _) => "folder.delete"
     ApiCmd::ListTrash(_) => "doc.trash.list"
     ApiCmd::OpenDoc(_, _) => "doc.get"
     ApiCmd::WriteDoc(_, _, _, _) => "doc.write"

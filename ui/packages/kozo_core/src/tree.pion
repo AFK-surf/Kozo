@@ -1,0 +1,662 @@
+///| The documents drawer's folder tree, as far as it has been loaded: each folder is listed on its own, a page at a
+///| time (`doc.list` with `recursive=false`, `ApiCmd::ListFolder`), only once it is opened. Nothing here reads more
+///| of the workspace than the folders shown, so a workspace of 10,000 documents lists as fast as one of ten.
+///|
+///| Pure: the app keeps one `FolderTree` per workspace, tells it what the server answered and what changed, and shows
+///| `rows()`, the lines a reader sees with every open folder unfolded.
+
+///| One folder in a listing (`doc.list`'s `folders`).
+#derive(Eq)
+pub struct FolderMeta {
+  pub path : String
+  pub name : String
+}
+
+///| A folder of the tree: what of it is loaded.
+pub struct FolderNode {
+  pub path : String
+  ///| Its first page has come.
+  pub mut loaded : Bool
+  ///| A page of it is asked for and not answered yet.
+  pub mut loading : Bool
+  pub mut expanded : Bool
+  ///| Its own folders, then its own documents, each by path (as the server lists them).
+  pub folders : Array[FolderMeta]
+  pub docs : Array[DocMeta]
+  ///| Where its next page starts ("" none).
+  pub mut next_cursor : String
+  pub mut has_more : Bool
+}
+
+///| One line of the drawer's list.
+#derive(Eq)
+pub enum TreeRow {
+  ///| Path, name, depth, open, its first page on the way.
+  FolderRow(String, String, Int, Bool, Bool)
+  ///| The document, its depth.
+  DocRow(DocMeta, Int)
+  ///| The rest of a folder: its path, the depth of its items, a page asked for.
+  MoreRow(String, Int, Bool)
+}
+
+///| What names a row in the drawer's list (one per folder, document or folder's rest).
+pub fn TreeRow::key(self : TreeRow) -> String {
+  match self {
+    TreeRow::FolderRow(path, _, _, _, _) => "f:" + path
+    TreeRow::DocRow(d, _) => "d:" + d.path
+    TreeRow::MoreRow(path, _, _) => "m:" + path
+  }
+}
+
+pub fn TreeRow::depth(self : TreeRow) -> Int {
+  match self {
+    TreeRow::FolderRow(_, _, depth, _, _) => depth
+    TreeRow::DocRow(_, depth) => depth
+    TreeRow::MoreRow(_, depth, _) => depth
+  }
+}
+
+///| How many documents (or folders) a page of a folder holds at most, as the drawer asks for them.
+pub let folder_page : Int = 100
+
+pub struct FolderTree {
+  nodes : Map[String, FolderNode]
+  ///| Titles learned from opening or saving a document (a listing names one by its file).
+  titles : Map[String, String]
+  ///| The open document, marked in the rows.
+  pub mut active : String
+}
+
+pub fn FolderTree::new() -> FolderTree {
+  FolderTree::{ nodes: Map::new(), titles: Map::new(), active: "" }
+}
+
+///| Forgets everything (another workspace).
+pub fn FolderTree::reset(self : FolderTree) -> Unit {
+  self.nodes.clear()
+  self.titles.clear()
+  self.active = ""
+}
+
+///| The folder at `path` ("" the top), made empty and closed when not known yet (the top is always open).
+pub fn FolderTree::node(self : FolderTree, path : String) -> FolderNode {
+  match self.nodes.get(path) {
+    Some(n) => n
+    None => {
+      let n = FolderNode::{
+        path,
+        loaded: false,
+        loading: false,
+        expanded: path == "",
+        folders: [],
+        docs: [],
+        next_cursor: "",
+        has_more: false,
+      }
+      self.nodes.set(path, n)
+      n
+    }
+  }
+}
+
+pub fn FolderTree::find(self : FolderTree, path : String) -> Option[FolderNode] {
+  self.nodes.get(path)
+}
+
+///| A page of `folder` is asked for: the cursor to ask from ("" its first), or `None` when one is on its way already
+///| (or there is no more of it).
+pub fn FolderTree::begin_load(self : FolderTree, folder : String, more~ : Bool = false) -> Option[String] {
+  let n = self.node(folder)
+  if n.loading || (more && !n.has_more) {
+    return None
+  }
+  n.loading = true
+  Some(if more { n.next_cursor } else { "" })
+}
+
+///| A page of `folder` answered: from its start (`cursor` "", what was there is replaced, folders opened stay open)
+///| or after what is loaded (appended, nothing twice).
+pub fn FolderTree::page(
+  self : FolderTree,
+  folder : String,
+  cursor : String,
+  folders : Array[FolderMeta],
+  docs : Array[DocMeta],
+  next_cursor : String,
+  has_more : Bool,
+) -> Unit {
+  let n = self.node(folder)
+  if cursor == "" {
+    n.folders.clear()
+    n.docs.clear()
+  }
+  let have : Map[String, Bool] = Map::new()
+  for f in n.folders {
+    have.set("f:" + f.path, true)
+  }
+  for d in n.docs {
+    have.set("d:" + d.path, true)
+  }
+  for f in folders {
+    if !have.contains("f:" + f.path) {
+      n.folders.push(f)
+    }
+  }
+  for d in docs {
+    if !have.contains("d:" + d.path) {
+      n.docs.push(self.titled(d))
+    }
+  }
+  n.loaded = true
+  n.loading = false
+  n.next_cursor = next_cursor
+  n.has_more = has_more
+}
+
+///| A page asked for did not come (it failed): it may be asked for again.
+pub fn FolderTree::load_failed(self : FolderTree, folder : String) -> Unit {
+  match self.nodes.get(folder) {
+    Some(n) => n.loading = false
+    None => ()
+  }
+}
+
+fn FolderTree::titled(self : FolderTree, d : DocMeta) -> DocMeta {
+  match self.titles.get(d.path) {
+    Some(t) => DocMeta::{ path: d.path, title: t, rev: d.rev, updated_at: d.updated_at }
+    None => d
+  }
+}
+
+///| Opens or closes a folder; true when it opens unloaded (its first page should be asked for).
+pub fn FolderTree::toggle(self : FolderTree, folder : String) -> Bool {
+  let n = self.node(folder)
+  n.expanded = !n.expanded
+  n.expanded && !n.loaded && !n.loading
+}
+
+///| Opens every folder above `path` (a document's or a folder's): those still to be loaded, from the top down.
+pub fn FolderTree::expand_to(self : FolderTree, path : String) -> Array[String] {
+  let out : Array[String] = []
+  let parts = path.split("/")
+  let mut at = ""
+  for i in 0..<(parts.length() - 1) {
+    at = if at == "" { parts[i] } else { at + "/" + parts[i] }
+    let n = self.node(at)
+    n.expanded = true
+    if !n.loaded && !n.loading {
+      out.push(at)
+    }
+  }
+  out
+}
+
+///| The folders open now (the top first), that are loaded: what to list again when the tree changed elsewhere.
+pub fn FolderTree::open_folders(self : FolderTree) -> Array[String] {
+  let out : Array[String] = []
+  self.walk_open("", out)
+  out
+}
+
+fn FolderTree::walk_open(self : FolderTree, folder : String, out : Array[String]) -> Unit {
+  match self.nodes.get(folder) {
+    Some(n) =>
+    if n.expanded && n.loaded {
+      out.push(folder)
+      for f in n.folders {
+        self.walk_open(f.path, out)
+      }
+    }
+    None => ()
+  }
+}
+
+///| How many of a folder's items are loaded (what a reload asks for again, so it does not fold back).
+pub fn FolderTree::loaded_count(self : FolderTree, folder : String) -> Int {
+  match self.nodes.get(folder) {
+    Some(n) => n.folders.length() + n.docs.length()
+    None => 0
+  }
+}
+
+///| Byte order, as the server sorts paths.
+pub fn compare_paths(a : String, b : String) -> Int {
+  let n = if a.length() < b.length() { a.length() } else { b.length() }
+  for i in 0..<n {
+    let x = a.code_unit_at(i)
+    let y = b.code_unit_at(i)
+    if x != y {
+      return if x < y { -1 } else { 1 }
+    }
+  }
+  a.length() - b.length()
+}
+
+///| A document's title as learned from the document itself (opened or saved): its line shows it from now on.
+pub fn FolderTree::set_title(self : FolderTree, path : String, title : String) -> Bool {
+  if title == "" {
+    return false
+  }
+  let was = self.titles.get(path)
+  self.titles.set(path, title)
+  match self.nodes.get(folder_of(path)) {
+    Some(n) => {
+      for i in 0..<n.docs.length() {
+        let d = n.docs[i]
+        if d.path == path {
+          if d.title == title {
+            return false
+          }
+          n.docs[i] = DocMeta::{ path, title, rev: d.rev, updated_at: d.updated_at }
+          return true
+        }
+      }
+    }
+    None => ()
+  }
+  was != Some(title)
+}
+
+///| A document there now (made, restored, moved in): in its folder's list, where it sorts, when that folder is
+///| loaded and the document is not past what is loaded of it (it comes with a later page then).
+pub fn FolderTree::add_doc(self : FolderTree, d : DocMeta) -> Unit {
+  if d.title != "" && d.title != stem_of(d.path) {
+    self.titles.set(d.path, d.title)
+  }
+  match self.nodes.get(folder_of(d.path)) {
+    Some(n) =>
+    if n.loaded {
+      let list = n.docs
+      for i in 0..<list.length() {
+        if list[i].path == d.path {
+          list[i] = self.titled(d)
+          return
+        }
+      }
+      let at = insert_at(list.length(), fn(i) { compare_paths(list[i].path, d.path) })
+      if at == list.length() && n.has_more {
+        return
+      }
+      insert_doc(list, at, self.titled(d))
+    }
+    None => ()
+  }
+}
+
+///| The file name without its folder and `.md`: what a listing titles a document by.
+pub fn stem_of(path : String) -> String {
+  let b = base_of(path)
+  if b.ends_with(".md") { b.slice(0, b.length() - 3) } else { b }
+}
+
+///| Where an item goes among `n` sorted ones (`cmp(i)` < 0: item `i` comes before it).
+fn insert_at(n : Int, cmp : (Int) -> Int) -> Int {
+  let mut lo = 0
+  let mut hi = n
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if cmp(mid) < 0 {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  lo
+}
+
+fn insert_doc(list : Array[DocMeta], at : Int, d : DocMeta) -> Unit {
+  list.push(d)
+  let mut i = list.length() - 1
+  while i > at {
+    list.swap(i, i - 1)
+    i -= 1
+  }
+}
+
+fn insert_folder(list : Array[FolderMeta], at : Int, f : FolderMeta) -> Unit {
+  list.push(f)
+  let mut i = list.length() - 1
+  while i > at {
+    list.swap(i, i - 1)
+    i -= 1
+  }
+}
+
+fn without_doc(list : Array[DocMeta], path : String) -> Bool {
+  let kept : Array[DocMeta] = []
+  for d in list {
+    if d.path != path {
+      kept.push(d)
+    }
+  }
+  if kept.length() == list.length() {
+    return false
+  }
+  list.clear()
+  list.extend(kept)
+  true
+}
+
+fn without_folder(list : Array[FolderMeta], path : String) -> Bool {
+  let kept : Array[FolderMeta] = []
+  for f in list {
+    if f.path != path {
+      kept.push(f)
+    }
+  }
+  if kept.length() == list.length() {
+    return false
+  }
+  list.clear()
+  list.extend(kept)
+  true
+}
+
+///| A document gone (to the trash, or moved away).
+pub fn FolderTree::remove_doc(self : FolderTree, path : String) -> Unit {
+  match self.nodes.get(folder_of(path)) {
+    Some(n) => ignore(without_doc(n.docs, path))
+    None => ()
+  }
+}
+
+///| A document moved: out of its folder, into the other (when that is loaded), its title with it.
+pub fn FolderTree::move_doc(self : FolderTree, from : String, to : String) -> Unit {
+  let mut meta : Option[DocMeta] = None
+  match self.nodes.get(folder_of(from)) {
+    Some(n) => {
+      for d in n.docs {
+        if d.path == from {
+          meta = Some(d.at(to))
+        }
+      }
+    }
+    None => ()
+  }
+  match self.titles.get(from) {
+    Some(t) => {
+      self.titles.remove(from)
+      self.titles.set(to, t)
+    }
+    None => ()
+  }
+  self.remove_doc(from)
+  let d = match meta {
+    Some(m) => m
+    None => DocMeta::{ path: to, title: stem_of(to), rev: "", updated_at: 0L }
+  }
+  self.add_doc(d)
+  if self.active == from {
+    self.active = to
+  }
+}
+
+///| A folder made: in its parent's list (when loaded), where it sorts.
+pub fn FolderTree::add_folder(self : FolderTree, f : FolderMeta) -> Unit {
+  match self.nodes.get(folder_of(f.path)) {
+    Some(n) =>
+    if n.loaded {
+      for g in n.folders {
+        if g.path == f.path {
+          return
+        }
+      }
+      let list = n.folders
+      let at = insert_at(list.length(), fn(i) { compare_paths(list[i].path, f.path) })
+      // A folder sorting past what is loaded comes with a later page (folders are listed before documents).
+      if at == list.length() && n.has_more && n.docs.length() == 0 {
+        return
+      }
+      insert_folder(list, at, f)
+    }
+    None => ()
+  }
+}
+
+///| `path` with its `from` part (a folder) now `to`: `path` itself or below it; else as it is.
+pub fn rebase_path(path : String, from : String, to : String) -> String {
+  if path == from {
+    to
+  } else if path.starts_with(from + "/") {
+    to + path.slice(from.length(), path.length())
+  } else {
+    path
+  }
+}
+
+///| A folder moved with everything in it: out of its parent, into the other, and everything known below it (what is
+///| loaded, what is open, titles, the open document) where it is now.
+pub fn FolderTree::move_folder(self : FolderTree, from : String, to : String) -> Unit {
+  match self.nodes.get(folder_of(from)) {
+    Some(n) => ignore(without_folder(n.folders, from))
+    None => ()
+  }
+  let moved : Array[(String, FolderNode)] = []
+  for k in self.nodes.keys() {
+    if k == from || k.starts_with(from + "/") {
+      match self.nodes.get(k) {
+        Some(n) => moved.push((k, n))
+        None => ()
+      }
+    }
+  }
+  for m in moved {
+    self.nodes.remove(m.0)
+  }
+  for m in moved {
+    let (k, n) = m
+    let folders : Array[FolderMeta] = []
+    for f in n.folders {
+      folders.push(FolderMeta::{ path: rebase_path(f.path, from, to), name: f.name })
+    }
+    let docs : Array[DocMeta] = []
+    for d in n.docs {
+      docs.push(d.at(rebase_path(d.path, from, to)))
+    }
+    let at = rebase_path(k, from, to)
+    self.nodes.set(at, FolderNode::{
+      path: at,
+      loaded: n.loaded,
+      loading: false,
+      expanded: n.expanded,
+      folders,
+      docs,
+      next_cursor: if n.next_cursor == "" { "" } else { n.next_cursor.slice(0, 2) + rebase_path(n.next_cursor.slice(2, n.next_cursor.length()), from, to) },
+      has_more: n.has_more,
+    })
+  }
+  let titled : Array[(String, String)] = []
+  for k in self.titles.keys() {
+    if k.starts_with(from + "/") {
+      match self.titles.get(k) {
+        Some(t) => titled.push((k, t))
+        None => ()
+      }
+    }
+  }
+  for t in titled {
+    self.titles.remove(t.0)
+    self.titles.set(rebase_path(t.0, from, to), t.1)
+  }
+  self.active = rebase_path(self.active, from, to)
+  self.add_folder(FolderMeta::{ path: to, name: base_of(to) })
+}
+
+///| A folder deleted: out of its parent's list, and everything known below it forgotten.
+pub fn FolderTree::remove_folder(self : FolderTree, path : String) -> Unit {
+  match self.nodes.get(folder_of(path)) {
+    Some(n) => ignore(without_folder(n.folders, path))
+    None => ()
+  }
+  let gone : Array[String] = []
+  for k in self.nodes.keys() {
+    if k == path || k.starts_with(path + "/") {
+      gone.push(k)
+    }
+  }
+  for k in gone {
+    self.nodes.remove(k)
+  }
+}
+
+///| The lines shown: the top's folders (each open one unfolded below it), then its documents, then its rest; depth 0
+///| at the top.
+pub fn FolderTree::rows(self : FolderTree) -> Array[TreeRow] {
+  let out : Array[TreeRow] = []
+  self.rows_of("", 0, out)
+  out
+}
+
+fn FolderTree::rows_of(self : FolderTree, folder : String, depth : Int, out : Array[TreeRow]) -> Unit {
+  let n = match self.nodes.get(folder) {
+    Some(n) => n
+    None => return
+  }
+  for f in n.folders {
+    let child = self.nodes.get(f.path)
+    let (open, loading) = match child {
+      Some(c) => (c.expanded, c.expanded && c.loading && !c.loaded)
+      None => (false, false)
+    }
+    out.push(TreeRow::FolderRow(f.path, f.name, depth, open, loading))
+    if open {
+      self.rows_of(f.path, depth + 1, out)
+    }
+  }
+  for d in n.docs {
+    out.push(TreeRow::DocRow(d, depth))
+  }
+  if n.has_more {
+    out.push(TreeRow::MoreRow(folder, depth, n.loading))
+  }
+}
+
+///| The loaded folders and documents whose name, title or path holds every word of `query` (any case), at most
+///| `most`: documents first, by path; then folders.
+pub fn FolderTree::filter(self : FolderTree, query : String, most~ : Int = 500) -> Array[TreeRow] {
+  let words : Array[String] = []
+  for w in ascii_lower(trim(query)).split(" ") {
+    if w != "" {
+      words.push(w)
+    }
+  }
+  let docs : Array[TreeRow] = []
+  let folders : Array[TreeRow] = []
+  if words.length() == 0 {
+    return docs
+  }
+  let holds = fn(hay : String) -> Bool {
+    for w in words {
+      if !hay.contains(w) {
+        return false
+      }
+    }
+    true
+  }
+  for k in self.nodes.keys() {
+    match self.nodes.get(k) {
+      Some(n) => {
+        for d in n.docs {
+          if docs.length() < most && holds(ascii_lower(d.title + " " + d.path)) {
+            docs.push(TreeRow::DocRow(d, 0))
+          }
+        }
+        for f in n.folders {
+          if folders.length() < most && holds(ascii_lower(f.path)) {
+            folders.push(TreeRow::FolderRow(f.path, f.name, 0, false, false))
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let by = fn(a : TreeRow, b : TreeRow) -> Int { compare_paths(a.key(), b.key()) }
+  sort_rows(docs, by)
+  sort_rows(folders, by)
+  for f in folders {
+    if docs.length() < most {
+      docs.push(f)
+    }
+  }
+  docs
+}
+
+///| Merge sort by `cmp` (stable).
+fn sort_rows(list : Array[TreeRow], cmp : (TreeRow, TreeRow) -> Int) -> Unit {
+  let n = list.length()
+  if n < 2 {
+    return
+  }
+  let mut src = list.copy()
+  let mut dst = list.copy()
+  let mut width = 1
+  while width < n {
+    let mut lo = 0
+    while lo < n {
+      let mid = if lo + width < n { lo + width } else { n }
+      let hi = if lo + 2 * width < n { lo + 2 * width } else { n }
+      let mut i = lo
+      let mut j = mid
+      let mut k = lo
+      while k < hi {
+        if i < mid && (j >= hi || cmp(src[i], src[j]) <= 0) {
+          dst[k] = src[i]
+          i += 1
+        } else {
+          dst[k] = src[j]
+          j += 1
+        }
+        k += 1
+      }
+      lo = hi
+    }
+    let t = src
+    src = dst
+    dst = t
+    width *= 2
+  }
+  for i in 0..<n {
+    list[i] = src[i]
+  }
+}
+
+///| Every loaded document (the palette's).
+pub fn FolderTree::docs(self : FolderTree) -> Array[DocMeta] {
+  let out : Array[DocMeta] = []
+  for k in self.nodes.keys() {
+    match self.nodes.get(k) {
+      Some(n) => {
+        for d in n.docs {
+          out.push(d)
+        }
+      }
+      None => ()
+    }
+  }
+  out
+}
+
+///| The first document of `folder` as loaded (what opens when the open one goes), else of the top.
+pub fn FolderTree::first_doc(self : FolderTree, folder : String) -> Option[DocMeta] {
+  for f in [folder, ""] {
+    match self.nodes.get(f) {
+      Some(n) => if n.docs.length() > 0 { return Some(n.docs[0]) }
+      None => ()
+    }
+  }
+  None
+}
+
+///| What a list shows of `count` rows of `row_h` points in a window `view_h` tall scrolled to `top`, with `extra` rows
+///| above and below: `(first, past_last)`. The drawer's list itself is Invar's (`View::list_reused`, windowed the same
+///| way); this is the arithmetic, tested on its own.
+pub fn window_of(count : Int, row_h : Double, top : Double, view_h : Double, extra~ : Int = 4) -> (Int, Int) {
+  if count <= 0 || row_h <= 0.0 {
+    return (0, 0)
+  }
+  let first = (top / row_h).floor().to_int() - extra
+  let last = ((top + view_h) / row_h).ceil().to_int() + extra
+  let a = if first < 0 { 0 } else if first > count { count } else { first }
+  let b = if last > count { count } else if last < a { a } else { last }
+  (a, b)
+}

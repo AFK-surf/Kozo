@@ -29,6 +29,18 @@ test "commands map onto their ops.gleam routes, method, query and body" {
   route_is(ApiCmd::AcceptInvite("s3"), "POST", "/api/v1/invites/accept", "{\"secret\":\"s3\"}")
   // Documents: the path is a query or body argument, never a segment.
   route_is(ApiCmd::ListDocs("w"), "GET", "/api/v1/workspaces/w/docs?detail=true", "")
+  // A folder at a time, a page at a time (`doc.list` with `recursive=false`: no file read).
+  route_is(ApiCmd::ListFolder("w", "", "", 100), "GET", "/api/v1/workspaces/w/docs?folder=&recursive=false&limit=100", "")
+  route_is(
+    ApiCmd::ListFolder("w", "notes/日记", "d:notes/日记/a.md", 50),
+    "GET",
+    "/api/v1/workspaces/w/docs?folder=notes%2F%E6%97%A5%E8%AE%B0&recursive=false&limit=50&cursor=d%3Anotes%2F%E6%97%A5%E8%AE%B0%2Fa.md",
+    "",
+  )
+  route_is(ApiCmd::CreateFolder("w", "notes/daily"), "POST", "/api/v1/workspaces/w/folders", "{\"path\":\"notes/daily\"}")
+  route_is(ApiCmd::MoveFolder("w", "a", "b/a"), "POST", "/api/v1/workspaces/w/folders/move", "{\"from\":\"a\",\"to\":\"b/a\"}")
+  route_is(ApiCmd::DeleteFolder("w", "a b", true), "DELETE", "/api/v1/workspaces/w/folders?path=a%20b&recursive=true", "")
+  debug_assert(ApiCmd::ListFolder("w", "", "", 1).name() == "doc.list" && ApiCmd::DeleteFolder("w", "a", false).name() == "folder.delete", "names")
   route_is(ApiCmd::OpenDoc("w", "notes/paper-and-ink.md"), "GET", "/api/v1/workspaces/w/doc?path=notes%2Fpaper-and-ink.md", "")
   route_is(ApiCmd::WriteDoc("ws 1", "notes/a b.md", "a\"b\n", "r0"), "PUT", "/api/v1/workspaces/ws%201/doc", "{\"path\":\"notes/a b.md\",\"content\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}")
   route_is(ApiCmd::WriteDoc("w", "new.md", "x", ""), "PUT", "/api/v1/workspaces/w/doc", "{\"path\":\"new.md\",\"content\":\"x\"}")
@@ -298,6 +310,90 @@ test "control-plane answers decode into events" {
   match one(ApiCmd::ListDocs("w"), 503, "{\"code\":\"unavailable\",\"message\":\"storage unreachable\"}") {
     ApiEvent::Failed(op, why) => debug_assert(op == "doc.list" && why == "storage unreachable", why)
     _ => debug_assert(false, "failure")
+  }
+}
+
+test "folder answers decode into events" {
+  match one(
+    ApiCmd::ListFolder("w", "notes", "", 2),
+    200,
+    "{\"folders\":[{\"path\":\"notes/daily\",\"name\":\"daily\"}],\"docs\":[{\"path\":\"notes/a.md\",\"folder\":\"notes\",\"title\":\"a\",\"font\":null,\"tags\":[],\"size\":4,\"updated_at\":7}],\"next_cursor\":\"d:notes/a.md\",\"has_more\":true}",
+  ) {
+    ApiEvent::FolderPage(ws, folder, cursor, folders, docs, next, more) => {
+      debug_assert(ws == "w" && folder == "notes" && cursor == "", "which page")
+      debug_assert(folders == [FolderMeta::{ path: "notes/daily", name: "daily" }], "folders")
+      debug_assert(docs.length() == 1 && docs[0].path == "notes/a.md" && docs[0].title == "a", "docs")
+      debug_assert(next == "d:notes/a.md" && more, "the next page")
+    }
+    _ => debug_assert(false, "doc.list page")
+  }
+  match one(ApiCmd::ListFolder("w", "", "", 100), 200, "{\"folders\":[],\"docs\":[],\"next_cursor\":null,\"has_more\":false}") {
+    ApiEvent::FolderPage(_, _, _, f, d, next, more) => debug_assert(f.length() == 0 && d.length() == 0 && next == "" && !more, "empty")
+    _ => debug_assert(false, "the last page")
+  }
+  match one(ApiCmd::CreateFolder("w", "Notes"), 200, "{\"folder\":{\"path\":\"notes\",\"name\":\"notes\"}}") {
+    ApiEvent::FolderCreated("w", f) => debug_assert(f.path == "notes", f.path)
+    _ => debug_assert(false, "folder.create")
+  }
+  match one(ApiCmd::MoveFolder("w", "a", "B"), 200, "{\"from\":\"a\",\"to\":\"b\",\"docs\":3}") {
+    ApiEvent::FolderMoved("w", "a", "b") => ()
+    _ => debug_assert(false, "folder.move: the server's name")
+  }
+  match one(ApiCmd::DeleteFolder("w", "a", false), 409, "{\"code\":\"folder_not_empty\",\"message\":\"the folder still holds 2 documents, folders or other files: a\"}") {
+    ApiEvent::Failed(op, why) => debug_assert(op == "folder.delete" && why.contains("still holds 2"), why)
+    _ => debug_assert(false, "refused")
+  }
+  match decode_sse("w", "folder.moved", "{\"from\":\"a\",\"to\":\"b/a\",\"actor\":\"usr_1\",\"ts\":1}") {
+    Some(ApiEvent::FolderMoved("w", "a", "b/a")) => ()
+    _ => debug_assert(false, "SSE folder.moved")
+  }
+  match decode_sse("w", "folder.deleted", "{\"path\":\"a\",\"actor\":\"usr_1\",\"ts\":1}") {
+    Some(ApiEvent::FolderDeleted("w", "a")) => ()
+    _ => debug_assert(false, "SSE folder.deleted")
+  }
+}
+
+test "the mock lists, makes, moves and deletes folders as the server does" {
+  let m = MockServer::new()
+  let page = fn(folder : String) -> (Array[FolderMeta], Array[DocMeta]) {
+    match m.handle(ApiCmd::ListFolder("ws_personal", folder, "", 100))[0] {
+      ApiEvent::FolderPage(_, _, _, f, d, _, _) => (f, d)
+      _ => ([], [])
+    }
+  }
+  let (top, loose) = page("")
+  debug_assert(top.length() == 2 && top[0].path == "journal" && top[1].path == "notes", "the top's folders")
+  debug_assert(loose.length() == 1 && loose[0].path == "ideas.md" && loose[0].title == "ideas", "titled by file name")
+  match m.handle(ApiCmd::CreateFolder("ws_personal", "notes/Daily Log"))[0] {
+    ApiEvent::FolderCreated(_, f) => debug_assert(f.path == "notes/daily-log", f.path)
+    _ => debug_assert(false, "made")
+  }
+  match m.handle(ApiCmd::CreateFolder("ws_personal", "notes/daily-log"))[0] {
+    ApiEvent::Failed(_, why) => debug_assert(why.contains("already"), why)
+    _ => debug_assert(false, "there already")
+  }
+  debug_assert(page("notes").0 == [FolderMeta::{ path: "notes/daily-log", name: "daily-log" }], "an empty folder is listed")
+  match m.handle(ApiCmd::MoveFolder("ws_personal", "notes", "notes/x"))[0] {
+    ApiEvent::Failed(_, why) => debug_assert(why.contains("into itself"), why)
+    _ => debug_assert(false, "never into itself")
+  }
+  match m.handle(ApiCmd::DeleteFolder("ws_personal", "notes", false))[0] {
+    ApiEvent::Failed(_, why) => debug_assert(why.contains("still holds"), why)
+    _ => debug_assert(false, "not empty")
+  }
+  match m.handle(ApiCmd::MoveFolder("ws_personal", "notes", "Archive"))[0] {
+    ApiEvent::FolderMoved(_, "notes", "archive") => ()
+    _ => debug_assert(false, "moved")
+  }
+  debug_assert(page("archive").1.length() == 2 && page("archive").0[0].path == "archive/daily-log", "with everything in it")
+  match m.handle(ApiCmd::DeleteFolder("ws_personal", "archive", true))[0] {
+    ApiEvent::FolderDeleted(_, "archive") => ()
+    _ => debug_assert(false, "deleted")
+  }
+  debug_assert(page("").0.length() == 1, "gone")
+  match m.handle(ApiCmd::ListTrash("ws_personal"))[0] {
+    ApiEvent::Trash(_, t) => debug_assert(t.length() == 3, "its documents in the trash: \{t.length()}")
+    _ => ()
   }
 }
 
