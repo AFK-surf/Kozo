@@ -2,14 +2,14 @@
 # Install the pinned beamc release (compiler + runtime archives) and print its version.
 # Never builds beamc from source.
 #
-#   scripts/fetch-beamc.sh            # -> ${BEAMC_CACHE_DIR:-~/.cache/kozo/beamc-v2026.12.7}/bin/beamc
+#   scripts/fetch-beamc.sh            # -> ${BEAMC_CACHE_DIR:-~/.cache/kozo/beamc-v2026.12.8}/bin/beamc
 #
 # Both archives are checked against the release's SHA256SUMS.txt, whose own hash is pinned
 # here, before anything is unpacked. An existing complete install is reused.
 set -euo pipefail
 
-VERSION=v2026.12.7
-SUMS_SHA256=b699267a4a7a051f4eb65eafb7c5ffb56bef6dcc13bc959b44fe6e38c0b7e343
+VERSION=v2026.12.8
+SUMS_SHA256=82332e03387b4183be01037eee9d38630a99ab42cfbe188bd9182c3a5bcc8b5c
 BASE_URL="https://github.com/AFK-surf/beamc/releases/download/$VERSION"
 DEST="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-$VERSION}"
 

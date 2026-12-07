@@ -2,7 +2,7 @@
 %% Collect what beamc compiles into the single-file `kozo` executable, from
 %% `gleam export erlang-shipment`:
 %%
-%%   release.escript SHIPMENT_DIR OVERRIDE_DIR OUT_DIR
+%%   release.escript SHIPMENT_DIR OUT_DIR
 %%
 %%   OUT_DIR/kozo_release.beam   every application's spec, in load and start order
 %%   OUT_DIR/kozo_boot.beam      the entry (server/native/kozo_boot.erl)
@@ -10,23 +10,18 @@
 %%                               on_load must run before every other one)
 %%   OUT_DIR/keep.txt            the modules beamc keeps when it tree-shakes
 %%
-%% A module in OVERRIDE_DIR/*.beam replaces the application's own (OTP's crypto and
-%% asn1rt_nif built to find their static NIF, its standard_error registered before it
-%% returns, the real kozo_web_assets).
-%% Nothing is read from this release at run time: no .boot, .app or .beam file.
+%% Every module is OTP's or the shipment's own, unchanged. Nothing is read from this
+%% release at run time: no .boot, .app or .beam file.
 %%
 %% KOZO_VERSION (vYYYY.M.N, optionally -suffix) is the version the executable reports;
 %% without it, gleam.toml's.
 -mode(compile).
 
-main([Shipment, OverrideDir, Out]) ->
+main([Shipment, Out]) ->
     code:add_pathsz(filelib:wildcard(filename:join(Shipment, "*/ebin"))),
     Apps = closure([kernel, stdlib, kozo], []),
     Specs = [spec(App) || App <- Apps],
     ok = filelib:ensure_path(Out),
-    Overrides = maps:from_list(
-        [{list_to_atom(filename:basename(F, ".beam")), F}
-         || F <- filelib:wildcard(filename:join(OverrideDir, "*.beam"))]),
     [KernelSpec | Rest] = Specs,
     kernel = element(2, KernelSpec),
     ok = compile_forms(Out, [
@@ -42,7 +37,7 @@ main([Shipment, OverrideDir, Out]) ->
     %% stdlib's zstd needs a NIF beamrt does not have; nothing in kozo may use it.
     Modules = [M || {application, _, Keys} <- Specs, M <- proplists:get_value(modules, Keys),
                     M =/= zstd],
-    Beams = [maps:get(M, Overrides, beam(M)) || M <- Modules],
+    Beams = [beam(M) || M <- Modules],
     Preloaded = filelib:wildcard(filename:join(code:lib_dir(erts), "ebin/*.beam")),
     Inputs = [filename:join(Out, "kozo_boot.beam"), filename:join(Out, "kozo_release.beam")]
         ++ Preloaded ++ Beams,
@@ -50,12 +45,7 @@ main([Shipment, OverrideDir, Out]) ->
     Keep = [kozo_boot, kozo_release | Modules],
     ok = file:write_file(filename:join(Out, "keep.txt"),
                          lists:join(",", [atom_to_list(M) || M <- Keep])),
-    case [M || M <- maps:keys(Overrides), not lists:member(M, Modules)] of
-        [] -> ok;
-        Missing -> error({overrides_without_module, Missing})
-    end,
-    io:format("release: ~b applications, ~b modules, overrides ~p~n",
-              [length(Apps), length(Modules), lists:sort(maps:keys(Overrides))]).
+    io:format("release: ~b applications, ~b modules~n", [length(Apps), length(Modules)]).
 
 %% Every application App needs, dependencies before dependents: the load and start order.
 closure([], Order) -> Order;
