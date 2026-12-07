@@ -48,12 +48,71 @@ fn setting_of(block : kozo_core::Block, t : Type) -> Setting {
 
 ///| The stretches of a block's words set apart from the rest, for `Field::sets`: inline marks faint, bold, italic,
 ///| code, struck words, links; and the whole in the preset's face.
-fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
+///| Worked out again only as what they depend on changes (the words shown, the theme, the face, the block's kind and
+///| its check): the field asks for them every time it is laid out or drawn.
+fn sets_of(app : App, b : signals::Signal[kozo_core::EditBlock]) -> (String) -> Array[ui::WordsSet] {
+  let last_key : signals::Ref[Int] = signals::ref_new(-1)
+  let last_shown : signals::Ref[String] = signals::ref_new("")
+  let last : signals::Ref[Array[ui::WordsSet]] = signals::ref_new([])
   fn(shown : String) -> Array[ui::WordsSet] {
-    let paper = paper_of(app.theme.get())
-    let t = type_of(app.font.get())
-    let i = app.index_of(block_id)
-    let block = if i >= 0 { app.doc.blocks[i].block } else { kozo_core::Block::Paragraph("") }
+    let theme = app.theme.get()
+    let font = app.font.get()
+    let block = b.get().block
+    let checked = match block {
+      kozo_core::Block::CheckItem(_, true, _) => true
+      _ => false
+    }
+    let level = match block {
+      kozo_core::Block::Heading(l, _) => l
+      _ => 0
+    }
+    let key = theme_key(theme) * 100000 + font_key(font) * 10000 + block_kind(block) * 100 + level * 10 + (if checked { 1 } else { 0 })
+    if key == last_key.v && shown == last_shown.v {
+      return last.v
+    }
+    let out = sets_made(paper_of(theme), type_of(font), block, shown)
+    last_key.v = key
+    last_shown.v = shown
+    last.v = out
+    out
+  }
+}
+
+fn theme_key(t : kozo_core::PaperTheme) -> Int {
+  match t {
+    kozo_core::PaperTheme::Light => 0
+    kozo_core::PaperTheme::Dark => 1
+    _ => 2
+  }
+}
+
+fn font_key(f : kozo_core::FontPreset) -> Int {
+  match f {
+    kozo_core::FontPreset::Sans => 0
+    kozo_core::FontPreset::Serif => 1
+    _ => 2
+  }
+}
+
+///| Which of the 11 kinds a block is (what its sets differ by beside its words).
+fn block_kind(block : kozo_core::Block) -> Int {
+  match block {
+    kozo_core::Block::Paragraph(_) => 0
+    kozo_core::Block::Heading(_, _) => 1
+    kozo_core::Block::BulletItem(_, _) => 2
+    kozo_core::Block::OrderedItem(_, _, _) => 3
+    kozo_core::Block::CheckItem(_, _, _) => 4
+    kozo_core::Block::Blockquote(_) => 5
+    kozo_core::Block::CodeBlock(_, _) => 6
+    kozo_core::Block::Divider => 7
+    kozo_core::Block::Image(_, _) => 8
+    kozo_core::Block::Video(_, _) => 9
+    kozo_core::Block::RawBlock => 10
+  }
+}
+
+fn sets_made(paper : Paper, t : Type, block : kozo_core::Block, shown : String) -> Array[ui::WordsSet] {
+  {
     let s = setting_of(block, t)
     let base_style = if s.mono {
       hostapi::style_mono
@@ -136,41 +195,71 @@ fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
   }
 }
 
-///| The page: a full-height scrolling sheet of paper with the column of blocks centred on it.
+///| How far under what covers the page's top a block brought into sight stands (ListPlace::bring's `offset`).
+pub let page_bring_offset : Double = -24.0
+
+///| A block's height before it is first laid out, as the page's list counts it (a paragraph of a line or two).
+let block_est : Double = 52.0
+
+///| The page: a full-height sheet of paper with the column of blocks centred on it, as a list windowed to what is in
+///| sight: only the blocks in sight (and a little past it) are made, so a document of 1,000 blocks opens, scrolls and
+///| changes its theme or face at what a screenful costs. Its own scroll fills the shell's (which then has nothing to
+///| scroll: the page is exactly the window's height).
 pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
   parent.box(fn(sheet : view::View) -> Unit {
     sheet
     .width_share(1.0)
-    .min_height(fn() { Some(sheet.window_h()) })
+    .height(fn() { Some(sheet.window_h()) })
     .ground(fn() { paper_of(app.theme.get()).canvas })
-    .padding(fn() {
-      let narrow = sheet.window_w() < 600.0
-      let side = if narrow { 22.0 } else { 40.0 }
-      (side, top + if narrow { 28.0 } else { 72.0 }, side, 160.0)
-    })
-    .align_items(view::Along::Middle)
-    sheet.box(fn(column : view::View) -> Unit {
-      column.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
-      column.each(
-        fn() { app.blocks.get() },
-        fn(b : kozo_core::EditBlock) -> Int { b.id },
-        fn(slot : view::View, b : signals::Signal[kozo_core::EditBlock]) -> Unit { block_view(slot, app, b) },
-      )
-    })
+    let side = fn() { if sheet.window_w() < 600.0 { 22.0 } else { 40.0 } }
+    ignore(sheet.scrolls_window(
+      view::Scroll::list(),
+      fn() { app.ids.get() },
+      fn(slot : view::View, id : Int) -> Unit {
+        slot.padding(fn() { (side(), 0.0, side(), 0.0) }).align_items(view::Along::Middle)
+        slot.box(fn(column : view::View) -> Unit {
+          column.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
+          match app.block_of.get(id) {
+            Some(b) => {
+              app.rows_made.set(id, column)
+              block_view(column, app, b)
+            }
+            None => ()
+          }
+        })
+      },
+      est=block_est,
+      // (a block's measured height is counted again as the face or the measure changes it)
+      heights_version=fn() { font_key(app.font.get()) * 10 + measure_key(app.measure.get()) },
+      slop=ui::touch_slop(),
+      bar=ui::tree_scroll_bar(),
+      top_covered=fn() { top },
+      place=app.page_place,
+      head=fn(h : view::View) -> Unit {
+        h.width_share(1.0).height(fn() { Some(top + if sheet.window_w() < 600.0 { 28.0 } else { 72.0 }) })
+      },
+      foot=fn(f : view::View) -> Unit { f.width_share(1.0).height(160.0) },
+    ))
   })
 }
 
+fn measure_key(m : Measure) -> Int {
+  match m {
+    Measure::Narrow => 0
+    Measure::Medium => 1
+    _ => 2
+  }
+}
+
 ///| The space above a block, by what it is and what comes before it.
-fn space_before(app : App, id : Int) -> Double {
-  let i = app.index_of(id)
-  if i <= 0 {
-    return 0.0
+fn space_before(app : App, prev : Option[kozo_core::Block], cur : kozo_core::Block) -> Double {
+  let prev = match prev {
+    Some(p) => p
+    None => return 0.0
   }
   let t = type_of(app.font.get())
   // A paragraph space: most of a line, so a new paragraph reads as one at a glance beside the leading of its lines.
   let gap = t.line * 0.85
-  let prev = app.doc.blocks[i - 1].block
-  let cur = app.doc.blocks[i].block
   match (kozo_core::list_indent(prev), kozo_core::list_indent(cur)) {
     (Some(_), Some(_)) => return t.line * 0.12
     _ => ()
@@ -187,13 +276,24 @@ fn space_before(app : App, id : Int) -> Double {
   }
 }
 
+///| The block before block `id` as the view shows it (none for the first): read through its own signal, so a line's
+///| space follows its own block and the one before it, not the whole document.
+fn block_before(app : App, id : Int) -> Option[kozo_core::Block] {
+  // (followed: the order of the blocks; then the one before it, by its own signal)
+  ignore(app.ids.get())
+  let i = app.index_of(id)
+  if i <= 0 {
+    return None
+  }
+  match app.block_of.get(app.doc.blocks[i - 1].id) {
+    Some(p) => Some(p.get().block)
+    None => None
+  }
+}
+
 fn block_view(slot : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   let id = b.untracked().id
-  slot.padding(fn() {
-    ignore(app.blocks.get())
-    ignore(app.font.get())
-    (0.0, space_before(app, id), 0.0, 0.0)
-  })
+  slot.padding(fn() { (0.0, space_before(app, block_before(app, id), b.get().block), 0.0, 0.0) })
   slot.pick(
     fn() { block_shape(b.get().block) },
     fn(v : view::View, shape : Int) -> Unit {
@@ -229,7 +329,7 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
   let first = b.untracked()
   let id = first.id
   let field = app.field_of(id, first.edit_text())
-  field.sets(sets_of(app, id))
+  field.sets(sets_of(app, b))
   let verbatim = match first.block {
     kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => true
     _ => false
@@ -265,7 +365,7 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       app.doc.type_text(i, words, caret, now~)
       app.typed(now)
       let after = app.doc.blocks[i]
-      if after.edit_text() != words || app.doc.blocks.length() != app.blocks.get().length() || block_shape(after.block) != block_shape(before) {
+      if after.edit_text() != words || app.doc.blocks.length() != app.ids.untracked().length() || block_shape(after.block) != block_shape(before) {
         app.settle()
       } else {
         app.refresh()

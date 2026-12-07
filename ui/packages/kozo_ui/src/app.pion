@@ -170,8 +170,19 @@ pub struct App {
   // the open document
   pub doc : kozo_core::EditDoc
   pub meta : signals::Signal[Option[kozo_core::DocMeta]]
-  ///| The blocks as the view shows them, set again after every change to `doc`.
-  pub blocks : signals::Signal[Array[kozo_core::EditBlock]]
+  ///| The blocks' ids in order, as the page lists them: set again only as blocks come, go or move (not as words are
+  ///| typed in one), so the page's list is laid out again only then.
+  pub ids : signals::Signal[Array[Int]]
+  ///| Each block as the view shows it, by id: a change to one block's words reaches its line of the page alone.
+  pub block_of : Map[Int, signals::Signal[kozo_core::EditBlock]]
+  ///| Each block's words and their count as last counted (the count of the whole is their sum: typing counts one).
+  word_of : Map[Int, (String, Int)]
+  ///| Where each block was last found in `doc.blocks` (`index_of`: checked, so never wrong; found again where it moved).
+  at_hint : Map[Int, Int]
+  ///| The page's line of each block made, by id: whether it is in sight now (`alive`), the list windowed to what shows.
+  pub rows_made : Map[Int, view::View]
+  ///| The page's list's place: what brings a block into sight (the caret's, as it moves to one not made).
+  pub page_place : view::ListPlace[Int]
   pub words : signals::Signal[Int]
   ///| The document's version as the view last saw it (what autosave and the vanishing chrome follow).
   pub rev : signals::Signal[Int]
@@ -307,7 +318,12 @@ pub fn App::new(
     lasting: signals::ref_new(false),
     doc: kozo_core::EditDoc::open(""),
     meta: signals::signal(None),
-    blocks: signals::signal([]),
+    ids: signals::signal([], same=fn(a, b) { a == b }),
+    block_of: Map::new(),
+    word_of: Map::new(),
+    at_hint: Map::new(),
+    rows_made: Map::new(),
+    page_place: view::ListPlace::new(),
     words: signals::signal(0),
     rev: signals::signal(0),
     save: signals::signal(SaveState::Saved),
@@ -505,11 +521,23 @@ fn App::put_away(self : App) -> Unit {
   let old = self.sync.v
   old.unsigned()
   let next = kozo_core::Sync::new("")
-  next.after(old)
+  self.number_after_all(next)
   self.sync.v = next
   if old.owner != "" {
     self.books.set(old.owner, old)
     self.see_to_books()
+  }
+}
+
+///| `s` numbers its commits to the device past every number in use: the current sync's and every one put away (a
+///| commit's answer goes to whoever awaits its number: two awaiting one number would take each other's).
+fn App::number_after_all(self : App, s : kozo_core::Sync) -> Unit {
+  s.after(self.sync.v)
+  for owner in self.books.keys() {
+    match self.books.get(owner) {
+      Some(b) => s.after(b)
+      None => ()
+    }
   }
 }
 
@@ -672,10 +700,51 @@ pub fn App::send(self : App, cmd : kozo_core::ApiCmd) -> Unit {
 
 ///| The view's copy of the document follows it.
 pub fn App::refresh(self : App) -> Unit {
-  self.blocks.set(self.doc.blocks.copy())
+  let blocks = self.doc.blocks
+  let ids : Array[Int] = []
   let mut n = 0
-  for b in self.doc.blocks {
-    n += kozo_core::word_count(b.text())
+  let mut moved = blocks.length() != self.ids.untracked().length()
+  let was = self.ids.untracked()
+  for i in 0..<blocks.length() {
+    let b = blocks[i]
+    ids.push(b.id)
+    if !moved && was[i] != b.id {
+      moved = true
+    }
+    self.at_hint.set(b.id, i)
+    match self.block_of.get(b.id) {
+      Some(sig) => if sig.untracked() != b { sig.set(b) }
+      None => self.block_of.set(b.id, signals::signal(b))
+    }
+    // (only the blocks whose words changed are counted again)
+    let words = b.text()
+    let count = match self.word_of.get(b.id) {
+      Some((w, c)) if w == words => c
+      _ => {
+        let c = kozo_core::word_count(words)
+        self.word_of.set(b.id, (words, c))
+        c
+      }
+    }
+    n += count
+  }
+  if moved {
+    // Blocks gone are let go of (their lines are, as the list no more holds them).
+    if self.block_of.length() > ids.length() {
+      let keep : Map[Int, Bool] = Map::new()
+      for id in ids {
+        keep.set(id, true)
+      }
+      for id in self.block_of.keys() {
+        if !keep.contains(id) {
+          self.block_of.remove(id)
+          self.word_of.remove(id)
+          self.at_hint.remove(id)
+          self.rows_made.remove(id)
+        }
+      }
+    }
+    self.ids.set(ids)
   }
   self.words.set(n)
   self.rev.set(self.doc.version)
@@ -718,13 +787,31 @@ pub fn App::field_of(self : App, id : Int, text : String) -> ui::Field {
   }
 }
 
+///| Where block `id` is in `doc.blocks` (-1: not there): where it was last found, checked, in O(1); else found again.
 pub fn App::index_of(self : App, id : Int) -> Int {
-  for i in 0..<self.doc.blocks.length() {
-    if self.doc.blocks[i].id == id {
-      return i
+  let blocks = self.doc.blocks
+  match self.at_hint.get(id) {
+    Some(i) => if i >= 0 && i < blocks.length() && blocks[i].id == id { return i }
+    None => ()
+  }
+  // (blocks moved since: every one found again in one pass, so the next asks are O(1) again)
+  let mut found = -1
+  for i in 0..<blocks.length() {
+    let bid = blocks[i].id
+    self.at_hint.set(bid, i)
+    if bid == id {
+      found = i
     }
   }
-  -1
+  found
+}
+
+///| Whether block `id`'s line of the page is made now (in sight, or near it).
+pub fn App::row_made(self : App, id : Int) -> Bool {
+  match self.rows_made.get(id) {
+    Some(v) => v.alive()
+    None => false
+  }
 }
 
 ///| After a change to the document's structure: every field that shows a block holds its words, and the caret's block
@@ -742,11 +829,15 @@ pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
   self.focus_next.v = (-1, 0)
   if focus && c.block >= 0 && c.block < self.doc.blocks.length() {
     let b = self.doc.blocks[c.block]
-    let mut rebuilt = true
-    for shown in self.blocks.untracked() {
-      if shown.id == b.id {
-        rebuilt = block_shape(shown.block) != block_shape(b.block)
-      }
+    let mut rebuilt = match self.block_of.get(b.id) {
+      Some(shown) => block_shape(shown.untracked().block) != block_shape(b.block)
+      None => true
+    }
+    if self.block_of.contains(b.id) && !self.row_made(b.id) {
+      // Out of sight, its line not made (the page's list is windowed): brought into sight, focused as its field is
+      // made. (A new block is made where it is, in sight of the one it came from.)
+      rebuilt = true
+      self.page_place.bring(b.id, offset=page_bring_offset)
     }
     match self.fields.get(b.id) {
       Some(f) => {
@@ -1103,7 +1194,13 @@ pub fn App::probe(self : App) -> Unit {
     if self.auth.untracked() != AuthState::SignedIn && self.providers.untracked().length() == 0 {
       self.send(kozo_core::ApiCmd::Providers)
     }
-    self.send(if self.leaving.v { kozo_core::ApiCmd::SignOut } else { kozo_core::ApiCmd::Me })
+    if self.leaving.v {
+      // The device's session read again first: another page may have signed someone in since this one was told of
+      // the sign-out; the server is told only if it is still the one leaving (LocalEvent::Session).
+      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(kozo_core::url_encode(self.origin))))
+    } else {
+      self.send(kozo_core::ApiCmd::Me)
+    }
   }
 }
 
@@ -1197,8 +1294,8 @@ fn App::is_person(self : App, u : kozo_core::User, scopes : Array[String]) -> Bo
       Some(x) => x
       None => kozo_core::Sync::new(owner)
     }
-    theirs.after(self.sync.v)
     self.books.remove(owner)
+    self.number_after_all(theirs)
     self.sync.v = theirs
     self.clock()
   }
@@ -1682,7 +1779,12 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
           self.auth.set(AuthState::SignedOut)
           self.trying.set(false)
           self.send(kozo_core::ApiCmd::SignOut)
+        } else if self.leaving.v && value == "" {
+          // (a device that keeps no session: the sign-out still owed is sent)
+          self.send(kozo_core::ApiCmd::SignOut)
         } else {
+          // (someone signed in since another page signed out: not leaving any more)
+          self.leaving.v = false
           self.send(kozo_core::ApiCmd::Me)
         }
       }
