@@ -164,6 +164,32 @@ fn shot(
   Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed, story }
 }
 
+///| A 200-block document of mixed CJK and English (headings, lists, quotes, numbered items), the editor's
+///| windowed list at its size.
+fn long_doc() -> String {
+  let words = ["The quick brown fox ", "纸面与墨水在安静的栏中沉淀，", "jumps over the lazy dog ", "排版引擎逐字测量每一行的宽度，", "while paper and ink settle "]
+  let out : Array[String] = ["# 长文档 A Long Document"]
+  for i in 1..<200 {
+    let body : Array[String] = []
+    for j in 0..<4 {
+      body.push(words[(i + j) % 5])
+    }
+    let w = body.join("")
+    out.push(match i % 10 {
+      3 => "## 第 \{i} 节 Section \{i}"
+      5 => "- " + w
+      7 => "> " + w
+      9 => "1. " + w
+      _ => w
+    })
+  }
+  out.join("\n\n") + "\n"
+}
+
+fn seed_long(server : kozo_core::MockServer) -> Unit {
+  server.seed("ws_personal", "long.md", long_doc())
+}
+
 let password_ways : Array[kozo_core::Provider] = [
   kozo_core::Provider::{ id: "password", label: "Password", kind: "password", login_url: "/auth/password" },
   kozo_core::Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" },
@@ -255,6 +281,11 @@ fn shots() -> Array[Shot] {
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
   out.push(shot("drawer", 1440.0, 900.0, light, serif, set=fn(app) { app.drawer.set(true) }))
   // Folders: a nested tree with the open document marked, a folder's actions, 10,000 documents a page at a time.
+  // The editor over 200 blocks: only those in sight made (top, scrolled to the middle, dark, with the drawer).
+  out.push(shot("long-200-top", 1440.0, 900.0, light, sans, seed=seed_long, story=[opens("long.md")]))
+  out.push(shot("long-200-middle", 1440.0, 900.0, light, sans, seed=seed_long, story=[opens("long.md")], script="wait 900\nwheel 6000\nwait 900"))
+  out.push(shot("long-200-Dark", 1440.0, 900.0, dark, serif, seed=seed_long, story=[opens("long.md")], script="wait 900\nwheel 3000\nwait 900"))
+  out.push(shot("long-200-drawer", 1440.0, 900.0, sepia, sans, seed=seed_long, story=[opens("long.md")], later=fn(app) { app.drawer.set(true) }))
   out.push(shot("tree-desktop", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, script="wait 900\nmove 200 589\nwait 400"))
   out.push(shot("tree-desktop-dark", 1440.0, 900.0, dark, sans, seed=seed_folders, set=open_tree, script="wait 900\nmove 200 589\nwait 400"))
   out.push(shot("tree-folder-actions", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, later=open_tree_actions))
