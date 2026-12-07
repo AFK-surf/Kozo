@@ -69,15 +69,18 @@ ui_lane() {
   wait "$fonts"
   (step scripts/build-web.sh "$LANE_DIR/web" && touch "$LANE_DIR/web.ready") &
   local web=$!
+  # The editor at 200 blocks and the drawer at 10,000 documents: the median of 3 samples of each frame bench, under its
+  # budget. Its own build is most of its time: run beside the tests below, checked after them.
+  ("$PIONC" bench --json --iters 1 --samples 3 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json") &
+  local frames=$!
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
   # The folder tree at 10,000 documents: one smoke sample of each bench, under 20 ms.
   echo "[${SECONDS}s] pionc bench --filter tree ui/packages/kozo_core"
   "$PIONC" bench --json --iters 1 --samples 1 --filter tree ui/packages/kozo_core > "$LANE_DIR/tree-bench.json"
   step python3 scripts/check-tree-bench.py "$LANE_DIR/tree-bench.json" 20
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
-  # The editor at 200 blocks and the drawer at 10,000 documents: one sample of each frame bench, under its budget.
-  echo "[${SECONDS}s] pionc bench --filter frame ui/packages/kozo_ui"
-  "$PIONC" bench --json --iters 1 --samples 1 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json"
+  echo "[${SECONDS}s] waiting for the frame bench"
+  wait "$frames"
   step python3 scripts/check-frame-bench.py "$LANE_DIR/frame-bench.json"
   step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
   step node ui/packages/kozo_web/test/kozo_js_test.mjs

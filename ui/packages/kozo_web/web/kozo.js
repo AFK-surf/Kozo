@@ -392,7 +392,7 @@
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken();
       if (name === 'kozo.unsaved') { unsaved = arg === '1'; return; }
-      if (name === 'kozo.font') { fontFace = +arg || 1; return; }
+      if (name === 'kozo.font') { fontFaces = new Set(String(arg).split(',').map(Number)); return; }
       if (prior.tell) prior.tell(name, arg);
     },
   };
@@ -406,8 +406,9 @@
   css.rel = 'stylesheet';
   css.href = './fonts/kozo-fonts.css';
   document.head.appendChild(css);
-  // The face of the preset in use (the program's `kozo.font`): 1 sans, 8 serif, 3 mono.
-  let fontFace = 1;
+  // The faces the page in sight draws with (the program's `kozo.font`, App::faces_in_use): 1 sans, 8 serif, 3 mono.
+  // All of them until the program first says (a slice arriving before then is measured).
+  let fontFaces = new Set([1, 3, 8]);
   const latin = { 1: 'inter-latin-wght-normal.woff2', 8: 'source-serif-4-latin-wght-normal.woff2', 3: 'jetbrains-mono-latin-wght-normal.woff2' };
   for (const [face, file] of Object.entries(latin)) H.faceAdd && H.faceAdd(+face, `./fonts/${file}`, 0);
   // CJK beside a Latin 400 reads light: the system's companion is drawn one weight step heavier.
@@ -418,7 +419,8 @@
   };
   cjk();
   // A slice that arrives later is drawn as soon as it is there: the words are measured again (cjk(): the host takes
-  // its faces again), but only for a slice of a face in use (the app's sans, the code face, the preset's: `kozo.font`).
+  // its faces again), but only for a slice of a face in use (`kozo.font`: the app's sans, the code face, the preset's, and the serif
+  // word mark while the sign-in page shows).
   // A slice of a face not in use (the serif's after the preset changed back, one warmed ahead below) changes no word
   // shown, and measuring the page again for it would cost a frame for nothing.
   let again = 0;
@@ -426,7 +428,7 @@
     const m = /^"?mbface(\d+)/.exec(family || '');
     if (!m) return true;
     const face = +m[1];
-    return face === 1 || face === 3 || face === fontFace;
+    return fontFaces.has(face);
   };
   if (document.fonts && document.fonts.addEventListener) {
     document.fonts.addEventListener('loadingdone', (e) => {

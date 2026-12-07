@@ -518,17 +518,6 @@ pub fn FolderTree::rows(self : FolderTree) -> Array[TreeRow] {
   out
 }
 
-///| The rows under `folder` as `rows` shows them, `depth` the depth of its own items: what it unfolds to (none while it
-///| is folded).
-pub fn FolderTree::rows_under(self : FolderTree, folder : String, depth : Int) -> Array[TreeRow] {
-  let out : Array[TreeRow] = []
-  match self.nodes.get(folder) {
-    Some(n) => if n.expanded { self.rows_of(folder, depth, out) }
-    None => ()
-  }
-  out
-}
-
 fn FolderTree::rows_of(self : FolderTree, folder : String, depth : Int, out : Array[TreeRow]) -> Unit {
   let n = match self.nodes.get(folder) {
     Some(n) => n

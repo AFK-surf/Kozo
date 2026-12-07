@@ -372,10 +372,89 @@ test "200 blocks: only those in sight are made (default scroll_each_limit); typi
     t.frames(6)
   }
   debug_assert(t.scroll_faults().length() == 0, "scrolls cleanly")
-  match t.find("Paragraph 1") {
-    Some(_) => ()
-    None => ()
-  }
   debug_assert(rows_alive(app) <= 40, "blocks made scrolled: \{rows_alive(app)}")
+  // A press on a block in sight there: the caret in it, and what is typed lands in it.
+  // (two blocks under the first in sight: wholly on the screen)
+  let target = match app.page_place.sight_live() {
+    Some(s) => app.index_of(s.first) + 2
+    None => -1
+  }
+  debug_assert(target > 20, "a block in the middle in sight: \{target}")
+  match app.rows_made.get(app.doc.blocks[target].id) {
+    Some(row) => {
+      let (x, y, _, h) = row.rect()
+      t.tap(x + 60.0, y + h / 2.0)
+    }
+    None => debug_assert(false, "block \{target} made")
+  }
+  t.frames(3)
+  debug_assert(focused_block(app) == target, "the pressed block focused: \{focused_block(app)} (pressed \{target})")
+  t.type_text("#")
+  t.frames(2)
+  debug_assert(app.doc.blocks[target].text().contains("#"), app.doc.blocks[target].text())
+  t.dispose()
+}
+
+test "60 paragraphs pasted into the first block: the last one pasted is brought into sight, focused, and typing goes on there" {
+  let (t, app) = writing(long_md(10))
+  debug_assert(focused_block(app) == 0, "the first block focused")
+  t.key(ui::key_code_end)
+  let pasted : Array[String] = []
+  for i in 0..<60 {
+    pasted.push("Pasted \{i} of sixty paragraphs, each its own block once it is in.")
+  }
+  t.paste("\n\n" + pasted.join("\n\n"))
+  t.frames(8)
+  debug_assert(app.doc.blocks.length() >= 70, "the paste is blocks: \{app.doc.blocks.length()}")
+  let last = focused_block(app)
+  debug_assert(app.doc.blocks[last].text().starts_with("Pasted 59"), "the last pasted block focused: \{last} \{app.doc.blocks[last].text()}")
+  debug_assert(app.row_made(app.doc.blocks[last].id), "its line made")
+  debug_assert(!app.row_made(app.doc.blocks[0].id), "the first block out of sight")
+  t.type_text(" Tail")
+  t.frames(2)
+  debug_assert(app.doc.blocks[last].text().ends_with(" Tail"), app.doc.blocks[last].text())
+  debug_assert(t.scroll_faults().length() == 0, "scrolls cleanly")
+  lg::assert_apple_ui(t, label="kozo_editor_paste_60")
+  t.dispose()
+}
+
+test "the focused block scrolled out of sight by the wheel: typing and undo still go to it" {
+  let (t, app) = writing(long_md(200))
+  debug_assert(focused_block(app) == 0, "the first block focused")
+  for _ in 0..<6 {
+    t.wheel(720.0, 450.0, 2000.0)
+    t.frames(6)
+  }
+  debug_assert(!app.in_sight(app.doc.blocks[0].id), "the first block scrolled away")
+  // (as a browser gives a key: its key, then its text)
+  t.key(ui::key_of_char('z'))
+  t.type_text("Z")
+  t.frames(8)
+  debug_assert(app.row_made(app.doc.blocks[0].id) && focused_block(app) == 0, "brought back and focused: \{focused_block(app)}")
+  debug_assert(app.doc.blocks[0].text().contains("Z"), "typed into the focused block: \{app.doc.blocks[0].text()}")
+  // Scrolled away again: ⌘Z undoes the typing all the same.
+  for _ in 0..<6 {
+    t.wheel(720.0, 450.0, 2000.0)
+    t.frames(6)
+  }
+  debug_assert(!app.row_made(app.doc.blocks[0].id), "scrolled away again")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(8)
+  debug_assert(!app.doc.blocks[0].text().contains("Z"), "undone: \{app.doc.blocks[0].text()}")
+  debug_assert(focused_block(app) == 0, "focused after the undo: \{focused_block(app)}")
+  debug_assert(t.scroll_faults().length() == 0, "scrolls cleanly")
+  t.dispose()
+}
+
+test "faces told to the web page: the sign-in page's serif word mark is among them; the preset's" {
+  let (t, app) = writing("words\n")
+  app.auth.set(AuthState::SignedIn)
+  app.font.set(kozo_core::FontPreset::Sans)
+  debug_assert(app.faces_in_use() == "1,3", "signed in, sans: \{app.faces_in_use()}")
+  app.font.set(kozo_core::FontPreset::Serif)
+  debug_assert(app.faces_in_use() == "1,3,8", "serif preset: \{app.faces_in_use()}")
+  app.font.set(kozo_core::FontPreset::Sans)
+  app.auth.set(AuthState::SignedOut)
+  debug_assert(app.faces_in_use() == "1,3,8", "the sign-in page: \{app.faces_in_use()}")
   t.dispose()
 }

@@ -57,26 +57,7 @@ pub enum SheetKind {
 ///| The drawer's rows as shown now, and where each is by its key.
 pub struct Rows {
   pub list : Array[kozo_core::TreeRow]
-  ///| Their keys, in order (what the drawer's list follows).
-  keys : Array[String]
-  ///| Where each is by its key: made as first asked (a fold or an unfold changes the rows without it).
   at : Map[String, Int]
-  mut at_made : Bool
-}
-
-fn Rows::new(list : Array[kozo_core::TreeRow], keys : Array[String]) -> Rows {
-  Rows::{ list, keys, at: Map::new(), at_made: false }
-}
-
-///| Where the row of `key` is (None: not shown).
-fn Rows::index(self : Rows, key : String) -> Option[Int] {
-  if !self.at_made {
-    for i in 0..<self.keys.length() {
-      self.at.set(self.keys[i], i)
-    }
-    self.at_made = true
-  }
-  self.at.get(key)
 }
 
 ///| Whether anyone is signed in: not yet known (the first `auth.me` is out), no (the sign-in page), yes.
@@ -213,6 +194,8 @@ pub struct App {
   pub fields : Map[Int, ui::Field]
   ///| The block to focus once it is built, and where (bytes; -1: its end).
   pub focus_next : signals::Ref[(Int, Int)]
+  ///| The block whose line was let go with the focus in it (scrolled out of the page's windowed list; -1: none).
+  pub away : signals::Ref[Int]
   ///| Keeps the words between the editor, the device and the server (kozo_core::Sync): the signed-in person's.
   pub sync : signals::Ref[kozo_core::Sync]
   ///| The open document's entry in it (none on an empty page nothing was typed in).
@@ -319,7 +302,7 @@ pub fn App::new(
     workspace: signals::signal(""),
     tree,
     tree_rev,
-    shown: signals::ref_new(Rows::new([], [])),
+    shown: signals::ref_new(Rows::{ list: [], at: Map::new() }),
     keys_shown: signals::signal([]),
     row_said: Map::new(),
     open_first: signals::ref_new(""),
@@ -343,6 +326,7 @@ pub fn App::new(
     at_hint: Map::new(),
     rows_made: Map::new(),
     page_place: view::ListPlace::new(),
+    away: signals::ref_new(-1),
     words: signals::signal(0),
     rev: signals::signal(0),
     save: signals::signal(SaveState::Saved),
@@ -838,6 +822,8 @@ pub fn App::row_made(self : App, id : Int) -> Bool {
 ///| paragraph become code) takes the focus as its field is built (`focus_next`, read by `words_field`). With `focus` false
 ///| the words changed by themselves, with no one writing here: nothing is focused.
 pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
+  // (the caret put where this change leaves it: a block scrolled away with the focus is no longer where it is)
+  self.away.v = -1
   for b in self.doc.blocks {
     match self.fields.get(b.id) {
       Some(f) => if f.text() != b.edit_text() { f.set(b.edit_text()) }
@@ -852,12 +838,6 @@ pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
       Some(shown) => block_shape(shown.untracked().block) != block_shape(b.block)
       None => true
     }
-    if self.block_of.contains(b.id) && !self.row_made(b.id) {
-      // Out of sight, its line not made (the page's list is windowed): brought into sight, focused as its field is
-      // made. (A new block is made where it is, in sight of the one it came from.)
-      rebuilt = true
-      self.page_place.bring(b.id, offset=page_bring_offset)
-    }
     match self.fields.get(b.id) {
       Some(f) => {
         let u = kozo_core::utf16_of_byte(b.edit_text(), c.offset)
@@ -871,9 +851,63 @@ pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
     }
   }
   self.refresh()
+  // Its line not made and out of what the page's windowed list has in sight (a block far off that takes the caret, or
+  // new ones that run past it: sixty paragraphs pasted, an undo bringing back blocks far down): brought into sight
+  // once the blocks are what the document holds, focused as its field is made. Checked after `refresh`, as a block
+  // made by this change has no line till then.
+  if focus && c.block >= 0 && c.block < self.doc.blocks.length() {
+    let id = self.doc.blocks[c.block].id
+    if !self.row_made(id) && !self.in_sight(id) {
+      self.page_place.bring(id, offset=page_bring_offset)
+      self.focus_next.v = (id, c.offset)
+    }
+  }
+}
+
+///| Whether block `id` is among those the page's list has in sight, or the one just under them (a new block made where
+///| it is, under the one it came from): its line made then by the list's next layout.
+fn App::in_sight(self : App, id : Int) -> Bool {
+  match self.page_place.sight_live() {
+    Some(s) => {
+      let i = self.index_of(id)
+      let first = self.index_of(s.first)
+      let last = self.index_of(s.last)
+      i >= 0 && first >= 0 && last >= 0 && i >= first && i <= last + 1
+    }
+    None => true
+  }
 }
 
 ///| The focus asked for block `id` by `settle`, given as its field is built.
+///| A key with the focus's block scrolled out of sight (its line let go: `away`): the block brought back into sight,
+///| its field asked for the focus again so that what is typed next goes to it; ⌘Z and ⇧⌘Z done on the document.
+///| Whether it took the key.
+pub fn App::caret_away(self : App, k : view::Key) -> Bool {
+  let id = self.away.v
+  if id < 0 || self.any_overlay() {
+    return false
+  }
+  if self.index_of(id) < 0 {
+    self.away.v = -1
+    return false
+  }
+  match self.fields.get(id) {
+    Some(f) => f.focus()
+    None => ()
+  }
+  self.page_place.bring(id, offset=page_bring_offset)
+  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
+  if cmd && k.code == ui::key_of_char('z') {
+    let done = if (k.mods & ui::mod_shift_key) != 0 { self.doc.redo() } else { self.doc.undo() }
+    if done {
+      self.away.v = -1
+      self.settle()
+    }
+    return true
+  }
+  false
+}
+
 pub fn App::take_focus(self : App, id : Int, field : ui::Field) -> Unit {
   let (want, offset) = self.focus_next.v
   if want != id {
@@ -897,6 +931,21 @@ pub let chrome_fade_ms : Double = 800.0
 ///| A keystroke in the document: the chrome goes once typing has gone on for `chrome_fade_ms`.
 pub fn App::typed(self : App, now : Double) -> Unit {
   self.typed_at.v = now
+}
+
+///| The faces the page in sight draws with, as the web page is told them (`kozo.font`): the app's sans and the code face,
+///| the preset's, and the serif word mark of the sign-in page while that page shows (or may show next: not yet known).
+pub fn App::faces_in_use(self : App) -> String {
+  let preset = match self.font.get() {
+    kozo_core::FontPreset::Serif => serif_face
+    kozo_core::FontPreset::Mono => 3
+    kozo_core::FontPreset::Sans => 1
+  }
+  let signing_in = match self.auth.get() {
+    AuthState::SignedIn => false
+    AuthState::SignedOut | AuthState::Checking => true
+  }
+  if preset == serif_face || signing_in { "1,3,\{serif_face}" } else { "1,3" }
 }
 
 pub fn App::any_overlay(self : App) -> Bool {
@@ -1451,15 +1500,17 @@ pub fn App::refresh_rows(self : App) -> Unit {
     }
     found
   }
+  let at : Map[String, Int] = Map::new()
   let keys : Array[String] = []
-  for r in list {
-    keys.push(r.key())
+  for i in 0..<list.length() {
+    let k = list[i].key()
+    at.set(k, i)
+    keys.push(k)
   }
-  let rows = Rows::new(list, keys)
-  self.shown.v = rows
+  self.shown.v = Rows::{ list, at }
   // The document just opened, in the middle of the drawer's list once its folders are listed.
   let bring = self.bring_next.v
-  if bring != "" && rows.index(bring) is Some(_) {
+  if bring != "" && at.contains(bring) {
     self.bring_next.v = ""
     self.tree_place.centre(bring)
   }
@@ -1470,7 +1521,7 @@ pub fn App::refresh_rows(self : App) -> Unit {
       match self.row_said.get(k) {
         Some(s) =>
         if s.watched() {
-          s.set(match rows.index(k) {
+          s.set(match at.get(k) {
             Some(i) => Some(list[i])
             None => None
           })
@@ -1555,84 +1606,8 @@ pub fn App::toggle_folder(self : App, folder : String) -> Unit {
   }
   if self.tree.toggle(folder) {
     self.load_folder(folder)
-    self.bump()
-    return
   }
-  self.tree_rev.set(self.tree_rev.untracked() + 1)
-  if !self.fold_rows(folder) {
-    self.refresh_rows()
-  }
-}
-
-///| The drawer's rows after `folder` was folded or unfolded, its listed contents in hand: its line changed, the
-///| lines under it taken out or put in, every other line as it was (no line of the 10,000 made again, no key looked up
-///| but those). False where the rows are not the tree's (a query) or it is not among them: then `refresh_rows`.
-fn App::fold_rows(self : App, folder : String) -> Bool {
-  if kozo_core::trim(signals::untracked(fn() { self.query.text() })) != "" {
-    return false
-  }
-  let was = self.shown.v
-  let key = "f:" + folder
-  let mut i = -1
-  for x in 0..<was.keys.length() {
-    if was.keys[x] == key {
-      i = x
-      break
-    }
-  }
-  if i < 0 {
-    return false
-  }
-  let (name, depth) = match was.list[i] {
-    kozo_core::TreeRow::FolderRow(_, name, depth, _, _) => (name, depth)
-    _ => return false
-  }
-  let (open, loading) = match self.tree.find(folder) {
-    Some(n) => (n.expanded, n.expanded && n.loading && !n.loaded)
-    None => (false, false)
-  }
-  // (what was under it: the lines after it deeper than it)
-  let mut end = i + 1
-  while end < was.list.length() && was.list[end].depth() > depth {
-    end += 1
-  }
-  let row = kozo_core::TreeRow::FolderRow(folder, name, depth, open, loading)
-  let under = self.tree.rows_under(folder, depth + 1)
-  let list : Array[kozo_core::TreeRow] = []
-  let keys : Array[String] = []
-  for x in 0..<i {
-    list.push(was.list[x])
-    keys.push(was.keys[x])
-  }
-  list.push(row)
-  keys.push(key)
-  for r in under {
-    list.push(r)
-    keys.push(r.key())
-  }
-  for x in end..<was.list.length() {
-    list.push(was.list[x])
-    keys.push(was.keys[x])
-  }
-  self.shown.v = Rows::new(list, keys)
-  signals::batch(fn() {
-    self.keys_shown.set(keys)
-    // Only the lines whose rows changed are told: the folder's, those gone, those come.
-    let tell = fn(k : String, r : Option[kozo_core::TreeRow]) {
-      match self.row_said.get(k) {
-        Some(s) => s.set(r)
-        None => ()
-      }
-    }
-    tell(key, Some(row))
-    for x in (i + 1)..<end {
-      tell(was.keys[x], None)
-    }
-    for r in under {
-      tell(r.key(), Some(r))
-    }
-  })
-  true
+  self.bump()
 }
 
 ///| Opens the folders above `path` in the drawer, listing those not listed yet.
@@ -1649,7 +1624,7 @@ pub fn App::row_of(self : App, key : String) -> Option[kozo_core::TreeRow] {
     Some(s) => s
     None => {
       let r = self.shown.v
-      let s = signals::signal(match r.index(key) {
+      let s = signals::signal(match r.at.get(key) {
         Some(i) => Some(r.list[i])
         None => None
       })
