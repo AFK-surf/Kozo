@@ -1,0 +1,73 @@
+//// The web app served from memory.  `gleam test` links the stand-in
+//// `kozo_web_assets` (an index page and an empty font stylesheet); the
+//// native build's real assets are checked by scripts/smoke-beamc.sh.
+
+import gleam/http.{Get, Post}
+import gleam/list
+import gleam/string
+import kozo/http/router.{InfraRoute, MethodNotAllowed, NotFound}
+import kozo/support
+import wisp
+import wisp/simulate
+
+fn get(path: String) {
+  router.handle(simulate.request(Get, path), support.services())
+}
+
+fn header(resp: wisp.Response, name: String) -> String {
+  let assert Ok(value) = list.key_find(resp.headers, name) as name
+  value
+}
+
+pub fn web_app_routes_test() {
+  let assert InfraRoute(router.WebApp, [#("path", "/")]) = router.route(Get, [])
+  let assert InfraRoute(router.WebApp, [#("path", "/fonts/kozo-fonts.css")]) =
+    router.route(Get, ["fonts", "kozo-fonts.css"])
+  let assert InfraRoute(router.WebApp, [#("path", "/w/notes/a.md")]) =
+    router.route(Get, ["w", "notes", "a.md"])
+  // The server's own prefixes are never the app's.
+  list.each(router.server_prefixes, fn(prefix) {
+    let assert NotFound = router.route(Get, [prefix, "x", "y", "z"]) as prefix
+  })
+  let assert NotFound = router.route(Get, ["api", "v1", "nope"])
+  let assert MethodNotAllowed([Post]) = router.route(Get, ["mcp"])
+  let assert NotFound = router.route(Post, ["index.html"])
+}
+
+pub fn index_and_revalidation_test() {
+  let resp = get("/")
+  assert resp.status == 200
+  assert header(resp, "content-type") == "text/html; charset=utf-8"
+  assert header(resp, "cache-control") == "no-cache"
+  assert string.contains(simulate.read_body(resp), "<title>Kozo</title>")
+  let etag = header(resp, "etag")
+  assert string.starts_with(etag, "\"")
+  let again =
+    router.handle(
+      simulate.request(Get, "/index.html")
+        |> simulate.header("if-none-match", "\"other\", " <> etag),
+      support.services(),
+    )
+  assert again.status == 304
+  assert header(again, "etag") == etag
+  assert simulate.read_body(again) == ""
+}
+
+pub fn fonts_are_immutable_test() {
+  let resp = get("/fonts/kozo-fonts.css")
+  assert resp.status == 200
+  assert header(resp, "content-type") == "text/css; charset=utf-8"
+  assert header(resp, "cache-control") == "public, max-age=31536000, immutable"
+  assert get("/fonts/no-such-face.woff2").status == 404
+  assert get("/no-such-script.js").status == 404
+}
+
+pub fn app_pages_fall_back_to_the_index_test() {
+  let resp = get("/w/ws_1/notes/paper-and-ink.md")
+  assert resp.status == 200
+  assert header(resp, "content-type") == "text/html; charset=utf-8"
+  // API paths stay JSON problems.
+  let api = get("/api/v1/nope")
+  assert api.status == 404
+  assert string.contains(header(api, "content-type"), "application/json")
+}

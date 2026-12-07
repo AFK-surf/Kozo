@@ -186,7 +186,8 @@ pub fn the_page_is_typeset_static_html_test() {
   assert string.starts_with(page, "<!doctype html>\n")
   assert has("<title>纸与墨</title>")
   // The serif preset, the 680px measure, 1.8 line height, light and dark.
-  assert has(":root{--font:\"Source Serif 4\",\"Noto Serif SC\"")
+  // mbface8: the serif face of the self-hosted fonts the page links.
+  assert has(":root{--font:mbface8,\"Source Serif 4\",\"Noto Serif SC\"")
   assert has("max-width:680px") && has("line-height:1.8")
   assert has("@media (prefers-color-scheme:dark)")
   assert has("<link rel=\"stylesheet\" href=\"/fonts/kozo-fonts.css\">")
@@ -249,7 +250,7 @@ pub fn the_page_is_typeset_static_html_test() {
     share.create(w.shares, w.ws, "ws1", "Plain Note.md", "u")
   let page = text(get(w, "/s/" <> plain.token, None))
   assert string.contains(page, "<h1>Plain Note</h1>\n<p>just text</p>")
-  assert string.contains(page, ":root{--font:\"Inter\",\"PingFang SC\"")
+  assert string.contains(page, ":root{--font:mbface1,\"Inter\",\"PingFang SC\"")
   assert string.contains(
     page,
     "<meta name=\"twitter:card\" content=\"summary\">",

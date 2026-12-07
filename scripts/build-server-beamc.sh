@@ -1,39 +1,94 @@
 #!/usr/bin/env bash
-# Compile the Gleam server and the OTP applications it uses into one native executable
-# with the pinned beamc release.
+# Compile the Gleam server, the OTP applications it uses, the static crypto/asn1 NIFs and
+# the web app into ONE native executable with the pinned beamc release.
 #
-#   scripts/build-server-beamc.sh     # -> server/build/native/kozo [serve|smoke|version]
+#   scripts/build-server-beamc.sh          # -> server/build/native/kozo [serve|smoke|ssh-fingerprint|version]
 #
-# server/build/native is a self-contained release: the beamc-linked `kozo.exe`, the .boot
-# script, the NIF libraries and .app/.beam files OTP reads at start, two ERTS helper
-# programs, and no Erlang VM. Needs gleam, rebar3 and Erlang/OTP 29 on PATH to build.
+# The executable is the whole release: no .boot, .app, .beam, NIF library, ERTS helper or
+# web file sits beside it, and it can be copied anywhere on its own. Needs gleam and
+# Erlang/OTP 29 on PATH, a C compiler and OpenSSL's static libcrypto.
+#
+# Environment:
+#   KOZO_WEB_DIR          a finished scripts/build-web.sh output to embed (default: build it
+#                         into server/build/web, which needs scripts/fetch-pion.sh and fonts)
+#   KOZO_TARGET           beamc target (default: this host); a cross target also needs
+#   KOZO_SYSROOT          its sysroot, KOZO_LINKER, CC + KOZO_NIF_CFLAGS for the NIFs, and
+#   KOZO_LIBCRYPTO        the target's libcrypto (default: the C compiler's libcrypto.a)
+#   KOZO_OPENSSL_INCLUDE  the target's OpenSSL/LibreSSL headers
+#   KOZO_OUT              output file (default server/build/native/kozo)
 set -euo pipefail
+# Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.7}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
-OUT="$ROOT/server/build/native"
+WORK="$ROOT/server/build/native-work${KOZO_TARGET:+-$KOZO_TARGET}"
+OUT="${KOZO_OUT:-$ROOT/server/build/native/kozo}"
+SECONDS=0
+step() { echo "[build ${SECONDS}s] $*"; }
 
-"$ROOT/scripts/fetch-beamc.sh"
+"$ROOT/scripts/fetch-beamc.sh" > /dev/null
+rm -rf "$WORK"
+mkdir -p "$WORK" "$(dirname "$OUT")"
+
+# The web app, its fonts and the static NIFs build alongside the Gleam export.
+web_dir="${KOZO_WEB_DIR:-}"
+web_pid=""
+if [ -z "$web_dir" ]; then
+  web_dir="$ROOT/server/build/web"
+  rm -rf "$web_dir"
+  mkdir -p "$web_dir"
+  ("$ROOT/scripts/fetch-pion.sh" > /dev/null && "$ROOT/scripts/fetch-fonts.sh" > /dev/null \
+    && "$ROOT/scripts/build-web.sh" "$web_dir" > /dev/null) &
+  web_pid=$!
+fi
+"$ROOT/scripts/build-static-nifs.sh" "$WORK/nifs" > /dev/null &
+nifs_pid=$!
 (cd "$ROOT/server" && gleam export erlang-shipment > /dev/null)
+step "gleam export"
+if [ -n "$web_pid" ]; then wait "$web_pid"; fi
+mkdir -p "$WORK/override"
+escript "$ROOT/server/scripts/gen_web_assets.escript" "$web_dir" "$WORK/override"
+wait "$nifs_pid"
+cp "$WORK"/nifs/beams/*.beam "$WORK/override/"
+escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$WORK/override" "$WORK/release"
+step "release inputs"
 
-rm -rf "$OUT"
-escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$OUT"
-preloaded="$(erl -noshell -eval 'io:put_chars(filename:join(code:lib_dir(erts), "ebin")), halt().')"
-
-"$BEAMC_HOME/bin/beamc" --emit exe --entry init:boot/1 \
-  --tree-shake --keep-boot "$OUT/releases/kozo.boot" \
+libcrypto="${KOZO_LIBCRYPTO:-$(${CC:-cc} ${KOZO_NIF_CFLAGS:-} -print-file-name=libcrypto.a)}"
+if [ ! -f "$libcrypto" ]; then
+  echo "build-server-beamc: no libcrypto.a (got '$libcrypto'): install OpenSSL's static library or set KOZO_LIBCRYPTO" >&2
+  exit 1
+fi
+# A distribution's libcrypto.a may be built with compression: link those libraries in too.
+crypto_libs=("$libcrypto")
+if [ -z "${KOZO_LIBCRYPTO:-}" ]; then
+  undefined="$(nm -u "$libcrypto" 2> /dev/null || true)"
+  for pair in ZSTD_:zstd deflate:z BrotliEncoder:brotlienc BrotliDecoder:brotlidec Brotli:brotlicommon \
+    jent_:jitterentropy; do
+    if grep -q " U ${pair%%:*}" <<< "$undefined"; then
+      lib="$(${CC:-cc} ${KOZO_NIF_CFLAGS:-} -print-file-name="lib${pair#*:}.a")"
+      if [ ! -f "$lib" ]; then
+        echo "build-server-beamc: $libcrypto needs lib${pair#*:}.a, which is not installed" >&2
+        exit 1
+      fi
+      crypto_libs+=("$lib")
+    fi
+  done
+fi
+link_extra=()
+for lib in "${crypto_libs[@]}"; do link_extra+=(--link-extra "$lib"); done
+target_args=()
+if [ -n "${KOZO_TARGET:-}" ]; then target_args+=(--target "$KOZO_TARGET"); fi
+if [ -n "${KOZO_SYSROOT:-}" ]; then target_args+=(--sysroot "$KOZO_SYSROOT"); fi
+if [ -n "${KOZO_LINKER:-}" ]; then target_args+=(--linker "$KOZO_LINKER"); fi
+inputs=()
+while IFS= read -r input || [ -n "$input" ]; do inputs+=("$input"); done < "$WORK/release/inputs.txt"
+"$BEAMC_HOME/bin/beamc" --emit exe --entry kozo_boot:main/1 ${target_args[@]+"${target_args[@]}"} \
+  --tree-shake --keep-module "$(cat "$WORK/release/keep.txt")" \
+  --link-extra "$WORK/nifs/link/kozo_static_nifs.o" \
+  --link-extra "$WORK/nifs/link/libkozo_nifs.a" \
+  "${link_extra[@]}" \
   --cache-dir "${BEAMC_OBJECT_CACHE:-$ROOT/server/build/beamc-cache}" \
-  -o "$OUT/kozo.exe" \
-  "$preloaded"/*.beam "$OUT"/lib/*/ebin/*.beam
-
-cat > "$OUT/kozo" <<'LAUNCHER'
-#!/bin/sh
-# Boot the release around kozo.exe, wherever the directory was put.
-root="$(cd "$(dirname "$0")" && pwd)"
-export BEAMRT_RELEASE_ROOT="$root"
-exec "$root/kozo.exe" -- -root "$root" -bindir "$root/erts/bin" -boot "$root/releases/kozo" \
-  -mode embedded -noshell -s kozo main -extra "$@"
-LAUNCHER
-chmod +x "$OUT/kozo"
-ls -l "$OUT/kozo.exe"
+  -o "$OUT" "${inputs[@]}"
+step "beamc"
+ls -l "$OUT"

@@ -25,6 +25,7 @@ import kozo/auth/users
 import kozo/doc/service
 import kozo/events/hubs
 import kozo/events/sse
+import kozo/http/web
 import kozo/mcp
 import kozo/media/asset
 import kozo/media/http as media_http
@@ -57,6 +58,9 @@ pub type Infra {
   /// The public share routes.
   SharePage
   ShareAsset
+  /// The web app: its files (`kozo/http/web`), and its page for any other
+  /// `GET` path outside the server's own prefixes.
+  WebApp
 }
 
 pub type Route {
@@ -80,8 +84,14 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Get, "/api/v1/workspaces/{workspace_id}/events", Events),
     #(Get, "/s/{token}", SharePage),
     #(Get, "/s/{token}/assets/{hash}", ShareAsset),
+    // Any other `GET` outside `server_prefixes` is the web app's too
+    // (`web_app`): its files, else its page.
+    #(Get, "/", WebApp),
   ]
 }
+
+/// First path segments that belong to the server: never a page of the web app.
+pub const server_prefixes = ["api", "auth", "mcp", "s", "healthz"]
 
 /// The only place a request path is turned into behaviour.
 pub fn route(method: Method, segments: List(String)) -> Route {
@@ -99,8 +109,22 @@ pub fn route(method: Method, segments: List(String)) -> Route {
   let candidates = list.append(infra, business)
   case list.key_find(candidates, method), candidates {
     Ok(found), _ -> found
-    Error(_), [] -> NotFound
+    Error(_), [] -> web_app(method, segments)
     Error(_), _ -> MethodNotAllowed(list.map(candidates, fn(c) { c.0 }))
+  }
+}
+
+/// A `GET` outside `server_prefixes` is the web app's, with the whole path.
+fn web_app(method: Method, segments: List(String)) -> Route {
+  case method, segments {
+    Get, [first, ..] ->
+      case list.contains(server_prefixes, first) {
+        True -> NotFound
+        False ->
+          InfraRoute(WebApp, [#("path", "/" <> string.join(segments, "/"))])
+      }
+    Get, [] -> InfraRoute(WebApp, [#("path", "/")])
+    _, _ -> NotFound
   }
 }
 
@@ -225,7 +249,8 @@ fn shared(
         fn(_, _) { Nil },
       )
     },
-    share.Site(origin: services.public_url, fonts_href: None),
+    // The share page uses the same self-hosted fonts as the app.
+    share.Site(origin: services.public_url, fonts_href: Some(web.fonts_css)),
     found,
   )
 }
@@ -247,6 +272,7 @@ pub fn handle(req: Request, services: Services) -> Response {
     InfraRoute(SignInCallback, args) -> sign_in_callback(req, services, args)
     InfraRoute(Refresh, _) -> refresh(req, services)
     InfraRoute(Logout, _) -> logout(req, services)
+    InfraRoute(WebApp, args) -> web.serve(req, arg(args, "path"))
     // Streamed routes need the connection: only `serve` answers them.
     InfraRoute(AssetUpload, _)
     | InfraRoute(AssetDownload, _)

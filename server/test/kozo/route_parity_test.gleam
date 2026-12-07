@@ -20,8 +20,9 @@ import wisp/simulate
 /// architecture decision, not a way to make the test pass.
 const allowed_infra = [
   "GET /healthz", "GET /api/v1/openapi.json", "POST /mcp",
-  // static assets
-  "GET /", "GET /assets/{file}",
+  // the web app: `GET /`, and any other GET outside the server's prefixes
+  // (`router.server_prefixes`) is one of its files or its page
+  "GET /",
   // sign-in providers' web flow (`kozo/auth/provider`) and the web session
   "GET /auth/{provider}", "GET /auth/{provider}/callback", "POST /auth/refresh",
   "POST /auth/logout",
@@ -97,8 +98,13 @@ pub fn only_the_router_reads_request_paths_test() {
 pub fn unknown_routes_and_methods_test() {
   list.each([Get, Post, Put, Patch, Delete], fn(method) {
     let assert NotFound = router.route(method, ["api", "v1", "nope"])
+  })
+  list.each([Post, Put, Patch, Delete], fn(method) {
     let assert NotFound = router.route(method, ["system", "health"])
   })
+  // A GET outside the server's prefixes is a page of the web app.
+  let assert InfraRoute(router.WebApp, _) =
+    router.route(Get, ["system", "health"])
   let assert MethodNotAllowed([Get]) =
     router.route(Delete, ["api", "v1", "system", "health"])
   let assert InfraRoute(router.Healthz, _) = router.route(Get, ["healthz"])
