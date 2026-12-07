@@ -1,0 +1,188 @@
+let sample : String = "---\ntitle: Notes\nfont: serif\nmood: calm\n---\n\n# 纸与字\n\nFirst line\nsoft second line\n\n- one\n  - two\n1. first\n\n> quoted\n\n```pion\nfn main() {}\n```\n\n![cat](assets/ab/abc.png)\n\n![clip](assets/cd/cde.MP4)\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n---\n"
+
+fn md_of(doc : EditDoc) -> String {
+  doc.to_markdown()
+}
+
+test "every text reads back to itself" {
+  let cases = [
+    "", "\n", "\n\n\n", "a", "a\nb", "# x", "#x", "- a\n  b\n- c", "1) one\n2) two", "```\nnever closed", "> a\n>\n> b",
+    "text\n===\n", "    indented\n", "<div>\n</div>\n", "$$\nx\n$$\n", "<!-- c\n-->\n", "a\r\nb\r\n", "\t- tab",
+    "![a](b c)", "![a](b.webm)x", sample,
+  ]
+  for c in cases {
+    debug_assert(parse(c).serialize() == c, "lossless: \{c}")
+    debug_assert(EditDoc::open(c).to_markdown() == c, "unedited EditDoc: \{c}")
+  }
+}
+
+test "the reader names each block" {
+  let d = parse(sample)
+  match d.frontmatter {
+    Some(f) => {
+      debug_assert(f.title == Some("Notes"), "title")
+      debug_assert(f.font == Some(FontPreset::Serif), "font")
+    }
+    None => debug_assert(false, "frontmatter")
+  }
+  let kinds : Array[String] = []
+  for b in d.blocks {
+    kinds.push(b.block.type_name())
+  }
+  debug_assert(
+    kinds.join(",") ==
+    "heading,paragraph,bullet_item,bullet_item,ordered_item,blockquote,code_block,image,video,raw_block,divider",
+    kinds.join(","),
+  )
+  debug_assert(d.blocks[1].block == Block::Paragraph("First line\nsoft second line"), "soft break")
+  debug_assert(d.blocks[3].block == Block::BulletItem(1, "two"), "indent")
+}
+
+test "editing one block rewrites only that block" {
+  let doc = EditDoc::open(sample)
+  doc.type_text(1, "Changed words", 13)
+  let md = md_of(doc)
+  debug_assert(md.contains("# 纸与字\n\nChanged words\n\n- one\n"), md)
+  debug_assert(md.starts_with("---\ntitle: Notes\nfont: serif\nmood: calm\n---\n\n"), "frontmatter kept")
+  debug_assert(md.contains("| a | b |\n| - | - |\n| 1 | 2 |\n"), "raw kept")
+  let again = EditDoc::open(md)
+  debug_assert(again.blocks[1].block == Block::Paragraph("Changed words"), "reads back")
+  debug_assert(again.blocks.length() == doc.blocks.length(), "same blocks")
+}
+
+test "markdown typed at the start of a paragraph makes the block" {
+  let doc = EditDoc::open("")
+  doc.type_text(0, "## ", 3)
+  debug_assert(doc.blocks[0].block == Block::Heading(2, ""), "heading")
+  debug_assert(doc.caret.offset == 0, "caret after the marker")
+  doc.type_text(0, "Title", 5)
+  doc.enter(0, 5)
+  debug_assert(doc.blocks[1].block == Block::Paragraph(""), "heading then paragraph")
+  doc.type_text(1, "- ", 2)
+  debug_assert(doc.blocks[1].block == Block::BulletItem(0, ""), "bullet")
+  doc.type_text(1, "[ ] ", 4)
+  debug_assert(doc.blocks[1].block == Block::CheckItem(0, false, ""), "check")
+  doc.type_text(1, "buy milk", 8)
+  doc.enter(1, 8)
+  debug_assert(doc.blocks[2].block == Block::CheckItem(0, false, ""), "list goes on")
+  doc.enter(2, 0)
+  debug_assert(doc.blocks[2].block == Block::Paragraph(""), "empty item ends the list")
+  doc.type_text(2, "1. ", 3)
+  debug_assert(doc.blocks[2].block == Block::OrderedItem(0, 1, ""), "ordered")
+  doc.type_text(2, "x", 1)
+  doc.enter(2, 1)
+  debug_assert(doc.blocks[3].block == Block::OrderedItem(0, 2, ""), "numbered on")
+  debug_assert(doc.indent(3, 1), "tab")
+  debug_assert(doc.blocks[3].block == Block::OrderedItem(1, 2, ""), "indented")
+  debug_assert(doc.indent(3, 1), "tab again")
+  debug_assert(doc.blocks[3].block == Block::OrderedItem(1, 2, ""), "at most one deeper")
+  doc.backspace_at_start(3)
+  debug_assert(doc.blocks[3].block == Block::OrderedItem(0, 2, ""), "backspace outdents")
+  doc.backspace_at_start(3)
+  debug_assert(doc.blocks[3].block == Block::Paragraph(""), "then unlists")
+  doc.type_text(3, "> ", 2)
+  debug_assert(doc.blocks[3].block == Block::Blockquote(""), "quote")
+  doc.backspace_at_start(3)
+  doc.type_text(3, "```js ", 6)
+  debug_assert(doc.blocks[3].block == Block::CodeBlock("js", ""), "fence")
+  doc.type_text(3, "a()", 3)
+  doc.enter(3, 3)
+  debug_assert(doc.blocks[3].block == Block::CodeBlock("js", "a()\n"), "enter in code is a new line")
+  let md = md_of(doc)
+  debug_assert(
+    md == "## Title\n\n- [ ] buy milk\n1. x\n\n```js\na()\n\n```\n",
+    md,
+  )
+  let back = EditDoc::open(md)
+  debug_assert(back.blocks[0].block == Block::Heading(2, "Title"), "h")
+  debug_assert(back.blocks[1].block == Block::CheckItem(0, false, "buy milk"), "c")
+  debug_assert(back.blocks[2].block == Block::OrderedItem(0, 1, "x"), "o")
+  debug_assert(back.blocks[3].block == Block::CodeBlock("js", "a()\n"), "code")
+}
+
+test "a rule typed alone becomes a divider with a paragraph after it" {
+  let doc = EditDoc::open("")
+  doc.type_text(0, "---", 3)
+  debug_assert(doc.blocks[0].block == Block::Divider, "rule")
+  debug_assert(doc.blocks[1].block == Block::Paragraph(""), "paragraph after")
+  debug_assert(doc.caret == Caret::{ block: 1, offset: 0 }, "caret in it")
+}
+
+test "nested list items are written under their parent's content column" {
+  let doc = EditDoc::open("1. first\n")
+  doc.enter(0, 5)
+  doc.type_text(1, "- ", 2)
+  doc.set_kind(1, Block::BulletItem(0, ""))
+  ignore(doc.indent(1, 1))
+  doc.type_text(1, "under", 5)
+  let md = md_of(doc)
+  debug_assert(md == "1. first\n   - under\n", md)
+  let back = parse(md)
+  debug_assert(back.blocks[1].block == Block::BulletItem(1, "under"), "nested")
+}
+
+test "split and join keep the words and the caret" {
+  let doc = EditDoc::open("Hello world\n")
+  doc.enter(0, 5)
+  debug_assert(doc.blocks[0].text() == "Hello" && doc.blocks[1].text() == " world", "split")
+  debug_assert(md_of(doc) == "Hello\n\n world\n", md_of(doc))
+  doc.backspace_at_start(1)
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].text() == "Hello world", "joined")
+  debug_assert(doc.caret == Caret::{ block: 0, offset: 5 }, "caret at the seam")
+}
+
+test "a new block after an untouched paragraph is kept apart from it" {
+  let doc = EditDoc::open("Alpha\n")
+  doc.insert_media(0, "pic", "assets/aa/aa.png")
+  let md = md_of(doc)
+  debug_assert(md == "Alpha\n\n![pic](assets/aa/aa.png)\n", md)
+  debug_assert(parse(md).blocks[1].block == Block::Image("pic", "assets/aa/aa.png"), "image")
+  doc.insert_media(1, "", "assets/bb/bb.mov")
+  debug_assert(doc.blocks[2].block == Block::Video("", "assets/bb/bb.mov"), "video by extension")
+}
+
+test "typing coalesces into one undo step; structure changes are their own" {
+  let doc = EditDoc::open("")
+  doc.type_text(0, "a", 1, now=0.0)
+  doc.type_text(0, "ab", 2, now=200.0)
+  doc.type_text(0, "abc", 3, now=400.0)
+  doc.type_text(0, "abcd", 4, now=3000.0)
+  doc.enter(0, 4, now=3100.0)
+  debug_assert(doc.undo(), "undo enter")
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].text() == "abcd", "enter undone")
+  debug_assert(doc.undo(), "undo late burst")
+  debug_assert(doc.blocks[0].text() == "abc", "late burst undone")
+  debug_assert(doc.undo(), "undo first burst")
+  debug_assert(doc.blocks[0].text() == "", "first burst undone")
+  debug_assert(!doc.undo(), "nothing left")
+  debug_assert(doc.redo() && doc.blocks[0].text() == "abc", "redo")
+  debug_assert(doc.dirty(), "dirty")
+  doc.mark_saved()
+  debug_assert(!doc.dirty(), "saved")
+}
+
+test "raw blocks are edited as their source and kept verbatim otherwise" {
+  let src = "Intro\n\n| a | b |\n| - | - |\n\nOutro\n"
+  let doc = EditDoc::open(src)
+  debug_assert(doc.blocks[1].text() == "| a | b |\n| - | - |", "raw text")
+  doc.type_text(1, "| a | b |\n| - | - |\n| 1 | 2 |", 30)
+  let md = md_of(doc)
+  debug_assert(md == "Intro\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\nOutro\n", md)
+}
+
+test "the font is set in the frontmatter, its other keys kept" {
+  let doc = EditDoc::open(sample)
+  doc.set_font(FontPreset::Mono)
+  debug_assert(md_of(doc).starts_with("---\ntitle: Notes\nfont: mono\nmood: calm\n---\n\n# 纸与字"), md_of(doc))
+  let plain = EditDoc::open("Words\n")
+  plain.set_font(FontPreset::Sans)
+  debug_assert(md_of(plain) == "---\nfont: sans\n---\n\nWords\n", md_of(plain))
+  debug_assert(plain.font() == Some(FontPreset::Sans), "read back")
+  debug_assert(EditDoc::open(sample).title() == "Notes", "title")
+}
+
+test "check items toggle" {
+  let doc = EditDoc::open("- [ ] task\n")
+  doc.toggle_check(0)
+  debug_assert(md_of(doc) == "- [x] task\n", md_of(doc))
+}

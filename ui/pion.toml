@@ -23,4 +23,5 @@ signals = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad75
 text = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/text" }
 ui = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/ui" }
 view = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/view" }
+diff = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "diff-v0.2.0", subdir = "packages/diff" }
 json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }

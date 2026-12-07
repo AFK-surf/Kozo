@@ -1,0 +1,77 @@
+fn shape(text : String) -> String {
+  let parts : Array[String] = []
+  for s in inline_spans(text) {
+    let flags = StringBuilder::new()
+    if s.mark {
+      flags.write_string("m")
+    }
+    if s.bold {
+      flags.write_string("b")
+    }
+    if s.italic {
+      flags.write_string("i")
+    }
+    if s.code {
+      flags.write_string("c")
+    }
+    if s.strike {
+      flags.write_string("s")
+    }
+    if s.link {
+      flags.write_string("l")
+    }
+    parts.push("\{text.slice(s.from, s.to)}/\{flags.to_string()}")
+  }
+  parts.join("|")
+}
+
+test "inline marks are found and kept" {
+  debug_assert(shape("plain words") == "plain words/", shape("plain words"))
+  debug_assert(shape("a **b** c") == "a /|**/m|b/b|**/m| c/", shape("a **b** c"))
+  debug_assert(shape("*i* and `x*y`") == "*/m|i/i|*/m| and /|`/m|x*y/c|`/m", shape("*i* and `x*y`"))
+  debug_assert(shape("~~gone~~") == "~~/m|gone/s|~~/m", shape("~~gone~~"))
+  debug_assert(shape("see [链接](https://e.com) ok") == "see /|[/m|链接/l|](https://e.com)/m| ok/", shape("see [链接](https://e.com) ok"))
+  debug_assert(shape("snake_case_name") == "snake_case_name/", shape("snake_case_name"))
+  debug_assert(shape("2 * 3 * 4") == "2 * 3 * 4/", shape("2 * 3 * 4"))
+  debug_assert(shape("**bold *both***") == "**/m|bold /b|*/mb|both/bi|*/mb|**/m", shape("**bold *both***"))
+  debug_assert(shape("\\*not\\*") == "\\/m|*not/|\\/m|*/", shape("\\*not\\*"))
+  debug_assert(shape("unclosed **x") == "unclosed **x/", shape("unclosed **x"))
+}
+
+test "every stretch is covered once" {
+  for t in ["", "中文 **粗体** 与 *斜体* `code`", "[a](b", "``a`` `b", "x ~~y", "_a_ b_c_"] {
+    let mut at = 0
+    for s in inline_spans(t) {
+      debug_assert(s.from == at && s.to > s.from, "contiguous: \{t}")
+      at = s.to
+    }
+    debug_assert(at == t.length(), "covers: \{t}")
+  }
+}
+
+test "formatting commands wrap and unwrap the selection" {
+  let f = toggle_mark("make this bold", 5, 9, "**")
+  debug_assert(f == Formatted::{ text: "make **this** bold", from: 7, to: 11 }, f.text)
+  let g = toggle_mark(f.text, f.from, f.to, "**")
+  debug_assert(g == Formatted::{ text: "make this bold", from: 5, to: 9 }, g.text)
+  let h = toggle_mark("ab", 1, 1, "`")
+  debug_assert(h == Formatted::{ text: "a``b", from: 2, to: 2 }, h.text)
+  let k = toggle_mark("x *y* z", 2, 5, "*")
+  debug_assert(k.text == "x y z", k.text)
+  let l = make_link("go home", 3, 7)
+  debug_assert(l.text == "go [home](url)" && l.text.slice(l.from, l.to) == "url", l.text)
+}
+
+test "utf16 offsets" {
+  let s = "a中😀b"
+  debug_assert(utf16_of_byte(s, 0) == 0 && utf16_of_byte(s, 1) == 1 && utf16_of_byte(s, 4) == 2, "bmp")
+  debug_assert(utf16_of_byte(s, 8) == 4 && utf16_of_byte(s, 9) == 5, "astral")
+  debug_assert(byte_of_utf16(s, 2) == 4 && byte_of_utf16(s, 4) == 8 && byte_of_utf16(s, 5) == 9, "back")
+  debug_assert(byte_of_utf16(s, 3) == 4, "inside a pair")
+}
+
+test "words are counted the way writers count them" {
+  debug_assert(word_count("Hello, world") == 2, "latin")
+  debug_assert(word_count("纸与字，Paper and ink") == 6, "mixed")
+  debug_assert(word_count("don't stop") == 2, "apostrophe")
+}

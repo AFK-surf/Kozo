@@ -4,6 +4,7 @@ version = "0.1.0"
 license = "UNLICENSED"
 
 [dependencies]
+diff = { workspace = true }
 json = { workspace = true }
 
 [no_io]

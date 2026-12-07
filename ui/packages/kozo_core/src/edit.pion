@@ -1,0 +1,893 @@
+///| The document being edited: the 11 blocks, each keeping the exact source it was read from until it is edited, so
+///| saving an untouched document gives back its bytes, and saving an edited one rewrites only the blocks that changed.
+///|
+///| Every change goes through `EditDoc::apply`, which records undo steps: consecutive typing in one block within
+///| `coalesce_ms` is one step (as a text editor's typing burst is).
+
+///| A block being edited. `source` is what it was read from (its `raw`, blank lines after it included) while it is
+///| unedited; `raw_text` is the source a `RawBlock` is edited as.
+#derive(Eq)
+pub struct EditBlock {
+  pub id : Int
+  pub block : Block
+  pub raw_text : String
+  pub source : Option[String]
+}
+
+pub fn EditBlock::is_edited(self : EditBlock) -> Bool {
+  self.source is None
+}
+
+///| The words a person edits in a block: its `text` (inline Markdown), a raw block's source, an image's alt text.
+pub fn EditBlock::text(self : EditBlock) -> String {
+  match self.block {
+    Block::Paragraph(t) | Block::Heading(_, t) | Block::BulletItem(_, t) | Block::OrderedItem(_, _, t) => t
+    Block::CheckItem(_, _, t) | Block::Blockquote(t) | Block::CodeBlock(_, t) => t
+    Block::Image(alt, _) | Block::Video(alt, _) => alt
+    Block::Divider => ""
+    Block::RawBlock => self.raw_text
+  }
+}
+
+///| `block` with its words replaced by `text`.
+pub fn with_text(block : Block, text : String) -> Block {
+  match block {
+    Block::Paragraph(_) => Block::Paragraph(text)
+    Block::Heading(l, _) => Block::Heading(l, text)
+    Block::BulletItem(i, _) => Block::BulletItem(i, text)
+    Block::OrderedItem(i, n, _) => Block::OrderedItem(i, n, text)
+    Block::CheckItem(i, c, _) => Block::CheckItem(i, c, text)
+    Block::Blockquote(_) => Block::Blockquote(text)
+    Block::CodeBlock(lang, _) => Block::CodeBlock(lang, text)
+    Block::Image(_, src) => Block::Image(text, src)
+    Block::Video(_, src) => Block::Video(text, src)
+    other => other
+  }
+}
+
+///| The list nesting depth of a list item, `None` for any other block.
+pub fn list_indent(block : Block) -> Option[Int] {
+  match block {
+    Block::BulletItem(i, _) | Block::OrderedItem(i, _, _) | Block::CheckItem(i, _, _) => Some(i)
+    _ => None
+  }
+}
+
+fn with_indent(block : Block, indent : Int) -> Block {
+  match block {
+    Block::BulletItem(_, t) => Block::BulletItem(indent, t)
+    Block::OrderedItem(_, n, t) => Block::OrderedItem(indent, n, t)
+    Block::CheckItem(_, c, t) => Block::CheckItem(indent, c, t)
+    other => other
+  }
+}
+
+///| Where the caret is: a block and a byte offset in its `text()`.
+#derive(Eq)
+pub struct Caret {
+  pub block : Int
+  pub offset : Int
+}
+
+///| One undo step: the blocks and caret before it, and after it.
+struct Step {
+  before : Array[EditBlock]
+  before_caret : Caret
+  after : Array[EditBlock]
+  after_caret : Caret
+  ///| The block typed in, for coalescing (-1: not typing).
+  typing : Int
+  at : Double
+}
+
+pub let coalesce_ms : Double = 1000.0
+
+pub struct EditDoc {
+  mut frontmatter : Option[Frontmatter]
+  ///| The frontmatter's source as read; differs from `frontmatter.raw` once a field was set.
+  mut blocks : Array[EditBlock]
+  mut caret : Caret
+  mut next_id : Int
+  undo_steps : Array[Step]
+  redo_steps : Array[Step]
+  ///| Bumped by every change (the UI's signal follows it).
+  mut version : Int
+  ///| The version last saved (or loaded): `dirty` compares with it.
+  mut saved_version : Int
+  ///| The raw blocks as last loaded or saved: the base of a three-way merge.
+  mut base : Array[String]
+}
+
+pub fn EditDoc::open(source : String) -> EditDoc {
+  let doc = EditDoc::{
+    frontmatter: None,
+    blocks: [],
+    caret: Caret::{ block: 0, offset: 0 },
+    next_id: 1,
+    undo_steps: [],
+    redo_steps: [],
+    version: 0,
+    saved_version: 0,
+    base: [],
+  }
+  doc.load(source)
+  doc
+}
+
+///| Replaces everything with `source` as unedited blocks (no undo step). An empty document has one empty paragraph to
+///| type in, which is not written out until it holds words.
+pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
+  let parsed = parse(source)
+  self.frontmatter = parsed.frontmatter
+  self.blocks = []
+  for b in parsed.blocks {
+    self.blocks.push(self.sourced(b))
+  }
+  if self.blocks.length() == 0 {
+    self.blocks.push(self.fresh(Block::Paragraph("")))
+  }
+  self.base = block_raws(parsed)
+  self.undo_steps.clear()
+  self.redo_steps.clear()
+  self.caret = Caret::{ block: 0, offset: 0 }
+  self.version += 1
+  self.saved_version = self.version
+}
+
+fn block_raws(doc : Document) -> Array[String] {
+  let out : Array[String] = []
+  for b in doc.blocks {
+    out.push(b.raw)
+  }
+  out
+}
+
+fn EditDoc::sourced(self : EditDoc, b : SourcedBlock) -> EditBlock {
+  let id = self.next_id
+  self.next_id += 1
+  let raw_text = match b.block {
+    Block::RawBlock => strip_blank_tail(b.raw)
+    _ => ""
+  }
+  EditBlock::{ id, block: b.block, raw_text, source: Some(b.raw) }
+}
+
+///| A new, edited block.
+pub fn EditDoc::fresh(self : EditDoc, block : Block) -> EditBlock {
+  let id = self.next_id
+  self.next_id += 1
+  EditBlock::{ id, block, raw_text: "", source: None }
+}
+
+pub fn EditDoc::dirty(self : EditDoc) -> Bool {
+  self.version != self.saved_version
+}
+
+pub fn EditDoc::mark_saved(self : EditDoc) -> Unit {
+  self.saved_version = self.version
+  self.base = self.block_sources()
+}
+
+pub fn EditDoc::can_undo(self : EditDoc) -> Bool {
+  self.undo_steps.length() > 0
+}
+
+pub fn EditDoc::can_redo(self : EditDoc) -> Bool {
+  self.redo_steps.length() > 0
+}
+
+///| The document as Markdown: unedited blocks byte for byte, edited ones written again (`markdown_of`).
+pub fn EditDoc::to_markdown(self : EditDoc) -> String {
+  let sb = StringBuilder::new()
+  match self.frontmatter {
+    Some(f) => sb.write_string(f.raw)
+    None => ()
+  }
+  for s in self.block_sources() {
+    sb.write_string(s)
+  }
+  sb.to_string()
+}
+
+///| Each block's source as it would be saved now.
+pub fn EditDoc::block_sources(self : EditDoc) -> Array[String] {
+  // A new empty paragraph is only somewhere to type: it is not written (Markdown has no empty paragraph).
+  let live : Array[EditBlock] = []
+  for b in self.blocks {
+    if !(b.is_edited() && b.block == Block::Paragraph("")) {
+      live.push(b)
+    }
+  }
+  let out : Array[String] = []
+  let columns : Array[Int] = []
+  let n = live.length()
+  for i in 0..<n {
+    let b = live[i]
+    let next = if i + 1 < n { Some(live[i + 1]) } else { None }
+    let text = match b.source {
+      Some(raw) => {
+        // An unedited block keeps its bytes, unless the block after it is new or edited and would run into it.
+        match next {
+          Some(nb) => if nb.is_edited() && absorbs(b.block) && needs_blank_after(b.block, nb.block) {
+            ensure_blank_tail(raw)
+          } else {
+            raw
+          }
+          None => raw
+        }
+      }
+      None => {
+        let body = markdown_of(b, columns)
+        match next {
+          Some(nb) => if needs_blank_after(b.block, nb.block) { body + "\n\n" } else { body + "\n" }
+          None => body + "\n"
+        }
+      }
+    }
+    track_columns(b, text, columns)
+    out.push(text)
+  }
+  out
+}
+
+///| Whether a blank line must separate `a` from a following `b` so that each reads back as itself.
+fn needs_blank_after(a : Block, b : Block) -> Bool {
+  match (list_indent(a), list_indent(b)) {
+    (Some(_), Some(_)) => false
+    _ => true
+  }
+}
+
+///| Whether the lines after `a` could be read as part of it (a paragraph, list item, quote or raw run goes on until a
+///| blank line).
+fn absorbs(a : Block) -> Bool {
+  match a {
+    Block::Paragraph(_) | Block::BulletItem(_, _) | Block::OrderedItem(_, _, _) | Block::CheckItem(_, _, _) => true
+    Block::Blockquote(_) | Block::RawBlock => true
+    _ => false
+  }
+}
+
+fn ensure_blank_tail(raw : String) -> String {
+  if raw.ends_with("\n\n") || raw.ends_with("\n\r\n") {
+    raw
+  } else if raw.ends_with("\n") {
+    raw + "\n"
+  } else {
+    raw + "\n\n"
+  }
+}
+
+fn strip_blank_tail(raw : String) -> String {
+  let mut end = raw.length()
+  while end > 0 && (raw.code_unit_at(end - 1) == 10 || raw.code_unit_at(end - 1) == 13) {
+    end -= 1
+  }
+  raw.slice(0, end)
+}
+
+///| The content columns of the open list items, by depth, as `source` (a list item's) leaves them.
+fn track_columns(b : EditBlock, source : String, columns : Array[Int]) -> Unit {
+  match list_indent(b.block) {
+    Some(depth) => {
+      let (width, rest) = unindent_of(source)
+      let marker = match b.block {
+        Block::OrderedItem(_, _, _) => {
+          let sp = rest.index_of(" ")
+          if sp < 0 { rest.length() + 1 } else { sp + 1 }
+        }
+        _ => 2
+      }
+      while columns.length() > depth {
+        ignore(columns.pop())
+      }
+      columns.push(width + marker)
+    }
+    None => columns.clear()
+  }
+}
+
+fn unindent_of(text : String) -> (Int, String) {
+  let mut width = 0
+  let mut i = 0
+  while i < text.length() {
+    let c = text.code_unit_at(i)
+    if c == 32 {
+      width += 1
+    } else if c == 9 {
+      width += 4
+    } else {
+      break
+    }
+    i += 1
+  }
+  (width, text.slice(i, text.length()))
+}
+
+fn spaces(n : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<n {
+    sb.write_string(" ")
+  }
+  sb.to_string()
+}
+
+///| An edited block written as Markdown, without the line feed after it. `columns` are the content columns of the
+///| list items open before it, by depth.
+fn markdown_of(b : EditBlock, columns : Array[Int]) -> String {
+  match b.block {
+    Block::Paragraph(t) => t
+    Block::Heading(level, t) => {
+      let sb = StringBuilder::new()
+      for _ in 0..<level {
+        sb.write_string("#")
+      }
+      sb.write_string(" ")
+      sb.write_string(t.replace("\n", " "))
+      sb.to_string()
+    }
+    Block::BulletItem(depth, t) => list_item(columns, depth, "- ", t)
+    Block::CheckItem(depth, checked, t) => list_item(columns, depth, if checked { "- [x] " } else { "- [ ] " }, t)
+    Block::OrderedItem(depth, number, t) => list_item(columns, depth, "\{number}. ", t)
+    Block::Blockquote(t) => {
+      let sb = StringBuilder::new()
+      let lines = t.split("\n")
+      for i in 0..<lines.length() {
+        if i > 0 {
+          sb.write_string("\n")
+        }
+        sb.write_string(if lines[i] == "" { ">" } else { "> " + lines[i] })
+      }
+      sb.to_string()
+    }
+    Block::CodeBlock(lang, t) => {
+      let mut fence = "```"
+      while t.contains(fence) {
+        fence = fence + "`"
+      }
+      if t == "" { "\{fence}\{lang}\n\{fence}" } else { "\{fence}\{lang}\n\{t}\n\{fence}" }
+    }
+    Block::Divider => "---"
+    Block::Image(alt, src) | Block::Video(alt, src) => "![\{alt.replace("\n", " ")}](\{src})"
+    Block::RawBlock => b.raw_text
+  }
+}
+
+fn list_item(columns : Array[Int], depth : Int, marker : String, t : String) -> String {
+  let width = if depth > 0 && depth - 1 < columns.length() { columns[depth - 1] } else { depth * 2 }
+  let pad = spaces(width)
+  let cont = spaces(width + marker.length())
+  let sb = StringBuilder::new()
+  sb.write_string(pad)
+  sb.write_string(marker)
+  let lines = t.split("\n")
+  for i in 0..<lines.length() {
+    if i > 0 {
+      sb.write_string("\n")
+      sb.write_string(cont)
+    }
+    sb.write_string(lines[i])
+  }
+  sb.to_string()
+}
+
+// --- changes -----------------------------------------------------------------
+
+///| Runs `change` on the blocks as one undo step. `typing` (a block index) lets steps typed in the same block within
+///| `coalesce_ms` of each other merge into one.
+pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, now~ : Double = 0.0) -> Unit {
+  let before = self.blocks.copy()
+  let before_caret = self.caret
+  change()
+  if blocks_equal(before, self.blocks) && before_caret == self.caret {
+    return
+  }
+  self.redo_steps.clear()
+  let n = self.undo_steps.length()
+  let merge = typing >= 0 &&
+    n > 0 &&
+    self.undo_steps[n - 1].typing == typing &&
+    now - self.undo_steps[n - 1].at <= coalesce_ms
+  if merge {
+    let last = self.undo_steps[n - 1]
+    self.undo_steps[n - 1] = Step::{
+      before: last.before,
+      before_caret: last.before_caret,
+      after: self.blocks.copy(),
+      after_caret: self.caret,
+      typing,
+      at: now,
+    }
+  } else {
+    self.undo_steps.push(Step::{
+      before,
+      before_caret,
+      after: self.blocks.copy(),
+      after_caret: self.caret,
+      typing,
+      at: now,
+    })
+    if self.undo_steps.length() > 500 {
+      arr_remove(self.undo_steps, 0)
+    }
+  }
+  self.version += 1
+}
+
+fn blocks_equal(a : Array[EditBlock], b : Array[EditBlock]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+pub fn EditDoc::undo(self : EditDoc) -> Bool {
+  match self.undo_steps.pop() {
+    Some(step) => {
+      self.blocks = step.before.copy()
+      self.caret = step.before_caret
+      self.redo_steps.push(step)
+      self.version += 1
+      true
+    }
+    None => false
+  }
+}
+
+pub fn EditDoc::redo(self : EditDoc) -> Bool {
+  match self.redo_steps.pop() {
+    Some(step) => {
+      self.blocks = step.after.copy()
+      self.caret = step.after_caret
+      self.undo_steps.push(Step::{
+        before: step.before,
+        before_caret: step.before_caret,
+        after: step.after,
+        after_caret: step.after_caret,
+        typing: -1,
+        at: step.at,
+      })
+      self.version += 1
+      true
+    }
+    None => false
+  }
+}
+
+///| Ends the current typing burst: the next keystroke starts a new undo step.
+pub fn EditDoc::break_undo(self : EditDoc) -> Unit {
+  let n = self.undo_steps.length()
+  if n > 0 {
+    let last = self.undo_steps[n - 1]
+    self.undo_steps[n - 1] = Step::{
+      before: last.before,
+      before_caret: last.before_caret,
+      after: last.after,
+      after_caret: last.after_caret,
+      typing: -1,
+      at: last.at,
+    }
+  }
+}
+
+fn EditDoc::replace(self : EditDoc, i : Int, block : Block) -> Unit {
+  let b = self.blocks[i]
+  if b.block == block {
+    return
+  }
+  self.blocks[i] = EditBlock::{ id: b.id, block, raw_text: b.raw_text, source: None }
+}
+
+fn EditDoc::replace_raw(self : EditDoc, i : Int, text : String) -> Unit {
+  let b = self.blocks[i]
+  if b.raw_text == text {
+    return
+  }
+  self.blocks[i] = EditBlock::{ id: b.id, block: Block::RawBlock, raw_text: text, source: None }
+}
+
+fn clamp(v : Int, lo : Int, hi : Int) -> Int {
+  if v < lo {
+    lo
+  } else if v > hi {
+    hi
+  } else {
+    v
+  }
+}
+
+///| The person typed in block `i`, which now holds `text` with the caret at `caret`. Markdown typed at the start of a
+///| paragraph turns it into the block it names (`# `, `> `, `- `, `1. `, `- [ ] `, ```` ``` ````, `---`).
+pub fn EditDoc::type_text(self : EditDoc, i : Int, text : String, caret : Int, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  self.apply(
+    fn() {
+      let b = self.blocks[i]
+      match b.block {
+        Block::RawBlock => self.replace_raw(i, text)
+        Block::Divider => ()
+        _ => self.replace(i, with_text(b.block, text))
+      }
+      self.caret = Caret::{ block: i, offset: clamp(caret, 0, text.length()) }
+      match shortcut(self.blocks[i].block) {
+        Some((block, consumed)) => {
+          self.replace(i, block)
+          self.caret = Caret::{ block: i, offset: clamp(caret - consumed, 0, self.blocks[i].text().length()) }
+          if block == Block::Divider {
+            // `---` leaves a rule and a fresh paragraph after it to go on typing in.
+            arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph("")))
+            self.caret = Caret::{ block: i + 1, offset: 0 }
+          }
+        }
+        None => ()
+      }
+    },
+    typing=i,
+    now~,
+  )
+}
+
+///| What a paragraph (or list item) starting with Markdown becomes, and how many bytes of its text that took.
+pub fn shortcut(block : Block) -> Option[(Block, Int)] {
+  match block {
+    Block::Paragraph(t) => {
+      let (hashes, rest) = count_prefix(t, 35)
+      if hashes >= 1 && hashes <= 6 && rest.starts_with(" ") {
+        return Some((Block::Heading(hashes, rest.slice(1, rest.length())), hashes + 1))
+      }
+      if t.starts_with("> ") {
+        return Some((Block::Blockquote(t.slice(2, t.length())), 2))
+      }
+      if t.starts_with("- [ ] ") || t.starts_with("* [ ] ") {
+        return Some((Block::CheckItem(0, false, t.slice(6, t.length())), 6))
+      }
+      if t.starts_with("- [x] ") || t.starts_with("- [X] ") {
+        return Some((Block::CheckItem(0, true, t.slice(6, t.length())), 6))
+      }
+      if t.starts_with("[] ") {
+        return Some((Block::CheckItem(0, false, t.slice(3, t.length())), 3))
+      }
+      if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return Some((Block::BulletItem(0, t.slice(2, t.length())), 2))
+      }
+      if t == "---" || t == "***" || t == "___" {
+        return Some((Block::Divider, 3))
+      }
+      if t.starts_with("```") && t.ends_with(" ") && !t.contains("\n") {
+        let lang = trim(t.slice(3, t.length()))
+        if !lang.contains("`") {
+          return Some((Block::CodeBlock(lang, ""), t.length()))
+        }
+      }
+      let dot = t.index_of(". ")
+      if dot >= 1 && dot <= 9 {
+        let digits = t.slice(0, dot)
+        match digits.to_int() {
+          Some(n) => if n >= 0 && all_digits(digits) {
+            return Some((Block::OrderedItem(0, n, t.slice(dot + 2, t.length())), dot + 2))
+          }
+          None => ()
+        }
+      }
+      None
+    }
+    Block::BulletItem(i, t) =>
+      if t.starts_with("[ ] ") {
+        Some((Block::CheckItem(i, false, t.slice(4, t.length())), 4))
+      } else if t.starts_with("[x] ") {
+        Some((Block::CheckItem(i, true, t.slice(4, t.length())), 4))
+      } else {
+        None
+      }
+    _ => None
+  }
+}
+
+fn all_digits(s : String) -> Bool {
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return false
+    }
+  }
+  s.length() > 0
+}
+
+fn count_prefix(t : String, c : Int) -> (Int, String) {
+  let mut i = 0
+  while i < t.length() && t.code_unit_at(i) == c {
+    i += 1
+  }
+  (i, t.slice(i, t.length()))
+}
+
+///| Enter at `offset` of block `i`: splits it, the second half of the same kind (a list goes on with its next item; a
+///| heading's second half is a paragraph). Enter in an empty list item or quote ends the list (outdenting first).
+///| Inside a code block Enter is a new line of code.
+pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  self.apply(fn() {
+    let b = self.blocks[i]
+    let text = b.text()
+    let at = clamp(offset, 0, text.length())
+    match b.block {
+      Block::CodeBlock(_, _) | Block::RawBlock => {
+        let t = text.slice(0, at) + "\n" + text.slice(at, text.length())
+        match b.block {
+          Block::RawBlock => self.replace_raw(i, t)
+          _ => self.replace(i, with_text(b.block, t))
+        }
+        self.caret = Caret::{ block: i, offset: at + 1 }
+        return
+      }
+      _ => ()
+    }
+    // An empty item ends its list: one level out first, then back to a paragraph.
+    if text == "" {
+      match b.block {
+        Block::BulletItem(_, _) | Block::OrderedItem(_, _, _) | Block::CheckItem(_, _, _) | Block::Blockquote(_) => {
+          match list_indent(b.block) {
+            Some(d) => if d > 0 {
+              self.replace(i, with_indent(b.block, d - 1))
+              self.caret = Caret::{ block: i, offset: 0 }
+              return
+            }
+            None => ()
+          }
+          self.replace(i, Block::Paragraph(""))
+          self.caret = Caret::{ block: i, offset: 0 }
+          return
+        }
+        _ => ()
+      }
+    }
+    let head = text.slice(0, at)
+    let tail = text.slice(at, text.length())
+    let next_kind = match b.block {
+      Block::BulletItem(d, _) => Block::BulletItem(d, tail)
+      Block::OrderedItem(d, n, _) => Block::OrderedItem(d, n + 1, tail)
+      Block::CheckItem(d, _, _) => Block::CheckItem(d, false, tail)
+      Block::Blockquote(_) => Block::Blockquote(tail)
+      Block::Image(_, _) | Block::Video(_, _) | Block::Divider => Block::Paragraph("")
+      _ => Block::Paragraph(tail)
+    }
+    match b.block {
+      Block::Image(_, _) | Block::Video(_, _) | Block::Divider => ()
+      _ => self.replace(i, with_text(b.block, head))
+    }
+    arr_insert(self.blocks, i + 1, self.fresh(next_kind))
+    self.caret = Caret::{ block: i + 1, offset: 0 }
+  }, now~)
+}
+
+///| Backspace at the very start of block `i`: a list item or quote or heading first becomes a paragraph (an indented
+///| item outdents); a paragraph joins the block before it; a block after a rule or media removes that block.
+pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  self.apply(fn() {
+    let b = self.blocks[i]
+    match b.block {
+      Block::BulletItem(d, t) | Block::OrderedItem(d, _, t) | Block::CheckItem(d, _, t) => {
+        if d > 0 {
+          self.replace(i, with_indent(b.block, d - 1))
+        } else {
+          self.replace(i, Block::Paragraph(t))
+        }
+        self.caret = Caret::{ block: i, offset: 0 }
+        return
+      }
+      Block::Heading(_, t) | Block::Blockquote(t) => {
+        self.replace(i, Block::Paragraph(t))
+        self.caret = Caret::{ block: i, offset: 0 }
+        return
+      }
+      _ => ()
+    }
+    if i == 0 {
+      return
+    }
+    let prev = self.blocks[i - 1]
+    match prev.block {
+      Block::Divider | Block::Image(_, _) | Block::Video(_, _) => {
+        arr_remove(self.blocks, i - 1)
+        self.caret = Caret::{ block: i - 1, offset: 0 }
+      }
+      Block::RawBlock => {
+        let joined = prev.raw_text + b.text()
+        self.replace_raw(i - 1, joined)
+        arr_remove(self.blocks, i)
+        self.caret = Caret::{ block: i - 1, offset: prev.raw_text.length() }
+      }
+      _ => {
+        let p = prev.text()
+        let joined = if p == "" { b.text() } else { p + b.text() }
+        self.replace(i - 1, with_text(prev.block, joined))
+        arr_remove(self.blocks, i)
+        self.caret = Caret::{ block: i - 1, offset: p.length() }
+      }
+    }
+  }, now~)
+}
+
+///| Tab (`by` = 1) or Shift+Tab (`by` = -1) on a list item: one level in or out. An item goes in at most one level
+///| deeper than the item before it.
+pub fn EditDoc::indent(self : EditDoc, i : Int, by : Int, now~ : Double = 0.0) -> Bool {
+  if i < 0 || i >= self.blocks.length() {
+    return false
+  }
+  match list_indent(self.blocks[i].block) {
+    None => false
+    Some(d) => {
+      let most = if i > 0 {
+        match list_indent(self.blocks[i - 1].block) {
+          Some(pd) => pd + 1
+          None => 0
+        }
+      } else {
+        0
+      }
+      let to = clamp(d + by, 0, most)
+      if to == d {
+        return true
+      }
+      self.apply(fn() { self.replace(i, with_indent(self.blocks[i].block, to)) }, now~)
+      true
+    }
+  }
+}
+
+///| Turns block `i` into `kind`, keeping its words (a list item's depth and a code block's language are `kind`'s).
+pub fn EditDoc::set_kind(self : EditDoc, i : Int, kind : Block, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  self.apply(fn() {
+    let b = self.blocks[i]
+    let text = b.text()
+    match kind {
+      Block::Divider => self.replace(i, Block::Divider)
+      Block::RawBlock => self.replace_raw(i, text)
+      _ => self.replace(i, with_text(kind, text))
+    }
+  }, now~)
+}
+
+pub fn EditDoc::toggle_check(self : EditDoc, i : Int, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  match self.blocks[i].block {
+    Block::CheckItem(d, c, t) => self.apply(fn() { self.replace(i, Block::CheckItem(d, !c, t)) }, now~)
+    _ => ()
+  }
+}
+
+///| Puts a media block (an image, or a video by its source's extension) after block `i`, and an empty paragraph after
+///| it when it would be last.
+pub fn EditDoc::insert_media(self : EditDoc, i : Int, alt : String, src : String, now~ : Double = 0.0) -> Unit {
+  self.apply(fn() {
+    let at = clamp(i + 1, 0, self.blocks.length())
+    let block = if is_video_src(src) { Block::Video(alt, src) } else { Block::Image(alt, src) }
+    // An empty paragraph the caret is in becomes the media.
+    if i >= 0 && i < self.blocks.length() && self.blocks[i].block == Block::Paragraph("") {
+      self.replace(i, block)
+      if i + 1 == self.blocks.length() {
+        self.blocks.push(self.fresh(Block::Paragraph("")))
+      }
+      self.caret = Caret::{ block: i + 1, offset: 0 }
+      return
+    }
+    arr_insert(self.blocks, at, self.fresh(block))
+    if at + 1 == self.blocks.length() {
+      self.blocks.push(self.fresh(Block::Paragraph("")))
+    }
+    self.caret = Caret::{ block: at + 1, offset: 0 }
+  }, now~)
+}
+
+pub fn EditDoc::remove_block(self : EditDoc, i : Int, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  self.apply(fn() {
+    arr_remove(self.blocks, i)
+    if self.blocks.length() == 0 {
+      self.blocks.push(self.fresh(Block::Paragraph("")))
+    }
+    self.caret = Caret::{ block: clamp(i - 1, 0, self.blocks.length() - 1), offset: 0 }
+  }, now~)
+}
+
+pub fn EditDoc::set_caret(self : EditDoc, i : Int, offset : Int) -> Unit {
+  let i = clamp(i, 0, self.blocks.length() - 1)
+  self.caret = Caret::{ block: i, offset: clamp(offset, 0, self.blocks[i].text().length()) }
+}
+
+// --- frontmatter -------------------------------------------------------------
+
+///| The title: the frontmatter's, else the first heading's words, else "".
+pub fn EditDoc::title(self : EditDoc) -> String {
+  match self.frontmatter {
+    Some(f) => match f.title {
+      Some(t) => return t
+      None => ()
+    }
+    None => ()
+  }
+  for b in self.blocks {
+    match b.block {
+      Block::Heading(_, t) => return t
+      _ => ()
+    }
+  }
+  ""
+}
+
+pub fn EditDoc::font(self : EditDoc) -> Option[FontPreset] {
+  match self.frontmatter {
+    Some(f) => f.font
+    None => None
+  }
+}
+
+///| Sets the document's font in its frontmatter (made if there is none), keeping every other line of it as it was.
+pub fn EditDoc::set_font(self : EditDoc, font : FontPreset) -> Unit {
+  let raw = match self.frontmatter {
+    Some(f) => set_field(f.raw, "font", font.name())
+    None => "---\nfont: \{font.name()}\n---\n\n"
+  }
+  let fields = parse(raw).frontmatter
+  self.frontmatter = fields
+  self.version += 1
+}
+
+///| `raw` (a frontmatter block) with `key: value`: the line for `key` replaced, or added before the closing `---`.
+pub fn set_field(raw : String, key : String, value : String) -> String {
+  let lines = raw.split("\n")
+  let mut replaced = false
+  let mut close = -1
+  for i in 1..<lines.length() {
+    let l = if lines[i].ends_with("\r") { lines[i].slice(0, lines[i].length() - 1) } else { lines[i] }
+    if close < 0 && l == "---" {
+      close = i
+    }
+    if close < 0 && !replaced && l.starts_with(key + ":") {
+      lines[i] = "\{key}: \{value}"
+      replaced = true
+    }
+  }
+  if !replaced && close > 0 {
+    arr_insert(lines, close, "\{key}: \{value}")
+  }
+  lines.join("\n")
+}
+
+// --- arrays ------------------------------------------------------------------
+
+pub fn arr_insert[T](a : Array[T], i : Int, v : T) -> Unit {
+  a.push(v)
+  let mut j = a.length() - 1
+  while j > i {
+    a[j] = a[j - 1]
+    j -= 1
+  }
+  a[i] = v
+}
+
+pub fn arr_remove[T](a : Array[T], i : Int) -> Unit {
+  for j in i..<(a.length() - 1) {
+    a[j] = a[j + 1]
+  }
+  ignore(a.pop())
+}

@@ -1,0 +1,66 @@
+test "edits to different blocks merge" {
+  let base = ["# T\n\n", "a\n\n", "b\n\n", "c\n"]
+  let ours = ["# T\n\n", "A!\n\n", "b\n\n", "c\n"]
+  let theirs = ["# T\n\n", "a\n\n", "b\n\n", "c\n\n", "d\n"]
+  let m = merge_blocks(base, ours, theirs)
+  debug_assert(m.conflicts == 0, "clean")
+  debug_assert(m.blocks.join("") == "# T\n\nA!\n\nb\n\nc\n\nd\n", m.blocks.join(""))
+}
+
+test "neighbouring blocks changed on each side do not collide" {
+  let m = merge_blocks(["a\n\n", "b\n\n", "c\n"], ["A\n\n", "b\n\n", "c\n"], ["a\n\n", "B\n\n", "c\n"])
+  debug_assert(m.conflicts == 0 && m.blocks.join("") == "A\n\nB\n\nc\n", m.blocks.join(""))
+}
+
+test "the same block changed differently keeps ours and counts a conflict" {
+  let m = merge_blocks(["a\n\n", "b\n"], ["a\n\n", "mine\n"], ["a\n\n", "theirs\n"])
+  debug_assert(m.conflicts == 1 && m.blocks.join("") == "a\n\nmine\n", m.blocks.join(""))
+  let same = merge_blocks(["a\n"], ["z\n"], ["z\n"])
+  debug_assert(same.conflicts == 0 && same.blocks.join("") == "z\n", "identical changes agree")
+}
+
+test "a remote change reloads a clean document and keeps the caret by its words" {
+  let doc = EditDoc::open("one\n\ntwo\n\nthree\n")
+  doc.set_caret(2, 3)
+  match doc.remote_changed("zero\n\none\n\ntwo\n\nthree\n") {
+    RemoteOutcome::Reloaded => ()
+    _ => debug_assert(false, "reloaded")
+  }
+  debug_assert(doc.caret == Caret::{ block: 3, offset: 3 }, "caret followed `three`")
+  debug_assert(!doc.dirty(), "clean")
+}
+
+test "unsaved changes are merged with a remote change" {
+  let doc = EditDoc::open("one\n\ntwo\n\nthree\n")
+  doc.type_text(0, "ONE", 3)
+  match doc.remote_changed("one\n\ntwo\n\nthree\n\nfour\n") {
+    RemoteOutcome::Merged => ()
+    _ => debug_assert(false, "merged")
+  }
+  debug_assert(doc.to_markdown() == "ONE\n\ntwo\n\nthree\n\nfour\n", doc.to_markdown())
+  debug_assert(doc.dirty(), "still unsaved")
+  match doc.remote_changed("one\n\nTWO\n\nthree\n\nfour\n") {
+    RemoteOutcome::Merged => ()
+    _ => debug_assert(false, "merged again against the new base")
+  }
+  debug_assert(doc.to_markdown() == "ONE\n\nTWO\n\nthree\n\nfour\n", doc.to_markdown())
+}
+
+test "a collision keeps the local words and hands back the remote text" {
+  let doc = EditDoc::open("one\n\ntwo\n")
+  doc.type_text(1, "mine", 4)
+  match doc.remote_changed("one\n\ntheirs\n") {
+    RemoteOutcome::Conflicted(copy) => debug_assert(copy == "one\n\ntheirs\n", "copy")
+    _ => debug_assert(false, "conflicted")
+  }
+  debug_assert(doc.to_markdown() == "one\n\nmine\n", doc.to_markdown())
+}
+
+test "insertions on either side are kept" {
+  let m = merge_blocks(["a\n\n", "b\n"], ["a\n\n", "b\n", "mine\n"], ["a\n\n", "x\n\n", "b\n"])
+  debug_assert(m.conflicts == 0 && m.blocks.join("") == "a\n\nx\n\nb\nmine\n", m.blocks.join(""))
+  let both = merge_blocks(["a\n"], ["n1\n", "a\n"], ["n2\n", "a\n"])
+  debug_assert(both.conflicts == 1 && both.blocks.join("") == "n1\na\n", both.blocks.join(""))
+  let removed = merge_blocks(["a\n", "b\n", "c\n"], ["a\n", "c\n"], ["a\n", "b\n", "c\n", "d\n"])
+  debug_assert(removed.conflicts == 0 && removed.blocks.join("") == "a\nc\nd\n", removed.blocks.join(""))
+}
