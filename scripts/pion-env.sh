@@ -1,6 +1,6 @@
 # Source this: the UI toolchain installed by scripts/fetch-pion.sh.
 export PION_REV=f0af12c6fd32d3848a4ccf926959dbb005a2091e
-export INVAR_REV=29e8a0989b62a2fc130de3f995cd25f7fb91f62b
+export INVAR_REV=eb8602550fdf8a93319bc8aea143b533c4c9f928
 export KOZO_PION_DIR="${KOZO_PION_DIR:-$HOME/.cache/kozo/pion-$PION_REV}"
 export KOZO_INVAR_DIR="${KOZO_INVAR_DIR:-$HOME/.cache/kozo/invar-$INVAR_REV}"
 export PIONC="$KOZO_PION_DIR/out/pionc2"
