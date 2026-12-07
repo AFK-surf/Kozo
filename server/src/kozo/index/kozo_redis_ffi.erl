@@ -6,87 +6,171 @@
 %%
 %% Redis is never on the critical path of a write: the connection is made by
 %% a helper process (3 s timeout) while callers are answered `disconnected`
-%% at once; a command waiting more than 5 s for its answer closes the
-%% connection, which is then made again with backoff.  Index updates sent
-%% without waiting (`send/3`) that cannot be delivered mark their workspace
-%% dirty; once connected again, its `state` key is deleted, so the workspace
-%% is rebuilt from the storage (the only source of truth) on its next use.
+%% at once; sends time out after 5 s (`send_timeout_close`), a command waiting
+%% more than 5 s for its answer closes the connection, which is then made
+%% again with backoff, and at most ?MAX_PENDING commands wait at a time (more
+%% is refused at once).  Index updates sent without waiting (`send/3`) that
+%% cannot be delivered mark their workspace dirty; once connected again, its
+%% `state` key is deleted, so the workspace is rebuilt from the storage (the
+%% only source of truth) on its next use.
+%%
+%% The connection process is restarted by a keeper if it ever crashes; the
+%% handle (`{kozo_redis, Ref}`) finds the current one.  After such a restart
+%% the dirty marks are gone, so every indexed workspace is marked for a
+%% rebuild.  Its status never shows the settings (the password), commands or
+%% replies (document text).
 -behaviour(gen_server).
 
 -export([start/1, pipeline/2, send/3, recall/2, remember/3, stop/1]).
 -export([encode/1, parse/1]).
--export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
+-export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
+         format_status/1]).
 
 -define(CONNECT_TIMEOUT, 3000).
 -define(COMMAND_TIMEOUT, 5000).
 -define(MAX_BACKOFF, 5000).
+-define(MAX_PENDING, 10000).
+-define(WARN_EVERY, 60000).
 
 %% Settings: {settings, Host, Port, Tls, User, Password, Db} as the Gleam type
 %% `redis.Settings` (User and Password are `none` or `{some, Bin}`).
 start(Settings) ->
-    case gen_server:start(?MODULE, Settings, []) of
-        {ok, Pid} -> {ok, Pid};
-        {error, Reason} -> {error, iolist_to_binary(io_lib:format("~p", [Reason]))}
+    Ref = make_ref(),
+    Caller = self(),
+    Keeper = spawn(fun() -> keeper_init(Settings, Ref, Caller) end),
+    receive
+        {Keeper, started} -> {ok, {kozo_redis, Ref}};
+        {Keeper, failed} -> {error, <<"cannot start the Redis client">>}
+    after 5000 -> {error, <<"the Redis client did not start">>}
     end.
 
-stop(Pid) -> gen_server:stop(Pid).
+keeper_init(Settings, Ref, Caller) ->
+    process_flag(trap_exit, true),
+    case gen_server:start_link(?MODULE, {Settings, false}, []) of
+        {ok, Pid} ->
+            persistent_term:put({kozo_redis, Ref}, {self(), Pid}),
+            Caller ! {self(), started},
+            keeper(Settings, Ref, Pid);
+        _ ->
+            Caller ! {self(), failed}
+    end.
+
+keeper(Settings, Ref, Pid) ->
+    receive
+        {stop, From} ->
+            try gen_server:stop(Pid) catch _:_ -> ok end,
+            persistent_term:erase({kozo_redis, Ref}),
+            From ! {self(), stopped};
+        {'EXIT', Pid, _Why} ->
+            timer:sleep(100),
+            case gen_server:start_link(?MODULE, {Settings, true}, []) of
+                {ok, New} ->
+                    persistent_term:put({kozo_redis, Ref}, {self(), New}),
+                    keeper(Settings, Ref, New);
+                _ ->
+                    self() ! {'EXIT', Pid, restart},
+                    keeper(Settings, Ref, Pid)
+            end;
+        _ ->
+            keeper(Settings, Ref, Pid)
+    end.
+
+worker({kozo_redis, Ref}) ->
+    case persistent_term:get({kozo_redis, Ref}, undefined) of
+        {_, Pid} -> Pid;
+        undefined -> undefined
+    end.
+
+stop(Client = {kozo_redis, Ref}) ->
+    case persistent_term:get({kozo_redis, Ref}, undefined) of
+        {Keeper, _} ->
+            Keeper ! {stop, self()},
+            receive {Keeper, stopped} -> nil after 5000 -> nil end;
+        undefined -> _ = Client, nil
+    end.
 
 %% Run commands, in order, on the connection: {ok, [Reply]} or {error, Why}.
-pipeline(_Pid, []) -> {ok, []};
-pipeline(Pid, Cmds) ->
-    try gen_server:call(Pid, {cmds, Cmds}, ?COMMAND_TIMEOUT + 1000)
+pipeline(_Client, []) -> {ok, []};
+pipeline(Client, Cmds) ->
+    try gen_server:call(worker(Client), {cmds, Cmds}, ?COMMAND_TIMEOUT + 1000)
     catch
         exit:{timeout, _} -> {error, <<"timeout">>};
-        exit:_ -> {error, <<"the Redis client is not running">>}
+        exit:_ -> {error, <<"the Redis client is restarting">>}
     end.
 
 %% Send commands without waiting for them; a failure marks Ws dirty.
-send(_Pid, _Ws, []) -> nil;
-send(Pid, Ws, Cmds) -> gen_server:cast(Pid, {send, Ws, Cmds}), nil.
+send(_Client, _Ws, []) -> nil;
+send(Client, Ws, Cmds) ->
+    case worker(Client) of
+        undefined -> nil;
+        Pid -> gen_server:cast(Pid, {send, Ws, Cmds}), nil
+    end.
 
 %% A value the client keeps for its owner (the detected search dialect).
-recall(Pid, Key) ->
-    try gen_server:call(Pid, {recall, Key}, 1000) of
+recall(Client, Key) ->
+    try gen_server:call(worker(Client), {recall, Key}, 1000) of
         {ok, V} -> {ok, V};
         error -> {error, nil}
     catch exit:_ -> {error, nil}
     end.
 
-remember(Pid, Key, Value) -> gen_server:cast(Pid, {remember, Key, Value}), nil.
+remember(Client, Key, Value) ->
+    case worker(Client) of
+        undefined -> nil;
+        Pid -> gen_server:cast(Pid, {remember, Key, Value}), nil
+    end.
 
 %% --- the connection process ----------------------------------------------------
 
 -record(st, {settings, sock = undefined, transport, buf = <<>>, need = 0,
-             pending = queue:new(), dirty = #{}, backoff = 100,
-             connecting = false, memo = #{}}).
+             pending = queue:new(), waiting = 0, dirty = #{}, backoff = 100,
+             connecting = false, memo = #{}, recover = false, warned = 0,
+             down = false}).
 
-init(Settings) ->
+init({Settings, Recover}) ->
     process_flag(trap_exit, true),
     self() ! connect,
     erlang:send_after(1000, self(), tick),
-    {ok, #st{settings = Settings}}.
+    {ok, #st{settings = Settings, recover = Recover}}.
 
-handle_call({cmds, Cmds}, From, St = #st{sock = undefined}) ->
-    _ = Cmds, _ = From,
+%% No password, command or document text in crash reports or `sys` output.
+format_status(Status) ->
+    maps:map(fun(state, St) -> redact(St);
+                (message, _) -> redacted;
+                (log, _) -> redacted;
+                (_, V) -> V
+             end, Status).
+
+redact(#st{sock = Sock, waiting = W, dirty = D}) ->
+    #{connected => Sock =/= undefined, waiting => W, dirty => map_size(D)};
+redact(_) -> redacted.
+
+handle_call({cmds, _}, _From, St = #st{sock = undefined}) ->
     {reply, {error, <<"disconnected">>}, St};
+handle_call({cmds, _}, _From, St = #st{waiting = W}) when W >= ?MAX_PENDING ->
+    {reply, {error, <<"overloaded">>}, St};
 handle_call({cmds, Cmds}, From, St) ->
     {noreply, enqueue({call, From}, Cmds, St)};
 handle_call({recall, Key}, _From, St = #st{memo = M}) ->
     {reply, maps:find(Key, M), St}.
 
-handle_cast({send, Ws, _Cmds}, St = #st{sock = undefined, dirty = D}) ->
+handle_cast({send, Ws, _}, St = #st{sock = undefined, dirty = D}) ->
+    {noreply, St#st{dirty = D#{Ws => true}}};
+handle_cast({send, Ws, _}, St = #st{waiting = W, dirty = D}) when W >= ?MAX_PENDING ->
+    %% Redis is not keeping up: drop the update, rebuild later.
     {noreply, St#st{dirty = D#{Ws => true}}};
 handle_cast({send, Ws, Cmds}, St) ->
     {noreply, enqueue({cast, Ws}, Cmds, St)};
 handle_cast({remember, Key, Value}, St = #st{memo = M}) ->
     {noreply, St#st{memo = M#{Key => Value}}}.
 
-enqueue(Who, Cmds, St = #st{sock = Sock, transport = T, pending = P}) ->
-    case T:send(Sock, [encode(C) || C <- Cmds]) of
+enqueue(Who, Cmds, St = #st{sock = Sock, transport = T, pending = P, waiting = W}) ->
+    N = length(Cmds),
+    case try T:send(Sock, [encode(C) || C <- Cmds]) catch _:_ -> error end of
         ok ->
-            Entry = {Who, length(Cmds), [], erlang:monotonic_time(millisecond)},
-            St#st{pending = queue:in(Entry, P)};
-        {error, _} ->
+            Entry = {Who, N, [], erlang:monotonic_time(millisecond)},
+            St#st{pending = queue:in(Entry, P), waiting = W + N};
+        _ ->
             lost(fail(Who, <<"closed">>, St))
     end.
 
@@ -102,20 +186,33 @@ handle_info(connect, St = #st{sock = undefined, connecting = false, settings = S
 handle_info(connect, St) ->
     {noreply, St};
 handle_info({connect_result, {ok, T, Sock}}, St = #st{dirty = D}) ->
-    ok = setopts(T, Sock, [{active, true}]),
-    St1 = St#st{sock = Sock, transport = T, buf = <<>>, need = 0,
-                connecting = false, backoff = 100, dirty = #{}},
-    %% Whatever could not be sent while we were away is rebuilt.
-    {noreply, invalidate(maps:keys(D), St1)};
-handle_info({connect_result, {error, _}}, St = #st{backoff = B}) ->
-    erlang:send_after(B, self(), connect),
-    {noreply, St#st{connecting = false, backoff = min(B * 2, ?MAX_BACKOFF)}};
+    case try setopts(T, Sock, [{active, true}]) catch C:E -> {error, {C, E}} end of
+        ok ->
+            case St#st.down of
+                true -> io:format(standard_error, "kozo: the Redis index is reachable again~n", []);
+                false -> ok
+            end,
+            St1 = St#st{sock = Sock, transport = T, buf = <<>>, need = 0,
+                        connecting = false, backoff = 100, dirty = #{}, down = false},
+            %% Whatever could not be sent while we were away is rebuilt.
+            {noreply, recover(invalidate(maps:keys(D), St1))};
+        Why ->
+            close(T, Sock),
+            {noreply, retry(Why, St)}
+    end;
+handle_info({connect_result, Why}, St) ->
+    {noreply, retry(Why, St)};
 handle_info({Tag, Sock, Data}, St = #st{sock = Sock, buf = Buf, need = Need})
   when Tag =:= tcp; Tag =:= ssl ->
     Buf1 = <<Buf/binary, Data/binary>>,
     case byte_size(Buf1) < Need of
         true -> {noreply, St#st{buf = Buf1}};
-        false -> {noreply, drain(St#st{buf = Buf1, need = 0})}
+        false ->
+            %% A reply we cannot read is a broken connection, never a crash.
+            try drain(St#st{buf = Buf1, need = 0}) of
+                St1 -> {noreply, St1}
+            catch _:_ -> {noreply, lost(St#st{buf = <<>>})}
+            end
     end;
 handle_info({Tag, Sock}, St = #st{sock = Sock})
   when Tag =:= tcp_closed; Tag =:= ssl_closed ->
@@ -139,7 +236,41 @@ handle_info(_, St) ->
     {noreply, St}.
 
 terminate(_, #st{sock = undefined}) -> ok;
-terminate(_, #st{sock = Sock, transport = T}) -> T:close(Sock), ok.
+terminate(_, #st{sock = Sock, transport = T}) -> close(T, Sock).
+
+close(T, Sock) ->
+    try T:close(Sock) catch _:_ -> ok end,
+    ok.
+
+%% A failed connection attempt: try again later, and say so now and then
+%% (never the URL or the password).
+retry(Why, St = #st{backoff = B, warned = Last}) ->
+    erlang:send_after(B, self(), connect),
+    Now = erlang:monotonic_time(millisecond),
+    Warned = case Last =:= 0 orelse Now - Last >= ?WARN_EVERY of
+                 true ->
+                     io:format(standard_error,
+                               "kozo: the Redis index is unreachable (~ts); "
+                               "writes go on, search answers 503 until it is back~n",
+                               [reason(Why)]),
+                     Now;
+                 false -> Last
+             end,
+    St#st{connecting = false, backoff = min(B * 2, ?MAX_BACKOFF), warned = Warned,
+          down = true}.
+
+reason({error, {redis_error, Text}}) -> Text;
+reason({error, {tls_alert, {Alert, _}}}) -> io_lib:format("TLS ~p", [Alert]);
+reason({error, Atom}) when is_atom(Atom) -> atom_to_list(Atom);
+reason({error, Text}) when is_binary(Text) -> Text;
+reason({error, {C, _}}) when is_atom(C) -> atom_to_list(C);
+reason(_) -> "connection failed".
+
+%% After a restart nobody knows which updates were lost: every indexed
+%% workspace is rebuilt on its next use.
+recover(St = #st{recover = false}) -> St;
+recover(St) ->
+    enqueue(recover, [[<<"SMEMBERS">>, <<"kozo:idx:v1:workspaces">>]], St#st{recover = false}).
 
 %% Delete the `state` of workspaces whose updates were lost.
 invalidate([], St) -> St;
@@ -154,10 +285,11 @@ invalidate([_ | Rest], St) -> invalidate(Rest, St).
 lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     case Sock of
         undefined -> ok;
-        _ -> catch T:close(Sock)
+        _ -> close(T, Sock)
     end,
     St1 = lists:foldl(fun({Who, _, _, _}, Acc) -> fail(Who, <<"closed">>, Acc) end,
-                      St#st{sock = undefined, pending = queue:new(), buf = <<>>, need = 0},
+                      St#st{sock = undefined, pending = queue:new(), waiting = 0,
+                            buf = <<>>, need = 0},
                       queue:to_list(P)),
     case St1#st.connecting of
         true -> ok;
@@ -166,11 +298,11 @@ lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     St1.
 
 fail({call, From}, Why, St) -> gen_server:reply(From, {error, Why}), St;
-fail({cast, none}, _Why, St) -> St;
+fail(recover, _Why, St) -> St#st{recover = true};
 fail({cast, Ws}, _Why, St = #st{dirty = D}) -> St#st{dirty = D#{Ws => true}}.
 
 %% Hand every complete reply to the caller at the head of the queue.
-drain(St = #st{buf = Buf, pending = P}) ->
+drain(St = #st{buf = Buf, pending = P, waiting = W}) ->
     case parse(Buf) of
         {more, Need} -> St#st{need = Need};
         {ok, Reply, Rest} ->
@@ -178,16 +310,19 @@ drain(St = #st{buf = Buf, pending = P}) ->
                 {empty, _} -> lost(St);
                 {{value, {Who, N, Acc, At}}, P1} ->
                     Acc1 = [Reply | Acc],
+                    St0 = St#st{waiting = W - 1},
                     St1 = case length(Acc1) of
-                              N -> finish(Who, lists:reverse(Acc1), St#st{pending = P1});
-                              _ -> St#st{pending = queue:in_r({Who, N, Acc1, At}, P1)}
+                              N -> finish(Who, lists:reverse(Acc1), St0#st{pending = P1});
+                              _ -> St0#st{pending = queue:in_r({Who, N, Acc1, At}, P1)}
                           end,
                     drain(St1#st{buf = Rest})
             end
     end.
 
 finish({call, From}, Replies, St) -> gen_server:reply(From, {ok, Replies}), St;
-finish({cast, none}, _, St) -> St;
+finish(recover, [{array, Members}], St) ->
+    invalidate([M || {bulk, M} <- Members], St);
+finish(recover, _, St) -> St#st{recover = true};
 finish({cast, Ws}, Replies, St = #st{dirty = D}) ->
     case lists:any(fun({redis_error, _}) -> true; (_) -> false end, Replies) of
         true -> St#st{dirty = D#{Ws => true}};
@@ -198,7 +333,8 @@ finish({cast, Ws}, Replies, St = #st{dirty = D}) ->
 
 connect({settings, Host, Port, Tls, User, Password, Db}, Owner) ->
     H = binary_to_list(Host),
-    Base = [binary, {active, false}, {packet, raw}, {nodelay, true}, {keepalive, true}],
+    Base = [binary, {active, false}, {packet, raw}, {nodelay, true}, {keepalive, true},
+            {send_timeout, ?COMMAND_TIMEOUT}, {send_timeout_close, true}],
     Opened = case Tls of
                  true ->
                      _ = application:ensure_all_started(ssl),

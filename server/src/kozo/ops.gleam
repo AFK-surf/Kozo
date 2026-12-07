@@ -403,6 +403,15 @@ fn control_plane() -> List(Op) {
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
         use _ <- with(workspace.delete(ctx, ws_id))
+        // Its documents' text leaves the index with it (the periodic
+        // reconciliation retries if Redis is away now).
+        case ctx.services.index {
+          Some(idx) -> {
+            let _ = index.purge(idx, ws_id)
+            Nil
+          }
+          None -> Nil
+        }
         ok()
       },
     ),
@@ -1419,6 +1428,7 @@ fn documents() -> List(Op) {
         #("folders", type_schema(Int)),
         #("reindexed", type_schema(Int)),
         #("removed", type_schema(Int)),
+        #("skipped", type_schema(Int)),
         #("took_ms", type_schema(Int)),
       ]),
       run: fn(ctx, args) {
@@ -1437,6 +1447,7 @@ fn documents() -> List(Op) {
                 #("folders", json.int(done.folders)),
                 #("reindexed", json.int(done.reindexed)),
                 #("removed", json.int(done.removed)),
+                #("skipped", json.int(done.skipped)),
                 #("took_ms", json.int(done.took_ms)),
               ]),
             )

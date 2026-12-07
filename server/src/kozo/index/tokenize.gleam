@@ -22,3 +22,8 @@ pub fn query_words(text: String) -> List(String)
 /// At most `max_bytes` bytes of `text`, never cutting a character.
 @external(erlang, "kozo_index_ffi", "utf8_prefix")
 pub fn utf8_prefix(text: String, max_bytes: Int) -> String
+
+/// At most `max_bytes` bytes of words joined by spaces, cut after a whole
+/// word.
+@external(erlang, "kozo_index_ffi", "cap_words")
+pub fn cap_words(words: String, max_bytes: Int) -> String

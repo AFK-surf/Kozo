@@ -97,6 +97,11 @@ pub const body_bytes = 262_144
 
 pub const snippet_bytes = 16_384
 
+/// The most `search_body` holds once tokenized (CJK pairs and characters
+/// take about 3.7 times the text's bytes): one hash stays well under a
+/// request size limit (Upstash's included).
+pub const body_words_bytes = 131_072
+
 pub fn doc_key(ws: String, at: String) -> String {
   doc_prefix <> ws <> ":" <> at
 }
@@ -127,6 +132,25 @@ pub fn state_key(ws: String) -> String {
 
 pub fn reconciled_key(ws: String) -> String {
   ws_key(ws, "reconciled_at")
+}
+
+/// Set while a build may start, so that a failing build is not started again
+/// by every request (`reconcile.ensure`).
+pub fn cooldown_key(ws: String) -> String {
+  ws_key(ws, "cooldown")
+}
+
+/// The documents that mention an asset (a set of paths), kept exactly in
+/// step with the documents (not by the search engine): what `asset.delete`
+/// asks.
+pub fn asset_key(ws: String, hash: String) -> String {
+  ws_key(ws, "asset:" <> hash)
+}
+
+/// Every asset hash some document of `ws` mentions or mentioned (to clean
+/// the workspace's keys away).
+pub fn assets_key(ws: String) -> String {
+  ws_key(ws, "assets")
 }
 
 pub fn lock_key(ws: String) -> String {
@@ -178,17 +202,55 @@ pub fn folder_commands(
   })
 }
 
+/// Moves a document's path between the sets of the assets it mentions
+/// (`asset_key`), from what its hash says it mentioned to `ARGV[3]`, in one
+/// atomic step on the server.  The first line names it (the test server
+/// knows the scripts by it).
+pub const assets_script =
+  "-- kozo:assets v1
+local old = redis.call('HGET', KEYS[1], 'assets') or ''
+for h in string.gmatch(old, '%S+') do redis.call('SREM', ARGV[1] .. h, ARGV[2]) end
+for h in string.gmatch(ARGV[3], '%S+') do
+  redis.call('SADD', ARGV[1] .. h, ARGV[2])
+  redis.call('SADD', KEYS[2], h)
+end
+if ARGV[3] == '' then redis.call('HDEL', KEYS[1], 'assets') else redis.call('HSET', KEYS[1], 'assets', ARGV[3]) end
+return 1"
+
+fn assets_command(
+  ws: String,
+  at: String,
+  hashes: List(String),
+) -> List(String) {
+  [
+    "EVAL",
+    assets_script,
+    "2",
+    doc_key(ws, at),
+    assets_key(ws),
+    ws_key(ws, "asset:"),
+    at,
+    string.join(list.unique(hashes), " "),
+  ]
+}
+
 /// The commands that index one document.
 pub fn put_commands(ws: String, doc: Doc) -> List(List(String)) {
   case path.is_doc(doc.path) {
     False -> []
     True -> {
       let folder = path.split(doc.path).0
+      let hashes = list.map(doc.assets, fn(a) { a.0 })
+      // The asset hashes first, so the cut never drops them.
       let body =
-        tokenize.index_words(doc.content, body_bytes)
-        <> " "
-        <> string.join(list.map(doc.assets, fn(a) { a.0 }), " ")
+        tokenize.cap_words(
+          string.join(hashes, " ")
+            <> " "
+            <> tokenize.index_words(doc.content, body_bytes),
+          body_words_bytes,
+        )
       [
+        assets_command(ws, doc.path, hashes),
         [
           "HSET",
           doc_key(ws, doc.path),
@@ -230,6 +292,7 @@ pub fn put_commands(ws: String, doc: Doc) -> List(List(String)) {
 pub fn drop_commands(ws: String, paths: List(String)) -> List(List(String)) {
   list.flat_map(paths, fn(p) {
     [
+      assets_command(ws, p, []),
       ["DEL", doc_key(ws, p)],
       ["ZREM", docs_key(ws, path.split(p).0), p],
       ["ZREM", all_docs_key(ws), p],
@@ -333,9 +396,9 @@ fn create_fts(client: Client, d: Dialect) -> Result(Nil, String) {
     ]
     RediSearch -> [
       "FT.CREATE", fts_name, "ON", "HASH", "PREFIX", "1", doc_prefix,
-      "STOPWORDS", "0", "SCHEMA", "ws", "TAG", "scope", "TEXT", "NOSTEM",
-      "search_title", "TEXT", "NOSTEM", "WEIGHT", "5", "search_body", "TEXT",
-      "NOSTEM",
+      "STOPWORDS", "0", "SCHEMA", "ws", "TAG", "CASESENSITIVE", "scope", "TEXT",
+      "NOSTEM", "search_title", "TEXT", "NOSTEM", "WEIGHT", "5", "search_body",
+      "TEXT", "NOSTEM",
     ]
   }
   case redis.command(client, command) {
@@ -556,14 +619,70 @@ pub fn search(
   })
 }
 
-/// The paths of the documents of `ws` that mention an asset.
+/// The paths of the documents of `ws` that mention an asset, from the
+/// asset's own set (`asset_key`): exact, never the search engine's guess.
 pub fn mentions(
   index: Index,
   ws: String,
   hash: String,
 ) -> Result(List(String), IndexError) {
-  use found <- result.map(find(index, ws, tokenize.query_words(hash), None, 200))
-  list.filter_map(found, dict.get(_, "path"))
+  case
+    redis.command(index.client, [
+      "SMEMBERS",
+      asset_key(ws, string.lowercase(hash)),
+    ])
+  {
+    Ok(redis.Array(items)) ->
+      Ok(
+        list.filter_map(items, fn(i) { redis.text(i) |> option.to_result(Nil) })
+        |> list.sort(string.compare),
+      )
+    Ok(_) -> Ok([])
+    Error(why) -> Error(Unavailable(why))
+  }
+}
+
+/// Remove every key of a workspace (it was deleted): its documents' text
+/// must not stay in Redis.  `Error` when Redis could not be reached; the
+/// periodic reconciliation tries again for the workspaces it still lists.
+pub fn purge(index: Index, ws: String) -> Result(Nil, String) {
+  let all = fn(command) {
+    case redis.command(index.client, command) {
+      Ok(redis.Array(items)) ->
+        Ok(
+          list.filter_map(items, fn(i) {
+            redis.text(i) |> option.to_result(Nil)
+          }),
+        )
+      Ok(_) -> Ok([])
+      Error(why) -> Error(why)
+    }
+  }
+  use docs <- result.try(all(["ZRANGEBYLEX", all_docs_key(ws), "-", "+"]))
+  use dirs <- result.try(all(["ZRANGEBYLEX", all_dirs_key(ws), "-", "+"]))
+  use hashes <- result.try(all(["SMEMBERS", assets_key(ws)]))
+  let keys =
+    list.flatten([
+      list.map(docs, doc_key(ws, _)),
+      list.flat_map(["", ..dirs], fn(d) { [dirs_key(ws, d), docs_key(ws, d)] }),
+      list.map(hashes, asset_key(ws, _)),
+      [
+        all_docs_key(ws),
+        all_dirs_key(ws),
+        assets_key(ws),
+        state_key(ws),
+        reconciled_key(ws),
+        cooldown_key(ws),
+      ],
+    ])
+  list.sized_chunk(keys, 500)
+  |> list.try_each(fn(part) {
+    redis.command(index.client, ["DEL", ..part]) |> result.replace(Nil)
+  })
+  |> result.try(fn(_) {
+    redis.command(index.client, ["SREM", workspaces_key, ws])
+    |> result.replace(Nil)
+  })
 }
 
 fn find(
