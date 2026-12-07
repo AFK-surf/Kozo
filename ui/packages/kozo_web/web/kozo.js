@@ -296,7 +296,12 @@
 
   const storeOps = {
     session: async ({ key }) => ({ value: ((await transact(['session'], 'readonly', (s) => asked(s.get(key)))) || {}).value || '' }),
-    keep_session: ({ key, value }) => transact(['session'], 'readwrite', async (s) => { if (value) s.put({ key, value }); else s.delete(key); }),
+    keep_session: async ({ key, value }) => {
+      await transact(['session'], 'readwrite', async (s) => { if (value) s.put({ key, value }); else s.delete(key); });
+      // Signed out here: every page of the browser is.
+      const leaving = !!value && JSON.parse(value).leaving === true;
+      if (!value || leaving) tellPages({ host: 'signed_out', value: leaving ? 'leaving' : '' });
+    },
     keep_folder: ({ key, value }) => transact(['folders'], 'readwrite', async (s) => { s.put({ key, value }); }),
     open: async ({ owner }) => {
       const found = await transact(['docs', 'folders'], 'readonly', async (docs, folders) => {
@@ -347,7 +352,7 @@
 
   // --- the page itself with no server in reach: sw.js, which keeps the app's own files (never an answer of the API) -
   if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
-    const keepApp = () => navigator.serviceWorker.register('./sw.js').then(() => navigator.serviceWorker.ready).then((reg) => {
+    const keepApp = () => navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then((reg) => {
       const files = performance.getEntriesByType('resource').map((e) => e.name.split('#')[0]);
       if (reg.active) reg.active.postMessage({ keep: [...new Set(files)] });
     }).catch(() => {});

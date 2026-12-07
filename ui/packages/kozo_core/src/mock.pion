@@ -643,7 +643,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       [ApiEvent::Trash(ws, out)]
     }
-    ApiCmd::OpenDoc(ws, path) => {
+    ApiCmd::OpenDoc(ws, path, k) => {
       let i = self.live_at(ws, path)
       if i < 0 {
         return [ApiEvent::Failed(cmd.name(), "no such document")]
@@ -655,27 +655,27 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
           used.push(Asset::{ src: a.src, width: 0, height: 0 })
         }
       }
-      [ApiEvent::DocOpened(d.meta, d.body, used)]
+      [ApiEvent::DocOpened(d.meta, d.body, used, k)]
     }
-    ApiCmd::WriteDoc(ws, path, md, base) => {
+    ApiCmd::WriteDoc(ws, path, md, base, k) => {
       let i = self.live_at(ws, path)
       if i < 0 {
         if base != "" || self.role_in(ws) == "" {
-          return [ApiEvent::WriteRefused(path, 404, "no such document")]
+          return [ApiEvent::WriteRefused(path, 404, "no such document", k)]
         }
         // Made where there is none.
         let m = meta(path, md, mock_now)
         self.docs_of(ws).push(MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" })
-        return [ApiEvent::DocSaved(m)]
+        return [ApiEvent::DocSaved(m, k)]
       }
       let list = self.docs_of(ws)
       let d = list[i]
       if d.meta.rev != base {
-        return [ApiEvent::DocConflict(path, d.meta.rev, d.body)]
+        return [ApiEvent::DocConflict(path, d.meta.rev, d.body, k)]
       }
       let m = DocMeta::{ path: d.meta.path, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
       list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
-      [ApiEvent::DocSaved(m)]
+      [ApiEvent::DocSaved(m, k)]
     }
     ApiCmd::EditDoc(ws, path, edits, base) => {
       let i = self.find(ws, path)
@@ -685,7 +685,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let list = self.docs_of(ws)
       let d = list[i]
       if base != "" && d.meta.rev != base {
-        return [ApiEvent::DocConflict(path, d.meta.rev, d.body)]
+        return [ApiEvent::DocConflict(path, d.meta.rev, d.body, 0)]
       }
       let mut md = d.body
       for k in 0..<edits.length() {
@@ -705,7 +705,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       let m = DocMeta::{ path, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
       list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
-      [ApiEvent::DocSaved(m)]
+      [ApiEvent::DocSaved(m, 0)]
     }
     ApiCmd::CreateDoc(ws, folder, title) => {
       let body = if title == "" { "" } else { "# \{title}\n" }

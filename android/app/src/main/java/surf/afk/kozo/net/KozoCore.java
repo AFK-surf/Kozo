@@ -180,8 +180,7 @@ public final class KozoCore {
     private void keep(String arg) {
         LocalStore s = store;
         storing.execute(() -> {
-            String a = (s == null ? new LocalStore(null) : s).answer(arg);
-            answer(a);
+            answer((s == null ? new LocalStore(null) : s).answer(arg));
         });
     }
 
@@ -205,9 +204,8 @@ public final class KozoCore {
                 keptToken = token;
                 platform.keepToken(token);
             }
-            if (path.equals("/auth/logout") && res.status != 0) {
-                // signed out here whatever the server said (unreached it is still signed in, and says so): nothing of
-                // the session stays on the device
+            if (path.equals("/auth/logout")) {
+                // signed out here whatever the server said, or did not: nothing of the session stays on the device
                 jar.clear();
                 useToken("");
             }

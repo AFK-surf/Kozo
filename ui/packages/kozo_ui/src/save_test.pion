@@ -76,9 +76,9 @@ fn Rig::docs_on_server(self : Rig, ws : String) -> Array[kozo_core::DocMeta] {
 }
 
 fn Rig::body_on_server(self : Rig, ws : String, path : String) -> String {
-  for ev in self.server.handle(kozo_core::ApiCmd::OpenDoc(ws, path)) {
+  for ev in self.server.handle(kozo_core::ApiCmd::OpenDoc(ws, path, 0)) {
     match ev {
-      kozo_core::ApiEvent::DocOpened(_, body, _) => return body
+      kozo_core::ApiEvent::DocOpened(_, body, _, _) => return body
       _ => ()
     }
   }
@@ -175,7 +175,7 @@ test "opening, making or switching away from a document with unsaved words saves
 test "a save answered for another document never touches the open one; old answers to opens are dropped" {
   let r = rig()
   let before = r.app.meta.untracked()
-  r.app.on_event(kozo_core::ApiEvent::DocSaved(kozo_core::DocMeta::{ path: "ideas.md", title: "Ideas", rev: "x", updated_at: 0L }))
+  r.app.on_event(kozo_core::ApiEvent::DocSaved(kozo_core::DocMeta::{ path: "ideas.md", title: "Ideas", rev: "x", updated_at: 0L }, 0))
   debug_assert(r.app.meta.untracked() == before, "the open document's meta is its own")
   r.hold.v = true
   r.app.open_doc("ideas.md")
@@ -196,7 +196,7 @@ test "a document list arriving never replaces words typed on an empty page" {
   r.t.dispose()
 }
 
-test "no server in reach: the words are on the device, other documents open, signing out waits, and they go by themselves" {
+test "no server in reach: the words are on the device, other documents open, signing out asks, and they go by themselves" {
   let r = rig()
   let open = "notes/paper-and-ink.md"
   r.app.open_doc("ideas.md")
@@ -209,8 +209,9 @@ test "no server in reach: the words are on the device, other documents open, sig
   debug_assert(r.app.save.untracked() == SaveState::OfflineLocal && !r.app.at_risk(), "on the device")
   r.app.sign_out()
   r.t.frames(20)
-  debug_assert(r.app.auth.untracked() == AuthState::SignedIn, "not signed out over words only here")
-  debug_assert(r.app.notice.untracked().starts_with("Not signed out"), r.app.notice.untracked())
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn && r.app.sheet.untracked() == SheetKind::LeaveUnsent, "asked first")
+  r.app.sheet.set(SheetKind::NoSheet)
+  r.t.frames(40)
   r.app.open_doc("ideas.md")
   r.t.frames(20)
   debug_assert(r.app.open_path() == "ideas.md", "another one opens all the same")

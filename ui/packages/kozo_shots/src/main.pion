@@ -274,6 +274,10 @@ fn shots() -> Array[Shot] {
   out.push(shot("offline-drawer-dark", 1440.0, 900.0, dark, sans, seed=seed_stories, story=offline_story, later=drawer, script=hover))
   out.push(shot("offline-phone", 390.0, 844.0, light, serif, seed=seed_stories, story=offline_story))
   out.push(shot("offline-phone-drawer", 390.0, 844.0, light, sans, seed=seed_stories, story=offline_story, later=drawer))
+  out.push(shot("offline-phone-dark", 390.0, 844.0, dark, sans, seed=seed_stories, story=offline_story))
+  let leave = fn(app : kozo_ui::App) -> Unit { app.sign_out() }
+  out.push(shot("offline-sign-out", 1440.0, 900.0, light, serif, seed=seed_stories, story=offline_story, later=leave))
+  out.push(shot("offline-sign-out-phone", 390.0, 844.0, light, sans, seed=seed_stories, story=offline_story, later=leave))
   out.push(shot("conflict-copy", 1440.0, 900.0, light, serif, seed=seed_stories, story=conflict_story, script=hover))
   out.push(shot("conflict-copy-drawer", 1440.0, 900.0, light, serif, seed=seed_stories, story=conflict_story, later=drawer, script=hover))
   out.push(shot("conflict-copy-dark", 1440.0, 900.0, dark, sans, seed=seed_stories, story=conflict_story, script=hover))

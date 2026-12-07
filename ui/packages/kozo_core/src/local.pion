@@ -169,6 +169,8 @@ pub struct Entry {
   pub mut asking : Bool
   ///| `base_rev` as it was asked for, and whether it should be asked for once more after.
   pub mut asked : String
+  ///| The question's number.
+  pub mut question : Int
   pub mut ask_again : Bool
 }
 
@@ -227,6 +229,7 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     due: false,
     asking: false,
     asked: "",
+    question: 0,
     ask_again: false,
   }
 }
@@ -394,6 +397,10 @@ pub fn folder_snap_of(text : String) -> Option[FolderSnap] {
     Err(_) => None
   }
 }
+
+///| What is kept in the session's place once the person signed out with no server in reach: nobody gets in by what is
+///| here, and the server is told first thing when it is in reach.
+pub let session_leaving : String = "{\"leaving\":true}"
 
 ///| Who was last signed in here, their workspaces, and where they were: what the app starts from with no server in
 ///| reach. `ended`: the server has since said the session is over, so it opens nothing by itself.

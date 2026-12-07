@@ -107,7 +107,7 @@ fn build_ways(col : view::View, app : App) -> Unit {
         // Ink, not the system blue: the one solid mark on the page, in the paper's own darkest tone.
         slot.pick(fn() { app.theme.get() }, fn(b : view::View, theme : kozo_core::PaperTheme) -> Unit {
           <lg::Button in={b} flat prominent={first} tint={if first { button_ink(theme) } else { lg::clear }} height={44.0} pad_x={26.0} label="Continue with \{way.label}" on_press=>{
-            (app.sign_in.v)(way.login_url)
+            app.sign_in_at(way.login_url)
           } />
         }, at_once=true)
       },
