@@ -72,6 +72,7 @@ pub fn to_json(p: AuthProvider) -> json.Json {
   json.object([
     #("id", json.string(p.id)),
     #("label", json.string(p.label)),
+    #("kind", json.string("oauth")),
     #("login_url", json.string(login_url(p))),
   ])
 }

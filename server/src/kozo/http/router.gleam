@@ -17,6 +17,7 @@ import gleam/result
 import gleam/string
 import kozo/auth/context.{type AuthContext, type Services, AuthContext}
 import kozo/auth/login
+import kozo/auth/password
 import kozo/auth/problem as auth_problem
 import kozo/auth/provider
 import kozo/auth/session
@@ -48,6 +49,8 @@ pub type Infra {
   /// `GET /auth/{provider}` and its callback, for every sign-in provider.
   SignIn
   SignInCallback
+  /// `POST /auth/password`: the instance password (`kozo/auth/password`).
+  PasswordSignIn
   Refresh
   Logout
   /// Raw media bytes, streamed both ways.
@@ -77,6 +80,7 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Post, "/mcp", Mcp),
     #(Get, "/auth/{provider}", SignIn),
     #(Get, "/auth/{provider}/callback", SignInCallback),
+    #(Post, "/auth/password", PasswordSignIn),
     #(Post, "/auth/refresh", Refresh),
     #(Post, "/auth/logout", Logout),
     #(Put, "/api/v1/workspaces/{workspace_id}/assets", AssetUpload),
@@ -270,6 +274,7 @@ pub fn handle(req: Request, services: Services) -> Response {
     }
     InfraRoute(SignIn, args) -> sign_in_start(req, services, args)
     InfraRoute(SignInCallback, args) -> sign_in_callback(req, services, args)
+    InfraRoute(PasswordSignIn, _) -> password_sign_in(req, services)
     InfraRoute(Refresh, _) -> refresh(req, services)
     InfraRoute(Logout, _) -> logout(req, services)
     InfraRoute(WebApp, args) -> web.serve(req, arg(args, "path"))
@@ -554,6 +559,45 @@ fn finish_sign_in(
         "set-cookie",
         cookie(provider.state_cookie, "", "/auth", 0),
       )
+  }
+}
+
+/// Sign in with the instance password: `{"password": "..."}` answers the
+/// user, as `auth.me` does, and a new cookie pair.
+fn password_sign_in(req: Request, services: Services) -> Response {
+  let fail = fn(e) {
+    let #(status, code, message) = ops.failure_status(ops.from_problem(e))
+    problem(status, code, message)
+  }
+  case services.password {
+    None -> problem(404, "not_found", "password sign-in is not enabled")
+    Some(p) ->
+      case request.get_header(req, "sec-fetch-site") {
+        Ok("cross-site") ->
+          problem(403, "forbidden", "cross-site request refused")
+        _ -> {
+          use body <- wisp.require_string_body(req)
+          case json.parse(body, decode.at(["password"], decode.string)) {
+            Error(_) | Ok("") ->
+              problem(400, "invalid_json", "send {\"password\": \"...\"}")
+            Ok(given) ->
+              case password.check(p, given) {
+                Error(e) -> fail(auth_problem.storage_problem(e))
+                Ok(False) -> problem(401, "unauthenticated", "invalid password")
+                Ok(True) ->
+                  case login.sign_in(services, password.profile) {
+                    Error(e) -> fail(e)
+                    Ok(#(user, pair)) ->
+                      respond(
+                        200,
+                        json.object([#("user", users.user_json(user))]),
+                      )
+                      |> with_pair(services, pair)
+                  }
+              }
+          }
+        }
+      }
   }
 }
 

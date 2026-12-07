@@ -3,6 +3,7 @@
 
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import kozo/auth/password.{type Password}
 import kozo/auth/problem.{type Problem, Forbidden, Unauthenticated}
 import kozo/auth/provider.{type AuthProvider}
 import kozo/auth/signing.{type Keyring}
@@ -23,6 +24,9 @@ pub type Services {
     /// The enabled sign-in providers (`/auth/{id}`), in the order the
     /// sign-in page offers them.  Adding a way to sign in is adding one.
     providers: List(AuthProvider),
+    /// The instance password (`POST /auth/password`), when that way to
+    /// sign in is enabled (`kozo/auth/password`).
+    password: Option(Password),
     /// Lifetime of web access tokens (`kozo_access`), default 15 minutes.
     access_ttl_ms: Int,
     /// Lifetime of web refresh tokens (`kozo_refresh`), default 30 days.

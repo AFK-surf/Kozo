@@ -2,7 +2,7 @@
 
 import gleam/int
 import gleam/list
-import gleam/option.{Some}
+import gleam/option.{None, Some}
 import kozo/app
 import kozo/auth/context
 import kozo/auth/login
@@ -62,6 +62,7 @@ pub fn services_on(storage: Storage, github_url: String) -> context.Services {
         github_authorize_url: Some(github_url <> "/login/oauth/authorize"),
         github_token_url: Some(github_url <> "/login/oauth/access_token"),
         github_api_url: Some(github_url <> "/api"),
+        password: None,
       ),
     )
   services

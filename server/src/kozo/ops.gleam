@@ -18,6 +18,7 @@ import gleam/string
 import kozo/auth/context.{
   type AuthContext, type AuthPolicy, Authenticated, Public,
 }
+import kozo/auth/password
 import kozo/auth/problem.{type Problem}
 import kozo/auth/provider
 import kozo/auth/tokens
@@ -185,7 +186,7 @@ fn control_plane() -> List(Op) {
       name: "auth.providers",
       method: Get,
       path: "/api/v1/auth/providers",
-      summary: "The ways to sign in to this server: send the browser to a provider's `login_url` (optionally with `?return_to=/path`).",
+      summary: "The ways to sign in to this server. `kind: oauth`: send the browser to its `login_url` (optionally with `?return_to=/path`). `kind: password`: POST `{\"password\": ...}` to its `login_url`.",
       policy: Public,
       params: [],
       returns: object_schema([
@@ -195,6 +196,7 @@ fn control_plane() -> List(Op) {
             object_schema([
               #("id", type_schema(Str)),
               #("label", type_schema(Str)),
+              #("kind", type_schema(Str)),
               #("login_url", type_schema(Str)),
             ]),
           ),
@@ -203,7 +205,16 @@ fn control_plane() -> List(Op) {
       run: fn(ctx, _) {
         Ok(
           json.object([
-            #("providers", json.array(ctx.services.providers, provider.to_json)),
+            #(
+              "providers",
+              json.preprocessed_array(
+                list.map(ctx.services.providers, provider.to_json)
+                |> list.append(case ctx.services.password {
+                  Some(_) -> [password.to_json()]
+                  None -> []
+                }),
+              ),
+            ),
           ]),
         )
       },

@@ -5,6 +5,7 @@
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
+import gleam/io
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
@@ -13,6 +14,7 @@ import gleam/result
 import gleam/string
 import kozo/auth/context.{type Services, Services}
 import kozo/auth/github
+import kozo/auth/password
 import kozo/auth/provider
 import kozo/auth/signing
 import kozo/config.{type Config}
@@ -31,13 +33,27 @@ pub const access_ttl_ms = 900_000
 pub const refresh_ttl_ms = 2_592_000_000
 
 /// The services of a storage: loads (or, the first time, creates) the
-/// signing key in it.
+/// signing key in it, and the password file when password sign-in needs it.
 pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
   let c = control.new(storage)
   use keys <- result.try(
     signing.load_or_create(c)
     |> result.map_error(fn(e) {
       "cannot load the signing key: " <> string.inspect(e)
+    }),
+  )
+  let providers = providers(cfg)
+  use password <- result.try(
+    password.enable(cfg.password, providers != [], storage, fn() {
+      io.println_error(
+        "kozo: no sign-in provider configured; generated a password in "
+        <> cfg.storage
+        <> "/"
+        <> password.path,
+      )
+    })
+    |> result.map_error(fn(e) {
+      "cannot load " <> password.path <> ": " <> string.inspect(e)
     }),
   )
   use events <- result.map(
@@ -48,7 +64,8 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
     storage:,
     control: c,
     keys:,
-    providers: providers(cfg),
+    providers:,
+    password:,
     access_ttl_ms:,
     refresh_ttl_ms:,
     public_url: cfg.public_url,
@@ -142,9 +159,15 @@ pub fn start(
       <> int.to_string(cfg.port)
       <> ", storage "
       <> cfg.storage
-      <> case services.providers {
+      <> case
+      list.map(services.providers, fn(p) { p.id })
+      |> list.append(case services.password {
+        Some(_) -> [password.provider_id]
+        None -> []
+      })
+    {
       [] -> " (no sign-in provider configured)"
-      ps -> ", sign-in: " <> string.join(list.map(ps, fn(p) { p.id }), ", ")
+      ids -> ", sign-in: " <> string.join(ids, ", ")
     },
   )
   started
