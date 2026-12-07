@@ -25,12 +25,23 @@ load() ->
             {ok, _} = erl_prim_loader:start(),
             no_native_resolver(),
             {ok, _} = logger_server:start_link(),
-            {ok, _} = application_controller:start(kozo_release:kernel()),
+            {ok, _} = application_controller:start(kernel_spec()),
             lists:foreach(fun(Spec) -> ok = application:load(Spec) end,
                           kozo_release:applications());
         _ ->
             ok
     end.
+
+%% Log to stderr, so stdout carries only what a command prints (`kozo version`,
+%% `kozo ssh-fingerprint`) and the audit lines. Kernel starts standard_error and the
+%% user driver concurrently; a driver that starts first fails once and is restarted,
+%% and its report must not land in a command's output.
+kernel_spec() ->
+    {application, kernel, Keys} = kozo_release:kernel(),
+    Env = proplists:get_value(env, Keys, []),
+    Logger = {logger, [{handler, default, logger_std_h,
+                        #{config => #{type => standard_error}}}]},
+    {application, kernel, lists:keystore(env, 1, Keys, {env, [Logger | Env]})}.
 
 main(_Argv) ->
     lists:foreach(fun(App) -> ok = application:start_boot(App, permanent) end,
