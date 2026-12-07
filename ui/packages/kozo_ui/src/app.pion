@@ -35,19 +35,14 @@ pub enum SheetKind {
   MoveFolder
   ///| Delete the folder `folder_target`, its documents to the trash.
   DeleteFolder
+  ///| What can be done to the folder `folder_target`.
+  FolderActions
 }
 
 ///| The drawer's rows as shown now, and where each is by its key.
 pub struct Rows {
-  version : Int
   pub list : Array[kozo_core::TreeRow]
   at : Map[String, Int]
-}
-
-pub impl Eq for Rows {
-  fn equal(self : Rows, other : Rows) -> Bool {
-    self.version == other.version
-  }
 }
 
 ///| Whether anyone is signed in: not yet known (the first `auth.me` is out), no (the sign-in page), yes.
@@ -141,8 +136,12 @@ pub struct App {
   pub tree : kozo_core::FolderTree
   ///| Bumped as `tree` changes: what the drawer's rows follow.
   pub tree_rev : signals::Signal[Int]
-  ///| The drawer's rows: the tree unfolded, or what the query finds.
-  pub rows : signals::Computed[Rows]
+  ///| The drawer's rows: the tree unfolded, or what the query finds (`refresh_rows`).
+  pub shown : signals::Ref[Rows]
+  ///| Their keys, in order: what the drawer's list follows.
+  keys_shown : signals::Signal[Array[String]]
+  ///| Each row asked for by a line of the list, by its key: a change reaches only the lines whose rows it changes.
+  row_said : Map[String, signals::Signal[Option[kozo_core::TreeRow]]]
   ///| The document to open first, once the workspace's top is listed ("": its first; a host's, or a link's).
   pub open_first : signals::Ref[String]
   ///| A folder whose first document opens once it is listed (nothing open yet, and nothing above it to open).
@@ -151,8 +150,6 @@ pub struct App {
   pub folder_target : signals::Signal[String]
   ///| A new folder's name, or a folder's new path.
   pub folder_field : ui::Field
-  ///| The folder whose menu is up ("": none).
-  pub folder_menu : signals::Signal[String]
   pub trash : signals::Signal[Array[kozo_core::Trashed]]
   pub show_trash : signals::Signal[Bool]
   pub query : ui::Field
@@ -250,12 +247,13 @@ pub fn App::new(
     workspace: signals::signal(""),
     tree,
     tree_rev,
-    rows: rows_of(tree, tree_rev, query, hits),
+    shown: signals::ref_new(Rows::{ list: [], at: Map::new() }),
+    keys_shown: signals::signal([]),
+    row_said: Map::new(),
     open_first: signals::ref_new(""),
     seeking: signals::ref_new(""),
     folder_target: signals::signal(""),
     folder_field: ui::Field::new(),
-    folder_menu: signals::signal(""),
     trash: signals::signal([]),
     show_trash: signals::signal(false),
     query,
@@ -290,43 +288,6 @@ pub fn App::new(
   app.sync()
   worker.bind(fn(ev : kozo_core::ApiEvent) -> Unit { app.on_event(ev) })
   app
-}
-
-///| The drawer's rows, following the tree and the query: the tree unfolded; or what the query finds among what is
-///| loaded, at once, then what the server's search found beyond it.
-fn rows_of(
-  tree : kozo_core::FolderTree,
-  tree_rev : signals::Signal[Int],
-  query : ui::Field,
-  hits : signals::Signal[Array[kozo_core::SearchHit]],
-) -> signals::Computed[Rows] {
-  let made = signals::ref_new(0)
-  signals::computed(fn(_prev : Option[Rows]) -> Rows {
-    ignore(tree_rev.get())
-    let q = kozo_core::trim(query.text())
-    let list = if q == "" {
-      tree.rows()
-    } else {
-      let found = tree.filter(q)
-      let seen : Map[String, Bool] = Map::new()
-      for r in found {
-        seen.set(r.key(), true)
-      }
-      for h in hits.get() {
-        if !seen.contains("d:" + h.doc.path) {
-          seen.set("d:" + h.doc.path, true)
-          found.push(kozo_core::TreeRow::DocRow(h.doc, 0))
-        }
-      }
-      found
-    }
-    let at : Map[String, Int] = Map::new()
-    for i in 0..<list.length() {
-      at.set(list[i].key(), i)
-    }
-    made.v += 1
-    Rows::{ version: made.v, list, at }
-  })
 }
 
 ///| Starts the session: who is signed in (then their workspaces, or the sign-in page). A native app with no server
@@ -477,7 +438,7 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
       None => return
     }
     SheetKind::NewWorkspace => self.new_ws_name.set("")
-    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder => ()
+    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder | SheetKind::FolderActions => ()
   }
   self.sheet.set(kind)
 }
@@ -687,6 +648,58 @@ pub fn App::new_doc(self : App, folder~ : String = "") -> Unit {
 
 fn App::bump(self : App) -> Unit {
   self.tree_rev.set(self.tree_rev.untracked() + 1)
+  self.refresh_rows()
+}
+
+///| The drawer's rows anew, from the tree and the query: the tree unfolded; or what the query finds among what is
+///| loaded, at once, then what the server's search found beyond it. Only the lines whose rows changed are told.
+pub fn App::refresh_rows(self : App) -> Unit {
+  let q = kozo_core::trim(signals::untracked(fn() { self.query.text() }))
+  let list = if q == "" {
+    self.tree.rows()
+  } else {
+    let found = self.tree.filter(q)
+    let seen : Map[String, Bool] = Map::new()
+    for r in found {
+      seen.set(r.key(), true)
+    }
+    for h in self.hits.untracked() {
+      if !seen.contains("d:" + h.doc.path) {
+        seen.set("d:" + h.doc.path, true)
+        found.push(kozo_core::TreeRow::DocRow(h.doc, 0, h.doc.path == self.tree.active))
+      }
+    }
+    found
+  }
+  let at : Map[String, Int] = Map::new()
+  let keys : Array[String] = []
+  for i in 0..<list.length() {
+    let k = list[i].key()
+    at.set(k, i)
+    keys.push(k)
+  }
+  self.shown.v = Rows::{ list, at }
+  signals::batch(fn() {
+    self.keys_shown.set(keys)
+    let gone : Array[String] = []
+    for k in self.row_said.keys() {
+      match self.row_said.get(k) {
+        Some(s) =>
+        if s.watched() {
+          s.set(match at.get(k) {
+            Some(i) => Some(list[i])
+            None => None
+          })
+        } else {
+          gone.push(k)
+        }
+        None => ()
+      }
+    }
+    for k in gone {
+      self.row_said.remove(k)
+    }
+  })
 }
 
 ///| Asks for a page of `folder` (its first, or with `more` the next), unless one is on its way.
@@ -720,22 +733,26 @@ pub fn App::reveal_path(self : App, path : String) -> Unit {
   self.bump()
 }
 
-///| The drawer's row for `key` as shown now.
+///| The drawer's row for `key` as shown now (followed: by this key alone).
 pub fn App::row_of(self : App, key : String) -> Option[kozo_core::TreeRow] {
-  let r = self.rows.get()
-  match r.at.get(key) {
-    Some(i) => Some(r.list[i])
-    None => None
+  let s = match self.row_said.get(key) {
+    Some(s) => s
+    None => {
+      let r = self.shown.v
+      let s = signals::signal(match r.at.get(key) {
+        Some(i) => Some(r.list[i])
+        None => None
+      })
+      self.row_said.set(key, s)
+      s
+    }
   }
+  s.get()
 }
 
 ///| The keys of the drawer's rows, in order.
 pub fn App::row_keys(self : App) -> Array[String] {
-  let out : Array[String] = []
-  for r in self.rows.get().list {
-    out.push(r.key())
-  }
-  out
+  self.keys_shown.get()
 }
 
 ///| Every document the drawer has loaded (the palette's).
@@ -791,7 +808,8 @@ fn App::open_something(self : App, folder : String) -> Unit {
 
 ///| Opens a folder sheet for `folder` (the parent of a new one, or the folder itself).
 pub fn App::folder_sheet(self : App, kind : SheetKind, folder : String) -> Unit {
-  self.folder_menu.set("")
+  // One layer of glass at a time: the drawer steps aside while the sheet is up, and comes back with what it did.
+  self.drawer.set(false)
   self.folder_target.set(folder)
   match kind {
     SheetKind::NewFolder => self.folder_field.set("")
@@ -1051,15 +1069,15 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.reveal_path(f.path + "/")
       if self.sheet.get() == SheetKind::NewFolder {
         self.sheet.set(SheetKind::NoSheet)
+        self.drawer.set(true)
       }
-      self.notice.set("Made folder \{f.path}.")
     }
     kozo_core::ApiEvent::FolderMoved(ws, from, to) =>
     if ws == self.workspace.get() {
       self.follow_folder(from, to)
       if self.sheet.get() == SheetKind::MoveFolder {
         self.sheet.set(SheetKind::NoSheet)
-        self.notice.set("Moved to \{to}.")
+        self.drawer.set(true)
       }
     }
     kozo_core::ApiEvent::FolderDeleted(ws, path) =>
@@ -1068,6 +1086,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.bump()
       if self.sheet.get() == SheetKind::DeleteFolder {
         self.sheet.set(SheetKind::NoSheet)
+        self.drawer.set(true)
       }
       let open = self.open_path()
       if open.starts_with(path + "/") {
@@ -1195,6 +1214,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
             if self.meta.get() is None {
               self.meta.set(Some(m))
               self.tree.active = m.path
+              self.bump()
             }
           }
           self.save.set(SaveState::Unsaved)
@@ -1229,7 +1249,10 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.bump()
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
-    kozo_core::ApiEvent::Found(_, hits) => self.hits.set(hits)
+    kozo_core::ApiEvent::Found(_, hits) => {
+      self.hits.set(hits)
+      self.refresh_rows()
+    }
     kozo_core::ApiEvent::AssetSized(a) => {
       self.assets.v.set(a.src, (a.width, a.height))
       self.sized.set(self.sized.get() + 1)
@@ -1397,6 +1420,7 @@ fn App::gone(self : App, path : String, why : String) -> Unit {
   }
   self.meta.set(None)
   self.tree.active = ""
+  self.bump()
   if self.doc.dirty() || in_flight {
     self.doc.saved_version = -1
     self.notice.set(why)
