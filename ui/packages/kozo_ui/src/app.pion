@@ -79,7 +79,7 @@ pub struct App {
   pub workspaces : signals::Signal[Array[kozo_core::Workspace]]
   pub workspace : signals::Signal[String]
   pub docs : signals::Signal[Array[kozo_core::DocMeta]]
-  pub trash : signals::Signal[Array[kozo_core::DocMeta]]
+  pub trash : signals::Signal[Array[kozo_core::Trashed]]
   pub show_trash : signals::Signal[Bool]
   pub query : ui::Field
   pub hits : signals::Signal[Array[kozo_core::SearchHit]]
@@ -95,6 +95,8 @@ pub struct App {
   pub rev : signals::Signal[Int]
   pub save : signals::Signal[SaveState]
   pub assets : signals::Ref[Map[String, (Int, Int)]]
+  ///| Bumped as a size arrives (`asset.info`): what a media frame's aspect follows.
+  pub sized : signals::Signal[Int]
   ///| A block's field, by block id.
   pub fields : Map[Int, ui::Field]
   ///| The block to focus once it is built, and where (bytes; -1: its end).
@@ -165,6 +167,7 @@ pub fn App::new(
     rev: signals::signal(0),
     save: signals::signal(SaveState::Saved),
     assets: signals::ref_new(Map::new()),
+    sized: signals::signal(0),
     fields: Map::new(),
     focus_next: signals::ref_new((-1, 0)),
     pending: signals::ref_new(None),
@@ -536,9 +539,17 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::Trash(ws, list) => if ws == self.workspace.get() { self.trash.set(list) }
     kozo_core::ApiEvent::DocOpened(m, body, assets) => {
-      let sizes = self.assets.v
+      // Sizes from the files' headers (`asset.info`), each asked for once: the frame takes its aspect as it comes.
       for a in assets {
-        sizes.set(a.src, (a.width, a.height))
+        if a.width > 0 && a.height > 0 {
+          self.assets.v.set(a.src, (a.width, a.height))
+        } else if self.assets.v.get(a.src) is None {
+          let hash = kozo_core::asset_hash(a.src)
+          if hash != "" {
+            self.assets.v.set(a.src, (0, 0))
+            self.send(kozo_core::ApiCmd::AssetInfo(self.workspace.get(), hash))
+          }
+        }
       }
       let same = match self.meta.get() {
         Some(cur) => cur.path == m.path
@@ -565,7 +576,10 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         None => ()
       }
       self.sync()
-      self.send(kozo_core::ApiCmd::ShareOf(self.workspace.get(), m.path))
+      if !same {
+        self.share.set(None)
+      }
+      self.send(kozo_core::ApiCmd::ListShares(self.workspace.get()))
     }
     kozo_core::ApiEvent::DocSaved(m) => {
       match self.pending.v {
@@ -582,9 +596,13 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.save.set(if self.doc.dirty() { SaveState::Unsaved } else { SaveState::Saved })
       self.update_meta(m.path, m)
     }
-    kozo_core::ApiEvent::DocConflict(m, body) => {
+    kozo_core::ApiEvent::DocConflict(path, rev, body) => {
       // Our write was based on an old revision: merge theirs in and write again.
       self.pending.v = None
+      let m = match self.meta.get() {
+        Some(cur) => if cur.path == path { cur.with_rev(rev) } else { return }
+        None => return
+      }
       self.meta.set(Some(m))
       match self.doc.remote_changed(body) {
         kozo_core::RemoteOutcome::Conflicted(copy) => {
@@ -596,6 +614,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.settle()
       self.flush()
     }
+    kozo_core::ApiEvent::EditRefused(_, why) => self.notice.set(why)
     kozo_core::ApiEvent::DocCreated(m) => {
       let list = self.docs.get().copy()
       list.push(m)
@@ -604,17 +623,14 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.palette.set(false)
       self.open_doc(m.path)
     }
-    kozo_core::ApiEvent::DocMoved(from, m) => {
-      match self.meta.get() {
-        Some(cur) => if cur.path == from { self.meta.set(Some(m)) }
-        None => ()
-      }
-      self.update_meta(from, m)
+    kozo_core::ApiEvent::DocMoved(from, to) => {
+      self.follow_move(from, to)
       if self.sheet.get() == SheetKind::Move {
         self.sheet.set(SheetKind::NoSheet)
       }
-      self.notice.set("Moved to \{m.path}.")
+      self.notice.set("Moved to \{to}.")
     }
+    kozo_core::ApiEvent::PathMoved(ws, from, to) => if ws == self.workspace.get() { self.follow_move(from, to) }
     kozo_core::ApiEvent::DocTrashed(path) => {
       let list : Array[kozo_core::DocMeta] = []
       for d in self.docs.get() {
@@ -640,26 +656,61 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       }
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
+    kozo_core::ApiEvent::DocRestored(_) => {
+      // It is back in the list: that says it.
+      self.send(kozo_core::ApiCmd::ListDocs(self.workspace.get()))
+      self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
+    }
     kozo_core::ApiEvent::Found(_, hits) => self.hits.set(hits)
-    kozo_core::ApiEvent::AssetUploaded(name, a) => {
+    kozo_core::ApiEvent::AssetSized(a) => {
       self.assets.v.set(a.src, (a.width, a.height))
+      self.sized.set(self.sized.get() + 1)
+    }
+    kozo_core::ApiEvent::Assets(_, _) | kozo_core::ApiEvent::AssetDeleted(_, _) => ()
+    kozo_core::ApiEvent::AssetInUse(_, paths) => self.notice.set("Still used by \{paths.length()} document(s).")
+    kozo_core::ApiEvent::AssetUploaded(name, a) => {
+      if a.width > 0 && a.height > 0 {
+        self.assets.v.set(a.src, (a.width, a.height))
+        self.sized.set(self.sized.get() + 1)
+      }
       self.doc.insert_media(self.doc.caret.block, name, a.src)
       self.settle()
     }
-    kozo_core::ApiEvent::Imported(list) => {
-      let all = self.docs.get().copy()
-      for d in list {
-        all.push(d)
-      }
-      self.docs.set(all)
+    kozo_core::ApiEvent::Imported(paths, warnings) => {
+      // Their titles are in the files: listed again.
+      self.send(kozo_core::ApiCmd::ListDocs(self.workspace.get()))
+      let n = paths.length()
+      let what = if n == 1 { "1 document" } else { "\{n} documents" }
+      self.notice.set(if warnings.length() > 0 { "Imported \{what}. \{warnings[0]}" } else { "Imported \{what}." })
     }
-    kozo_core::ApiEvent::Exported(name, _) => self.notice.set("Exported \{name}.")
-    kozo_core::ApiEvent::ShareIs(s) => {
-      match self.meta.get() {
-        Some(m) => if m.path == s.path { self.share.set(Some(s)) }
-        None => ()
+    kozo_core::ApiEvent::Exported(name) => self.notice.set("Exported \{name}.")
+    kozo_core::ApiEvent::Shares(ws, list) =>
+    if ws == self.workspace.get() {
+      let mut found : Option[kozo_core::Share] = None
+      let open = match self.meta.get() {
+        Some(m) => m.path
+        None => ""
+      }
+      for sh in list {
+        if open != "" && sh.path == open {
+          found = Some(sh)
+        }
+      }
+      if found != self.share.get() {
+        self.share.set(found)
       }
     }
+    kozo_core::ApiEvent::ShareCreated(sh) =>
+    match self.meta.get() {
+      Some(m) => if m.path == sh.path { self.share.set(Some(sh)) }
+      None => ()
+    }
+    kozo_core::ApiEvent::ShareRevoked(_, token) =>
+    match self.share.get() {
+      Some(sh) => if sh.token == token { self.share.set(None) }
+      None => ()
+    }
+    kozo_core::ApiEvent::WorkspaceChanged(ws) => if ws == self.workspace.get() { self.send(kozo_core::ApiCmd::ListDocs(ws)) }
     kozo_core::ApiEvent::DocChanged(ws, path, rev) => {
       match self.meta.get() {
         Some(m) =>
@@ -680,6 +731,26 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   }
 }
 
+///| A document moved (ours or anyone's): the list, and the open one, follow it.
+fn App::follow_move(self : App, from : String, to : String) -> Unit {
+  let list : Array[kozo_core::DocMeta] = []
+  for d in self.docs.get() {
+    list.push(if d.path == from { d.at(to) } else { d })
+  }
+  self.docs.set(list)
+  match self.meta.get() {
+    Some(cur) => if cur.path == from { self.meta.set(Some(cur.at(to))) }
+    None => ()
+  }
+  match self.share.get() {
+    Some(sh) =>
+    if sh.path == from {
+      self.share.set(Some(kozo_core::Share::{ token: sh.token, path: to, url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }))
+    }
+    None => ()
+  }
+}
+
 ///| `m` in the document list where `path` was.
 fn App::update_meta(self : App, path : String, m : kozo_core::DocMeta) -> Unit {
   let list : Array[kozo_core::DocMeta] = []
@@ -691,7 +762,11 @@ fn App::update_meta(self : App, path : String, m : kozo_core::DocMeta) -> Unit {
 
 ///| The pixel size of a media block's file, when the server said it.
 pub fn App::media_size(self : App, src : String) -> Option[(Int, Int)] {
-  self.assets.v.get(src)
+  ignore(self.sized.get())
+  match self.assets.v.get(src) {
+    Some((w, h)) => if w > 0 && h > 0 { Some((w, h)) } else { None }
+    None => None
+  }
 }
 
 ///| An app over the in-memory server (tests, offscreen shots, a server-less preview).

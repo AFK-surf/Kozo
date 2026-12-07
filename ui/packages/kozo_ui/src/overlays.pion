@@ -160,10 +160,9 @@ fn doc_tree(v : view::View, app : App) -> Unit {
       ]
       if app.show_trash.get() {
         for d in app.trash.get() {
-          let path = d.path
-          rows.push(lg::LiquidListRow::new(title=d.title, subtitle="Restore", on_press=fn() {
-            app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.get(), path))
-            app.send(kozo_core::ApiCmd::ListDocs(app.workspace.get()))
+          let name = d.name
+          rows.push(lg::LiquidListRow::new(title=d.title(), subtitle="Restore", on_press=fn() {
+            app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.get(), name))
           }))
         }
       }
@@ -406,10 +405,13 @@ fn copy_card(parent : view::View, app : App, value : () -> String, what : String
 }
 
 ///| A solid row: words on the left, an action on the right.
+///| One row of a sheet's list: its name, one plain line under it, and (optional) a quieter third line for an
+///| identifier (an address, a token's prefix). Each fact keeps a line of its own: no `·`-joined strings.
 fn item_row(
   parent : view::View,
   title : String,
   detail : String,
+  note~ : String = "",
   action~ : String = "",
   on_action~ : () -> Unit = fn() { () },
 ) -> Unit {
@@ -429,8 +431,15 @@ fn item_row(
       words.box(fn(w : view::View) -> Unit {
         w
         .words_runs([text::span(detail, tabular=Some(true))], look=lg::words_at(12.0, wrap=true))
-        .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.58) })
+        .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
       })
+      if note != "" {
+        words.box(fn(w : view::View) -> Unit {
+          w
+          .words_runs([text::span(note, tabular=Some(true))], look=lg::words_at(11.5, wrap=true))
+          .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.42) })
+        })
+      }
     })
     if action != "" {
       <lg::Button in={row} flat height={28.0} label={action} on_press={on_action} />
@@ -476,18 +485,25 @@ fn scope_note(scopes : Array[String]) -> String {
 }
 
 fn expiry_label(t : kozo_core::Token) -> String {
-  if t.expires_at == 0L { "never expires" } else { "expires \{kozo_core::day_of_ms(t.expires_at)}" }
+  if t.expires_at == 0L { "Never expires" } else { "Expires \{kozo_core::day_of_ms(t.expires_at)}" }
 }
 
-fn join(items : Array[String], sep : String) -> String {
+///| A token's scopes as words: `Read, write and share`.
+pub fn scope_phrase(scopes : Array[String]) -> String {
   let sb = StringBuilder::new()
-  for i in 0..<items.length() {
+  for i in 0..<scopes.length() {
     if i > 0 {
-      sb.write_string(sep)
+      sb.write_string(if i == scopes.length() - 1 { " and " } else { ", " })
     }
-    sb.write_string(items[i])
+    sb.write_string(scopes[i])
   }
-  sb.to_string()
+  let words = sb.to_string()
+  if words == "" { "No scopes" } else { kozo_core::ascii_upper(words.slice(0, 1)) + words.slice(1, words.length()) }
+}
+
+///| What a token may do and until when, as one sentence.
+pub fn token_detail(t : kozo_core::Token) -> String {
+  "\{scope_phrase(t.scopes)}. \{expiry_label(t)}."
 }
 
 // --- API tokens (MCP) ---------------------------------------------------------------------
@@ -548,7 +564,8 @@ fn TokensBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
           item_row(
             slot,
             tok.name,
-            "\{tok.prefix}…  ·  \{join(tok.scopes, ", ")}  ·  \{expiry_label(tok)}",
+            token_detail(tok),
+            note="\{tok.prefix}…",
             action="Revoke",
             on_action=fn() { app.send(kozo_core::ApiCmd::RevokeToken(tok.id)) },
           )
@@ -600,19 +617,21 @@ fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::Vie
         fn(slot : view::View, m : signals::Signal[kozo_core::Member]) -> Unit {
           let mem = m.untracked()
           let mine = mem.user_id == me(app)
-          let name = mem.name
-          let detail = "\{role_label(mem.role)}  ·  joined \{kozo_core::day_of_ms(mem.joined_at)}\{if mine { "  ·  you" } else { "" }}"
+          let name = if mine { "\{mem.display()} (you)" } else { mem.display() }
+          let detail = "\{role_label(mem.role)} since \{kozo_core::day_of_ms(mem.joined_at)}"
+          // The address once, under the name (not again when it is the name).
+          let note = if mem.name != "" { mem.email } else { "" }
           // Admins remove members (owners stay: only an owner changes an owner); anyone but an owner may leave.
           if mine && mem.role != "owner" {
-            item_row(slot, name, detail, action="Leave", on_action=fn() {
+            item_row(slot, name, detail, note~, action="Leave", on_action=fn() {
               app.send(kozo_core::ApiCmd::RemoveMember(app.workspace.get(), mem.user_id))
             })
           } else if !mine && app.can_admin() && mem.role != "owner" {
-            item_row(slot, name, detail, action="Remove", on_action=fn() {
+            item_row(slot, name, detail, note~, action="Remove", on_action=fn() {
               app.send(kozo_core::ApiCmd::RemoveMember(app.workspace.get(), mem.user_id))
             })
           } else {
-            item_row(slot, name, detail)
+            item_row(slot, name, detail, note~)
           }
         },
         at_once=true,
@@ -646,7 +665,8 @@ fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::Vie
             item_row(
               slot,
               "\{role_label(inv.role)} invite",
-              "made \{kozo_core::day_of_ms(inv.created_at)}  ·  expires \{kozo_core::day_of_ms(inv.expires_at)}",
+              "Expires \{kozo_core::day_of_ms(inv.expires_at)}",
+              note="Made \{kozo_core::day_of_ms(inv.created_at)}",
               action="Revoke",
               on_action=fn() { app.send(kozo_core::ApiCmd::RevokeInvite(inv.workspace_id, inv.id)) },
             )
@@ -690,7 +710,7 @@ fn build_issued_sheet(root : view::View, app : App) -> Unit {
       title="Token created"
       subtitle_by=>{
         match app.issued.get() {
-          Some((t, _)) => "\{t.name} · \{join(t.scopes, ", ")} · \{expiry_label(t)}"
+          Some((t, _)) => "\{t.name}: \{token_detail(t)}"
           None => ""
         }
       }
@@ -753,7 +773,7 @@ fn InviteBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
   parent.box(loc=loc, fn(body : view::View) -> Unit {
     body.gap(10.0)
     copy_card(body, app, fn() { app.invite_link.get() }, "Invite link", size=12.5)
-    caption(body, fn() { "It works once, for 7 days. Whoever opens it signs in with GitHub and joins as \{if app.invite_role.get() == "admin" { "an admin" } else { "a member" }}." }, size=12.0, weight=450, alpha=0.55)
+    caption(body, fn() { "It works once, for 7 days. Whoever opens it signs in and joins as \{if app.invite_role.get() == "admin" { "an admin" } else { "a member" }}." }, size=12.0, weight=450, alpha=0.55)
   })
 }
 

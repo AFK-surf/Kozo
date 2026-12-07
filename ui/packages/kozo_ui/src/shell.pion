@@ -330,10 +330,7 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
 }
 
 fn shared(app : App) -> Bool {
-  match app.share.get() {
-    Some(s) => s.enabled
-    None => false
-  }
+  app.share.get() is Some(_)
 }
 
 fn share_content(c : view::View, app : App) -> Unit {
@@ -354,7 +351,15 @@ fn share_content(c : view::View, app : App) -> Unit {
     })
     <lg::Toggle in={row} on_by=>{shared(app)} on_change={fn(on : Bool) -> Unit {
       match app.meta.get() {
-        Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.path, on))
+        Some(m) =>
+        if on {
+          app.send(kozo_core::ApiCmd::CreateShare(app.workspace.get(), m.path))
+        } else {
+          match app.share.get() {
+            Some(s) => app.send(kozo_core::ApiCmd::RevokeShare(app.workspace.get(), s.token))
+            None => ()
+          }
+        }
         None => ()
       }
     }} label="Public link" />
@@ -363,13 +368,13 @@ fn share_content(c : view::View, app : App) -> Unit {
     links.gap(8.0)
     link_row(links, app, "Page", fn() {
       match app.share.get() {
-        Some(s) => s.url(app.origin)
+        Some(s) => s.page_url(app.origin)
         None => ""
       }
     })
     link_row(links, app, "Markdown", fn() {
       match app.share.get() {
-        Some(s) => s.markdown_url(app.origin)
+        Some(s) => s.markdown_link(app.origin)
         None => ""
       }
     })

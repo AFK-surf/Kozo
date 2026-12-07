@@ -239,3 +239,60 @@ test "documents are opened, moved and trashed by their path" {
   debug_assert(app.trash.untracked().length() == 2, "in the trash")
   t.dispose()
 }
+
+test "media sizes, public links and the trash follow the server's answers" {
+  let (t, app) = tester(1440.0, 900.0)
+  // doc.get names the media; asset.info gave their sizes (the frame takes the file's aspect).
+  debug_assert(app.media_size("assets/7a/7a3f9c.jpg") == Some((1600, 1000)), "image size")
+  debug_assert(app.media_size("assets/c1/c1d2e3.mp4") == Some((1920, 1080)), "video size")
+  debug_assert(media_url(app, "https://cdn.example/a.png") == "https://cdn.example/a.png", "absolute media as it is")
+  // share.create, then share.revoke by its token.
+  app.sharing.set(true)
+  app.send(kozo_core::ApiCmd::CreateShare(app.workspace.untracked(), "notes/paper-and-ink.md"))
+  t.frames(20)
+  let token = match app.share.untracked() {
+    Some(s) => {
+      debug_assert(s.page_url(app.origin).starts_with("https://kozo.example/s/"), s.url)
+      s.token
+    }
+    None => return debug_assert(false, "shared")
+  }
+  lg::assert_apple_ui(t, label="kozo_share_on", allow_large_overlay=true)
+  app.sharing.set(false)
+  t.frames(60)
+  app.send(kozo_core::ApiCmd::RevokeShare(app.workspace.untracked(), token))
+  t.frames(10)
+  debug_assert(app.share.untracked() is None, "revoked")
+  // Trashed, then restored by its trash entry's name.
+  app.send(kozo_core::ApiCmd::TrashDoc(app.workspace.untracked(), "ideas.md"))
+  t.frames(10)
+  let mut entry = ""
+  for e in app.trash.untracked() {
+    if e.original_path == "ideas.md" && e.title() == "ideas" {
+      entry = e.name
+    }
+  }
+  debug_assert(entry != "", "in the trash")
+  app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.untracked(), entry))
+  t.frames(10)
+  let mut back = false
+  for d in app.docs.untracked() {
+    back = back || d.path == "ideas.md"
+  }
+  debug_assert(back, "restored")
+  debug_assert(app.trash.untracked().length() == 1, "out of the trash")
+  // Someone else moved the open document (SSE doc.moved): it follows.
+  app.on_event(kozo_core::ApiEvent::PathMoved(app.workspace.untracked(), "notes/paper-and-ink.md", "essays/paper-and-ink.md"))
+  match app.meta.untracked() {
+    Some(m) => debug_assert(m.path == "essays/paper-and-ink.md" && m.title != "", m.path)
+    None => debug_assert(false, "still open")
+  }
+  lg::assert_apple_ui(t, label="kozo_after_protocol")
+  t.dispose()
+}
+
+test "token, member and invite rows say one fact per line" {
+  let tok = kozo_core::Token::{ id: "t", name: "n", prefix: "kozo_pat_x", scopes: ["read", "write", "share"], created_at: 0L, expires_at: 0L }
+  debug_assert(token_detail(tok) == "Read, write and share. Never expires.", token_detail(tok))
+  debug_assert(scope_phrase(["admin"]) == "Admin" && scope_phrase([]) == "No scopes", scope_phrase(["admin"]))
+}
