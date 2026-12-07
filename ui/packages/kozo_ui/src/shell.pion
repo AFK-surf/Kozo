@@ -256,7 +256,8 @@ fn status_corner(root : view::View, app : App) -> Unit {
       let s = app.save.get()
       // (words at risk, or just made a copy: said while the rest is out of the way too)
       let shown = if s == SaveState::OfflineOnly || s == SaveState::Failed || s == SaveState::Conflict { 1.0 } else { a() }
-      if narrow() && !notable(s) { 0.0 } else { shown * 0.92 }
+      // (over a phone's lines: nothing of them through it)
+      if !narrow() { shown * 0.92 } else if notable(s) { shown } else { 0.0 }
     })
     .points(false)
     .row(true)
