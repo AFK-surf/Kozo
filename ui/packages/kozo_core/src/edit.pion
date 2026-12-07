@@ -29,6 +29,55 @@ pub fn EditBlock::text(self : EditBlock) -> String {
   }
 }
 
+///| The words as the person edits them in the block's field: a heading's with its `#` marks and the space after them
+///| (`## Title`), as inline marks are kept beside the words they set; every other block's are its `text()`. The caret's
+///| offsets (`Caret`) are bytes of these words.
+pub fn EditBlock::edit_text(self : EditBlock) -> String {
+  match self.block {
+    Block::Heading(level, t) => heading_marks(level) + t
+    _ => self.text()
+  }
+}
+
+///| `level` `#` marks and the space after them.
+pub fn heading_marks(level : Int) -> String {
+  let sb = StringBuilder::new()
+  for _ in 0..<level {
+    sb.write_string("#")
+  }
+  sb.write_string(" ")
+  sb.to_string()
+}
+
+///| A heading's level and words, when `text` opens with one to six `#` and a space.
+pub fn heading_of(text : String) -> Option[(Int, String)] {
+  let (hashes, rest) = count_prefix(text, 35)
+  if hashes >= 1 && hashes <= 6 && rest.starts_with(" ") {
+    Some((hashes, rest.slice(1, rest.length())))
+  } else {
+    None
+  }
+}
+
+///| How many bytes of a heading's edited words are its marks (`## ` is 3), 0 for other words.
+pub fn heading_marks_length(text : String) -> Int {
+  match heading_of(text) {
+    Some((level, _)) => level + 1
+    None => 0
+  }
+}
+
+///| The language of a code fence opening a code block: three or more backticks and a language name without backticks
+///| (```` ``` ````, ```` ```pion ````, ```` ```c++ ````), spaces around it let be.
+pub fn fence_of(line : String) -> Option[String] {
+  let t = trim(line)
+  let (ticks, rest) = count_prefix(t, 96)
+  if ticks < 3 || rest.contains("`") || rest.contains("\n") {
+    return None
+  }
+  Some(trim(rest))
+}
+
 ///| `block` with its words replaced by `text`.
 pub fn with_text(block : Block, text : String) -> Block {
   match block {
@@ -508,17 +557,17 @@ pub fn EditDoc::type_text(self : EditDoc, i : Int, text : String, caret : Int, n
   }
   self.apply(
     fn() {
-      let b = self.blocks[i]
-      match b.block {
-        Block::RawBlock => self.replace_raw(i, text)
-        Block::Divider => ()
-        _ => self.replace(i, with_text(b.block, text))
+      if self.pasted_blocks(i, text, caret) {
+        return
       }
-      self.caret = Caret::{ block: i, offset: clamp(caret, 0, text.length()) }
+      self.set_words(i, text)
+      self.caret = Caret::{ block: i, offset: clamp(caret, 0, self.blocks[i].edit_text().length()) }
       match shortcut(self.blocks[i].block) {
-        Some((block, consumed)) => {
+        Some((block, _)) => {
           self.replace(i, block)
-          self.caret = Caret::{ block: i, offset: clamp(caret - consumed, 0, self.blocks[i].text().length()) }
+          // What the shortcut took from the front of the words, the caret moves back by.
+          let taken = text.length() - self.blocks[i].edit_text().length()
+          self.caret = Caret::{ block: i, offset: clamp(caret - taken, 0, self.blocks[i].edit_text().length()) }
           if block == Block::Divider {
             // `---` leaves a rule and a fresh paragraph after it to go on typing in.
             arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph("")))
@@ -531,6 +580,71 @@ pub fn EditDoc::type_text(self : EditDoc, i : Int, text : String, caret : Int, n
     typing=i,
     now~,
   )
+}
+
+///| Block `i`'s edited words set to `text`: a paragraph or heading is the heading its `#` marks name (one more or less
+///| changes its level), else a paragraph.
+fn EditDoc::set_words(self : EditDoc, i : Int, text : String) -> Unit {
+  let b = self.blocks[i]
+  match b.block {
+    Block::RawBlock => self.replace_raw(i, text)
+    Block::Divider => ()
+    Block::Paragraph(_) | Block::Heading(_, _) =>
+    match heading_of(text) {
+      Some((level, words)) => self.replace(i, Block::Heading(level, words))
+      None => self.replace(i, Block::Paragraph(text))
+    }
+    _ => self.replace(i, with_text(b.block, text))
+  }
+}
+
+///| Markdown of more than one block pasted into a paragraph (several paragraphs, a fenced code block, a list) becomes
+///| those blocks, as it would read back once saved; the caret stays after what was pasted. Whether it did.
+fn EditDoc::pasted_blocks(self : EditDoc, i : Int, text : String, caret : Int) -> Bool {
+  let b = self.blocks[i]
+  match b.block {
+    Block::Paragraph(_) => ()
+    _ => return false
+  }
+  // Only words put in at once (a paste, a drop) with a line break in them; a keystroke never splits a block.
+  if text.length() - b.text().length() < 2 || !text.contains("\n") {
+    return false
+  }
+  let parsed = parse(text)
+  if parsed.frontmatter is Some(_) || parsed.blocks.length() == 0 {
+    return false
+  }
+  if parsed.blocks.length() == 1 {
+    match parsed.blocks[0].block {
+      Block::Paragraph(_) => return false
+      _ => ()
+    }
+  }
+  let made : Array[EditBlock] = []
+  for k in 0..<parsed.blocks.length() {
+    let sb = parsed.blocks[k]
+    let raw_text = match sb.block {
+      Block::RawBlock => strip_blank_tail(sb.raw)
+      _ => ""
+    }
+    let id = if k == 0 {
+      b.id
+    } else {
+      let n = self.next_id
+      self.next_id += 1
+      n
+    }
+    made.push(EditBlock::{ id, block: sb.block, raw_text, source: None })
+  }
+  arr_remove(self.blocks, i)
+  for k in 0..<made.length() {
+    arr_insert(self.blocks, i + k, made[k])
+  }
+  let last = i + made.length() - 1
+  let words = self.blocks[last].edit_text()
+  let after = text.length() - clamp(caret, 0, text.length())
+  self.caret = Caret::{ block: last, offset: clamp(words.length() - after, 0, words.length()) }
+  true
 }
 
 ///| What a paragraph (or list item) starting with Markdown becomes, and how many bytes of its text that took.
@@ -610,14 +724,56 @@ fn count_prefix(t : String, c : Int) -> (Int, String) {
 ///| Enter at `offset` of block `i`: splits it, the second half of the same kind (a list goes on with its next item; a
 ///| heading's second half is a paragraph). Enter in an empty list item or quote ends the list (outdenting first).
 ///| Inside a code block Enter is a new line of code.
-pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0) -> Unit {
+///|
+///| Offsets are bytes of the block's `edit_text()`. With `anchor` (the other end of a selection) the words selected go
+///| first and the block is split where they were. A paragraph opening with a code fence (```` ```pion ````) becomes a
+///| code block, the caret in it. In a heading, Enter after its marks splits it (the rest a paragraph); Enter at or
+///| inside its marks puts an empty paragraph above it, the heading whole.
+pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1, now~ : Double = 0.0) -> Unit {
   if i < 0 || i >= self.blocks.length() {
     return
   }
   self.apply(fn() {
+    let mut at = clamp(offset, 0, self.blocks[i].edit_text().length())
+    if anchor >= 0 {
+      let words = self.blocks[i].edit_text()
+      let other = clamp(anchor, 0, words.length())
+      if other != at {
+        let lo = if other < at { other } else { at }
+        let hi = if other < at { at } else { other }
+        self.set_words(i, words.slice(0, lo) + words.slice(hi, words.length()))
+        at = clamp(lo, 0, self.blocks[i].edit_text().length())
+      }
+    }
     let b = self.blocks[i]
+    match b.block {
+      Block::Heading(level, t) => {
+        let marks = level + 1
+        if at < marks {
+          arr_insert(self.blocks, i, self.fresh(Block::Paragraph("")))
+          self.caret = Caret::{ block: i + 1, offset: at }
+          return
+        }
+        let k = at - marks
+        self.replace(i, Block::Heading(level, t.slice(0, k)))
+        arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph(t.slice(k, t.length()))))
+        self.caret = Caret::{ block: i + 1, offset: 0 }
+        return
+      }
+      Block::Paragraph(t) =>
+      match fence_of(t.slice(0, at)) {
+        Some(lang) => if !t.slice(0, at).contains("\n") {
+          let rest = t.slice(at, t.length())
+          let code = if rest.starts_with("\n") { rest.slice(1, rest.length()) } else { rest }
+          self.replace(i, Block::CodeBlock(lang, code))
+          self.caret = Caret::{ block: i, offset: 0 }
+          return
+        }
+        None => ()
+      }
+      _ => ()
+    }
     let text = b.text()
-    let at = clamp(offset, 0, text.length())
     match b.block {
       Block::CodeBlock(_, _) | Block::RawBlock => {
         let t = text.slice(0, at) + "\n" + text.slice(at, text.length())
@@ -664,6 +820,31 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0
       _ => self.replace(i, with_text(b.block, head))
     }
     arr_insert(self.blocks, i + 1, self.fresh(next_kind))
+    self.caret = Caret::{ block: i + 1, offset: 0 }
+  }, now~)
+}
+
+///| ⌘Enter (Ctrl+Enter elsewhere) in a code or raw block: out of it into a new paragraph after it, an empty last line
+///| left behind dropped. Elsewhere it is Enter.
+pub fn EditDoc::leave(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0) -> Unit {
+  if i < 0 || i >= self.blocks.length() {
+    return
+  }
+  match self.blocks[i].block {
+    Block::CodeBlock(_, _) | Block::RawBlock => ()
+    _ => return self.enter(i, offset, now~)
+  }
+  self.apply(fn() {
+    let b = self.blocks[i]
+    let text = b.text()
+    if text.ends_with("\n") {
+      let t = text.slice(0, text.length() - 1)
+      match b.block {
+        Block::RawBlock => self.replace_raw(i, t)
+        _ => self.replace(i, with_text(b.block, t))
+      }
+    }
+    arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph("")))
     self.caret = Caret::{ block: i + 1, offset: 0 }
   }, now~)
 }
@@ -810,7 +991,7 @@ pub fn EditDoc::remove_block(self : EditDoc, i : Int, now~ : Double = 0.0) -> Un
 
 pub fn EditDoc::set_caret(self : EditDoc, i : Int, offset : Int) -> Unit {
   let i = clamp(i, 0, self.blocks.length() - 1)
-  self.caret = Caret::{ block: i, offset: clamp(offset, 0, self.blocks[i].text().length()) }
+  self.caret = Caret::{ block: i, offset: clamp(offset, 0, self.blocks[i].edit_text().length()) }
 }
 
 // --- frontmatter -------------------------------------------------------------

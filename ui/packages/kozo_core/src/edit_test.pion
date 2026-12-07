@@ -54,9 +54,10 @@ test "markdown typed at the start of a paragraph makes the block" {
   let doc = EditDoc::open("")
   doc.type_text(0, "## ", 3)
   debug_assert(doc.blocks[0].block == Block::Heading(2, ""), "heading")
-  debug_assert(doc.caret.offset == 0, "caret after the marker")
-  doc.type_text(0, "Title", 5)
-  doc.enter(0, 5)
+  debug_assert(doc.blocks[0].edit_text() == "## ", "its marks stay in its words")
+  debug_assert(doc.caret.offset == 3, "caret after the marker")
+  doc.type_text(0, "## Title", 8)
+  doc.enter(0, 8)
   debug_assert(doc.blocks[1].block == Block::Paragraph(""), "heading then paragraph")
   doc.type_text(1, "- ", 2)
   debug_assert(doc.blocks[1].block == Block::BulletItem(0, ""), "bullet")
@@ -185,4 +186,112 @@ test "check items toggle" {
   let doc = EditDoc::open("- [ ] task\n")
   doc.toggle_check(0)
   debug_assert(md_of(doc) == "- [x] task\n", md_of(doc))
+}
+
+test "a heading is edited with its marks: adding or taking a # changes its level, taking the space makes a paragraph" {
+  let doc = EditDoc::open("# 纸与字\n")
+  debug_assert(doc.blocks[0].edit_text() == "# 纸与字", doc.blocks[0].edit_text())
+  doc.type_text(0, "## 纸与字", 1)
+  debug_assert(doc.blocks[0].block == Block::Heading(2, "纸与字"), "h2")
+  debug_assert(doc.caret == Caret::{ block: 0, offset: 1 }, "caret where it was typed")
+  doc.type_text(0, "### 纸与字", 1)
+  debug_assert(doc.blocks[0].block == Block::Heading(3, "纸与字"), "h3")
+  doc.type_text(0, "## 纸与字", 0)
+  doc.type_text(0, "# 纸与字", 0)
+  debug_assert(doc.blocks[0].block == Block::Heading(1, "纸与字"), "back to h1")
+  doc.type_text(0, "#纸与字", 1)
+  debug_assert(doc.blocks[0].block == Block::Paragraph("#纸与字"), "no space: a paragraph")
+  debug_assert(doc.caret.offset == 1, "caret kept")
+  doc.type_text(0, "# 纸与字", 2)
+  debug_assert(doc.blocks[0].block == Block::Heading(1, "纸与字"), "the space back: a heading")
+  doc.type_text(0, " 纸与字", 0)
+  debug_assert(doc.blocks[0].block == Block::Paragraph(" 纸与字"), "the marks gone: a paragraph")
+  debug_assert(md_of(doc) == " 纸与字\n", md_of(doc))
+  let h = EditDoc::open("###### six\n")
+  h.type_text(0, "####### six", 7)
+  debug_assert(h.blocks[0].block == Block::Paragraph("####### six"), "seven is not a heading")
+  debug_assert(word_count(EditDoc::open("## Hello world\n").blocks[0].text()) == 2, "marks are not words")
+}
+
+test "Enter in a heading: after its marks splits it, at its start puts a paragraph above" {
+  let doc = EditDoc::open("# 纸与字\n")
+  let at = "# 纸".length()
+  doc.enter(0, at)
+  debug_assert(doc.blocks[0].block == Block::Heading(1, "纸"), "head")
+  debug_assert(doc.blocks[1].block == Block::Paragraph("与字"), "tail a paragraph")
+  debug_assert(doc.caret == Caret::{ block: 1, offset: 0 }, "caret in the new paragraph")
+  let end = EditDoc::open("## Title\n")
+  end.enter(0, "## Title".length())
+  debug_assert(end.blocks[0].block == Block::Heading(2, "Title") && end.blocks[1].block == Block::Paragraph(""), "at its end")
+  let start = EditDoc::open("## Title\n")
+  start.enter(0, 0)
+  debug_assert(start.blocks.length() == 2, "two blocks")
+  debug_assert(start.blocks[0].block == Block::Paragraph(""), "an empty paragraph above")
+  debug_assert(start.blocks[1].block == Block::Heading(2, "Title"), "the heading whole")
+  debug_assert(start.caret == Caret::{ block: 1, offset: 0 }, "caret stays on the heading")
+  debug_assert(md_of(start) == "## Title\n", md_of(start))
+}
+
+test "a code fence then Enter makes a code block, the caret in it; ⌘Enter leaves it" {
+  for c in [("```", ""), ("```pion", "pion"), ("```c++", "c++"), ("````ts", "ts"), ("``` rust", "rust")] {
+    let (typed, lang) = c
+    let doc = EditDoc::open("")
+    doc.type_text(0, typed, typed.length())
+    debug_assert(doc.blocks[0].block == Block::Paragraph(typed), "still a paragraph while typing: \{typed}")
+    doc.enter(0, typed.length())
+    debug_assert(doc.blocks.length() == 1, "one block: \{typed}")
+    debug_assert(doc.blocks[0].block == Block::CodeBlock(lang, ""), "code block: \{typed}")
+    debug_assert(doc.caret == Caret::{ block: 0, offset: 0 }, "caret in it: \{typed}")
+  }
+  let doc = EditDoc::open("")
+  doc.type_text(0, "```pion", 7)
+  doc.enter(0, 7)
+  doc.type_text(0, "fn main() {", 11)
+  doc.enter(0, 11)
+  debug_assert(doc.blocks[0].block == Block::CodeBlock("pion", "fn main() {\n"), "Enter is a new line of code")
+  doc.type_text(0, "fn main() {\n}\n", 15)
+  doc.leave(0, 15)
+  debug_assert(doc.blocks[0].block == Block::CodeBlock("pion", "fn main() {\n}"), "the empty last line dropped")
+  debug_assert(doc.blocks[1].block == Block::Paragraph(""), "a paragraph after")
+  debug_assert(doc.caret == Caret::{ block: 1, offset: 0 }, "caret in it")
+  debug_assert(md_of(doc) == "```pion\nfn main() {\n}\n```\n", md_of(doc))
+  // Not a fence: backticks in the language, or words before it.
+  let no = EditDoc::open("")
+  no.type_text(0, "```a`b", 6)
+  no.enter(0, 6)
+  debug_assert(no.blocks.length() == 2 && no.blocks[0].block == Block::Paragraph("```a`b"), "a`b is no language")
+  // The space shortcut still works.
+  let sp = EditDoc::open("")
+  sp.type_text(0, "```js ", 6)
+  debug_assert(sp.blocks[0].block == Block::CodeBlock("js", ""), "```js + space")
+}
+
+test "Enter with words selected takes them out and splits where they were" {
+  let doc = EditDoc::open("Hello brave world\n")
+  doc.enter(0, 11, anchor=5)
+  debug_assert(doc.blocks[0].block == Block::Paragraph("Hello"), doc.blocks[0].text())
+  debug_assert(doc.blocks[1].block == Block::Paragraph(" world"), doc.blocks[1].text())
+  debug_assert(doc.caret == Caret::{ block: 1, offset: 0 }, "caret")
+  debug_assert(doc.undo() && doc.blocks.length() == 1 && doc.blocks[0].text() == "Hello brave world", "one undo step")
+  let back = EditDoc::open("Hello brave world\n")
+  back.enter(0, 5, anchor=11)
+  debug_assert(back.blocks[0].text() == "Hello" && back.blocks[1].text() == " world", "either way round")
+}
+
+test "pasted Markdown of several blocks becomes those blocks" {
+  let doc = EditDoc::open("")
+  let pasted = "Intro\n\n```js\nlet a = 1\n```\n\n- one\n- two"
+  doc.type_text(0, pasted, pasted.length())
+  let kinds : Array[String] = []
+  for b in doc.blocks {
+    kinds.push(b.block.type_name())
+  }
+  debug_assert(kinds.join(",") == "paragraph,code_block,bullet_item,bullet_item", kinds.join(","))
+  debug_assert(doc.blocks[1].block == Block::CodeBlock("js", "let a = 1"), "code")
+  debug_assert(doc.caret == Caret::{ block: 3, offset: 3 }, "caret after the paste")
+  debug_assert(md_of(doc) == "Intro\n\n```js\nlet a = 1\n```\n\n- one\n- two\n", md_of(doc))
+  // A soft line break typed is not a paste.
+  let soft = EditDoc::open("a\n")
+  soft.type_text(0, "a\n", 2)
+  debug_assert(soft.blocks.length() == 1, "one block")
 }

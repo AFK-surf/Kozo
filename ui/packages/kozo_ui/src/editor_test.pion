@@ -1,0 +1,211 @@
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+///| The app on `md`, the caret at the end of its first block, that block's field focused.
+fn writing(md : String) -> (ui::Tester, App) {
+  let (app, _) = mock_app()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(20)
+  app.doc.load(md)
+  app.sync()
+  t.frames(5)
+  app.doc.set_caret(0, 100000)
+  app.settle()
+  t.frames(3)
+  (t, app)
+}
+
+///| The index of the block whose field has the keyboard's focus (-1: none).
+fn focused_block(app : App) -> Int {
+  let mut at = -1
+  for i in 0..<app.doc.blocks.length() {
+    match app.fields.get(app.doc.blocks[i].id) {
+      Some(f) => if f.focused() { at = i }
+      None => ()
+    }
+  }
+  at
+}
+
+fn kinds(app : App) -> String {
+  let out : Array[String] = []
+  for b in app.doc.blocks {
+    out.push(b.block.type_name())
+  }
+  out.join(",")
+}
+
+test "Enter moves the focus to the new block, and typing goes on there" {
+  let (t, app) = writing("First\n")
+  debug_assert(focused_block(app) == 0, "the first block focused: \{focused_block(app)}")
+  t.type_text(" line")
+  t.frames(2)
+  t.key(ui::key_enter)
+  t.frames(3)
+  debug_assert(app.doc.blocks.length() == 2, "split: \{app.doc.blocks.length()}")
+  debug_assert(focused_block(app) == 1, "the focus in the new block: \{focused_block(app)}")
+  t.type_text("Second")
+  t.frames(2)
+  t.key(ui::key_enter)
+  t.frames(3)
+  t.type_text("Third")
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 3, "three blocks: \{kinds(app)}")
+  debug_assert(app.doc.blocks[0].text() == "First line", app.doc.blocks[0].text())
+  debug_assert(app.doc.blocks[1].text() == "Second", app.doc.blocks[1].text())
+  debug_assert(app.doc.blocks[2].text() == "Third", app.doc.blocks[2].text())
+  debug_assert(app.doc.to_markdown() == "First line\n\nSecond\n\nThird\n", app.doc.to_markdown())
+  lg::assert_apple_ui(t, label="kozo_editor_enter")
+  t.dispose()
+}
+
+test "Enter with words selected replaces them with the split" {
+  let (t, app) = writing("Hello brave world\n")
+  let f = app.field_of(app.doc.blocks[0].id, "")
+  f.pick(5, 11)
+  t.frames(2)
+  t.key(ui::key_enter)
+  t.frames(3)
+  debug_assert(app.doc.blocks[0].text() == "Hello" && app.doc.blocks[1].text() == " world", "\{app.doc.blocks[0].text()}|\{app.doc.blocks[1].text()}")
+  debug_assert(focused_block(app) == 1, "focus in the tail")
+  t.dispose()
+}
+
+test "a code fence then Enter is a code block with the focus in it; Enter is a line, ⌘Enter leaves it" {
+  let (t, app) = writing("")
+  t.type_text("```pion")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Paragraph("```pion"), kinds(app))
+  t.key(ui::key_enter)
+  t.frames(4)
+  debug_assert(app.doc.blocks.length() == 1 && app.doc.blocks[0].block == kozo_core::Block::CodeBlock("pion", ""), kinds(app))
+  debug_assert(focused_block(app) == 0, "the focus in the code block: \{focused_block(app)}")
+  t.type_text("fn main() {")
+  t.frames(2)
+  t.key(ui::key_enter)
+  t.frames(2)
+  t.type_text("}")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::CodeBlock("pion", "fn main() {\n}"), app.doc.blocks[0].text())
+  t.key(ui::key_enter, mods=ui::mod_cmd)
+  t.frames(4)
+  debug_assert(app.doc.blocks.length() == 2 && app.doc.blocks[1].block == kozo_core::Block::Paragraph(""), kinds(app))
+  debug_assert(focused_block(app) == 1, "the focus in the paragraph after: \{focused_block(app)}")
+  t.type_text("After")
+  t.frames(2)
+  debug_assert(app.doc.to_markdown() == "```pion\nfn main() {\n}\n```\n\nAfter\n", app.doc.to_markdown())
+  lg::assert_apple_ui(t, label="kozo_editor_code")
+  t.dispose()
+}
+
+test "a heading shows its # marks, faint; adding and taking them changes its level" {
+  let (t, app) = writing("")
+  t.type_text("## Hello")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(2, "Hello"), kinds(app))
+  let id = app.doc.blocks[0].id
+  let f = app.field_of(id, "")
+  debug_assert(f.text() == "## Hello", f.text())
+  debug_assert(focused_block(app) == 0, "still focused")
+  let paper = paper_of(app.theme.untracked())
+  let sets = sets_of(app, id)(f.text())
+  debug_assert(sets.length() > 0 && sets[0].from == 0 && sets[0].to == 3 && sets[0].color == paper.faint, "the marks faint")
+  for s in sets {
+    if s.from >= 3 {
+      debug_assert(s.color != paper.faint, "the words are not faint")
+    }
+  }
+  debug_assert(app.words.untracked() == 1, "the marks are no word: \{app.words.untracked()}")
+  // One # taken: a level up.
+  t.key(ui::key_code_home)
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_backspace)
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(1, "Hello"), app.doc.blocks[0].edit_text())
+  debug_assert(app.field_of(id, "").text() == "# Hello", "the field shows # Hello")
+  // Its space, then its last #: a paragraph.
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_right)
+  t.key(ui::key_code_backspace)
+  t.frames(1)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Paragraph("#Hello"), app.doc.blocks[0].edit_text())
+  t.key(ui::key_code_backspace)
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Paragraph("Hello"), app.doc.blocks[0].edit_text())
+  debug_assert(focused_block(app) == 0, "the focus stayed")
+  t.type_text("!")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].text() == "!Hello", "the caret stayed where it was: \{app.doc.blocks[0].text()}")
+  t.dispose()
+}
+
+test "Enter in a heading splits it into the heading and a paragraph with the focus" {
+  let (t, app) = writing("# 纸与字\n")
+  t.key(ui::key_code_left)
+  t.key(ui::key_code_left)
+  t.frames(1)
+  t.key(ui::key_enter)
+  t.frames(3)
+  debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(1, "纸"), app.doc.blocks[0].edit_text())
+  debug_assert(app.doc.blocks[1].block == kozo_core::Block::Paragraph("与字"), app.doc.blocks[1].edit_text())
+  debug_assert(focused_block(app) == 1, "the focus in the paragraph")
+  t.dispose()
+}
+
+test "a rule typed alone leaves the focus in the paragraph after it; ⌘Z puts it back" {
+  let (t, app) = writing("Intro\n")
+  t.key(ui::key_enter)
+  t.frames(3)
+  t.type_text("---")
+  t.frames(3)
+  debug_assert(kinds(app) == "paragraph,divider,paragraph", kinds(app))
+  debug_assert(focused_block(app) == 2, "the focus after the rule: \{focused_block(app)}")
+  t.type_text("Next")
+  t.frames(2)
+  debug_assert(app.doc.to_markdown() == "Intro\n\n---\n\nNext\n", app.doc.to_markdown())
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(3)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(3)
+  debug_assert(kinds(app) == "paragraph,paragraph", "the rule undone: \{kinds(app)}")
+  debug_assert(focused_block(app) >= 0, "a block still has the focus")
+  t.dispose()
+}
+
+test "paragraphs are set apart by a paragraph space, plainly more than the space between their lines" {
+  let (t, app) = writing("# Title\n\nAlpha one\n\nBeta two\n\nGamma three\n\n- item\n\n```\ncode\n```\n")
+  t.frames(5)
+  let names = ["Title", "Alpha one", "Beta two", "Gamma three", "item", "code"]
+  let rects : Array[(Double, Double, Double, Double)] = []
+  for n in names {
+    let mut got = false
+    for f in t.all(view::Role::TextField, label="Block") {
+      if !got && f.value.contains(n) {
+        rects.push(f.rect)
+        got = true
+      }
+    }
+    debug_assert(got, "no field for \{n}")
+  }
+  let t_ = type_of(app.font.untracked())
+  let gap = fn(a : Int, b : Int) -> Double { rects[b].1 - (rects[a].1 + rects[a].3) }
+  // Between paragraphs: most of a line on top of the leading, plainly more than the space between their lines.
+  for k in 1..<3 {
+    debug_assert(gap(k, k + 1) >= t_.line * 0.8, "paragraph space \{gap(k, k + 1)} under \{t_.line * 0.8}")
+    debug_assert(gap(k, k + 1) > (t_.line - t_.size) * 1.5, "a paragraph space reads apart from the leading")
+  }
+  debug_assert(gap(0, 1) > 0.0 && gap(0, 1) < gap(1, 2), "a heading's words sit close under it: \{gap(0, 1)}")
+  debug_assert(gap(3, 4) >= t_.line * 0.8, "a list is set apart: \{gap(3, 4)}")
+  debug_assert(gap(4, 5) >= t_.line * 0.8, "code is set apart: \{gap(4, 5)}")
+  t.dispose()
+}
+
+test "⌘K in a block with nothing selected opens the palette" {
+  let (t, app) = writing("Words\n")
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  t.frames(10)
+  debug_assert(app.palette.untracked(), "the palette is open")
+  t.dispose()
+}

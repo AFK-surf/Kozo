@@ -81,11 +81,29 @@ fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
       })
       return out
     }
+    // A heading's `#` marks (and the space after them) faint, as inline marks are; its words set after them.
+    let marks = match block {
+      kozo_core::Block::Heading(_, _) => kozo_core::heading_marks_length(shown)
+      _ => 0
+    }
+    if marks > 0 {
+      out.push(ui::WordsSet::{
+        from: 0,
+        to: kozo_core::utf16_of_byte(shown, marks),
+        weight: 0,
+        style: base_style,
+        color: paper.faint,
+        ground: 0L,
+        strike: false,
+        leads: false,
+      })
+    }
+    let words = shown.slice(marks, shown.length())
     let checked = match block {
       kozo_core::Block::CheckItem(_, true, _) => true
       _ => false
     }
-    for sp in kozo_core::inline_spans(shown) {
+    for sp in kozo_core::inline_spans(words) {
       let mut style = base_style
       if sp.italic {
         style = style | hostapi::style_italic
@@ -104,8 +122,8 @@ fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
         0L
       }
       out.push(ui::WordsSet::{
-        from: kozo_core::utf16_of_byte(shown, sp.from),
-        to: kozo_core::utf16_of_byte(shown, sp.to),
+        from: kozo_core::utf16_of_byte(shown, marks + sp.from),
+        to: kozo_core::utf16_of_byte(shown, marks + sp.to),
         weight: if sp.bold { 700 } else { 0 },
         style,
         color,
@@ -149,7 +167,8 @@ fn space_before(app : App, id : Int) -> Double {
     return 0.0
   }
   let t = type_of(app.font.get())
-  let gap = t.line * 0.62
+  // A paragraph space: most of a line, so a new paragraph reads as one at a glance beside the leading of its lines.
+  let gap = t.line * 0.85
   let prev = app.doc.blocks[i - 1].block
   let cur = app.doc.blocks[i].block
   match (kozo_core::list_indent(prev), kozo_core::list_indent(cur)) {
@@ -157,12 +176,12 @@ fn space_before(app : App, id : Int) -> Double {
     _ => ()
   }
   match cur {
-    kozo_core::Block::Heading(1, _) => gap * 2.2
-    kozo_core::Block::Heading(_, _) => gap * 1.8
-    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) | kozo_core::Block::Divider => gap * 1.6
+    kozo_core::Block::Heading(1, _) => gap * 1.9
+    kozo_core::Block::Heading(_, _) => gap * 1.5
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) | kozo_core::Block::Divider => gap * 1.3
     _ =>
     match prev {
-      kozo_core::Block::Heading(_, _) => gap * 0.55
+      kozo_core::Block::Heading(_, _) => gap * 0.5
       _ => gap
     }
   }
@@ -209,7 +228,7 @@ fn block_shape(block : kozo_core::Block) -> Int {
 fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::EditBlock], placeholder~ : String = "") -> Unit {
   let first = b.untracked()
   let id = first.id
-  let field = app.field_of(id, first.text())
+  let field = app.field_of(id, first.edit_text())
   field.sets(sets_of(app, id))
   let verbatim = match first.block {
     kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => true
@@ -246,7 +265,7 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       app.doc.type_text(i, words, caret, now~)
       app.typed(now)
       let after = app.doc.blocks[i]
-      if after.text() != words || app.doc.blocks.length() != app.blocks.get().length() || block_shape(after.block) != block_shape(before) {
+      if after.edit_text() != words || app.doc.blocks.length() != app.blocks.get().length() || block_shape(after.block) != block_shape(before) {
         app.settle()
       } else {
         app.sync()
@@ -257,12 +276,19 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       if i < 0 {
         return
       }
-      let (_, caret_u) = field.selection()
-      app.doc.enter(i, kozo_core::byte_of_utf16(words, caret_u), now=ui::clock_now())
+      let (anchor_u, caret_u) = field.selection()
+      let caret = kozo_core::byte_of_utf16(words, caret_u)
+      let now = ui::clock_now()
+      match app.doc.blocks[i].block {
+        // (⌘Enter in code: Enter there is the field's own new line)
+        kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => app.doc.leave(i, caret, now~)
+        _ => app.doc.enter(i, caret, anchor=kozo_core::byte_of_utf16(words, anchor_u), now~)
+      }
       app.settle()
     },
     label="Block",
   )
+  app.take_focus(id, field)
   f.fills_across(true)
   f.on_focused_key_first(fn(k : view::Key) -> Bool { block_key(app, field, id, k) })
 }
@@ -320,6 +346,10 @@ fn block_key(app : App, field : ui::Field, id : Int, k : view::Key) -> Bool {
       "~~"
     } else {
       ""
+    }
+    // ⌘K with nothing selected is the palette's (with words selected it makes them a link).
+    if k.code == ui::key_of_char('k') && !shift && a == c {
+      return app_key(app, k)
     }
     if mark != "" || (k.code == ui::key_of_char('k') && !shift && a != c) {
       let f = if mark == "" { kozo_core::make_link(text_now, a, c) } else { kozo_core::toggle_mark(text_now, a, c, mark) }

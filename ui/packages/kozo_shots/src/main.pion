@@ -35,6 +35,13 @@ fn plain(_app : kozo_ui::App) -> Unit {
   ()
 }
 
+fn writing_rhythm(app : kozo_ui::App) -> Unit {
+  app.doc.load(
+    "# 晨间笔记\n\n第一段：早上的光从窗口斜进来，落在桌面的纸上。我先写下昨天没想完的那句话，再看它能不能自己站住。\n\n第二段：A second paragraph follows the first, set apart by a paragraph space, so the break between thoughts is plain at a glance while the lines inside each stay close.\n\n第三段：短的一段。\n\n## 待办\n\n- 把草稿读一遍\n- 删掉多余的形容词\n\n```pion\nfn main() -> Unit {\n  io_println(\"早\")\n}\n```\n\n最后一段跟在代码后面。\n",
+  )
+  app.settle()
+}
+
 fn shot(
   name : String,
   w : Double,
@@ -135,6 +142,9 @@ fn shots() -> Array[Shot] {
   out.push(shot("focus-typing", 1440.0, 900.0, light, serif, script=typing))
   out.push(shot("focus-hover", 1440.0, 900.0, light, serif, script=typing + "\nmove 700 20\nwait 900"))
   // The floating layers.
+  // Consecutive paragraphs, a heading's faint marks, a list and code: the rhythm of the page as one writes it.
+  out.push(shot("paragraphs-Light-Serif", 1440.0, 900.0, light, serif, set=writing_rhythm))
+  out.push(shot("paragraphs-Dark-Sans", 1440.0, 900.0, dark, sans, set=writing_rhythm))
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
   out.push(shot("drawer", 1440.0, 900.0, light, serif, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("drawer-dark", 1440.0, 900.0, dark, serif, set=fn(app) { app.drawer.set(true) }))

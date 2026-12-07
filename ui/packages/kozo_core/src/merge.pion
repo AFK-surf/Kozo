@@ -137,7 +137,7 @@ pub enum RemoteOutcome {
 ///| The file was changed elsewhere and now reads `remote`.
 pub fn EditDoc::remote_changed(self : EditDoc, remote : String) -> RemoteOutcome {
   let anchor_index = self.caret.block
-  let anchor_text = if anchor_index < self.blocks.length() { self.blocks[anchor_index].text() } else { "" }
+  let anchor_text = if anchor_index < self.blocks.length() { self.blocks[anchor_index].edit_text() } else { "" }
   let anchor_offset = self.caret.offset
   if !self.dirty() {
     self.load(remote)
@@ -179,7 +179,7 @@ pub fn EditDoc::remote_changed(self : EditDoc, remote : String) -> RemoteOutcome
 fn EditDoc::restore_caret(self : EditDoc, index : Int, text : String, offset : Int) -> Unit {
   let mut best = -1
   for i in 0..<self.blocks.length() {
-    if self.blocks[i].text() == text {
+    if self.blocks[i].edit_text() == text {
       if best < 0 || (i - index).abs() < (best - index).abs() {
         best = i
       }

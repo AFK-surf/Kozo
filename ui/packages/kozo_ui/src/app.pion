@@ -46,6 +46,16 @@ pub enum SignInWay {
   Token
 }
 
+///| A save sent and not answered: the workspace and path it goes to ("" with `create`: the first draft's
+///| `CreateDoc`), the document's version it carries and its blocks' sources (the next merge base).
+struct InFlight {
+  ws : String
+  path : String
+  create : Bool
+  version : Int
+  sources : Array[String]
+}
+
 pub struct App {
   pub worker : ui::Worker[kozo_core::ApiCmd, kozo_core::ApiEvent]
   ///| Where the server is (for share links): the page's own origin on the web; chosen by the person in a native app
@@ -128,8 +138,12 @@ pub struct App {
   pub fields : Map[Int, ui::Field]
   ///| The block to focus once it is built, and where (bytes; -1: its end).
   pub focus_next : signals::Ref[(Int, Int)]
-  ///| A write in flight: the doc version it carries and its blocks' sources.
-  pending : signals::Ref[Option[(Int, Array[String])]]
+  ///| A save in flight (a write, or the create of a first draft): where it goes and what it carries.
+  pending : signals::Ref[Option[InFlight]]
+  ///| What waits for the open document to be saved (opening another, a new one, another workspace, signing out).
+  after_save : signals::Ref[Option[() -> Unit]]
+  ///| The document last asked for (`OpenDoc`): an answer for any other is an old one, dropped.
+  opening : signals::Ref[String]
   ///| `OpenDoc` sent because the file changed elsewhere (merge rather than replace).
   remote_reload : signals::Ref[Bool]
   // forms
@@ -210,6 +224,8 @@ pub fn App::new(
     fields: Map::new(),
     focus_next: signals::ref_new((-1, 0)),
     pending: signals::ref_new(None),
+    after_save: signals::ref_new(None),
+    opening: signals::ref_new(""),
     remote_reload: signals::ref_new(false),
     new_ws_name: ui::Field::new(),
     token_name: ui::Field::new(),
@@ -293,12 +309,32 @@ pub fn App::sign_in_with_password(self : App, way : kozo_core::Provider) -> Unit
 
 ///| Ends the web session; the sign-in page follows.
 pub fn App::sign_out(self : App) -> Unit {
-  self.flush()
-  self.send(kozo_core::ApiCmd::SignOut)
+  // Never with words unsaved: once they are written (a failed write keeps the person signed in, and says so).
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::SignOut) })
 }
 
 ///| Back to nothing: what is shown once no one is signed in.
 fn App::forget(self : App) -> Unit {
+  self.pending.v = None
+  self.after_save.v = None
+  self.opening.v = ""
+  // Signed out by the server (the session could not be renewed) with words not yet saved: they stay, with the
+  // workspace and document they belong to, and are written once the person signs in again.
+  if self.doc.dirty() && self.workspace.get() != "" && self.auth.get() == AuthState::SignedIn {
+    self.auth.set(AuthState::SignedOut)
+    self.user.set(None)
+    self.scopes.set([])
+    self.tokens.set([])
+    self.issued.set(None)
+    self.members.set([])
+    self.invites.set([])
+    self.invite_link.set("")
+    self.workspaces.set([])
+    self.hits.set([])
+    self.save.set(SaveState::Failed)
+    self.close_overlays()
+    return
+  }
   self.auth.set(AuthState::SignedOut)
   self.user.set(None)
   self.scopes.set([])
@@ -410,28 +446,55 @@ pub fn App::index_of(self : App, id : Int) -> Int {
 }
 
 ///| After a change to the document's structure: every field that shows a block holds its words, and the caret's block
-///| is focused at the caret.
+///| is focused at the caret. A block whose field is not built yet (a new one) or is built again (its shape changed: a
+///| paragraph become code) takes the focus as its field is built (`focus_next`, read by `words_field`).
 pub fn App::settle(self : App) -> Unit {
   for b in self.doc.blocks {
     match self.fields.get(b.id) {
-      Some(f) => if f.text() != b.text() { f.set(b.text()) }
+      Some(f) => if f.text() != b.edit_text() { f.set(b.edit_text()) }
       None => ()
     }
   }
   let c = self.doc.caret
+  self.focus_next.v = (-1, 0)
   if c.block >= 0 && c.block < self.doc.blocks.length() {
     let b = self.doc.blocks[c.block]
-    self.focus_next.v = (b.id, c.offset)
+    let mut rebuilt = true
+    for shown in self.blocks.untracked() {
+      if shown.id == b.id {
+        rebuilt = block_shape(shown.block) != block_shape(b.block)
+      }
+    }
     match self.fields.get(b.id) {
       Some(f) => {
-        let u = kozo_core::utf16_of_byte(b.text(), c.offset)
-        f.set(b.text(), caret=u)
+        let u = kozo_core::utf16_of_byte(b.edit_text(), c.offset)
+        f.set(b.edit_text(), caret=u)
         f.focus()
       }
-      None => ()
+      None => rebuilt = true
+    }
+    if rebuilt {
+      self.focus_next.v = (b.id, c.offset)
     }
   }
   self.sync()
+}
+
+///| The focus asked for block `id` by `settle`, given as its field is built.
+pub fn App::take_focus(self : App, id : Int, field : ui::Field) -> Unit {
+  let (want, offset) = self.focus_next.v
+  if want != id {
+    return
+  }
+  self.focus_next.v = (-1, 0)
+  let i = self.index_of(id)
+  if i < 0 {
+    return
+  }
+  let words = self.doc.blocks[i].edit_text()
+  let at = if offset < 0 { words.length() } else { offset }
+  field.set(words, caret=kozo_core::utf16_of_byte(words, at))
+  field.focus()
 }
 
 // --- the vanishing chrome ------------------------------------------------------
@@ -459,42 +522,113 @@ pub fn App::reveal(self : App) -> Unit {
 // --- documents -----------------------------------------------------------------
 
 pub fn App::open_doc(self : App, path : String) -> Unit {
-  self.flush()
-  self.send(kozo_core::ApiCmd::OpenDoc(self.workspace.get(), path))
+  self.when_saved(fn() {
+    self.opening.v = path
+    self.send(kozo_core::ApiCmd::OpenDoc(self.workspace.get(), path))
+  })
 }
 
-///| Saves now if anything is unsaved and nothing is in flight.
+///| Saves now if anything is unsaved and nothing is in flight. Words written with no document open (a new
+///| workspace's empty page, after the last one went to the trash) make one: `CreateDoc`, then the words written to it.
 pub fn App::flush(self : App) -> Unit {
   if !self.doc.dirty() || self.pending.v is Some(_) {
     return
   }
+  let ws = self.workspace.get()
+  if ws == "" || self.auth.get() != AuthState::SignedIn {
+    return
+  }
   match self.meta.get() {
     Some(m) => {
-      self.pending.v = Some((self.doc.version, self.doc.block_sources()))
+      self.pending.v = Some(InFlight::{ ws, path: m.path, create: false, version: self.doc.version, sources: self.doc.block_sources() })
       self.save.set(SaveState::Saving)
-      self.send(kozo_core::ApiCmd::WriteDoc(self.workspace.get(), m.path, self.doc.to_markdown(), m.rev))
+      self.send(kozo_core::ApiCmd::WriteDoc(ws, m.path, self.doc.to_markdown(), m.rev))
+    }
+    None => {
+      // Nothing written (an empty page typed in and emptied again) makes no document.
+      if kozo_core::trim(self.doc.to_markdown()) == "" {
+        self.doc.mark_saved()
+        self.save.set(SaveState::Saved)
+        return
+      }
+      self.pending.v = Some(InFlight::{ ws, path: "", create: true, version: self.doc.version, sources: self.doc.block_sources() })
+      self.save.set(SaveState::Saving)
+      self.send(kozo_core::ApiCmd::CreateDoc(ws, "", self.doc.title()))
+    }
+  }
+}
+
+///| Runs `then` once everything typed is saved: at once when it is, else after the write (or writes: words typed
+///| while one is in flight are written next) is answered. A failed write drops it, so the words are never left.
+pub fn App::when_saved(self : App, then : () -> Unit) -> Unit {
+  self.after_save.v = Some(then)
+  self.flush()
+  if self.pending.v is None && !self.doc.dirty() {
+    match self.after_save.v {
+      Some(f) => {
+        self.after_save.v = None
+        f()
+      }
+      None => ()
+    }
+  }
+}
+
+///| A save was answered: words typed meanwhile are written next, else what waited for it runs.
+fn App::saved_then(self : App) -> Unit {
+  if self.doc.dirty() {
+    self.flush()
+    return
+  }
+  match self.after_save.v {
+    Some(f) => {
+      self.after_save.v = None
+      f()
     }
     None => ()
   }
 }
 
 pub fn App::new_doc(self : App) -> Unit {
-  self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), "", ""))
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), "", "")) })
+}
+
+///| Moves the open document to the trash, its last words written first (so restoring it brings them back).
+pub fn App::trash_doc(self : App) -> Unit {
+  match self.meta.get() {
+    Some(m) => self.when_saved(fn() { self.send(kozo_core::ApiCmd::TrashDoc(self.workspace.get(), m.path)) })
+    None => ()
+  }
+}
+
+///| Moves the open document to `to`, its last words written first (a write in flight would land at the old path).
+pub fn App::move_doc(self : App, to : String) -> Unit {
+  match self.meta.get() {
+    Some(m) => self.when_saved(fn() { self.send(kozo_core::ApiCmd::MoveDoc(self.workspace.get(), m.path, to)) })
+    None => ()
+  }
 }
 
 pub fn App::switch_workspace(self : App, id : String) -> Unit {
   if id == self.workspace.get() {
     return
   }
-  self.flush()
-  self.workspace.set(id)
-  self.meta.set(None)
-  self.share.set(None)
-  self.members.set([])
-  self.invites.set([])
-  self.send(kozo_core::ApiCmd::ListDocs(id))
-  self.send(kozo_core::ApiCmd::ListMembers(id))
-  self.send(kozo_core::ApiCmd::Subscribe(id))
+  self.when_saved(fn() {
+    self.workspace.set(id)
+    self.meta.set(None)
+    self.opening.v = ""
+    // The page of the workspace left goes with it (its words are saved): an empty one is typed into anew.
+    self.doc.load("")
+    self.fields.clear()
+    self.save.set(SaveState::Saved)
+    self.sync()
+    self.share.set(None)
+    self.members.set([])
+    self.invites.set([])
+    self.send(kozo_core::ApiCmd::ListDocs(id))
+    self.send(kozo_core::ApiCmd::ListMembers(id))
+    self.send(kozo_core::ApiCmd::Subscribe(id))
+  })
 }
 
 pub fn App::current_workspace(self : App) -> Option[kozo_core::Workspace] {
@@ -536,6 +670,14 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
           self.send(kozo_core::ApiCmd::AcceptInvite(invite))
         }
         self.send(kozo_core::ApiCmd::ListWorkspaces)
+        // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
+        let ws = self.workspace.get()
+        if ws != "" {
+          self.send(kozo_core::ApiCmd::ListDocs(ws))
+          self.send(kozo_core::ApiCmd::ListMembers(ws))
+          self.send(kozo_core::ApiCmd::Subscribe(ws))
+          self.flush()
+        }
         // Ready before its sheet is opened (which asks again), so the sheet never grows as it comes up.
         self.send(kozo_core::ApiCmd::ListTokens)
       }
@@ -656,7 +798,8 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::Docs(ws, list) =>
     if ws == self.workspace.get() {
       self.docs.set(list)
-      if self.meta.get() is None && list.length() > 0 {
+      // The first one opens on an empty page, never over words typed on it (they make a document of their own).
+      if self.meta.get() is None && !self.doc.dirty() && self.pending.v is None && self.opening.v == "" && list.length() > 0 {
         self.open_doc(list[0].path)
       }
     }
@@ -687,13 +830,29 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
           }
           _ => ()
         }
+        self.meta.set(Some(m))
+        // Every field shown holds the merged words (else the next keystroke writes its old words over theirs).
+        self.settle()
+        self.flush()
       } else {
+        self.remote_reload.v = false
+        // An answer for a document asked for before another (fast switching): dropped.
+        if m.path != self.opening.v {
+          return
+        }
+        // Words typed in the one being left since it was asked for: written to it first, and the document asked
+        // for again once they are (a write of it may be in flight still: loading now would lose what came after).
+        if self.doc.dirty() || self.pending.v is Some(_) {
+          self.open_doc(m.path)
+          return
+        }
+        self.opening.v = ""
         self.doc.load(body)
         self.fields.clear()
-        self.pending.v = None
         self.save.set(SaveState::Saved)
+        self.meta.set(Some(m))
+        self.sync()
       }
-      self.meta.set(Some(m))
       match self.doc.font() {
         Some(f) => self.font.set(f)
         None => ()
@@ -704,24 +863,33 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       }
       self.send(kozo_core::ApiCmd::ListShares(self.workspace.get()))
     }
-    kozo_core::ApiEvent::DocSaved(m) => {
-      match self.pending.v {
-        Some((version, sources)) => {
-          if self.doc.version == version {
-            self.doc.saved_version = version
-          }
-          self.doc.base = sources
+    kozo_core::ApiEvent::DocSaved(m) =>
+    match self.pending.v {
+      Some(p) =>
+      if !p.create && p.path == m.path {
+        self.pending.v = None
+        if p.ws == self.workspace.get() {
+          self.update_meta(m.path, m)
         }
-        None => ()
+        // Only the document it was written for takes its revision (never one opened since).
+        if p.ws == self.workspace.get() && self.open_path() == p.path {
+          if self.doc.version == p.version {
+            self.doc.saved_version = p.version
+          }
+          self.doc.base = p.sources
+          self.meta.set(Some(m))
+          self.save.set(if self.doc.dirty() { SaveState::Unsaved } else { SaveState::Saved })
+        }
+        self.saved_then()
       }
-      self.pending.v = None
-      self.meta.set(Some(m))
-      self.save.set(if self.doc.dirty() { SaveState::Unsaved } else { SaveState::Saved })
-      self.update_meta(m.path, m)
+      None => self.update_meta(m.path, m)
     }
     kozo_core::ApiEvent::DocConflict(path, rev, body) => {
       // Our write was based on an old revision: merge theirs in and write again.
-      self.pending.v = None
+      match self.pending.v {
+        Some(p) => if !p.create && p.path == path { self.pending.v = None } else { return }
+        None => return
+      }
       let m = match self.meta.get() {
         Some(cur) => if cur.path == path { cur.with_rev(rev) } else { return }
         None => return
@@ -741,6 +909,24 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::DocCreated(m) => {
       let list = self.docs.get().copy()
       list.push(m)
+      match self.pending.v {
+        Some(p) =>
+        if p.create {
+          // The document made for words typed with none open: it is theirs now, and they are written to it as they
+          // are now (whatever was typed while it was made included), not replaced by its empty body.
+          self.pending.v = None
+          if p.ws == self.workspace.get() {
+            self.docs.set(list)
+            if self.meta.get() is None {
+              self.meta.set(Some(m))
+            }
+          }
+          self.save.set(SaveState::Unsaved)
+          self.saved_then()
+          return
+        }
+        None => ()
+      }
       self.docs.set(list)
       self.drawer.set(false)
       self.palette.set(false)
@@ -765,14 +951,28 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       match self.meta.get() {
         Some(cur) =>
         if cur.path == path {
+          let in_flight = match self.pending.v {
+            Some(p) => p.path == path
+            None => false
+          }
+          if in_flight {
+            self.pending.v = None
+          }
           self.meta.set(None)
-          self.doc.load("")
-          self.fields.clear()
-          self.pending.v = None
-          self.save.set(SaveState::Saved)
-          self.sync()
-          if list.length() > 0 {
-            self.open_doc(list[0].path)
+          if self.doc.dirty() || in_flight {
+            // Gone elsewhere with words here not yet in it: they are kept, as a new document of their own.
+            self.doc.saved_version = -1
+            self.notice.set("This document went to the trash elsewhere: your unsaved words are kept in a new one.")
+            self.sync()
+            self.flush()
+          } else {
+            self.doc.load("")
+            self.fields.clear()
+            self.save.set(SaveState::Saved)
+            self.sync()
+            if list.length() > 0 {
+              self.open_doc(list[0].path)
+            }
           }
         }
         None => ()
@@ -853,12 +1053,28 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.sign_in_error.set("No Kozo server answered at \{kozo_core::host_of(self.origin)}.")
         return
       }
-      if op == "doc.write" {
+      if op == "doc.write" || op == "doc.create" {
+        // Not saved: said so, the words kept here (what waited for the save does not happen), written again with
+        // the next change, ⌘S, or the next try to leave.
         self.pending.v = None
+        self.after_save.v = None
         self.save.set(SaveState::Failed)
+        self.notice.set("Not saved: \{why}")
+        return
+      }
+      if op == "doc.get" {
+        self.opening.v = ""
       }
       self.notice.set(why)
     }
+  }
+}
+
+///| The open document's path ("": none).
+fn App::open_path(self : App) -> String {
+  match self.meta.get() {
+    Some(m) => m.path
+    None => ""
   }
 }
 

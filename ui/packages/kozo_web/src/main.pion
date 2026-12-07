@@ -11,8 +11,9 @@
 //                                                     (imported: `import.markdown` / `import.zip`, base64)
 //   tell kozo.sign_in    login_url                    go to a provider's sign-in (auth.providers), and back here
 //   tell kozo.invite_taken                            the invite in the address was used: take it out
+//   tell kozo.unsaved    "1" | ""                     words not yet saved: the page asks before it is left
 //   said kozo.answers    [{ id, status, body } | { sse, event } | { upload, status, body } | { import, status, body }
-//                         | { unauthenticated }]
+//                         | { unauthenticated } | { host: "flush" } (the page is hidden or going: save now)]
 //   said kozo.origin     the page's origin
 //   said kozo.invite     the invite secret the page was opened with (`/?invite=…`), or ""
 //
@@ -34,8 +35,19 @@ fn main() -> Unit {
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
     transport.handle(cmd, emit)
   })
-  ignore(ui::on_before_frame(fn() { transport.poll() }))
   let app = kozo_ui::App::new(worker, origin=hostapi::app_said("kozo.origin"))
+  // The page going away (hidden, closed, navigated from): what is unsaved is written now (`{ host: "flush" }`), and
+  // the page asks before it is left while anything is (`kozo.unsaved`).
+  transport.host_said = Some(fn(name : String, _value : String) { if name == "flush" { app.flush() } })
+  let told_unsaved = [false]
+  ignore(ui::on_before_frame(fn() {
+    transport.poll()
+    let unsaved = app.doc.dirty() || app.save.untracked() != kozo_ui::SaveState::Saved
+    if unsaved != told_unsaved[0] {
+      told_unsaved[0] = unsaved
+      hostapi::app_tell("kozo.unsaved", if unsaved { "1" } else { "" })
+    }
+  }))
   app.pick_media.v = fn() { hostapi::app_tell("kozo.pick", app.workspace.untracked()) }
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.pending_invite.v = hostapi::app_said("kozo.invite")

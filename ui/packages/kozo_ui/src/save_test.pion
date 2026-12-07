@@ -1,0 +1,256 @@
+// What is typed is never lost: saves follow the document they were written for, words typed with no document open
+// make one, a save in flight never swallows what is typed meanwhile, leaving waits for the save, a failed save keeps
+// the words and says so.
+
+import "kozo_core"
+import "lg"
+import "signals"
+import "ui"
+import "view"
+
+///| An app over the mock server whose answers can be held back (`hold`) and whose saves can fail (`fail`).
+struct Rig {
+  t : ui::Tester
+  app : App
+  server : kozo_core::MockServer
+  queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)]
+  hold : signals::Ref[Bool]
+  fail : signals::Ref[Bool]
+}
+
+fn rig() -> Rig {
+  let server = kozo_core::MockServer::new()
+  let queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
+  let hold = signals::ref_new(false)
+  let fail = signals::ref_new(false)
+  let answer = fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    let name = cmd.name()
+    if fail.v && (name == "doc.write" || name == "doc.create") {
+      emit(kozo_core::ApiEvent::Failed(name, "Offline: the network is down"))
+      return
+    }
+    for ev in server.handle(cmd) {
+      emit(ev)
+    }
+  }
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    if hold.v {
+      queue.push((cmd, emit))
+    } else {
+      answer(cmd, emit)
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.start()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(20)
+  Rig::{ t, app, server, queue, hold, fail }
+}
+
+///| Answers what is held now, in order (what those answers send meanwhile is held again while `hold` is on).
+fn Rig::release(self : Rig) -> Unit {
+  let n = self.queue.length()
+  for _ in 0..<n {
+    let (cmd, emit) = self.queue[0]
+    kozo_core::arr_remove(self.queue, 0)
+    if self.fail.v && (cmd.name() == "doc.write" || cmd.name() == "doc.create") {
+      emit(kozo_core::ApiEvent::Failed(cmd.name(), "Offline: the network is down"))
+    } else {
+      for ev in self.server.handle(cmd) {
+        emit(ev)
+      }
+    }
+    self.t.frames(2)
+  }
+}
+
+///| Types `words` at the end of block `i`, with the keyboard.
+fn Rig::type_in(self : Rig, i : Int, words : String) -> Unit {
+  let b = self.app.doc.blocks[i]
+  let field = self.app.field_of(b.id, b.text())
+  field.focus()
+  self.t.frames(2)
+  self.t.key(ui::key_code_end)
+  self.t.type_text(words)
+  self.t.frames(2)
+}
+
+fn Rig::docs_on_server(self : Rig, ws : String) -> Array[kozo_core::DocMeta] {
+  for ev in self.server.handle(kozo_core::ApiCmd::ListDocs(ws)) {
+    match ev {
+      kozo_core::ApiEvent::Docs(_, list) => return list
+      _ => ()
+    }
+  }
+  []
+}
+
+fn Rig::body_on_server(self : Rig, ws : String, path : String) -> String {
+  for ev in self.server.handle(kozo_core::ApiCmd::OpenDoc(ws, path)) {
+    match ev {
+      kozo_core::ApiEvent::DocOpened(_, body, _) => return body
+      _ => ()
+    }
+  }
+  ""
+}
+
+///| A new, empty workspace, open.
+fn Rig::empty_workspace(self : Rig) -> String {
+  self.app.send(kozo_core::ApiCmd::CreateWorkspace("Empty"))
+  self.t.frames(20)
+  let ws = self.app.workspace.untracked()
+  debug_assert(ws != "ws_personal" && self.app.meta.untracked() is None, "an empty workspace is open: \{ws}")
+  debug_assert(self.app.doc.to_markdown() == "", "its page is empty, not the last workspace's document")
+  ws
+}
+
+fn Rig::autosave(self : Rig) -> Unit {
+  self.t.frames(110, ms=16.0)
+}
+
+test "words typed in an empty workspace make exactly one document and are saved" {
+  let r = rig()
+  let ws = r.empty_workspace()
+  r.autosave()
+  debug_assert(r.docs_on_server(ws).length() == 0, "nothing typed: no document")
+  r.type_in(0, "Hello from an empty page")
+  r.autosave()
+  let docs = r.docs_on_server(ws)
+  debug_assert(docs.length() == 1, "one document: \{docs.length()}")
+  debug_assert(r.app.meta.untracked() is Some(_), "it is the open one")
+  debug_assert(r.body_on_server(ws, docs[0].path).contains("Hello from an empty page"), r.body_on_server(ws, docs[0].path))
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "saved")
+  r.type_in(0, ", and more")
+  r.autosave()
+  debug_assert(r.docs_on_server(ws).length() == 1, "still one document")
+  debug_assert(r.body_on_server(ws, docs[0].path).contains("Hello from an empty page, and more"), "the second burst too")
+  lg::assert_apple_ui(r.t, label="kozo_saved_draft")
+  r.t.dispose()
+}
+
+test "words typed while the document is being made, or written, are kept and written next" {
+  let r = rig()
+  let ws = r.empty_workspace()
+  r.hold.v = true
+  r.type_in(0, "First")
+  r.app.flush()
+  r.app.flush()
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.create", "one create in flight, never two")
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "saving")
+  r.type_in(0, " second")
+  r.release()
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "then the words written to it")
+  r.release()
+  let docs = r.docs_on_server(ws)
+  debug_assert(docs.length() == 1, "one document: \{docs.length()}")
+  debug_assert(r.body_on_server(ws, docs[0].path) == "First second\n", r.body_on_server(ws, docs[0].path))
+  debug_assert(r.app.doc.to_markdown() == "First second\n", "the page kept them: \{r.app.doc.to_markdown()}")
+  // A write in flight: what is typed meanwhile is not marked saved, and is written after it.
+  r.type_in(0, " third")
+  r.app.flush()
+  r.type_in(0, " fourth")
+  r.release()
+  r.release()
+  debug_assert(r.body_on_server(ws, docs[0].path) == "First second third fourth\n", r.body_on_server(ws, docs[0].path))
+  debug_assert(r.app.save.untracked() == SaveState::Saved && !r.app.doc.dirty(), "saved, truly")
+  r.t.dispose()
+}
+
+test "opening, making or switching away from a document with unsaved words saves them first" {
+  let r = rig()
+  let open = "notes/paper-and-ink.md"
+  debug_assert(r.app.open_path() == open, r.app.open_path())
+  r.type_in(1, " NEW-ONE")
+  r.app.new_doc()
+  r.t.frames(20)
+  debug_assert(r.body_on_server("ws_personal", open).contains("NEW-ONE"), "saved before the new one")
+  debug_assert(r.app.open_path() != open, "the new document is open")
+  r.app.open_doc(open)
+  r.t.frames(20)
+  r.type_in(1, " OPEN-TWO")
+  r.app.open_doc("ideas.md")
+  r.t.frames(20)
+  debug_assert(r.body_on_server("ws_personal", open).contains("OPEN-TWO"), "saved before opening another")
+  debug_assert(r.app.open_path() == "ideas.md", r.app.open_path())
+  r.type_in(0, " SWITCH-THREE")
+  r.app.switch_workspace("ws_team")
+  r.t.frames(20)
+  debug_assert(r.body_on_server("ws_personal", "ideas.md").contains("SWITCH-THREE"), "saved before switching")
+  debug_assert(r.app.workspace.untracked() == "ws_team" && r.app.open_path() == "brief.md", r.app.open_path())
+  debug_assert(r.body_on_server("ws_team", "brief.md") == "# Studio brief\n\nShared notes for the team.\n", "the other untouched")
+  r.t.dispose()
+}
+
+test "a save answered for another document never touches the open one; old answers to opens are dropped" {
+  let r = rig()
+  let before = r.app.meta.untracked()
+  r.app.on_event(kozo_core::ApiEvent::DocSaved(kozo_core::DocMeta::{ path: "ideas.md", title: "Ideas", rev: "x", updated_at: 0L }))
+  debug_assert(r.app.meta.untracked() == before, "the open document's meta is its own")
+  r.hold.v = true
+  r.app.open_doc("ideas.md")
+  r.app.open_doc("journal/kyoto.md")
+  r.release()
+  debug_assert(r.app.open_path() == "journal/kyoto.md", "the last asked for: \{r.app.open_path()}")
+  debug_assert(r.app.doc.title() == "京都的雨", r.app.doc.title())
+  r.t.dispose()
+}
+
+test "a document list arriving never replaces words typed on an empty page" {
+  let r = rig()
+  let ws = r.empty_workspace()
+  r.type_in(0, "Draft words")
+  r.app.on_event(kozo_core::ApiEvent::Docs(ws, [kozo_core::DocMeta::{ path: "other.md", title: "Other", rev: "r", updated_at: 0L }]))
+  r.t.frames(5)
+  debug_assert(r.app.doc.to_markdown() == "Draft words\n", r.app.doc.to_markdown())
+  r.t.dispose()
+}
+
+test "a failed save keeps the words, says so, keeps the person here, and is tried again" {
+  let r = rig()
+  let open = "notes/paper-and-ink.md"
+  r.fail.v = true
+  r.type_in(1, " OFFLINE")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Failed, "not saved, said so")
+  debug_assert(r.app.notice.untracked().starts_with("Not saved"), r.app.notice.untracked())
+  r.app.open_doc("ideas.md")
+  r.t.frames(20)
+  debug_assert(r.app.open_path() == open && r.app.doc.to_markdown().contains("OFFLINE"), "still here, words kept")
+  r.app.sign_out()
+  r.t.frames(20)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn, "not signed out over unsaved words")
+  r.fail.v = false
+  r.t.key(ui::key_of_char('s'), mods=ui::mod_cmd)
+  r.t.frames(20)
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "⌘S in the words saves again")
+  debug_assert(r.body_on_server("ws_personal", open).contains("OFFLINE"), "and on the server")
+  r.t.dispose()
+}
+
+test "a session that ends with words unsaved keeps them and writes them after signing in again" {
+  let r = rig()
+  let open = "notes/paper-and-ink.md"
+  r.type_in(1, " KEPT")
+  r.app.on_event(kozo_core::ApiEvent::Unauthenticated)
+  r.t.frames(5)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut, "the sign-in page")
+  debug_assert(r.app.doc.to_markdown().contains("KEPT"), "the words kept")
+  r.app.send(kozo_core::ApiCmd::Me)
+  r.t.frames(30)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn, "signed in again")
+  debug_assert(r.body_on_server("ws_personal", open).contains("KEPT"), "and written")
+  r.t.dispose()
+}
+
+test "a document trashed elsewhere with words unsaved here keeps them as a new document" {
+  let r = rig()
+  r.type_in(1, " RESCUED")
+  ignore(r.server.handle(kozo_core::ApiCmd::TrashDoc("ws_personal", "notes/paper-and-ink.md")))
+  r.app.on_event(kozo_core::ApiEvent::DocTrashed("notes/paper-and-ink.md"))
+  r.t.frames(20)
+  let p = r.app.open_path()
+  debug_assert(p != "" && p != "notes/paper-and-ink.md", "a new document: \{p}")
+  debug_assert(r.body_on_server("ws_personal", p).contains("RESCUED"), r.body_on_server("ws_personal", p))
+  r.t.dispose()
+}

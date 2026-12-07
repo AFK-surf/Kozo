@@ -40,6 +40,8 @@
       method,
       headers: body ? { 'content-type': 'application/json' } : {},
       body: body || undefined,
+      // A write sent as the page goes (a save on `pagehide`) still reaches the server (keepalive's 64 KiB limit).
+      keepalive: method !== 'GET' && (body || '').length < 60000,
     }).then(async (r) => {
       const text = await r.text();
       // An export (`export.doc`, `export.workspace`) answers { name, content_type, data_base64 }: saved here, and only
@@ -164,6 +166,18 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
+  // --- unsaved words: written as the page is hidden or goes; leaving it while any are not yet saved is asked ---
+  let unsaved = false;
+  const flushNow = () => { if (unsaved) answer({ host: 'flush', value: '' }); };
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushNow(); });
+  window.addEventListener('pagehide', flushNow);
+  window.addEventListener('beforeunload', (e) => {
+    if (!unsaved) return;
+    flushNow();
+    e.preventDefault();
+    e.returnValue = '';
+  });
+
   const prior = H.appCalls || {};
   H.appCalls = {
     said(name) {
@@ -178,6 +192,7 @@
       if (name === 'kozo.pick') return pick(arg);
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken();
+      if (name === 'kozo.unsaved') { unsaved = arg === '1'; return; }
       if (prior.tell) prior.tell(name, arg);
     },
   };

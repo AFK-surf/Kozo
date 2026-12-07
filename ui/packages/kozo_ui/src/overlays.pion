@@ -248,12 +248,7 @@ fn commands(app : App) -> Array[Command] {
     app.notice.set("Drop a .md or .zip file on the page to import it.")
   } })
   out.push(Command::{ title: "Move or rename…", detail: "Path", icon: "folder", run: fn() { app.open_sheet(SheetKind::Move) } })
-  out.push(Command::{ title: "Move to trash", detail: "Document", icon: "trash", run: fn() {
-    match app.meta.get() {
-      Some(m) => app.send(kozo_core::ApiCmd::TrashDoc(app.workspace.get(), m.path))
-      None => ()
-    }
-  } })
+  out.push(Command::{ title: "Move to trash", detail: "Document", icon: "trash", run: fn() { app.trash_doc() } })
   out.push(Command::{ title: "New workspace", detail: "Workspace", icon: "folder-plus", run: fn() { app.open_sheet(SheetKind::NewWorkspace) } })
   out.push(Command::{ title: "Members and invites", detail: "Workspace", icon: "users", run: fn() { app.open_sheet(SheetKind::Members) } })
   out.push(Command::{ title: "API tokens", detail: "MCP and agents", icon: "terminal", run: fn() { app.open_sheet(SheetKind::Tokens) } })
@@ -832,7 +827,7 @@ fn move_doc(app : App) -> Unit {
       if to == m.path {
         app.sheet.set(SheetKind::NoSheet)
       } else {
-        app.send(kozo_core::ApiCmd::MoveDoc(app.workspace.get(), m.path, to))
+        app.move_doc(to)
       }
     }
     None => ()
