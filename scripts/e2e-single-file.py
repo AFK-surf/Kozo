@@ -15,8 +15,7 @@ every request's SigV4 signature itself, points KOZO_STORAGE=s3://kozo-test/prefi
 with the standard AWS_* credentials and 5 MiB parts, and uploads an image larger than a
 part so that it travels as a multipart upload. Its endpoint is a name, s3.kozo.test, that
 only a loopback UDP DNS server here answers (ERL_INETRC names it as the one nameserver):
-the run fails unless kozo asked it over UDP, as it asks a real resolver for R2's name
-(Linux only until beamc v2026.12.9: elsewhere the endpoint stays 127.0.0.1).
+the run fails unless kozo asked it over UDP, as it asks a real resolver for R2's name.
 Standard library only.
 """
 
@@ -594,14 +593,8 @@ def main():
             elif storage == "s3":
                 s3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), S3)
                 threading.Thread(target=s3.serve_forever, daemon=True).start()
-                # On Linux the endpoint is a name only the loopback DNS server knows, asked
-                # over UDP (beamc v2026.12.8 failed every such query there: EINVAL, nxdomain).
-                # TEMPORARY: until beamc v2026.12.9, kozo sends no DNS query at all on macOS
-                # and the BSDs (sendto(2) on a connected UDP socket with any address is
-                # EISCONN there), so they keep the address.
-                over_dns = sys.platform.startswith("linux")
-                if not over_dns:
-                    print(f"SKIP s3:// endpoint by name over UDP DNS on {sys.platform} (beamc v2026.12.8)", flush=True)
+                # The endpoint is a name only the loopback DNS server knows, asked over a
+                # connected UDP socket (beamc >= v2026.12.9 sends it to the socket's peer).
                 dns = Dns("s3.kozo.test")
                 inetrc = os.path.join(top, "inetrc")
                 no_resolv_conf = os.path.join(top, "resolv.conf")
@@ -611,7 +604,7 @@ def main():
                     f.write(f"{{resolv_conf, {json.dumps(no_resolv_conf)}}}.\n"
                             f"{{nameserver, {{127,0,0,1}}, {dns.port}}}.\n{{lookup, [file, dns]}}.\n")
                 env = dict(base_env, KOZO_STORAGE="s3://kozo-test/kozo/e2e", ERL_INETRC=inetrc,
-                           KOZO_S3_ENDPOINT=f"http://{'s3.kozo.test' if over_dns else '127.0.0.1'}:{s3.server_address[1]}",
+                           KOZO_S3_ENDPOINT=f"http://s3.kozo.test:{s3.server_address[1]}",
                            AWS_ACCESS_KEY_ID=S3.ACCESS_KEY, AWS_SECRET_ACCESS_KEY=S3.SECRET_KEY,
                            KOZO_S3_PART_SIZE=str(5 * 1024 * 1024))
                 # A wrong secret stops the start.
@@ -632,11 +625,10 @@ def main():
                     fail(f"s3:// loopback: {S3.stats}, open uploads {len(S3.uploads)}")
                 ok(f"s3:// {S3.stats['requests']} SigV4 requests all verified, {len(keys)} objects under "
                    f"kozo/e2e/, {S3.stats['multipart']} multipart upload(s) completed and copied, none left open")
-                if over_dns and dns.queries.get(1, 0) < 1:
+                if dns.queries.get(1, 0) < 1:
                     fail(f"s3:// endpoint s3.kozo.test was not resolved over UDP DNS: {dns.queries}")
-                if over_dns:
-                    ok(f"s3:// endpoint s3.kozo.test resolved by kozo over UDP DNS "
-                       f"({dns.queries.get(1, 0)} A queries, queries by type {dns.queries})")
+                ok(f"s3:// endpoint s3.kozo.test resolved by kozo over UDP DNS "
+                   f"({dns.queries.get(1, 0)} A queries, queries by type {dns.queries})")
                 dns.close()
                 s3.shutdown()
             else:

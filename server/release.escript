@@ -11,8 +11,7 @@
 %%   OUT_DIR/keep.txt            the modules beamc keeps when it tree-shakes
 %%
 %% A module in OVERRIDE_DIR/*.beam replaces the application's own (OTP's standard_error,
-%% registered before it returns, and until beamc v2026.12.9 inet_udp/inet6_udp, sending to
-%% a connected socket's peer on Linux: scripts/build-static-nifs.sh).
+%% registered before it returns: scripts/build-static-nifs.sh).
 %% Nothing is read from this release at run time: no .boot, .app or .beam file.
 %%
 %% KOZO_VERSION (vYYYY.M.N, optionally -suffix) is the version the executable reports;

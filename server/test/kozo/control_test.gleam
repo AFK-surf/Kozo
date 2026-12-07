@@ -4,6 +4,7 @@
 //// serialized.
 
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
@@ -45,23 +46,20 @@ fn exercise(storage: Storage) -> Nil {
   assert control.read(c, ".kozo/things/b.json", counter_decoder())
     == Ok(Some(3))
 
-  // Concurrent updates of one entity in this node are serialized.
-  let done = support.unique()
+  // Concurrent updates of one entity in this node are serialized: 20
+  // writers at once, each reporting back when its update has returned, and
+  // no increment is lost. The count is read only once all of them answered
+  // (no polling of the storage beside the writers: the lock's retries can
+  // take seconds on a slow runner).
+  let done = process.new_subject()
   list.each(support.seq(1, 20), fn(_) {
-    sshd.spawn_holder(fn() {
-      let assert Ok(Nil) = bump(c)
-      Nil
-    })
+    sshd.spawn_holder(fn() { process.send(done, bump(c)) })
   })
-  wait_until(
-    fn() {
-      control.read(c, ".kozo/things/a.json", counter_decoder()) == Ok(Some(21))
-    },
-    500,
-  )
+  list.each(support.seq(1, 20), fn(_) {
+    assert process.receive(done, 30_000) == Ok(Ok(Nil))
+  })
   assert control.read(c, ".kozo/things/a.json", counter_decoder())
     == Ok(Some(21))
-  let _ = done
 
   // `update` decisions: keep, remove; errors pass through untouched.
   assert update(c, fn(_) { Ok(#(Keep, "kept")) }) == Ok("kept")
@@ -102,16 +100,6 @@ fn update(c, decide) {
     fn(_) { "storage" },
     decide,
   )
-}
-
-fn wait_until(ok: fn() -> Bool, tries: Int) -> Nil {
-  case ok() || tries == 0 {
-    True -> Nil
-    False -> {
-      support.sleep(10)
-      wait_until(ok, tries - 1)
-    }
-  }
 }
 
 fn string_compare(a: String, b: String) {
