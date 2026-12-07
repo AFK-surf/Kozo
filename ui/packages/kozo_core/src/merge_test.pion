@@ -19,41 +19,163 @@ test "the same block changed differently keeps ours and counts a conflict" {
   debug_assert(same.conflicts == 0 && same.blocks.join("") == "z\n", "identical changes agree")
 }
 
-test "a remote change reloads a clean document and keeps the caret by its words" {
+fn clean(label : String, base : String, local : String, remote : String, want : String) -> Unit {
+  match merge3(base, local, remote) {
+    Merge3::Clean(t) => debug_assert(t == want, "\{label}: \{q(t)} (want \{q(want)})")
+    Merge3::Conflict(_, _) => debug_assert(false, "\{label}: a conflict")
+  }
+}
+
+fn collides(label : String, base : String, local : String, remote : String) -> Unit {
+  match merge3(base, local, remote) {
+    Merge3::Clean(t) => debug_assert(false, "\{label}: merged to \{q(t)}")
+    Merge3::Conflict(r, l) => debug_assert(r == remote && l == local, "\{label}: both as they were")
+  }
+}
+
+test "merge3: one side, the other, the same on both" {
+  clean("nothing", "a\n", "a\n", "a\n", "a\n")
+  clean("local only", "a\nb\n", "a\nB\n", "a\nb\n", "a\nB\n")
+  clean("remote only", "a\nb\n", "a\nb\n", "a\nB\n", "a\nB\n")
+  clean("the same change", "a\nb\n", "a\nB\n", "a\nB\n", "a\nB\n")
+  clean("one change shared, one its own", "a\nb\nc\n", "a\nB\nc\n", "a\nB\nC\n", "a\nB\nC\n")
+}
+
+test "merge3: changes to different paragraphs are both kept, in Chinese too" {
+  clean(
+    "first and fifth",
+    "第一段。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段。\n",
+    "第一段，在地铁上改的。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段。\n",
+    "第一段。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段，云端改的。\n",
+    "第一段，在地铁上改的。\n\n第二段。\n\n第三段。\n\n第四段。\n\n第五段，云端改的。\n",
+  )
+  clean("a line added here, one deleted there", "a\nb\nc\nd\n", "a\nnew\nb\nc\nd\n", "a\nb\nc\n", "a\nnew\nb\nc\n")
+  clean("frontmatter there, words here", "---\nfont: sans\n---\n\na\n", "---\nfont: sans\n---\n\nA\n", "---\nfont: serif\n---\n\na\n", "---\nfont: serif\n---\n\nA\n")
+}
+
+test "merge3: the same line changed differently is a conflict, both versions whole" {
+  collides("one line", "a\nb\n", "a\nmine\n", "a\ntheirs\n")
+  collides("one character of a Chinese line", "纸与字\n", "纸与墨\n", "笔与字\n")
+  collides("changed here, deleted there", "a\nb\nc\n", "a\nB\nc\n", "a\nc\n")
+  collides("deleted here, changed there", "a\nb\nc\n", "a\nc\n", "a\nB\nc\n")
+  collides("different lines added at one place", "a\n", "a\nmine\n", "a\ntheirs\n")
+  collides("written over an emptied file", "a\nb\n", "a\nB\n", "")
+  collides("no version in common", "", "mine\n", "theirs\n")
+  collides("a conflict beside a clean change keeps both whole", "a\nb\nc\nd\n", "A\nb\nc\nmine\n", "a\nb\nc\ntheirs\n")
+}
+
+test "merge3: empty documents, a last line with and without its newline, CRLF" {
+  clean("both empty", "", "", "", "")
+  clean("from nothing", "", "a\n", "", "a\n")
+  clean("emptied here", "a\n", "", "a\n", "")
+  clean("emptied there", "a\n", "a\n", "", "")
+  clean("no newline at the end", "a\nb", "A\nb", "a\nb\nc", "A\nb\nc")
+  clean("a newline at the end is no line", "a\nb", "a\nb\n", "A\nb", "A\nb\n")
+  clean("CRLF on both sides stays", "a\r\nb\r\nc\r\n", "A\r\nb\r\nc\r\n", "a\r\nb\r\nC\r\n", "A\r\nb\r\nC\r\n")
+  clean("made CRLF there, changed here", "a\nb\n", "A\nb\n", "a\r\nb\r\n", "A\r\nb\r\n")
+  clean("an edited line written with LF in a CRLF file", "a\r\nb\r\nc\r\nd\r\n", "A\nb\r\nc\r\nd\r\n", "a\r\nb\r\nc\r\nD\r\n", "A\r\nb\r\nc\r\nD\r\n")
+  clean("only line ends differ", "a\nb\n", "a\r\nb\r\n", "a\nb\n", "a\r\nb\r\n")
+  collides("CRLF does not hide a conflict", "a\r\n", "mine\n", "theirs\r\n")
+}
+
+///| Every line of `t`, once each.
+fn line_set(t : String) -> Map[String, Bool] {
+  let out : Map[String, Bool] = Map::new()
+  for l in t.split("\n") {
+    out.set(l, true)
+  }
+  out
+}
+
+test "merge3: 3,000 pairs of random edits: a clean merge holds every line either added and none either deleted" {
+  let mut seed = 20261208L
+  let next = fn(n : Int) -> Int {
+    seed = (seed * 6364136223846793005L + 1442695040888963407L)
+    (((seed >> 33L) & 0x3fffffffL) % n.to_int64()).to_int()
+  }
+  let mut merged = 0
+  let mut conflicts = 0
+  for round in 0..<3000 {
+    let base : Array[String] = []
+    for i in 0..<(next(9)) {
+      base.push(if next(3) == 0 { "" } else { "行\{round}-\{i}" })
+    }
+    // Each side: some lines deleted, changed or added, every new line one of a kind.
+    let side = fn(who : String) -> Array[String] {
+      let out : Array[String] = []
+      let mut k = 0
+      for l in base {
+        match next(8) {
+          0 => ()
+          1 => {
+            k += 1
+            out.push("\{who}\{round}.\{k}")
+          }
+          2 => {
+            k += 1
+            out.push(l)
+            out.push("\{who}\{round}.\{k}")
+          }
+          _ => out.push(l)
+        }
+      }
+      out
+    }
+    let text = fn(a : Array[String]) -> String { if a.length() == 0 { "" } else { a.join("\n") + "\n" } }
+    let (b, l, r) = (text(base), text(side("我")), text(side("他")))
+    match merge3(b, l, r) {
+      Merge3::Conflict(x, y) => {
+        conflicts += 1
+        debug_assert(x == r && y == l, "both as they were")
+      }
+      Merge3::Clean(m) => {
+        merged += 1
+        let (inb, inl, inr, inm) = (line_set(b), line_set(l), line_set(r), line_set(m))
+        for x in inl.keys() {
+          if x != "" && !inb.contains(x) {
+            debug_assert(inm.contains(x), "a line of ours lost: \{x}\n\{q(b)}\n\{q(l)}\n\{q(r)}\n\{q(m)}")
+          }
+        }
+        for x in inr.keys() {
+          if x != "" && !inb.contains(x) {
+            debug_assert(inm.contains(x), "a line of theirs lost: \{x}")
+          }
+        }
+        for x in inb.keys() {
+          if x != "" {
+            debug_assert(inm.contains(x) == (inl.contains(x) && inr.contains(x)), "a line kept by both is kept, one deleted by either is not: \{x}")
+          }
+        }
+      }
+    }
+    // The other way round it is the same text, or a conflict too.
+    let swapped = match (merge3(b, l, r), merge3(b, r, l)) {
+      (Merge3::Clean(x), Merge3::Clean(y)) => x == y
+      (Merge3::Conflict(_, _), Merge3::Conflict(_, _)) => true
+      _ => false
+    }
+    debug_assert(swapped, "which side is which changes nothing:\n\{q(b)}\n\{q(l)}\n\{q(r)}")
+  }
+  debug_assert(merged > 500 && conflicts > 500, "both happen: \{merged} merged, \{conflicts} conflicts")
+}
+
+test "a text taken from elsewhere keeps the caret by its words, and undo never takes it out again" {
   let doc = EditDoc::open("one\n\ntwo\n\nthree\n")
   doc.set_caret(2, 3)
-  match doc.remote_changed("zero\n\none\n\ntwo\n\nthree\n") {
-    RemoteOutcome::Reloaded => ()
-    _ => debug_assert(false, "reloaded")
-  }
-  debug_assert(doc.caret == Caret::{ block: 3, offset: 3 }, "caret followed `three`")
-  debug_assert(!doc.dirty(), "clean")
-}
-
-test "unsaved changes are merged with a remote change" {
-  let doc = EditDoc::open("one\n\ntwo\n\nthree\n")
-  doc.type_text(0, "ONE", 3)
-  match doc.remote_changed("one\n\ntwo\n\nthree\n\nfour\n") {
-    RemoteOutcome::Merged => ()
-    _ => debug_assert(false, "merged")
-  }
-  debug_assert(doc.to_markdown() == "ONE\n\ntwo\n\nthree\n\nfour\n", doc.to_markdown())
-  debug_assert(doc.dirty(), "still unsaved")
-  match doc.remote_changed("one\n\nTWO\n\nthree\n\nfour\n") {
-    RemoteOutcome::Merged => ()
-    _ => debug_assert(false, "merged again against the new base")
-  }
-  debug_assert(doc.to_markdown() == "ONE\n\nTWO\n\nthree\n\nfour\n", doc.to_markdown())
-}
-
-test "a collision keeps the local words and hands back the remote text" {
-  let doc = EditDoc::open("one\n\ntwo\n")
-  doc.type_text(1, "mine", 4)
-  match doc.remote_changed("one\n\ntheirs\n") {
-    RemoteOutcome::Conflicted(copy) => debug_assert(copy == "one\n\ntheirs\n", "copy")
-    _ => debug_assert(false, "conflicted")
-  }
-  debug_assert(doc.to_markdown() == "one\n\nmine\n", doc.to_markdown())
+  doc.type_text(2, "three!", 6)
+  doc.take("zero\n\none\n\ntwo\n\nthree!\n")
+  debug_assert(doc.caret == Caret::{ block: 3, offset: 6 }, "the caret followed `three!`")
+  debug_assert(!doc.can_undo() && doc.to_markdown() == "zero\n\none\n\ntwo\n\nthree!\n", doc.to_markdown())
+  // The same text changes nothing, undo included.
+  doc.type_text(3, "three!!", 7)
+  let v = doc.version
+  doc.take(doc.to_markdown())
+  debug_assert(doc.version == v && doc.can_undo(), "left alone")
+  // Other words where the caret was: never inside a character.
+  let han = EditDoc::open("abcd\n")
+  han.set_caret(0, 4)
+  han.take("纸与字\n")
+  debug_assert(han.caret.offset % 3 == 0, "at a character: \{han.caret.offset}")
 }
 
 test "insertions on either side are kept" {

@@ -1,0 +1,1014 @@
+import "json"
+
+// The sync state machine over the mock server and store, one corner after another. `Desk` is a page: it does what the
+// app does with `Sync`'s wishes, and can be closed and opened again on the same device.
+
+struct Desk {
+  server : MockServer
+  sync : Sync
+  page : String
+  ///| Requests held back (a slow network), in order.
+  held : Array[ApiCmd]
+  hold : Ref1
+  said : Array[String]
+  renamed : Array[(String, String)]
+  ///| The entry in the editor where another took its place.
+  shown : Array[Entry]
+  ///| Writes sent, in order.
+  writes : Array[String]
+}
+
+fn must[T](o : Option[T]) -> T {
+  match o {
+    Some(x) => x
+    None => panic("nothing there")
+  }
+}
+
+struct Ref1 {
+  mut on : Bool
+}
+
+let t0 : Int64 = 1796637600000L
+
+let ws1 : String = "ws_personal"
+
+fn desk(server : MockServer, page~ : String = "page", user~ : String = "u_1001") -> Desk {
+  let sync = Sync::new(owner_of("https://kozo.example", user))
+  sync.now = t0
+  sync.online = server.net
+  let d = Desk::{ server, sync, page, held: [], hold: Ref1::{ on: false }, said: [], renamed: [], shown: [], writes: [] }
+  for ev in server.handle(ApiCmd::Local(LocalCmd::OpenBook(sync.owner)), page~) {
+    d.event(ev)
+  }
+  d.run()
+  d
+}
+
+fn Desk::event(self : Desk, ev : ApiEvent) -> Unit {
+  match ev {
+    ApiEvent::DocSaved(m) => self.sync.saved(m)
+    ApiEvent::DocConflict(p, rev, body) => self.sync.conflicted(p, rev, body)
+    ApiEvent::WriteRefused(p, status, why) => self.sync.refused(p, status, why)
+    ApiEvent::Offline(_) => self.sync.lost()
+    ApiEvent::Unauthenticated => self.sync.unsigned()
+    ApiEvent::DocOpened(m, body, _) =>
+    match self.sync.find(ws1, m.path) {
+      Some(e) => self.sync.reread(e, m, body)
+      None => ()
+    }
+    ApiEvent::Local(LocalEvent::Book(_, ok, docs, folders)) => self.sync.book(ok, docs, folders)
+    ApiEvent::Local(l) => self.sync.store_said(l)
+    _ => ()
+  }
+}
+
+fn Desk::run(self : Desk) -> Unit {
+  let mut again = true
+  let mut turns = 0
+  while again {
+    turns += 1
+    debug_assert(turns < 500, "it goes round in circles")
+    let out = self.sync.take_out()
+    again = out.length() > 0
+    for o in out {
+      match o {
+        SyncOut::Send(cmd) => {
+          match cmd {
+            ApiCmd::WriteDoc(_, p, _, _) => self.writes.push(p)
+            _ => ()
+          }
+          if self.hold.on && !(cmd is ApiCmd::Local(_)) {
+            self.held.push(cmd)
+          } else {
+            for ev in self.server.handle(cmd, page=self.page) {
+              self.event(ev)
+            }
+          }
+        }
+        SyncOut::Say(x) => self.said.push(x)
+        SyncOut::Renamed(_, from, to) => self.renamed.push((from, to))
+        SyncOut::Instead(_, x) => self.shown.push(x)
+        SyncOut::Text(_) | SyncOut::Listed(_, _) => ()
+      }
+    }
+  }
+}
+
+///| Answers what is held back.
+fn Desk::release(self : Desk) -> Unit {
+  let list = self.held.copy()
+  self.held.clear()
+  for cmd in list {
+    for ev in self.server.handle(cmd, page=self.page) {
+      self.event(ev)
+    }
+    self.run()
+  }
+}
+
+///| Opens a document as the app does: from its entry, the server, or the device.
+fn Desk::open(self : Desk, path : String) -> Entry {
+  let e = match self.sync.find(ws1, path) {
+    Some(e) => e
+    None =>
+    if self.server.net {
+      match self.server.handle(ApiCmd::OpenDoc(ws1, path))[0] {
+        ApiEvent::DocOpened(m, body, _) => self.sync.opened(ws1, m, body)
+        _ => {
+          debug_assert(false, "no \{path} on the server")
+          self.sync.make(ws1, "", "", "")
+        }
+      }
+    } else {
+      match self.server.store.doc(self.sync.store_key(ws1, path)) {
+        Some(r) => must(self.sync.loaded(r))
+        None => {
+          debug_assert(false, "no \{path} on the device")
+          self.sync.make(ws1, "", "", "")
+        }
+      }
+    }
+  }
+  self.sync.show(e, true)
+  self.run()
+  e
+}
+
+fn Desk::typed(self : Desk, e : Entry, body : String) -> Unit {
+  self.sync.edited(e, body, EditDoc::open(body).title())
+  self.run()
+}
+
+fn Desk::push(self : Desk, e : Entry) -> Unit {
+  self.sync.push(e)
+  self.run()
+}
+
+///| The network comes back.
+fn Desk::online(self : Desk) -> Unit {
+  self.server.net = true
+  self.sync.back()
+  self.run()
+}
+
+fn Desk::offline(self : Desk) -> Unit {
+  self.server.net = false
+  self.sync.lost()
+}
+
+fn Desk::later(self : Desk, ms : Int64) -> Unit {
+  self.sync.now += ms
+  self.sync.pump()
+  self.run()
+}
+
+fn on_server(server : MockServer, path : String) -> String {
+  let net = server.net
+  server.net = true
+  let out = match server.handle(ApiCmd::OpenDoc(ws1, path))[0] {
+    ApiEvent::DocOpened(_, body, _) => body
+    _ => "(none)"
+  }
+  server.net = net
+  out
+}
+
+fn paths(server : MockServer) -> Array[String] {
+  let out : Array[String] = []
+  match server.handle(ApiCmd::ListDocs(ws1))[0] {
+    ApiEvent::Docs(_, list) => {
+      for d in list {
+        out.push(d.path)
+      }
+    }
+    _ => ()
+  }
+  out
+}
+
+fn is_body(what : String, got : String, want : String) -> Unit {
+  debug_assert(got == want, "\{what}: \{q(got)} (want \{q(want)})")
+}
+
+///| A server whose `a.md` has five paragraphs.
+fn five() -> MockServer {
+  let server = MockServer::new()
+  server.seed(ws1, "a.md", "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  server
+}
+
+test "case 1: edited offline after a restart, written as the connection comes back" {
+  let server = five()
+  let d = desk(server)
+  ignore(d.open("a.md"))
+  server.net = false
+  // The page is gone and another starts, still offline.
+  let d2 = desk(server, page="page2")
+  let e = d2.open("a.md")
+  is_body("read from the device", e.local_body, "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  d2.typed(e, "第一段，离线\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  debug_assert(e.dirty && e.kept() && !d2.sync.unkept(), "on the device")
+  // And once more: the words are there, unsent.
+  let d3 = desk(server, page="page3")
+  debug_assert(d3.sync.unsent() == 1, "the draft came back")
+  let e3 = d3.open("a.md")
+  is_body("the draft", e3.local_body, "第一段，离线\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  d3.online()
+  is_body("on the server", on_server(server, "a.md"), e3.local_body)
+  debug_assert(!e3.dirty && e3.base_body == e3.local_body && e3.base_rev == content_rev(e3.local_body) && e3.sent.length() == 0, "clean, its base moved on")
+  debug_assert(must(server.store.doc(d3.sync.store_key(ws1, "a.md"))).dirty == false, "and clean on the device")
+  debug_assert(d3.writes.length() == 1 && d3.said.length() == 0, "one write, nothing said")
+}
+
+test "case 2: paragraph 1 changed here offline, paragraph 5 on the server: both kept" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.offline()
+  d.typed(e, "第一段，离线\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  ignore(server.write_elsewhere(ws1, "a.md", "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段，云端\n"))
+  d.online()
+  let both = "第一段，离线\n\n第二段\n\n第三段\n\n第四段\n\n第五段，云端\n"
+  is_body("on the server", on_server(server, "a.md"), both)
+  is_body("here", e.local_body, both)
+  debug_assert(!e.dirty && d.writes.length() == 2 && paths(server).length() == 5, "two writes, no copy")
+}
+
+test "case 3: the same line changed on both sides: the server's keeps the path, ours becomes a copy, nothing lost" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.offline()
+  let mine = "第一段，我的\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n"
+  let theirs = "第一段，他的\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n"
+  d.typed(e, mine)
+  ignore(server.write_elsewhere(ws1, "a.md", theirs))
+  d.online()
+  is_body("the original", on_server(server, "a.md"), theirs)
+  debug_assert(e.path == "a-conflict-20261207-100000.md" && e.open && e.conflict, "the editor's document is the copy: \{e.path}")
+  is_body("the copy", on_server(server, e.path), mine)
+  debug_assert(!e.dirty && d.said.length() == 1 && d.said[0].contains("conflict copy"), "said once")
+  debug_assert(d.sync.find(ws1, "a.md") is None && d.sync.has(ws1, "a.md"), "the original is on the device, clean")
+  // Written to again it is a document like any other.
+  d.typed(e, mine + "\n再写一段\n")
+  d.push(e)
+  is_body("the copy goes on", on_server(server, e.path), mine + "\n再写一段\n")
+}
+
+test "case 3: the connection goes as the copy is sent, and the page with it: the copy is on the device" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  let mine = "第一段，我的\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n"
+  d.typed(e, mine)
+  ignore(server.write_elsewhere(ws1, "a.md", "第一段，他的\n"))
+  d.hold.on = true
+  d.push(e)
+  d.release()
+  debug_assert(d.held.length() == 1 && d.held[0] is ApiCmd::WriteDoc(_, _, _, _), "the copy is on its way")
+  // Nothing more from this page.
+  server.net = false
+  let d2 = desk(server, page="page2")
+  debug_assert(d2.sync.unsent() == 1 && d2.sync.has(ws1, "a.md"), "the copy unsent, the original there")
+  let c = d2.open(e.path)
+  is_body("the copy on the device", c.local_body, mine)
+  d2.online()
+  is_body("the original", on_server(server, "a.md"), "第一段，他的\n")
+  is_body("the copy", on_server(server, e.path), mine)
+}
+
+test "case 3: a copy's name that is taken is numbered" {
+  let server = five()
+  server.seed(ws1, "a-conflict-20261207-100000.md", "someone's\n")
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "mine\n")
+  ignore(server.write_elsewhere(ws1, "a.md", "theirs\n"))
+  d.push(e)
+  debug_assert(e.path == "a-conflict-20261207-100000-2.md", e.path)
+  is_body("ours", on_server(server, e.path), "mine\n")
+  is_body("the one that was there", on_server(server, "a-conflict-20261207-100000.md"), "someone's\n")
+}
+
+///| A server where someone writes `a.md` again just before each of the next writes lands.
+fn Desk::raced(self : Desk, e : Entry, times : Int, first~ : String = "第一段") -> Unit {
+  self.hold.on = true
+  self.push(e)
+  for k in 0..<times {
+    ignore(self.server.write_elsewhere(ws1, "a.md", "\{first}\n\n第二段\n\n第三段\n\n第四段\n\n第五段，云端 \{times}.\{k}\n"))
+    self.release()
+  }
+}
+
+test "case 4: the server's file changes again during the retry: merged again, at most three times at once, then later" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "第一段，我的\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  d.raced(e, 2)
+  debug_assert(d.held.length() == 1, "a third write is out")
+  d.release()
+  d.release()
+  is_body("after two races", on_server(server, "a.md"), "第一段，我的\n\n第二段\n\n第三段\n\n第四段\n\n第五段，云端 2.1\n")
+  debug_assert(!e.dirty, "and clean")
+  // Three in a row: a pause, nothing lost, then it goes.
+  d.typed(e, "第一段，我的，又改\n\n第二段\n\n第三段\n\n第四段\n\n第五段，云端 2.1\n")
+  d.raced(e, 3, first="第一段，我的")
+  debug_assert(d.held.length() == 0 && e.dirty && e.local_body.contains("我的，又改") && e.local_body.contains("云端 3.2"), "resting, all words here: \{e.local_body}")
+  d.hold.on = false
+  d.sync.pump()
+  d.run()
+  debug_assert(e.dirty, "not before its time")
+  d.later(5000L)
+  is_body("after the pause", on_server(server, "a.md"), "第一段，我的，又改\n\n第二段\n\n第三段\n\n第四段\n\n第五段，云端 3.2\n")
+  debug_assert(paths(server).length() == 5, "no copy")
+}
+
+test "case 5: deleted on the server while edited offline: the words go to a new document" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.offline()
+  d.typed(e, "离线写的\n")
+  server.net = true
+  ignore(server.handle(ApiCmd::TrashDoc(ws1, "a.md")))
+  d.online()
+  debug_assert(e.path == "a-recovered.md" && !e.dirty, e.path)
+  is_body("recovered", on_server(server, "a-recovered.md"), "离线写的\n")
+  is_body("the deleted one stays deleted", on_server(server, "a.md"), "(none)")
+  debug_assert(d.said.length() == 1 && d.said[0].contains("a-recovered.md"), "said where")
+  debug_assert(server.store.doc(d.sync.store_key(ws1, "a.md")) is None, "its old record is gone")
+}
+
+test "case 5: moved on the server while edited offline: the words go to a new document, the moved one untouched" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.offline()
+  d.typed(e, "离线写的\n")
+  server.net = true
+  ignore(server.handle(ApiCmd::MoveDoc(ws1, "a.md", "b.md")))
+  d.online()
+  is_body("recovered", on_server(server, "a-recovered.md"), "离线写的\n")
+  debug_assert(on_server(server, "b.md").starts_with("第一段\n"), "the moved one")
+}
+
+test "case 5: a workspace no longer ours: the words stay here, not asked again and again" {
+  let server = five()
+  let d = desk(server)
+  let e = d.sync.make("ws_gone", "", "Draft", "# Draft\n")
+  d.run()
+  d.push(e)
+  d.later(60000L)
+  debug_assert(e.dirty && e.stuck != "" && e.kept() && d.writes.length() == 1, "kept, one try: \{d.writes.length()}")
+  d.online()
+  debug_assert(d.writes.length() == 2, "once more as the connection comes back")
+}
+
+test "case 6: made offline where the server has one of that name by now: numbered, the server's untouched" {
+  let server = five()
+  let d = desk(server)
+  d.offline()
+  let e = d.sync.make(ws1, "notes", "晨间 Notes", "# 晨间 Notes\n\n离线新建\n")
+  d.run()
+  debug_assert(e.path == "notes/晨间-notes.md" && e.pending_create && e.kept(), e.path)
+  server.seed(ws1, "notes/晨间-notes.md", "云端的同名文档\n")
+  server.seed(ws1, "notes/晨间-notes-2.md", "云端的第二篇\n")
+  d.online()
+  debug_assert(e.path == "notes/晨间-notes-3.md" && !e.dirty && !e.pending_create, e.path)
+  is_body("ours", on_server(server, "notes/晨间-notes-3.md"), "# 晨间 Notes\n\n离线新建\n")
+  is_body("theirs", on_server(server, "notes/晨间-notes.md"), "云端的同名文档\n")
+  is_body("theirs too", on_server(server, "notes/晨间-notes-2.md"), "云端的第二篇\n")
+  debug_assert(server.store.keys().length() == 1, "one record of it on the device")
+}
+
+test "case 6: named from its words as it is first sent, and made once though the first answer never came" {
+  let server = five()
+  let d = desk(server)
+  d.offline()
+  let e = d.sync.make(ws1, "", "", "")
+  d.run()
+  d.typed(e, "# Rain in Kyoto\n\nwords\n")
+  debug_assert(e.path == "untitled.md", "until it is sent")
+  server.net = true
+  d.sync.back()
+  server.deaf = true
+  d.push(e)
+  debug_assert(!d.sync.online && e.dirty && e.path == "rain-in-kyoto.md", "landed, unanswered: \{e.path}")
+  // More is typed, the page starts anew, the network is back.
+  d.typed(e, "# Rain in Kyoto\n\nwords, more\n")
+  server.deaf = false
+  let d2 = desk(server, page="page2")
+  d2.online()
+  is_body("one document, with everything", on_server(server, "rain-in-kyoto.md"), "# Rain in Kyoto\n\nwords, more\n")
+  debug_assert(paths(server).length() == 6, "made once: \{paths(server).join(" ")}")
+}
+
+test "a write that landed unanswered is ours, not a conflict, though the same line was typed in since" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "第一段，一\n")
+  server.deaf = true
+  d.push(e)
+  d.typed(e, "第一段，一二\n")
+  server.deaf = false
+  d.online()
+  is_body("all of it", on_server(server, "a.md"), "第一段，一二\n")
+  debug_assert(paths(server).length() == 5 && d.said.length() == 0, "no copy")
+  // Back to the words before: still said to the server, which may have the others.
+  d.typed(e, "甲\n")
+  server.deaf = true
+  d.push(e)
+  d.typed(e, "第一段，一二\n")
+  debug_assert(e.dirty, "the server may hold 甲")
+  server.deaf = false
+  d.online()
+  is_body("undone there too", on_server(server, "a.md"), "第一段，一二\n")
+  debug_assert(!e.dirty, "clean")
+}
+
+test "case 7: the session ends with words unsent: kept through the sign-in, for this person alone" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "登录过期前写的\n")
+  server.set_signed_in(false)
+  d.push(e)
+  debug_assert(e.dirty && e.kept() && !d.sync.sending(e), "not sent, on the device")
+  // Back from the sign-in page as someone else: nothing of it, and nothing of it touched.
+  server.set_signed_in(true)
+  let other = desk(server, page="page2", user="u_2002")
+  debug_assert(other.sync.unsent() == 0 && !other.sync.has(ws1, "a.md") && other.sync.folder(ws1, "") is None, "nothing of the other person's")
+  other.online()
+  ignore(server.store.handle("page2", LocalCmd::ForgetClean(other.sync.owner)))
+  debug_assert(on_server(server, "a.md").starts_with("第一段\n"), "not sent as someone else")
+  // A record of one person's is never read as another's, whatever hands it over.
+  other.sync.store_said(LocalEvent::Changed(must(server.store.doc(d.sync.store_key(ws1, "a.md")))))
+  debug_assert(other.sync.unsent() == 0, "not theirs")
+  // Back as themselves.
+  let d2 = desk(server, page="page3")
+  debug_assert(d2.sync.unsent() == 1, "there")
+  d2.online()
+  is_body("written", on_server(server, "a.md"), "登录过期前写的\n")
+}
+
+test "signing out forgets what the server has, never what it does not" {
+  let server = five()
+  let d = desk(server)
+  ignore(d.open("ideas.md"))
+  let e = d.open("a.md")
+  d.offline()
+  d.typed(e, "unsent\n")
+  d.sync.listed(ws1, "", FolderSnap::{ folders: [], docs: [], more: false })
+  d.run()
+  ignore(server.store.handle("page", LocalCmd::ForgetClean(d.sync.owner)))
+  let left = server.store.keys()
+  debug_assert(left.length() == 1 && left[0].ends_with("/a.md"), left.join(" "))
+}
+
+test "case 8: typed while a write is out: the answer never replaces the newer words, which go next" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "一\n")
+  d.hold.on = true
+  d.push(e)
+  d.typed(e, "一二\n")
+  d.release()
+  is_body("here", e.local_body, "一二\n")
+  is_body("its base is what was confirmed", e.base_body, "一\n")
+  debug_assert(e.base_rev == content_rev("一\n") && e.dirty && d.held.length() == 1, "dirty, the next write out at once")
+  d.typed(e, "一二三\n")
+  d.release()
+  d.release()
+  is_body("on the server", on_server(server, "a.md"), "一二三\n")
+  debug_assert(!e.dirty && d.said.length() == 0, "clean")
+}
+
+test "case 8: typed while a write is out that is answered 409: merged with the newer words" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "第一段，我\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  ignore(server.write_elsewhere(ws1, "a.md", "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段，他\n"))
+  d.hold.on = true
+  d.push(e)
+  d.typed(e, "第一段，我写得更多\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  d.release()
+  d.release()
+  is_body("on the server", on_server(server, "a.md"), "第一段，我写得更多\n\n第二段\n\n第三段\n\n第四段\n\n第五段，他\n")
+}
+
+test "case 9: nothing can be kept: everything works from memory, and unsent words are known to be only there" {
+  let server = five()
+  server.store.broken = true
+  let d = desk(server)
+  debug_assert(d.sync.ready && !d.sync.keeps, "ready without a store")
+  let e = d.open("a.md")
+  d.typed(e, "在线写\n")
+  debug_assert(d.sync.unkept(), "only here until it is sent")
+  d.push(e)
+  is_body("online as ever", on_server(server, "a.md"), "在线写\n")
+  debug_assert(!d.sync.unkept() && !e.dirty, "nothing at risk")
+  d.offline()
+  d.typed(e, "离线写\n")
+  debug_assert(d.sync.unkept() && e.dirty, "at risk, and said so")
+  // Another document and back: the words wait in memory.
+  d.sync.show(e, false)
+  debug_assert(d.sync.find(ws1, "a.md") is Some(_), "never let go of")
+  // The store works again: offered to it.
+  server.store.broken = false
+  d.sync.offer()
+  d.run()
+  debug_assert(!d.sync.unkept() && d.sync.keeps, "kept now")
+  d.online()
+  is_body("and sent", on_server(server, "a.md"), "离线写\n")
+}
+
+test "case 10: the write landed at the old path, folder.moved comes before its answer: settled, no copy" {
+  let server = five()
+  server.seed(ws1, "old/a.md", "原文\n")
+  let d = desk(server)
+  let e = d.open("old/a.md")
+  d.typed(e, "改过\n")
+  d.hold.on = true
+  d.push(e)
+  // It lands; the folder moves with it; the news of that is here first.
+  let answer = server.handle(d.held[0])
+  d.held.clear()
+  ignore(server.handle(ApiCmd::MoveFolder(ws1, "old", "new")))
+  d.sync.folder_moved(ws1, "old", "new")
+  d.run()
+  debug_assert(e.path == "new/a.md" && d.sync.sending(e), "followed, the write still out")
+  for ev in answer {
+    d.event(ev)
+  }
+  d.run()
+  debug_assert(!e.dirty && !d.sync.sending(e) && d.held.length() == 0, "settled, nothing more to send")
+  is_body("the file", on_server(server, "new/a.md"), "改过\n")
+  d.typed(e, "改过，又改\n")
+  d.push(e)
+  d.release()
+  is_body("goes on at the new path", on_server(server, "new/a.md"), "改过，又改\n")
+  debug_assert(paths(server).length() == 6 && d.said.length() == 0, "no copy")
+}
+
+test "case 10: typed on, and the answer lost altogether: still no copy" {
+  let server = five()
+  server.seed(ws1, "old/a.md", "原文\n")
+  let d = desk(server)
+  let e = d.open("old/a.md")
+  d.typed(e, "改过\n")
+  server.deaf = true
+  d.push(e)
+  server.deaf = false
+  ignore(server.handle(ApiCmd::MoveFolder(ws1, "old", "new")))
+  d.sync.folder_moved(ws1, "old", "new")
+  d.typed(e, "改过，同一行又改\n")
+  d.online()
+  is_body("the file", on_server(server, "new/a.md"), "改过，同一行又改\n")
+  debug_assert(paths(server).length() == 6, "no copy")
+}
+
+test "a document gone while its write is out: the write's answer is not the new document's" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "改过\n")
+  d.hold.on = true
+  d.push(e)
+  let answer = server.handle(d.held[0])
+  d.held.clear()
+  ignore(server.handle(ApiCmd::TrashDoc(ws1, "a.md")))
+  debug_assert(d.sync.deleted(ws1, "a.md"), "kept")
+  d.run()
+  for ev in answer {
+    d.event(ev)
+  }
+  d.run()
+  debug_assert(e.dirty && d.held.length() == 1, "the new one is still to be made")
+  d.release()
+  is_body("recovered", on_server(server, "a-recovered.md"), "改过\n")
+}
+
+test "two pages of one browser: neither writes over the other's words" {
+  let server = five()
+  let a = desk(server, page="a")
+  let b = desk(server, page="b")
+  let ea = a.open("a.md")
+  let eb = b.open("a.md")
+  a.offline()
+  b.offline()
+  server.store.told.clear()
+  a.typed(ea, "第一段，甲页\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  // The other page has not heard of it and writes a different paragraph: merged on the device.
+  b.typed(eb, "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段，乙页\n")
+  let both = "第一段，甲页\n\n第二段\n\n第三段\n\n第四段\n\n第五段，乙页\n"
+  is_body("the page that came second", eb.local_body, both)
+  // Told of it, the first page shows both.
+  for m in server.store.told.copy() {
+    if m.0 == "b" {
+      a.sync.store_said(m.1)
+      a.run()
+    }
+  }
+  is_body("the first page", ea.local_body, both)
+  // Both come back at once and send the same words: one document, no copy.
+  server.net = true
+  a.online()
+  b.online()
+  is_body("the server", on_server(server, "a.md"), both)
+  debug_assert(!ea.dirty && !eb.dirty && paths(server).length() == 5, "no copy")
+}
+
+test "two pages write the same line: the second's words are a document of their own, on the device at once" {
+  let server = five()
+  let a = desk(server, page="a")
+  let b = desk(server, page="b")
+  let ea = a.open("a.md")
+  let eb = b.open("a.md")
+  a.offline()
+  b.offline()
+  a.typed(ea, "甲\n")
+  b.typed(eb, "乙\n")
+  debug_assert(eb.path.starts_with("a-conflict-") && eb.kept() && b.said.length() == 1, eb.path)
+  server.net = true
+  a.online()
+  b.online()
+  is_body("the first's", on_server(server, "a.md"), "甲\n")
+  is_body("the second's", on_server(server, eb.path), "乙\n")
+}
+
+test "another page's words are left to it to send, and sent from here if it does not" {
+  let server = five()
+  let a = desk(server, page="a")
+  let b = desk(server, page="b")
+  let ea = a.open("a.md")
+  server.store.told.clear()
+  a.typed(ea, "甲页写的\n")
+  for m in server.store.told.copy() {
+    b.sync.store_said(m.1)
+  }
+  b.run()
+  b.sync.pump()
+  b.run()
+  debug_assert(b.writes.length() == 0, "that page's to send")
+  b.later(other_page_ms)
+  is_body("it is gone: sent from here", on_server(server, "a.md"), "甲页写的\n")
+}
+
+test "a change heard of while typing is merged; an older answer never goes back over a newer write" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "第一段，我\n\n第二段\n\n第三段\n\n第四段\n\n第五段\n")
+  match server.write_elsewhere(ws1, "a.md", "第一段\n\n第二段\n\n第三段\n\n第四段\n\n第五段，他\n")[0] {
+    ApiEvent::DocChanged(_, p, rev) => d.sync.heard(ws1, p, rev)
+    _ => ()
+  }
+  d.run()
+  is_body("merged here", e.local_body, "第一段，我\n\n第二段\n\n第三段\n\n第四段\n\n第五段，他\n")
+  debug_assert(e.dirty, "still to be sent")
+  // Asked for again; before the answer comes our write lands.
+  let old = server.handle(ApiCmd::OpenDoc(ws1, "a.md"))
+  d.push(e)
+  let mine = e.local_body
+  for ev in old {
+    d.event(ev)
+  }
+  d.run()
+  is_body("not gone back", e.local_body, mine)
+  debug_assert(e.base_rev == content_rev(mine) && !e.dirty, "at our write")
+}
+
+test "a server in trouble: tried again after a while; a refusal waits for a change" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "x\n")
+  d.hold.on = true
+  d.push(e)
+  d.held.clear()
+  d.sync.refused("a.md", 500, "storage failed")
+  d.run()
+  debug_assert(e.dirty && d.said.length() == 1, "said once")
+  d.later(4000L)
+  debug_assert(d.held.length() == 0, "not yet")
+  d.later(1000L)
+  debug_assert(d.held.length() == 1, "again")
+  d.held.clear()
+  d.sync.refused("a.md", 413, "too large")
+  d.run()
+  d.later(600000L)
+  debug_assert(d.held.length() == 0 && e.dirty && e.local_body == "x\n", "kept, not asked over and over")
+  d.typed(e, "y\n")
+  d.push(e)
+  d.release()
+  is_body("as it changes", on_server(server, "a.md"), "y\n")
+}
+
+test "an answer without the document's words is no answer, never an empty document" {
+  let write = ApiCmd::WriteDoc("w", "a.md", "x", "r")
+  let none = fn(cmd : ApiCmd, status : Int, body : String) -> Unit {
+    match decode_answer(cmd, status, body)[0] {
+      ApiEvent::Offline(_) => ()
+      _ => debug_assert(false, "\{cmd.name()} \{status} \{body}")
+    }
+  }
+  none(write, 409, "{\"code\":\"conflict\"}")
+  none(write, 409, "{\"code\":\"conflict\",\"details\":{\"current_rev\":\"r2\"}}")
+  none(write, 200, "<html>Sign in to this network</html>")
+  none(write, 200, "")
+  none(write, 404, "{\"status\":\"error\",\"message\":\"Application not found\"}")
+  none(write, 404, "<html>not found</html>")
+  none(write, 0, "{\"code\":\"offline\",\"message\":\"Offline: x\"}")
+  none(write, 502, "{}")
+  none(ApiCmd::OpenDoc("w", "a.md"), 200, "{\"doc\":{\"path\":\"a.md\",\"rev\":\"r\"}}")
+  none(ApiCmd::OpenDoc("w", "a.md"), 200, "")
+  none(ApiCmd::ListFolder("w", "", "", 10), 200, "{}")
+  none(ApiCmd::Me, 500, "{\"code\":\"internal\",\"message\":\"x\"}")
+  match decode_answer(write, 404, "{\"code\":\"not_found\",\"message\":\"no such document\"}")[0] {
+    ApiEvent::WriteRefused(p, 404, _) => debug_assert(p == "a.md", p)
+    _ => debug_assert(false, "Kozo's own 404")
+  }
+}
+
+test "records, folders and the session read back as they were written" {
+  let sync = Sync::new(owner_of("https://kozo.example:8443", "usr_1/a b"))
+  sync.now = t0
+  sync.book(true, [], [])
+  let e = sync.make("ws/1", "笔 记/深", "\"引\"\t\n", "a\r\n\"b\"\\\u{0001}纸\n")
+  e.sent = ["x\n", ""]
+  let r = e.stored(sync.owner)
+  let back = must(entry_of(sync.owner, 9, r))
+  debug_assert(
+    back.ws == "ws/1" && back.path == e.path && back.local_body == e.local_body && back.title == e.title && back.sent == e.sent && back.dirty && back.pending_create && back.auto_named && back.updated_at == t0,
+    r.head,
+  )
+  debug_assert(entry_of(owner_of("https://kozo.example:8443", "usr_1"), 9, r) is None, "another's key")
+  debug_assert(entry_of(sync.owner, 9, StoredDoc::{ key: r.key, seq: 1, dirty: true, updated: 0L, head: r.head, body: r.body.slice(0, 20) }) is None, "half a record is none")
+  let snap = FolderSnap::{
+    folders: [FolderMeta::{ path: "a/b", name: "b" }],
+    docs: [DocMeta::{ path: "a/纸.md", title: "纸\"", rev: "", updated_at: 5L }],
+    more: true,
+  }
+  let again = must(folder_snap_of(snap.encode()))
+  debug_assert(again.folders == snap.folders && again.docs == snap.docs && again.more, snap.encode())
+  let s1 = SessionSnap::{
+    user: User::{ id: "usr_1", name: "Lin", email: "lin@example.com", avatar_url: "", identities: [] },
+    scopes: ["read"],
+    workspaces: [Workspace::{ id: "w", name: "个人", role: "owner", created_at: 7L }],
+    workspace: "w",
+    path: "a/纸.md",
+    ended: false,
+  }
+  let s2 = must(session_snap_of(s1.encode()))
+  debug_assert(s2.user == s1.user && s2.workspaces == s1.workspaces && s2.workspace == "w" && s2.path == "a/纸.md" && !s2.ended, s1.encode())
+  debug_assert(session_snap_of("") is None && session_snap_of("{}") is None, "none")
+}
+
+test "names made here are the server's own kind" {
+  for c in [
+    ("Rain in  Kyoto!", "rain-in-kyoto"), ("  纸与字 · Paper ", "纸与字-·-paper"), ("a/b\\c", "abc"), ("..hidden", "hidden"), ("", "untitled"), ("???", "untitled"),
+    ("一\u{3000}二", "一-二"),
+  ] {
+    debug_assert(slugify(c.0) == c.1, "\{c.0}: \{slugify(c.0)}")
+  }
+  let long = StringBuilder::new()
+  for _ in 0..<200 {
+    long.write_string("字")
+  }
+  debug_assert(slugify(long.to_string()).length() == 240, "80 characters, whole ones")
+  debug_assert(numbered("a/b.md", 3) == "a/b-3.md" && recovered_path("a/b.md") == "a/b-recovered.md", "numbered")
+  debug_assert(conflict_path("a/b-conflict-20260101-000000.md", t0) == "a/b-conflict-20261207-100000.md", "a copy's copy")
+}
+
+///| What every document of the server says, the trash too.
+fn everything(server : MockServer) -> String {
+  let sb = StringBuilder::new()
+  for list in [server.docs.get(ws1).unwrap_or([])] {
+    for d in list {
+      sb.write_string("\n" + d.body + "\n")
+    }
+  }
+  sb.to_string()
+}
+
+///| What a page still has to send, for a failure's message.
+fn left(d : Desk) -> String {
+  let sb = StringBuilder::new()
+  for e in d.sync.all() {
+    if e.dirty {
+      sb.write_string(
+        "\n\{d.page} \{e.path} rev=\{e.base_rev} made=\{e.pending_create} tries=\{e.tries} hold=\{e.hold - d.sync.now} stuck=\{e.stuck} kept=\{e.kept()} sending=\{d.sync.sending(e)} flight=\{d.sync.flight is Some(_)} held=\{d.held.length()} \{q(e.local_body)} on \{q(e.base_body)}, the server has \{q(on_server(d.server, e.path))}",
+      )
+    }
+  }
+  sb.to_string() + "\nlast writes: " + slice_of(d.writes, if d.writes.length() > 12 { d.writes.length() - 12 } else { 0 }, d.writes.length()).join(" ")
+}
+
+///| The words of every record on the device.
+fn kept_words(server : MockServer) -> String {
+  let sb = StringBuilder::new()
+  for k in server.store.keys() {
+    let r = must(server.store.doc(k))
+    match json::parse(r.body) {
+      Ok(v) => sb.write_string("\n" + s(v, "local_body") + "\n")
+      Err(_) => ()
+    }
+  }
+  sb.to_string()
+}
+
+test "400 random days: offline, lost answers, restarts, two pages, others writing, moving and deleting: no line is ever lost" {
+  let mut seed = 7L
+  let next = fn(n : Int) -> Int {
+    seed = seed * 6364136223846793005L + 1442695040888963407L
+    (((seed >> 33L) & 0x3fffffffL) % n.to_int64()).to_int()
+  }
+  // A line of one's own put somewhere into a text.
+  let into = fn(text : String, line : String) -> String {
+    let lines = lines_of(text)
+    arr_insert(lines, next(lines.length() + 1), line)
+    lines.join("\n") + "\n"
+  }
+  let mut copies = 0
+  for day in 0..<400 {
+    let server = MockServer::new()
+    server.seed(ws1, "old/a.md", "甲\n乙\n丙\n丁\n")
+    let typed : Array[String] = []
+    let desks = [desk(server, page="a0"), desk(server, page="b0")]
+    let open : Array[Entry] = [desks[0].open("old/a.md"), desks[1].open("old/a.md")]
+    let log = StringBuilder::new()
+    for step in 0..<30 {
+      let i = next(2)
+      let d = desks[i]
+      let e = open[i]
+      d.sync.now += 700L
+      match next(16) {
+        0 | 1 | 2 | 3 => {
+          let line = "#\{day}.\{step}"
+          typed.push(line)
+          log.write_string(" type\{i}:\{line}")
+          d.typed(e, into(e.local_body, line))
+        }
+        4 | 5 => {
+          log.write_string(" push\{i}")
+          d.push(e)
+        }
+        6 => {
+          log.write_string(" off")
+          server.net = false
+        }
+        7 => {
+          log.write_string(" on")
+          server.net = true
+          server.deaf = false
+          d.online()
+        }
+        8 => {
+          log.write_string(" deaf")
+          server.deaf = next(2) == 0
+        }
+        9 => {
+          log.write_string(" hold\{i}")
+          d.hold.on = !d.hold.on
+        }
+        10 => {
+          log.write_string(" release\{i}")
+          d.release()
+        }
+        11 => {
+          // Someone else writes.
+          let list = server.docs.get(ws1).unwrap_or([])
+          let x = list[next(list.length())]
+          let line = "@\{day}.\{step}"
+          if !x.trashed {
+            typed.push(line)
+            log.write_string(" other:\{line}>\{x.meta.path}")
+            for ev in server.write_elsewhere(ws1, x.meta.path, into(x.body, line)) {
+              if next(2) == 0 && server.net {
+                match ev {
+                  ApiEvent::DocChanged(_, p, rev) => d.sync.heard(ws1, p, rev)
+                  _ => ()
+                }
+                d.run()
+              }
+            }
+          }
+        }
+        12 => {
+          // Someone moves the folder; each page may or may not hear of it.
+          let net = server.net
+          let deaf = server.deaf
+          server.net = true
+          server.deaf = false
+          let (from, to) = if next(2) == 0 { ("old", "new") } else { ("new", "old") }
+          match server.handle(ApiCmd::MoveFolder(ws1, from, to))[0] {
+            ApiEvent::FolderMoved(_, _, _) => {
+              log.write_string(" folder:\{from}>\{to}")
+              for x in desks {
+                if next(3) > 0 {
+                  x.sync.folder_moved(ws1, from, to)
+                  x.run()
+                }
+              }
+            }
+            _ => ()
+          }
+          server.net = net
+          server.deaf = deaf
+        }
+        13 => {
+          // Someone deletes the document one has open.
+          if next(3) == 0 {
+            let net = server.net
+            let deaf = server.deaf
+            server.net = true
+            server.deaf = false
+            let p = e.path
+            if server.live_at(ws1, p) >= 0 {
+              log.write_string(" trash:\{p}")
+              ignore(server.handle(ApiCmd::TrashDoc(ws1, p)))
+              if next(2) == 0 && !d.sync.deleted(ws1, p) {
+                open[i] = d.sync.make(ws1, "", "Next \{step}", "next\n")
+                d.sync.show(open[i], true)
+              }
+              d.run()
+            }
+            server.net = net
+            server.deaf = deaf
+          }
+        }
+        14 => {
+          // The page is gone, with whatever it had in flight; another starts on the same device.
+          log.write_string(" restart\{i}")
+          let d2 = desk(server, page="\{if i == 0 { "a" } else { "b" }}\{step}")
+          d2.sync.now = d.sync.now
+          desks[i] = d2
+          let dirty = d2.sync.all()
+          open[i] = if dirty.length() > 0 {
+            dirty[next(dirty.length())]
+          } else {
+            d2.sync.make(ws1, "", "Draft \{step}", "draft\n")
+          }
+          d2.sync.show(open[i], true)
+          d2.run()
+        }
+        _ => {
+          // The pages hear of each other, or some of it is lost.
+          log.write_string(" tell")
+          let told = server.store.told.copy()
+          server.store.told.clear()
+          for m in told {
+            if next(4) > 0 {
+              let x = desks[if m.0.starts_with("a") { 1 } else { 0 }]
+              x.sync.store_said(m.1)
+              x.run()
+            }
+          }
+        }
+      }
+      for k in 0..<2 {
+        match desks[k].shown.pop() {
+          Some(x) => open[k] = x
+          None => ()
+        }
+      }
+      // At every moment each line is on the device or on the server: the pages could all go now.
+      let safe = kept_words(server) + everything(server)
+      for line in typed {
+        debug_assert(safe.contains("\n\{line}\n"), "day \{day}: \{line} is nowhere safe\{log.to_string()}")
+      }
+    }
+    // The evening: the network is back, everyone says what they have, until nothing is left to say.
+    server.net = true
+    server.deaf = false
+    for _ in 0..<8 {
+      for d in desks {
+        d.hold.on = false
+        d.release()
+        d.sync.now += 60000L
+        d.online()
+        d.later(60000L)
+      }
+    }
+    for d in desks {
+      debug_assert(d.sync.unsent() == 0, "day \{day}: something is still unsent: \{left(d)}\n\{log.to_string()}")
+    }
+    // (a page that was closed left its words on the device: the next to open has them)
+    let last = desk(server, page="last")
+    last.sync.now = desks[0].sync.now + 600000L
+    last.online()
+    last.later(60000L)
+    debug_assert(last.sync.unsent() == 0, "day \{day}: the device still has something unsent\{log.to_string()}")
+    let all = everything(server)
+    for line in typed {
+      debug_assert(all.contains("\n\{line}\n"), "day \{day}: \{line} is lost\{log.to_string()}")
+    }
+    copies += paths(server).length()
+  }
+  debug_assert(copies < 400 * 12, "copies, but not without end: \{copies}")
+}

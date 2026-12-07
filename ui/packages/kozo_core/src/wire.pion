@@ -242,15 +242,16 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
   }
   let v = match json::parse(body) {
     Ok(v) => v
-    Err(_) =>
-    return if status >= 200 && status < 300 && body == "" {
-      decode_empty(cmd)
-    } else {
-      [ApiEvent::Failed(cmd.name(), "The server's answer could not be read (HTTP \{status}).")]
-    }
+    Err(_) => return if status >= 200 && status < 300 && body == "" && !carries_words(cmd) { decode_empty(cmd) } else { [ApiEvent::Offline(cmd)] }
+  }
+  // No answer of Kozo's: it never left, its answer never came, or something in between answered (a proxy with no server
+  // behind it, a network's own sign-in page: not JSON). An export or an upload the page itself could not do has its
+  // own code.
+  let code = s(v, "code")
+  if code == "offline" || (code == "" && (status == 0 || status == 502 || status == 503 || status == 504)) {
+    return [ApiEvent::Offline(cmd)]
   }
   if status < 200 || status >= 300 {
-    let code = s(v, "code")
     let details = match obj(v, "details") {
       Some(d) => d
       None => json::Json::Null
@@ -258,15 +259,30 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     match cmd {
       ApiCmd::WriteDoc(_, p, _, _) | ApiCmd::EditDoc(_, p, _, _) =>
       if status == 409 && code == "conflict" {
-        return [ApiEvent::DocConflict(p, s(details, "current_rev"), s(details, "current_content"))]
+        // Only with the file itself: words missing from an answer are never taken for words deleted.
+        return match (details.get_str("current_rev"), details.get_str("current_content")) {
+          (Some(rev), Some(content)) => if rev != "" { [ApiEvent::DocConflict(p, rev, content)] } else { [ApiEvent::Offline(cmd)] }
+          _ => [ApiEvent::Offline(cmd)]
+        }
       } else if code.starts_with("edit_") {
         return [ApiEvent::EditRefused(code, s(v, "message"))]
       }
       ApiCmd::DeleteAsset(_, hash, _) => if code == "asset_in_use" { return [ApiEvent::AssetInUse(hash, strs(details, "paths"))] }
       _ => ()
     }
-    let why = s(v, "message")
-    return [ApiEvent::Failed(cmd.name(), if why == "" { "HTTP \{status}" } else { why })]
+    match cmd {
+      // Any other failure of `auth.me` is the server's, not the session's end.
+      ApiCmd::Me => return [ApiEvent::Offline(cmd)]
+      _ => ()
+    }
+    let said = s(v, "message")
+    let why = if said == "" { "HTTP \{status}" } else { said }
+    return match cmd {
+      // A 404 that is not Kozo's own says nothing of the document.
+      ApiCmd::WriteDoc(_, p, _, _) =>
+      if status == 404 && code != "not_found" { [ApiEvent::Offline(cmd)] } else { [ApiEvent::WriteRefused(p, status, why)] }
+      _ => [ApiEvent::Failed(cmd.name(), why)]
+    }
   }
   match cmd {
     ApiCmd::Providers => {
@@ -279,7 +295,7 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
     ApiCmd::Me =>
     match obj(v, "user") {
-      Some(u) => [ApiEvent::SignedIn(user_of(u), strs(v, "scopes"))]
+      Some(u) => if s(u, "id") == "" { [ApiEvent::Offline(cmd)] } else { [ApiEvent::SignedIn(user_of(u), strs(v, "scopes"))] }
       None => [ApiEvent::Unauthenticated]
     }
     ApiCmd::SignOut => [ApiEvent::SignedOut]
@@ -329,6 +345,9 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       [ApiEvent::Docs(ws, out)]
     }
     ApiCmd::ListFolder(ws, folder, cursor, _) => {
+      if v.get_array("docs") is None {
+        return [ApiEvent::Offline(cmd)]
+      }
       let folders : Array[FolderMeta] = []
       for f in items(v, "folders") {
         folders.push(FolderMeta::{ path: s(f, "path"), name: s(f, "name") })
@@ -351,14 +370,21 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
     ApiCmd::OpenDoc(_, _) =>
     with_obj(cmd, v, "doc", fn(d) {
+      if d.get_str("content") is None || s(d, "rev") == "" {
+        return ApiEvent::Offline(cmd)
+      }
       let assets : Array[Asset] = []
       for a in strs(d, "assets") {
         assets.push(Asset::{ src: a, width: 0, height: 0 })
       }
       ApiEvent::DocOpened(doc_meta_of(d), s(d, "content"), assets)
     })
-    ApiCmd::WriteDoc(_, _, _, _) | ApiCmd::EditDoc(_, _, _, _) =>
-    with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d)) })
+    ApiCmd::WriteDoc(_, p, _, _) =>
+    match obj(v, "doc") {
+      Some(d) => if s(d, "rev") != "" { [ApiEvent::DocSaved(doc_meta_of(d).at(p))] } else { [ApiEvent::Offline(cmd)] }
+      None => [ApiEvent::Offline(cmd)]
+    }
+    ApiCmd::EditDoc(_, _, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d)) })
     ApiCmd::CreateDoc(_, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(doc_meta_of(d)) })
     ApiCmd::MoveDoc(_, from, to) => {
       let at = s(v, "to")
@@ -401,7 +427,7 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
     ApiCmd::CreateShare(_, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareCreated(share_of(sh)) })
     ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
-    ApiCmd::Subscribe(_) => []
+    ApiCmd::Subscribe(_) | ApiCmd::Local(_) => []
   }
 }
 
@@ -412,6 +438,14 @@ pub fn export_name(path : String, f : ExportFormat) -> String {
     base = base.slice(0, base.length() - 3)
   }
   if f == ExportFormat::Zip { "\{base}.zip" } else { "\{base}.md" }
+}
+
+///| Whether an answer without a body would be mistaken for an empty document or list.
+fn carries_words(cmd : ApiCmd) -> Bool {
+  match cmd {
+    ApiCmd::WriteDoc(_, _, _, _) | ApiCmd::OpenDoc(_, _) | ApiCmd::ListFolder(_, _, _, _) | ApiCmd::Me => true
+    _ => false
+  }
 }
 
 fn decode_empty(cmd : ApiCmd) -> Array[ApiEvent] {
