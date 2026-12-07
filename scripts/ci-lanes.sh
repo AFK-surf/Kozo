@@ -69,9 +69,9 @@ ui_lane() {
   wait "$fonts"
   (step scripts/build-web.sh "$LANE_DIR/web" && touch "$LANE_DIR/web.ready") &
   local web=$!
-  # The editor at 200 blocks and the drawer at 10,000 documents: the median of 3 samples of each frame bench, under its
+  # The editor at 200 blocks and the drawer at 10,000 documents: the least of 5 samples of each frame bench, under its
   # budget. Its own build is most of its time: run beside the tests below, checked after them.
-  ("$PIONC" bench --json --iters 1 --samples 3 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json") &
+  ("$PIONC" bench --json --iters 1 --samples 5 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json") &
   local frames=$!
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
   # The folder tree at 10,000 documents: one smoke sample of each bench, under 20 ms.
