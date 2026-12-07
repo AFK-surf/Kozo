@@ -1,0 +1,111 @@
+// Timings of the drawer's folder tree at 10,000 documents (`pionc bench -p kozo_core --filter tree`), and the fixture
+// its tests share: 25 top folders each nesting 10 deep, 40 documents in each of the 250.
+
+///| `top/f00/…/f09/` × 25 top folders: 250 folders, 40 documents in each, every folder holding the next.
+pub fn big_server() -> MockServer {
+  let m = MockServer::new()
+  let ws = "ws_big"
+  for t in 0..<25 {
+    let mut folder = "t\{pad2(t)}"
+    for level in 0..<10 {
+      if level > 0 {
+        folder = folder + "/f\{pad2(level)}"
+      }
+      for d in 0..<40 {
+        m.seed(ws, "\{folder}/note-\{pad2(d)}.md", "# n\n")
+      }
+    }
+  }
+  m
+}
+
+fn pad2(n : Int) -> String {
+  if n < 10 { "0\{n}" } else { n.to_string() }
+}
+
+///| Every page of `folder` into the tree, from the mock, as the app asks for them.
+pub fn load_all(t : FolderTree, m : MockServer, folder : String) -> Int {
+  let mut pages = 0
+  let mut more = false
+  while true {
+    let cursor = match t.begin_load(folder, more~) {
+      Some(c) => c
+      None => break
+    }
+    for ev in m.handle(ApiCmd::ListFolder("ws_big", folder, cursor, folder_page)) {
+      match ev {
+        ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more) => {
+          t.page(f, c, folders, docs, next, has_more)
+          pages += 1
+        }
+        _ => debug_assert(false, "a page")
+      }
+    }
+    more = true
+  }
+  pages
+}
+
+pub fn open_all(t : FolderTree, m : MockServer, folder : String) -> Unit {
+  ignore(load_all(t, m, folder))
+  match t.find(folder) {
+    Some(n) => {
+      for f in n.folders {
+        if t.toggle(f.path) {
+          open_all(t, m, f.path)
+        }
+      }
+    }
+    None => ()
+  }
+}
+
+bench "tree: rows of 10,250 lines" {
+  let m = big_server()
+  let t = FolderTree::new()
+  open_all(t, m, "")
+  bench_loop {
+    ignore(t.rows())
+  }
+}
+
+bench "tree: fold and unfold a top folder of 409 lines, then the rows" {
+  let m = big_server()
+  let t = FolderTree::new()
+  open_all(t, m, "")
+  bench_loop {
+    ignore(t.toggle("t05"))
+    ignore(t.rows())
+    ignore(t.toggle("t05"))
+    ignore(t.rows())
+  }
+}
+
+bench "tree: filter 10,000 documents" {
+  let m = big_server()
+  let t = FolderTree::new()
+  open_all(t, m, "")
+  bench_loop {
+    ignore(t.filter("t07 f03/note-1"))
+  }
+}
+
+bench "tree: a page of 100 into a folder of 10,000" {
+  let m = big_server()
+  let t = FolderTree::new()
+  open_all(t, m, "")
+  let docs : Array[DocMeta] = []
+  for i in 0..<100 {
+    docs.push(DocMeta::{ path: "t09/x-\{i}.md", title: "x", rev: "", updated_at: 0L })
+  }
+  bench_loop {
+    ignore(t.begin_load("t09"))
+    t.page("t09", "", [], docs, "", false)
+  }
+}
+
+bench "tree: window of 10,250 rows" {
+  bench_loop {
+    ignore(window_of(10250, 36.0, 12345.0, 900.0))
+  }
+}

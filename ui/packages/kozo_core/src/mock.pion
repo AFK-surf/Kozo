@@ -11,6 +11,8 @@ pub struct MockServer {
   members : Map[String, Array[Member]]
   invites : Map[String, Array[Invite]]
   docs : Map[String, Array[MockDoc]]
+  ///| Folders made (`folder.create`) by workspace: a folder is also there while a document is below it.
+  folders : Map[String, Array[String]]
   shares : Array[Share]
   assets : Array[Asset]
   mut next : Int
@@ -119,6 +121,7 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
     members,
     invites,
     docs,
+    folders: Map::new(),
     shares: [],
     assets: [
       Asset::{ src: "assets/7a/7a3f9c.jpg", width: 1600, height: 1000 },
@@ -203,6 +206,133 @@ fn MockServer::free_path(self : MockServer, ws : String, folder : String, slug :
     k += 1
   }
   path
+}
+
+fn MockServer::folders_of(self : MockServer, ws : String) -> Array[String] {
+  match self.folders.get(ws) {
+    Some(f) => f
+    None => {
+      let f : Array[String] = []
+      self.folders.set(ws, f)
+      f
+    }
+  }
+}
+
+///| Whether `path` is a folder of `ws`: made, or above a document or a made folder.
+fn MockServer::has_folder(self : MockServer, ws : String, path : String) -> Bool {
+  if path == "" {
+    return false
+  }
+  for f in self.folders_of(ws) {
+    if f == path || f.starts_with(path + "/") {
+      return true
+    }
+  }
+  for d in self.docs_of(ws) {
+    if !d.trashed && d.meta.path.starts_with(path + "/") {
+      return true
+    }
+  }
+  false
+}
+
+///| A folder path as the server makes one: parts that are folders as they are, new ones slugified.
+fn MockServer::folder_path(self : MockServer, ws : String, raw : String) -> String {
+  let mut at = ""
+  for part in trim(raw).split("/") {
+    if part != "" {
+      let named = if at == "" { part } else { at + "/" + part }
+      let slug = if part.starts_with(".") { part } else { slug_of(part) }
+      at = if self.has_folder(ws, named) { named } else if at == "" { slug } else { at + "/" + slug }
+    }
+  }
+  at
+}
+
+///| One page of a folder, as `doc.list` with `recursive=false` answers it: folders, then documents (titled by file
+///| name: nothing is read), each by path, `limit` after `cursor`.
+fn MockServer::list_folder(self : MockServer, ws : String, folder : String, cursor : String, limit : Int) -> Array[ApiEvent] {
+  let prefix = if folder == "" { "" } else { folder + "/" }
+  let child_folders : Map[String, Bool] = Map::new()
+  let docs : Map[String, DocMeta] = Map::new()
+  let under = fn(path : String) -> Unit {
+    if path.starts_with(prefix) && path.length() > prefix.length() {
+      let rest = path.slice(prefix.length(), path.length())
+      let slash = rest.index_of("/")
+      if slash > 0 {
+        child_folders.set(prefix + rest.slice(0, slash), true)
+      }
+    }
+  }
+  for f in self.folders_of(ws) {
+    under(f + "/")
+  }
+  for d in self.docs_of(ws) {
+    if !d.trashed {
+      under(d.meta.path)
+      if folder_of(d.meta.path) == folder {
+        docs.set(d.meta.path, DocMeta::{ path: d.meta.path, title: stem_of(d.meta.path), rev: "", updated_at: d.meta.updated_at })
+      }
+    }
+  }
+  let fpaths = child_folders.keys()
+  fpaths.sort()
+  let dpaths = docs.keys()
+  dpaths.sort()
+  let keys : Array[String] = []
+  for f in fpaths {
+    keys.push("f:" + f)
+  }
+  for d in dpaths {
+    keys.push("d:" + d)
+  }
+  let out_f : Array[FolderMeta] = []
+  let out_d : Array[DocMeta] = []
+  let mut taken = 0
+  let mut last = ""
+  let mut more = false
+  for k in keys {
+    let after = cursor == "" || compare_cursor(k, cursor) > 0
+    if after {
+      if taken >= limit {
+        more = true
+        break
+      }
+      taken += 1
+      last = k
+      let p = k.slice(2, k.length())
+      if k.starts_with("f:") {
+        out_f.push(FolderMeta::{ path: p, name: base_of(p) })
+      } else {
+        match docs.get(p) {
+          Some(d) => out_d.push(d)
+          None => ()
+        }
+      }
+    }
+  }
+  [ApiEvent::FolderPage(ws, folder, cursor, out_f, out_d, if more { last } else { "" }, more)]
+}
+
+///| Folders (`f:`) before documents (`d:`), then by path.
+fn compare_cursor(a : String, b : String) -> Int {
+  let ra = if a.starts_with("f:") { 0 } else { 1 }
+  let rb = if b.starts_with("f:") { 0 } else { 1 }
+  if ra != rb {
+    return ra - rb
+  }
+  compare_paths(a.slice(2, a.length()), b.slice(2, b.length()))
+}
+
+///| Puts a document there at once (fixtures: a workspace of thousands, without a create each).
+pub fn MockServer::seed(self : MockServer, ws : String, path : String, body : String) -> Unit {
+  self.docs_of(ws).push(MockDoc::{
+    meta: DocMeta::{ path, title: stem_of(path), rev: content_rev(body), updated_at: mock_now },
+    body,
+    trashed: false,
+    trash_name: "",
+  })
 }
 
 ///| The ways to sign in it offers from now on.
@@ -393,6 +523,83 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         }
       }
       [ApiEvent::Docs(ws, out)]
+    }
+    ApiCmd::ListFolder(ws, folder, cursor, limit) => self.list_folder(ws, folder, cursor, limit)
+    ApiCmd::CreateFolder(ws, path) => {
+      let p = self.folder_path(ws, path)
+      if p == "" || p.starts_with(".") || p.contains("/.") || p == "assets" {
+        return [ApiEvent::Failed(cmd.name(), "not a folder of documents: \{path}")]
+      }
+      if self.has_folder(ws, p) {
+        return [ApiEvent::Failed(cmd.name(), "a folder is already there: \{p}")]
+      }
+      self.folders_of(ws).push(p)
+      [ApiEvent::FolderCreated(ws, FolderMeta::{ path: p, name: base_of(p) })]
+    }
+    ApiCmd::MoveFolder(ws, from, to) => {
+      let dest = self.folder_path(ws, to)
+      if !self.has_folder(ws, from) {
+        return [ApiEvent::Failed(cmd.name(), "no such folder")]
+      }
+      if dest == "" || dest == from || dest.starts_with(from + "/") {
+        return [ApiEvent::Failed(cmd.name(), "a folder cannot move into itself: \{dest}")]
+      }
+      if self.has_folder(ws, dest) {
+        return [ApiEvent::Failed(cmd.name(), "a folder is already there: \{dest}")]
+      }
+      let list = self.docs_of(ws)
+      for i in 0..<list.length() {
+        let d = list[i]
+        if !d.trashed && d.meta.path.starts_with(from + "/") {
+          list[i] = MockDoc::{ meta: d.meta.at(rebase_path(d.meta.path, from, dest)), body: d.body, trashed: false, trash_name: "" }
+        }
+      }
+      let made = self.folders_of(ws)
+      for i in 0..<made.length() {
+        made[i] = rebase_path(made[i], from, dest)
+      }
+      for i in 0..<self.shares.length() {
+        let sh = self.shares[i]
+        if sh.token.starts_with(ws + ".") && sh.path.starts_with(from + "/") {
+          self.shares[i] = Share::{ token: sh.token, path: rebase_path(sh.path, from, dest), url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }
+        }
+      }
+      [ApiEvent::FolderMoved(ws, from, dest)]
+    }
+    ApiCmd::DeleteFolder(ws, path, recursive) => {
+      if !self.has_folder(ws, path) {
+        return [ApiEvent::Failed(cmd.name(), "no such folder")]
+      }
+      let list = self.docs_of(ws)
+      let mut held = 0
+      for d in list {
+        if !d.trashed && d.meta.path.starts_with(path + "/") {
+          held += 1
+        }
+      }
+      for f in self.folders_of(ws) {
+        if f.starts_with(path + "/") {
+          held += 1
+        }
+      }
+      if held > 0 && !recursive {
+        return [ApiEvent::Failed(cmd.name(), "the folder still holds \{held} documents, folders or other files: \{path}")]
+      }
+      for i in 0..<list.length() {
+        let d = list[i]
+        if !d.trashed && d.meta.path.starts_with(path + "/") {
+          list[i] = MockDoc::{ meta: d.meta, body: d.body, trashed: true, trash_name: self.fresh_id("trash") + ".md" }
+        }
+      }
+      let kept : Array[String] = []
+      for f in self.folders_of(ws) {
+        if f != path && !f.starts_with(path + "/") {
+          kept.push(f)
+        }
+      }
+      self.folders_of(ws).clear()
+      self.folders_of(ws).extend(kept)
+      [ApiEvent::FolderDeleted(ws, path)]
     }
     ApiCmd::ListTrash(ws) => {
       let out : Array[Trashed] = []

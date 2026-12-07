@@ -54,6 +54,8 @@
 ///|   doc.changed        { path, rev, actor, ts }
 ///|   doc.moved          { from, to, rev, actor, ts }
 ///|   doc.deleted        { path, actor, ts }
+///|   folder.moved       { from, to, actor, ts }
+///|   folder.deleted     { path, actor, ts }
 ///|   workspace.changed  { reason, actor, ts }
 
 import "json"
@@ -326,6 +328,20 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::Docs(ws, out)]
     }
+    ApiCmd::ListFolder(ws, folder, cursor, _) => {
+      let folders : Array[FolderMeta] = []
+      for f in items(v, "folders") {
+        folders.push(FolderMeta::{ path: s(f, "path"), name: s(f, "name") })
+      }
+      [ApiEvent::FolderPage(ws, folder, cursor, folders, metas(v), s(v, "next_cursor"), b(v, "has_more"))]
+    }
+    ApiCmd::CreateFolder(ws, _) =>
+    with_obj(cmd, v, "folder", fn(f) { ApiEvent::FolderCreated(ws, FolderMeta::{ path: s(f, "path"), name: s(f, "name") }) })
+    ApiCmd::MoveFolder(ws, from, to) => {
+      let at = s(v, "to")
+      [ApiEvent::FolderMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at })]
+    }
+    ApiCmd::DeleteFolder(ws, p, _) => [ApiEvent::FolderDeleted(ws, p)]
     ApiCmd::ListTrash(ws) => {
       let out : Array[Trashed] = []
       for t in items(v, "trash") {
@@ -416,6 +432,8 @@ pub fn decode_sse(ws : String, event : String, data : String) -> Option[ApiEvent
     "doc.changed" => Some(ApiEvent::DocChanged(ws, s(v, "path"), s(v, "rev")))
     "doc.moved" => Some(ApiEvent::PathMoved(ws, s(v, "from"), s(v, "to")))
     "doc.deleted" => Some(ApiEvent::DocTrashed(s(v, "path")))
+    "folder.moved" => Some(ApiEvent::FolderMoved(ws, s(v, "from"), s(v, "to")))
+    "folder.deleted" => Some(ApiEvent::FolderDeleted(ws, s(v, "path")))
     "workspace.changed" => Some(ApiEvent::WorkspaceChanged(ws))
     _ => None
   }

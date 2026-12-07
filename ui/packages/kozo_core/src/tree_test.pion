@@ -1,0 +1,139 @@
+// The folder tree of the documents drawer, against a workspace of 10,000 documents in 250 folders (10 deep, `tree_bench.pion`),
+// listed a page at a time as the server answers `doc.list` with `recursive=false`.
+
+test "a folder's pages are complete and disjoint, and the top lists only its own" {
+  let m = big_server()
+  let t = FolderTree::new()
+  ignore(load_all(t, m, ""))
+  let rows = t.rows()
+  debug_assert(rows.length() == 25, "25 folders, closed: \{rows.length()}")
+  match rows[0] {
+    TreeRow::FolderRow(path, name, depth, open, _) => debug_assert(path == "t00" && name == "t00" && depth == 0 && !open, path)
+    _ => debug_assert(false, "a folder first")
+  }
+  // 40 documents and a folder, by pages of 7: every one once.
+  let small = FolderTree::new()
+  let mut pages = 0
+  let mut more = false
+  while true {
+    let cursor = match small.begin_load("t03", more~) {
+      Some(c) => c
+      None => break
+    }
+    for ev in m.handle(ApiCmd::ListFolder("ws_big", "t03", cursor, 7)) {
+      match ev {
+        ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more) => {
+          debug_assert(folders.length() + docs.length() <= 7, "a page")
+          small.page(f, c, folders, docs, next, has_more)
+          pages += 1
+        }
+        _ => ()
+      }
+    }
+    more = true
+  }
+  debug_assert(pages == 6, "41 items by 7: \{pages}")
+  match small.find("t03") {
+    Some(n) => {
+      debug_assert(n.folders.length() == 1 && n.folders[0].path == "t03/f01", "its folder")
+      debug_assert(n.docs.length() == 40 && !n.has_more, "every document: \{n.docs.length()}")
+      for i in 1..<n.docs.length() {
+        debug_assert(compare_paths(n.docs[i - 1].path, n.docs[i].path) < 0, "in order, none twice")
+      }
+    }
+    None => debug_assert(false, "loaded")
+  }
+}
+
+test "10,000 documents: opening every folder, folding, filtering and moving keep the rows right" {
+  let m = big_server()
+  let t = FolderTree::new()
+  open_all(t, m, "")
+  let rows = t.rows()
+  debug_assert(t.docs().length() == 10000, "all loaded: \{t.docs().length()}")
+  debug_assert(rows.length() == 10000 + 250, "every document and folder a row: \{rows.length()}")
+  // Depth follows nesting; the deepest is 9 below its top folder.
+  let mut deepest = 0
+  for r in rows {
+    if r.depth() > deepest {
+      deepest = r.depth()
+    }
+  }
+  debug_assert(deepest == 10, "deepest: \{deepest}")
+  // Folding a top folder hides its 400 documents and 9 folders.
+  ignore(t.toggle("t00"))
+  debug_assert(t.rows().length() == 10250 - 409, "folded: \{t.rows().length()}")
+  ignore(t.toggle("t00"))
+  // Filtering finds by name across what is loaded.
+  let found = t.filter("t07 f03/note-1")
+  debug_assert(found.length() == 10, "note-10 … note-19 in t07/…/f03: \{found.length()}")
+  // A folder moves: its rows, titles and the open document go with it, opened as they were.
+  t.active = "t01/f01/f02/note-03.md"
+  ignore(t.set_title("t01/f01/f02/note-03.md", "Third note"))
+  t.move_folder("t01/f01", "t24/moved")
+  debug_assert(t.active == "t24/moved/f02/note-03.md", t.active)
+  match t.find("t24/moved/f02") {
+    Some(n) => {
+      debug_assert(n.expanded && n.loaded, "still open")
+      debug_assert(n.docs[3].path == "t24/moved/f02/note-03.md" && n.docs[3].title == "Third note", n.docs[3].title)
+    }
+    None => debug_assert(false, "moved")
+  }
+  debug_assert(t.rows().length() == 10250, "nothing lost: \{t.rows().length()}")
+  t.remove_folder("t24/moved")
+  debug_assert(t.rows().length() == 10250 - 360 - 9, "deleted: \{t.rows().length()}")
+}
+
+test "a deep document opens its folders on the way, and changes land in place" {
+  let m = big_server()
+  let t = FolderTree::new()
+  ignore(load_all(t, m, ""))
+  let to_load = t.expand_to("t02/f01/f02/note-05.md")
+  debug_assert(to_load == ["t02", "t02/f01", "t02/f01/f02"], "the folders above it")
+  for f in to_load {
+    ignore(load_all(t, m, f))
+  }
+  t.active = "t02/f01/f02/note-05.md"
+  let rows = t.rows()
+  let mut at = -1
+  for i in 0..<rows.length() {
+    if rows[i].key() == "d:t02/f01/f02/note-05.md" {
+      at = i
+    }
+  }
+  debug_assert(at > 0 && rows[at].depth() == 3, "shown 3 deep: \{at}")
+  // A title learned from the document itself replaces its file name.
+  debug_assert(t.set_title("t02/f01/f02/note-05.md", "晨间笔记"), "changed")
+  match t.rows()[at] {
+    TreeRow::DocRow(d, _) => debug_assert(d.title == "晨间笔记", d.title)
+    _ => debug_assert(false, "a document")
+  }
+  // Made, moved, gone: in place, the rest as it was.
+  t.add_doc(DocMeta::{ path: "t02/f01/f02/note-055.md", title: "New", rev: "", updated_at: 0L })
+  debug_assert(t.rows()[at + 1].key() == "d:t02/f01/f02/note-055.md", "sorted in")
+  t.move_doc("t02/f01/f02/note-055.md", "t02/f01/f02/zz.md")
+  debug_assert(t.rows()[at + 1].key() == "d:t02/f01/f02/note-06.md", "moved down")
+  t.remove_doc("t02/f01/f02/zz.md")
+  debug_assert(t.rows().length() == rows.length(), "gone")
+  t.add_folder(FolderMeta::{ path: "t02/f01/a-new", name: "a-new" })
+  match t.find("t02/f01") {
+    Some(n) => debug_assert(n.folders[0].path == "t02/f01/a-new", "folders sorted first")
+    None => ()
+  }
+  // A page asked for again from the start keeps what is open.
+  ignore(t.begin_load("t02"))
+  t.page("t02", "", [FolderMeta::{ path: "t02/f01", name: "f01" }], [], "", false)
+  match t.find("t02/f01") {
+    Some(n) => debug_assert(n.expanded, "still open")
+    None => debug_assert(false, "kept")
+  }
+}
+
+test "the window of a list is what shows, and a little more" {
+  debug_assert(window_of(10250, 36.0, 0.0, 720.0) == (0, 24), "top")
+  debug_assert(window_of(10250, 36.0, 36000.0, 720.0) == (996, 1024), "middle")
+  debug_assert(window_of(10250, 36.0, 369000.0, 720.0) == (10246, 10250), "end")
+  debug_assert(window_of(0, 36.0, 0.0, 720.0) == (0, 0), "empty")
+  let (a, b) = window_of(10250, 36.0, 12345.0, 900.0)
+  debug_assert(b - a <= 40, "never more than a window: \{b - a}")
+}
