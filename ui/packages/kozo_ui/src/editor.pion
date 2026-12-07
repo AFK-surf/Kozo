@@ -385,8 +385,16 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       app.away.v = id
     }
   })
+  // Another block's field taking the focus: this one's, scrolled away, no longer what a key brings back.
+  f.reacts(fn() { field.focused() }, fn(on : Bool) -> Unit {
+    if on && app.away.v >= 0 && app.away.v != id {
+      app.away.v = -1
+    }
+  }, at_start=false)
   if app.away.v == id {
+    // (scrolled back, by a key or by the wheel: the focus back in it, and what was typed meanwhile the document's)
     app.away.v = -1
+    field.focus()
     let i = app.index_of(id)
     if i >= 0 && field.text() != app.doc.blocks[i].edit_text() {
       field_edited(app, field, id, field.text())
