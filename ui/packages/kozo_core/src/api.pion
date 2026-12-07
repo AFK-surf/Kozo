@@ -126,10 +126,10 @@ pub enum ApiCmd {
   RestoreDoc(String, String)
   ///| Workspace, query.
   Search(String, String)
-  ///| Workspace, file name, bytes.
-  UploadAsset(String, String, Bytes)
-  ///| Workspace, file name, Markdown or ZIP bytes.
-  Import(String, String, Bytes)
+  ///| Workspace, file name, the file's bytes (held in a `String` so a command can cross to the worker's thread).
+  UploadAsset(String, String, String)
+  ///| Workspace, file name, Markdown or ZIP bytes (as `UploadAsset`).
+  Import(String, String, String)
   ///| Workspace, doc, format.
   Export(String, String, ExportFormat)
   ///| Workspace, doc.
@@ -221,7 +221,7 @@ pub fn url_encode(s : String) -> String {
   for i in 0..<s.length() {
     let c = s.code_unit_at(i)
     let safe = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 ||
-      c == 126
+    c == 126
     if safe {
       sb.write_byte(c.to_byte())
     } else {
@@ -237,7 +237,7 @@ fn storage_json(s : Storage) -> String {
   match s {
     Storage::Local => "{\"kind\":\"local\"}"
     Storage::Ssh(t) =>
-      "{\"kind\":\"ssh\",\"host\":\{q(t.host)},\"port\":\{t.port},\"user\":\{q(t.user)},\"base_path\":\{q(t.base_path)}}"
+    "{\"kind\":\"ssh\",\"host\":\{q(t.host)},\"port\":\{t.port},\"user\":\{q(t.user)},\"base_path\":\{q(t.base_path)}}"
   }
 }
 
@@ -265,13 +265,13 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::ListTrash(w) => Route::{ method: "GET", path: ws(w) + "/trash", body: "" }
     ApiCmd::OpenDoc(w, d) => Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}", body: "" }
     ApiCmd::WriteDoc(w, d, md, rev) =>
-      Route::{
-        method: "PUT",
-        path: ws(w) + "/docs/\{url_encode(d)}",
-        body: "{\"markdown\":\{q(md)},\"base_rev\":\{q(rev)}}",
-      }
+    Route::{
+      method: "PUT",
+      path: ws(w) + "/docs/\{url_encode(d)}",
+      body: "{\"markdown\":\{q(md)},\"base_rev\":\{q(rev)}}",
+    }
     ApiCmd::CreateDoc(w, folder, title) =>
-      Route::{ method: "POST", path: ws(w) + "/docs", body: "{\"folder\":\{q(folder)},\"title\":\{q(title)}}" }
+    Route::{ method: "POST", path: ws(w) + "/docs", body: "{\"folder\":\{q(folder)},\"title\":\{q(title)}}" }
     ApiCmd::TrashDoc(w, d) => Route::{ method: "DELETE", path: ws(w) + "/docs/\{url_encode(d)}", body: "" }
     ApiCmd::RestoreDoc(w, d) => Route::{ method: "POST", path: ws(w) + "/trash/\{url_encode(d)}/restore", body: "" }
     ApiCmd::Search(w, query) => Route::{ method: "GET", path: ws(w) + "/search?q=\{url_encode(query)}", body: "" }
@@ -283,7 +283,7 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     }
     ApiCmd::ShareOf(w, d) => Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "" }
     ApiCmd::SetShare(w, d, on) =>
-      Route::{ method: "PUT", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "{\"enabled\":\{on}}" }
+    Route::{ method: "PUT", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "{\"enabled\":\{on}}" }
     ApiCmd::Subscribe(w) => Route::{ method: "GET", path: ws(w) + "/events", body: "" }
   }
 }

@@ -1,21 +1,119 @@
-// Paper colours. Light and Dark are lg's content surface; lg has no sepia, so its paper and inks are given here.
+// Paper and ink. The writing surface is always one solid colour: Warm Light, Warm Dark or Sepia, with muted warm
+// inks for the words, their marks and rules. Glass is only ever the floating chrome's (lg).
 
 import "kozo_core"
-import "lg"
 
 pub struct Paper {
   pub canvas : Int64
   pub ink : Int64
+  ///| Secondary words: a quote, a caption, a list's marker.
+  pub soft : Int64
+  ///| Markdown's own marks, a rule, a placeholder.
+  pub faint : Int64
+  pub rule : Int64
+  ///| Code and raw Markdown sit on this.
+  pub well : Int64
+  pub accent : Int64
+  ///| A media block's poster.
+  pub poster : Int64
+  pub dark : Bool
 }
 
 pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
   match theme {
-    kozo_core::PaperTheme::Light => paper_of_surface(lg::surface_for(false))
-    kozo_core::PaperTheme::Dark => paper_of_surface(lg::surface_for(true))
-    kozo_core::PaperTheme::Sepia => Paper::{ canvas: 0xF4ECD8FFL, ink: 0x3B2F20FFL }
+    kozo_core::PaperTheme::Light =>
+    Paper::{
+      canvas: 0xFAF8F4FFL,
+      ink: 0x221F1AFFL,
+      soft: 0x6E675CFFL,
+      faint: 0xB0A99DFFL,
+      rule: 0xE4DED3FFL,
+      well: 0xF2EEE6FFL,
+      accent: 0x9A5B34FFL,
+      poster: 0x2A2723FFL,
+      dark: false,
+    }
+    kozo_core::PaperTheme::Dark =>
+    Paper::{
+      canvas: 0x181715FFL,
+      ink: 0xE7E2D8FFL,
+      soft: 0xA29C91FFL,
+      faint: 0x625D55FFL,
+      rule: 0x2E2B27FFL,
+      well: 0x201F1CFFL,
+      accent: 0xD9A06AFFL,
+      poster: 0x0F0E0DFFL,
+      dark: true,
+    }
+    kozo_core::PaperTheme::Sepia =>
+    Paper::{
+      canvas: 0xF4ECD8FFL,
+      ink: 0x3B2F20FFL,
+      soft: 0x77664FFFL,
+      faint: 0xB3A285FFL,
+      rule: 0xE2D5B8FFL,
+      well: 0xEDE2C7FFL,
+      accent: 0x8C5A2EFFL,
+      poster: 0x2E261CFFL,
+      dark: false,
+    }
   }
 }
 
-fn paper_of_surface(s : lg::SurfacePalette) -> Paper {
-  Paper::{ canvas: s.canvas, ink: s.ink }
+///| The column's width for a measure.
+pub fn measure_width(m : Measure) -> Double {
+  match m {
+    Measure::Narrow => 600.0
+    Measure::Medium => 680.0
+    Measure::Wide => 780.0
+  }
+}
+
+#derive(Eq)
+pub enum Measure {
+  Narrow
+  Medium
+  Wide
+}
+
+pub let measures : Array[Measure] = [Measure::Narrow, Measure::Medium, Measure::Wide]
+
+pub fn measure_label(m : Measure) -> String {
+  match m {
+    Measure::Narrow => "Narrow"
+    Measure::Medium => "Medium"
+    Measure::Wide => "Wide"
+  }
+}
+
+pub fn font_label(f : kozo_core::FontPreset) -> String {
+  match f {
+    kozo_core::FontPreset::Sans => "Sans"
+    kozo_core::FontPreset::Serif => "Serif"
+    kozo_core::FontPreset::Mono => "Mono"
+  }
+}
+
+pub fn theme_label(t : kozo_core::PaperTheme) -> String {
+  match t {
+    kozo_core::PaperTheme::Light => "Light"
+    kozo_core::PaperTheme::Dark => "Dark"
+    kozo_core::PaperTheme::Sepia => "Sepia"
+  }
+}
+
+///| How a preset sets body text: size, line height (CJK-generous, 1.78) and the face's style bits.
+pub struct Type {
+  pub size : Double
+  pub line : Double
+  pub serif : Bool
+  pub mono : Bool
+}
+
+pub fn type_of(f : kozo_core::FontPreset) -> Type {
+  match f {
+    kozo_core::FontPreset::Sans => Type::{ size: 17.0, line: 17.0 * 1.78, serif: false, mono: false }
+    kozo_core::FontPreset::Serif => Type::{ size: 18.0, line: 18.0 * 1.78, serif: true, mono: false }
+    kozo_core::FontPreset::Mono => Type::{ size: 15.5, line: 15.5 * 1.8, serif: false, mono: true }
+  }
 }

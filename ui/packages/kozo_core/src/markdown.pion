@@ -165,12 +165,27 @@ fn split_once(s : String, sep : String) -> Option[(String, String)] {
   }
 }
 
-fn ascii_lower(s : String) -> String {
+///| `s` with A–Z lowered (other bytes as they are).
+pub fn ascii_lower(s : String) -> String {
   let sb = StringBuilder::new()
   for i in 0..<s.length() {
     let c = s.code_unit_at(i)
     if c >= 65 && c <= 90 {
       sb.write_byte((c + 32).to_byte())
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.to_string()
+}
+
+///| `s` with a–z raised (other bytes as they are).
+pub fn ascii_upper(s : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c >= 97 && c <= 122 {
+      sb.write_byte((c - 32).to_byte())
     } else {
       sb.write_byte(c.to_byte())
     }

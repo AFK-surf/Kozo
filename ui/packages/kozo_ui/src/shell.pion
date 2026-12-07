@@ -1,125 +1,411 @@
-// The app shell: one solid sheet of paper that scrolls under two floating groups of lg controls.
+// The app shell: the paper scrolls under two floating lg islands that vanish while you write (800 ms after typing
+// starts) and come back when the pointer nears the top edge, on ⌘K or Esc. A quiet word count and save state sit in
+// the bottom corner, shown only while the chrome is.
 
+import "headless"
+import "icons"
 import "kozo_core"
 import "lg"
+import "motion"
 import "signals"
 import "text"
 import "ui"
 import "view"
 
-///| What the reader has chosen.
-pub struct Shell {
-  pub font : signals::Signal[kozo_core::FontPreset]
-  pub theme : signals::Signal[kozo_core::PaperTheme]
-}
-
-pub fn Shell::new() -> Shell {
-  Shell::{
-    font: signals::signal(kozo_core::FontPreset::Sans),
-    theme: signals::signal(kozo_core::PaperTheme::Light),
-  }
-}
-
-let measure : Double = 680.0
 let header : Double = 44.0
 
-pub fn font_label(f : kozo_core::FontPreset) -> String {
-  match f {
-    kozo_core::FontPreset::Sans => "Sans"
-    kozo_core::FontPreset::Serif => "Serif"
-    kozo_core::FontPreset::Mono => "Mono"
-  }
-}
-
-pub fn theme_label(t : kozo_core::PaperTheme) -> String {
-  match t {
-    kozo_core::PaperTheme::Light => "Light"
-    kozo_core::PaperTheme::Dark => "Dark"
-    kozo_core::PaperTheme::Sepia => "Sepia"
-  }
-}
-
-fn run_in(font : kozo_core::FontPreset, words : String) -> Array[text::Run] {
-  [text::span(words, serif=font == kozo_core::FontPreset::Serif, mono=font == kozo_core::FontPreset::Mono)]
-}
-
-pub fn build_shell(root : view::View, shell : Shell) -> Unit {
-  let theme = shell.theme
-  lg::provide_dark_by(root, fn() { Some(theme.get() == kozo_core::PaperTheme::Dark) })
+pub fn build_app(root : view::View, app : App) -> Unit {
+  lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
+  root.ground(fn() { paper_of(app.theme.get()).canvas })
+  root.on_key(fn(k : view::Key) -> Bool { app_key(app, k) })
+  root.on_pointer_moved(fn() {
+    match root.pointer_here() {
+      Some((_, y)) => if y < header + 24.0 && !app.chrome.get() { app.reveal() }
+      None => ()
+    }
+  })
+  // Typing hides the chrome after a moment; any change is saved a moment after the last one.
+  root.reacts(fn() { app.rev.get() }, fn(rev : Int) -> Unit {
+    if app.chrome.get() && app.typed_at.v > 0.0 {
+      let typed = app.typed_at.v
+      ignore(ui::after(root, chrome_fade_ms, fn() {
+        if app.typed_at.v >= typed && !app.any_overlay() {
+          app.chrome.set(false)
+        }
+      }))
+    }
+    ignore(ui::after(root, autosave_ms, fn() {
+      if app.rev.get() == rev {
+        app.flush()
+      }
+    }))
+  }, at_start=false)
   <lg::PageShell
     in={root}
     header_height={header}
     top_inset={0.0}
-    leading={fn(bar : view::View) -> Unit { switch(bar, "Font", kozo_core::font_presets, font_label, shell.font) }}
-    trailing={fn(bar : view::View) -> Unit { switch(bar, "Paper", kozo_core::paper_themes, theme_label, theme) }}
+    leading={fn(bar : view::View) -> Unit { leading_island(bar, root, app) }}
+    trailing={fn(bar : view::View) -> Unit { trailing_island(bar, root, app) }}
   >
-    <Sheet shell={shell} />
+    <Page app={app} />
   </lg::PageShell>
+  status_corner(root, app)
+  build_drawer(root, app)
+  build_palette(root, app)
+  build_ssh_sheet(root, app)
+  build_new_workspace_sheet(root, app)
+  <lg::Toast
+    in={root}
+    visible_by=>{app.notice.get() != ""}
+    title_by=>{app.notice.get()}
+    on_dismiss=>{app.notice.set("")}
+  />
 }
 
-///| The paper covers PageShell's own canvas edge to edge, which is how it can be sepia.
-fn Sheet(parent : view::View, shell~ : Shell, loc~ : String = "") -> view::View {
-  let theme = shell.theme
-  parent.box(loc=loc, fn(sheet : view::View) -> Unit {
-    sheet
-    .width_share(1.0)
-    .min_height(fn() { Some(sheet.window_h()) })
-    .ground(fn() { paper_of(theme.get()).canvas })
-    .padding((24.0, header + 56.0, 24.0, 96.0))
-    .align_items(view::Along::Middle)
-    sheet.box(fn(column : view::View) -> Unit {
-      column.width_share(1.0).max_width(measure).gap(20.0)
-      prose(column, shell, 30.0, 42.0, 700, "纸与字 Paper and Ink")
-      prose(column, shell, 17.0, 31.0, 400, body_one)
-      prose(column, shell, 17.0, 31.0, 400, body_two)
+pub let autosave_ms : Double = 1200.0
+
+fn Page(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(v : view::View) -> Unit {
+    v.width_share(1.0)
+    build_page(v, app, header)
+  })
+}
+
+fn app_key(app : App, k : view::Key) -> Bool {
+  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
+  if cmd && k.code == ui::key_of_char('k') {
+    app.reveal()
+    app.palette.set(!app.palette.get())
+    app.palette_at.set(0)
+    if app.palette.get() {
+      app.palette_query.set("")
+      app.palette_query.focus()
+    }
+    return true
+  }
+  if cmd && k.code == ui::key_of_char('s') {
+    app.flush()
+    return true
+  }
+  if cmd && k.code == ui::key_of_char('\\') {
+    app.reveal()
+    app.drawer.toggle()
+    return true
+  }
+  if k.code == ui::key_escape {
+    if app.any_overlay() {
+      app.palette.set(false)
+      app.drawer.set(false)
+      app.typography.set(false)
+      app.sharing.set(false)
+      app.sheet.set(SheetKind::NoSheet)
+    }
+    app.reveal()
+    return true
+  }
+  false
+}
+
+///| The chrome's presence, 0 → 1, eased.
+fn chrome_alpha(v : view::View, app : App) -> () -> Double {
+  let way = motion::NodeWay::new(if app.chrome.untracked() { 1.0 } else { 0.0 })
+  v.reacts(fn() { app.chrome.get() }, fn(on : Bool) -> Unit {
+    way.go(v, if on { 1.0 } else { 0.0 }, motion::move_damped)
+  }, at_start=false)
+  fn() { way.shown(v) }
+}
+
+fn leading_island(bar : view::View, root : view::View, app : App) -> Unit {
+  ignore(root)
+  bar.box(fn(v : view::View) -> Unit {
+    let a = chrome_alpha(v, app)
+    v.alpha(a).points(fn() { app.chrome.get() })
+    // The drawer slides over where this island is: it steps aside (never glass over glass).
+    v.show(fn() { !app.drawer.get() }, fn(slot : view::View) -> Unit {
+      <lg::BarPillGroup in={slot} label="Documents">
+        <lg::Button flat ghost height={30.0} pad_x={7.0} label="Documents" on_press=>{ app.drawer.toggle() }>
+          <lg::Icon kind={.Sidebar} size={16.0} />
+        </lg::Button>
+      </lg::BarPillGroup>
+    }, at_once=true)
+  })
+}
+
+fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
+  bar.box(fn(v : view::View) -> Unit {
+    let a = chrome_alpha(v, app)
+    v.alpha(a).points(fn() { app.chrome.get() })
+    // Where the drawer would reach it (a narrow window), it steps aside too.
+    v.show(fn() { !app.drawer.get() || v.window_w() >= 760.0 }, fn(slot : view::View) -> Unit {
+      ignore(lg::BarPillGroup(slot, label="Writing", children=fn(g : view::View) -> Unit {
+        <lg::Button in={g} flat ghost height={30.0} pad_x={7.0} label="Commands" on_press=>{
+          app.palette.set(true)
+          app.palette_at.set(0)
+          app.palette_query.set("")
+          app.palette_query.focus()
+        }>
+        <lg::Icon kind={.Search} size={15.0} />
+        </lg::Button>
+        typography_button(g, root, app)
+        share_button(g, root, app)
+      }))
+    }, at_once=true)
+  })
+}
+
+///| Bottom right: how many words, and whether they are saved. Tabular figures, nothing else.
+fn status_corner(root : view::View, app : App) -> Unit {
+  root.box(fn(c : view::View) -> Unit {
+    c.over(true, edges=(None, None, Some(18.0), Some(14.0)))
+    let a = chrome_alpha(c, app)
+    // Only where there is room beside the column (a phone has no margin for it, and no hover).
+    c
+    .alpha(fn() { if c.window_w() < 760.0 { 0.0 } else { a() * 0.92 } })
+    .points(false)
+    .row(true)
+    .gap(14.0)
+    .padding((10.0, 5.0, 10.0, 5.0))
+    .radius(10.0)
+    .ground(fn() { paper_of(app.theme.get()).canvas })
+    c.box(fn(w : view::View) -> Unit {
+      w
+      .words_runs(fn() { [text::span(word_label(app.words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
+      .ink(fn() { paper_of(app.theme.get()).faint })
+    })
+    c.box(fn(w : view::View) -> Unit {
+      w
+      .words(fn() { save_label(app.save.get()) }, look=view::WordsLook::of(12.0, weight=450))
+      .ink(fn() { paper_of(app.theme.get()).faint })
     })
   })
 }
 
-let body_one : String = "Kozo 是一张安静的纸。Open a document, choose a typeface, and write; everything else steps back until you need it."
-let body_two : String = "每一篇文档都是一个普通的 Markdown 文件，保存在你自己的目录或 SSH 服务器上。Any editor can open it, and any agent can edit it."
+fn word_label(n : Int) -> String {
+  let digits = n.to_string()
+  let sb = StringBuilder::new()
+  for i in 0..<digits.length() {
+    if i > 0 && (digits.length() - i) % 3 == 0 {
+      sb.write_string(",")
+    }
+    sb.write_string(digits.slice(i, i + 1))
+  }
+  if n == 1 { "1 word" } else { "\{sb.to_string()} words" }
+}
 
-fn prose(
-  parent : view::View,
-  shell : Shell,
-  size : Double,
-  line : Double,
-  weight : Int,
-  words : String,
+fn save_label(s : SaveState) -> String {
+  match s {
+    SaveState::Saved => "Saved"
+    SaveState::Unsaved => "Edited"
+    SaveState::Saving => "Saving"
+    SaveState::Failed => "Not saved"
+  }
+}
+
+// --- typography & paper popover ------------------------------------------------
+
+fn typography_button(group : view::View, root : view::View, app : App) -> Unit {
+  ignore(lg::liquid_popover_button_node(
+    group,
+    root,
+    fn() { app.typography.get() },
+    fn(on : Bool) { app.typography.set(on) },
+    fn() { "Typography" },
+    fn(c : view::View) -> Unit {
+      c.gap(14.0)
+      setting_row(c, app, "Font", fn() { labels_of(kozo_core::font_presets, font_label) }, fn() {
+        index_of_font(app.font.get())
+      }, fn(i : Int) { app.set_font(kozo_core::font_presets[i]) })
+      setting_row(c, app, "Paper", fn() { labels_of(kozo_core::paper_themes, theme_label) }, fn() {
+        index_of_theme(app.theme.get())
+      }, fn(i : Int) { app.theme.set(kozo_core::paper_themes[i]) })
+      setting_row(c, app, "Width", fn() { labels_of(measures, measure_label) }, fn() { index_of_measure(app.measure.get()) }, fn(
+        i : Int,
+      ) {
+        app.measure.set(measures[i])
+      })
+    },
+    icon=fn(v : view::View, ink : () -> Int64) { ignore(icons::icon_node(v, "palette", size=16.0, ink~)) },
+    show_label=false,
+    flat=true,
+    ghost=true,
+    height=30.0,
+    pad_x=7.0,
+    content_label=fn() { "Typography and paper" },
+    placement=headless::Placement::BelowEnd,
+    width=300.0,
+    radius=27.0,
+  ))
+}
+
+fn setting_row(
+  c : view::View,
+  app : App,
+  name : String,
+  labels : () -> Array[String],
+  selected : () -> Int,
+  pick : (Int) -> Unit,
 ) -> Unit {
-  let (font, theme) = (shell.font, shell.theme)
-  parent.box(fn(v : view::View) -> Unit {
-    v
-    .words_runs(fn() { run_in(font.get(), words) }, look=view::WordsLook::of(size, weight=weight, line=line))
-    .ink(fn() { paper_of(theme.get()).ink })
+  ignore(app)
+  c.box(fn(row : view::View) -> Unit {
+    row.gap(6.0)
+    row.box(fn(w : view::View) -> Unit {
+      w.words(name, look=lg::words_at(12.0, weight=600)).ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
+    })
+    <lg::Segmented in={row} labels_by={labels} selected_by={selected} on_select={pick} width={268.0} flat />
   })
 }
 
-///| One floating island of mutually exclusive choices.
-fn switch[T : Eq](
-  bar : view::View,
-  name : String,
-  choices : Array[T],
-  label : (T) -> String,
-  chosen : signals::Signal[T],
-) -> Unit {
-  <lg::BarPillGroup
-    in={bar}
-    label={name}
-    children={fn(group : view::View) -> Unit {
-      for c in choices {
-        <lg::Button
-          in={group}
-          flat
-          ghost
-          neutral_active
-          height={30.0}
-          pad_x={10.0}
-          label={label(c)}
-          active=>{chosen.get() == c}
-          on_press=>{chosen.set(c)}
-        />
+fn labels_of[T](items : Array[T], label : (T) -> String) -> Array[String] {
+  let out : Array[String] = []
+  for x in items {
+    out.push(label(x))
+  }
+  out
+}
+
+fn index_of_font(f : kozo_core::FontPreset) -> Int {
+  for i in 0..<kozo_core::font_presets.length() {
+    if kozo_core::font_presets[i] == f {
+      return i
+    }
+  }
+  0
+}
+
+fn index_of_theme(t : kozo_core::PaperTheme) -> Int {
+  for i in 0..<kozo_core::paper_themes.length() {
+    if kozo_core::paper_themes[i] == t {
+      return i
+    }
+  }
+  0
+}
+
+fn index_of_measure(m : Measure) -> Int {
+  for i in 0..<measures.length() {
+    if measures[i] == m {
+      return i
+    }
+  }
+  1
+}
+
+// --- share popover ---------------------------------------------------------------
+
+fn share_button(group : view::View, root : view::View, app : App) -> Unit {
+  ignore(lg::liquid_popover_button_node(
+    group,
+    root,
+    fn() { app.sharing.get() },
+    fn(on : Bool) { app.sharing.set(on) },
+    fn() { "Share" },
+    fn(c : view::View) -> Unit { share_content(c, app) },
+    icon=fn(v : view::View, ink : () -> Int64) { ignore(icons::icon_node(v, "share", size=16.0, ink~)) },
+    show_label=false,
+    flat=true,
+    ghost=true,
+    height=30.0,
+    pad_x=7.0,
+    content_label=fn() { "Share this document" },
+    placement=headless::Placement::BelowEnd,
+    width=340.0,
+    radius=26.0,
+  ))
+}
+
+fn shared(app : App) -> Bool {
+  match app.share.get() {
+    Some(s) => s.enabled
+    None => false
+  }
+}
+
+fn share_content(c : view::View, app : App) -> Unit {
+  c.gap(12.0)
+  c.box(fn(row : view::View) -> Unit {
+    // The toggle sits in the corner, as far from its top as from its side (concentric with the popover).
+    row.row(true).align_items(view::Along::Start).gap(12.0)
+    row.box(fn(words : view::View) -> Unit {
+      words.grow(1.0).gap(2.0)
+      words.box(fn(w : view::View) -> Unit {
+        w.words("Public link", look=lg::words_at(14.0, weight=600)).ink(fn() { lg::colors_in(w).content })
+      })
+      words.box(fn(w : view::View) -> Unit {
+        w
+        .words(fn() { if shared(app) { "Anyone with the link can read it." } else { "Only workspace members can read it." } }, look=lg::words_at(12.0))
+        .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
+      })
+    })
+    <lg::Toggle in={row} on_by=>{shared(app)} on_change={fn(on : Bool) -> Unit {
+      match app.meta.get() {
+        Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.id, on))
+        None => ()
       }
-    }}
-  />
+    }} label="Public link" />
+  })
+  c.show(fn() { shared(app) }, fn(links : view::View) -> Unit {
+    links.gap(8.0)
+    link_row(links, app, "Page", fn() {
+      match app.share.get() {
+        Some(s) => s.url(app.origin)
+        None => ""
+      }
+    })
+    link_row(links, app, "Markdown", fn() {
+      match app.share.get() {
+        Some(s) => s.markdown_url(app.origin)
+        None => ""
+      }
+    })
+  }, at_once=true)
+  c.box(fn(row : view::View) -> Unit {
+    row.row(true).gap(8.0)
+    <lg::Button in={row} flat height={28.0} label="Export .md" on_press=>{ export(app, kozo_core::ExportFormat::Markdown) } />
+    <lg::Button in={row} flat height={28.0} label="Export .zip" on_press=>{ export(app, kozo_core::ExportFormat::Zip) } />
+  })
+}
+
+fn export(app : App, f : kozo_core::ExportFormat) -> Unit {
+  match app.meta.get() {
+    Some(m) => app.send(kozo_core::ApiCmd::Export(app.workspace.get(), m.id, f))
+    None => ()
+  }
+}
+
+fn link_row(c : view::View, app : App, name : String, url : () -> String) -> Unit {
+  c.box(fn(row : view::View) -> Unit {
+    row
+    .row(true)
+    .align_items(view::Along::Middle)
+    .gap(8.0)
+    .padding((12.0, 6.0, 6.0, 6.0))
+    .radius(12.0)
+    .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
+    row.box(fn(w : view::View) -> Unit {
+      w.width(70.0).words(name, look=lg::words_at(12.0, weight=600)).ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
+    })
+    row.box(fn(w : view::View) -> Unit {
+      w
+      .grow(1.0)
+      .min_width(0.0)
+      .words_runs(fn() { [text::span(display_url(url()), mono=true)] }, look=view::WordsLook::of(12.0, wrap=false))
+      .ink(fn() { lg::colors_in(w).content })
+    })
+    <lg::Button in={row} flat ghost height={28.0} pad_x={8.0} label="Copy \{name} link" on_press=>{
+      ui::clipboard_set(url())
+      app.notice.set("Link copied.")
+    }>
+    <lg::Icon kind={.Copy} size={14.0} />
+    </lg::Button>
+  })
+}
+
+fn display_url(url : String) -> String {
+  if url.starts_with("https://") {
+    url.slice(8, url.length())
+  } else if url.starts_with("http://") {
+    url.slice(7, url.length())
+  } else {
+    url
+  }
 }

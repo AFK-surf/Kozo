@@ -40,12 +40,12 @@ fn push(out : Array[Inline], from : Int, to : Int, s : Style, mark : Bool) -> Un
   if n > 0 {
     let last = out[n - 1]
     if last.to == from &&
-      last.bold == s.bold &&
-      last.italic == s.italic &&
-      last.code == s.code &&
-      last.strike == s.strike &&
-      last.link == s.link &&
-      last.mark == mark {
+    last.bold == s.bold &&
+    last.italic == s.italic &&
+    last.code == s.code &&
+    last.strike == s.strike &&
+    last.link == s.link &&
+    last.mark == mark {
       out[n - 1] = Inline::{
         from: last.from,
         to,

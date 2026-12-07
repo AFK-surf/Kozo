@@ -165,10 +165,10 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::WorkspaceCreated(w, key)]
     }
     ApiCmd::DeployKeyOf(ws) =>
-      match self.keys.get(ws) {
-        Some(k) => [ApiEvent::DeployKeyIs(ws, k)]
-        None => [ApiEvent::Failed(cmd.name(), "This workspace is stored on this server, not over SSH.")]
-      }
+    match self.keys.get(ws) {
+      Some(k) => [ApiEvent::DeployKeyIs(ws, k)]
+      None => [ApiEvent::Failed(cmd.name(), "This workspace is stored on this server, not over SSH.")]
+    }
     ApiCmd::RotateDeployKey(ws) => {
       let k = DeployKey::{
         public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIR\{content_rev(ws + "r")}Zp1 kozo-\{ws}",
@@ -179,21 +179,21 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::DeployKeyIs(ws, k)]
     }
     ApiCmd::TestSsh(ws, t) =>
-      if t.host == "" {
-        [ApiEvent::SshFailed(ws, "Enter the server's host name.")]
-      } else if t.host.ends_with(".invalid") {
-        [ApiEvent::SshFailed(ws, "Could not resolve \{t.host}.")]
-      } else {
-        [
-          ApiEvent::SshReached(ws, HostKey::{
-            algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:Xk4nP9qV2rT7wZ1bC6dF3gH8jK0mL5sA9eY2uI4oQ7w",
-            pinned: false,
-          }),
-        ]
-      }
+    if t.host == "" {
+      [ApiEvent::SshFailed(ws, "Enter the server's host name.")]
+    } else if t.host.ends_with(".invalid") {
+      [ApiEvent::SshFailed(ws, "Could not resolve \{t.host}.")]
+    } else {
+      [
+        ApiEvent::SshReached(ws, HostKey::{
+          algorithm: "ssh-ed25519",
+          fingerprint: "SHA256:Xk4nP9qV2rT7wZ1bC6dF3gH8jK0mL5sA9eY2uI4oQ7w",
+          pinned: false,
+        }),
+      ]
+    }
     ApiCmd::TrustHost(ws, fp) =>
-      [ApiEvent::HostTrusted(ws, HostKey::{ algorithm: "ssh-ed25519", fingerprint: fp, pinned: true })]
+    [ApiEvent::HostTrusted(ws, HostKey::{ algorithm: "ssh-ed25519", fingerprint: fp, pinned: true })]
     ApiCmd::ListDocs(ws) => {
       let out : Array[DocMeta] = []
       for d in self.docs_of(ws) {
@@ -291,7 +291,7 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       if !name.ends_with(".md") {
         return [ApiEvent::Failed(cmd.name(), "The mock server imports .md files only.")]
       }
-      let body = bytes.to_string()
+      let body = bytes
       let id = self.fresh_id("doc")
       let m = meta(id, "", slug_of(name.slice(0, name.length() - 3)), body, "2026-12-07T10:00:00Z")
       self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false })
@@ -308,10 +308,10 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::Exported("\{file}.\{ext}", cmd.route().path)]
     }
     ApiCmd::ShareOf(_, id) =>
-      match self.shares.get(id) {
-        Some(s) => [ApiEvent::ShareIs(s)]
-        None => [ApiEvent::ShareIs(Share::{ doc_id: id, enabled: false, token: "" })]
-      }
+    match self.shares.get(id) {
+      Some(s) => [ApiEvent::ShareIs(s)]
+      None => [ApiEvent::ShareIs(Share::{ doc_id: id, enabled: false, token: "" })]
+    }
     ApiCmd::SetShare(_, id, on) => {
       let token = match self.shares.get(id) {
         Some(s) => s.token

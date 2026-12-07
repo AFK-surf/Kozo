@@ -1,5 +1,6 @@
-// Offscreen PNGs of the shell (Metal on macOS, EGL/GLES3 on Linux):
-//   KOZO_SHOTS_OUT=<dir> pionc run ui/packages/kozo_shots
+// Offscreen PNGs of the app over the in-memory server (Metal on macOS, EGL/GLES3 on Linux):
+//   KOZO_SHOTS_OUT=<dir> pionc run ui/packages/kozo_shots [-- <name filter>]
+// Media in the showcase document is read from ui/packages/kozo_shots/fixtures (KOZO_SHOTS_MEDIA overrides).
 
 import "film"
 import "host"
@@ -9,24 +10,125 @@ import "lg"
 import "ui"
 import "view"
 
-fn shot(dir : String, f : kozo_core::FontPreset, p : kozo_core::PaperTheme, w : Double, h : Double) -> Bool {
-  let name = "\{kozo_ui::font_label(f)}-\{kozo_ui::theme_label(p)}-\{w.to_int()}"
+///| One picture: its name, size, and what is done to the app before it is taken.
+struct Shot {
+  name : String
+  w : Double
+  h : Double
+  theme : kozo_core::PaperTheme
+  font : kozo_core::FontPreset
+  set : (kozo_ui::App) -> Unit
+  ///| Done once the answers to `set` are in (an overlay opened over data it shows).
+  later : (kozo_ui::App) -> Unit
+  ///| Steps driven through the real input path before the picture (ui's drive script).
+  script : String
+}
+
+fn plain(_app : kozo_ui::App) -> Unit {
+  ()
+}
+
+fn shot(
+  name : String,
+  w : Double,
+  h : Double,
+  theme : kozo_core::PaperTheme,
+  font : kozo_core::FontPreset,
+  set~ : (kozo_ui::App) -> Unit = plain,
+  later~ : (kozo_ui::App) -> Unit = plain,
+  script~ : String = "",
+) -> Shot {
+  Shot::{ name, w, h, theme, font, set, later, script }
+}
+
+fn open_ssh(app : kozo_ui::App) -> Unit {
+  app.switch_workspace("ws_team")
+  app.send(kozo_core::ApiCmd::DeployKeyOf("ws_team"))
+  app.ssh_host.set("files.example.com")
+  app.ssh_user.set("kozo")
+  app.ssh_path.set("/home/kozo/notes")
+  let t = kozo_core::SshTarget::{ host: "files.example.com", port: 22, user: "kozo", base_path: "/home/kozo/notes" }
+  app.send(kozo_core::ApiCmd::TestSsh("ws_team", t))
+}
+
+fn show_ssh(app : kozo_ui::App) -> Unit {
+  app.sheet.set(kozo_ui::SheetKind::Ssh)
+}
+
+fn open_share(app : kozo_ui::App) -> Unit {
+  match app.meta.get() {
+    Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.id, true))
+    None => ()
+  }
+  app.sharing.set(true)
+}
+
+fn shots() -> Array[Shot] {
+  let out : Array[Shot] = []
+  let light = kozo_core::PaperTheme::Light
+  let dark = kozo_core::PaperTheme::Dark
+  let sepia = kozo_core::PaperTheme::Sepia
+  let sans = kozo_core::FontPreset::Sans
+  let serif = kozo_core::FontPreset::Serif
+  // Every paper with every font, desktop.
+  for t in kozo_core::paper_themes {
+    for f in kozo_core::font_presets {
+      out.push(shot("desk-\{kozo_ui::theme_label(t)}-\{kozo_ui::font_label(f)}", 1440.0, 900.0, t, f))
+    }
+  }
+  // The rest of the document: code, image, video, a raw table, a rule.
+  let lower = "wait 400\nwheel 1000\nwait 900"
+  out.push(shot("lower-Light-Serif", 1440.0, 900.0, light, serif, script=lower))
+  out.push(shot("lower-Dark-Sans", 1440.0, 900.0, dark, sans, script=lower))
+  out.push(shot("lower-Sepia-Mono", 1440.0, 900.0, sepia, kozo_core::FontPreset::Mono, script=lower))
+  // Writing: the chrome has faded 800 ms after typing began; then the pointer at the top brings it back.
+  let typing = "wait 300\ntapxy 700 252\nkey end\ntype  这一句是刚刚写下的。\nwait 1600"
+  out.push(shot("focus-typing", 1440.0, 900.0, light, serif, script=typing))
+  out.push(shot("focus-hover", 1440.0, 900.0, light, serif, script=typing + "\nmove 700 20\nwait 900"))
+  // The floating layers.
+  out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
+  out.push(shot("drawer", 1440.0, 900.0, light, serif, set=fn(app) { app.drawer.set(true) }))
+  out.push(shot("drawer-dark", 1440.0, 900.0, dark, serif, set=fn(app) { app.drawer.set(true) }))
+  out.push(shot("ssh", 1440.0, 900.0, light, sans, set=open_ssh, later=show_ssh))
+  out.push(shot("share", 1440.0, 900.0, light, serif, set=open_share))
+  out.push(shot("typography", 1440.0, 900.0, sepia, serif, set=fn(app) { app.typography.set(true) }))
+  out.push(shot("new-workspace", 1440.0, 900.0, dark, sans, set=fn(app) {
+    app.new_ws_ssh.set(true)
+    app.sheet.set(kozo_ui::SheetKind::NewWorkspace)
+  }))
+  // Phone.
+  out.push(shot("phone-Light", 390.0, 844.0, light, serif))
+  out.push(shot("phone-Dark-lower", 390.0, 844.0, dark, sans, script="wait 400\nwheel 1500\nwait 900"))
+  out.push(shot("phone-palette", 390.0, 844.0, sepia, serif, script="wait 300\nkey cmd+k\nwait 900"))
+  out.push(shot("phone-drawer", 390.0, 844.0, light, sans, set=fn(app) { app.drawer.set(true) }))
+  out.push(shot("phone-ssh", 390.0, 844.0, light, sans, set=open_ssh, later=show_ssh))
+  out.push(shot("phone-share", 390.0, 844.0, dark, serif, set=open_share))
+  out
+}
+
+fn take(dir : String, media : String, s : Shot) -> Bool {
   let ok = film::picture(
     fn(root : view::View) -> Unit {
-      let shell = kozo_ui::Shell::new()
-      shell.font.set(f)
-      shell.theme.set(p)
-      kozo_ui::build_shell(root, shell)
+      let (app, _) = kozo_ui::mock_app(media_root=media)
+      kozo_ui::build_app(root, app)
+      // After the document has opened (its frontmatter names a font of its own).
+      ignore(ui::after(root, 60.0, fn() {
+        app.theme.set(s.theme)
+        app.font.set(s.font)
+        (s.set)(app)
+      }))
+      ignore(ui::after(root, 300.0, fn() { (s.later)(app) }))
     },
-    path="\{dir}/\{name}.png",
-    w=w,
-    h=h,
+    path="\{dir}/\{s.name}.png",
+    w=s.w,
+    h=s.h,
     scale=2.0,
-    dark=p == kozo_core::PaperTheme::Dark,
-    at=600.0,
+    dark=s.theme == kozo_core::PaperTheme::Dark,
+    at=if s.script == "" { 900.0 } else { 0.0 },
+    script=s.script,
     theme=lg::ui_theme,
   )
-  film::say("\{name} \{if ok { "ok" } else { "FAILED" }}")
+  film::say("\{s.name} \{if ok { "ok" } else { "FAILED" }}")
   ok
 }
 
@@ -37,11 +139,12 @@ fn main() -> Int {
     film::say("KOZO_SHOTS_OUT is not set")
     return 2
   }
+  let media = if ui::env("KOZO_SHOTS_MEDIA") != "" { ui::env("KOZO_SHOTS_MEDIA") } else { ui::env("PWD") + "/ui/packages/kozo_shots/fixtures" }
+  let only = ui::env("KOZO_SHOTS_ONLY")
   let mut failed = 0
-  for i in 0..<3 {
-    let (f, p) = (kozo_core::font_presets[i], kozo_core::paper_themes[i])
-    for size in [(1200.0, 800.0), (390.0, 844.0)] {
-      if !shot(dir, f, p, size.0, size.1) {
+  for s in shots() {
+    if only == "" || s.name.contains(only) {
+      if !take(dir, media, s) {
         failed += 1
       }
     }

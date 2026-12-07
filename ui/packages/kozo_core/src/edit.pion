@@ -83,19 +83,18 @@ struct Step {
 pub let coalesce_ms : Double = 1000.0
 
 pub struct EditDoc {
-  mut frontmatter : Option[Frontmatter]
-  ///| The frontmatter's source as read; differs from `frontmatter.raw` once a field was set.
-  mut blocks : Array[EditBlock]
-  mut caret : Caret
-  mut next_id : Int
+  pub mut frontmatter : Option[Frontmatter]
+  pub mut blocks : Array[EditBlock]
+  pub mut caret : Caret
+  pub mut next_id : Int
   undo_steps : Array[Step]
   redo_steps : Array[Step]
   ///| Bumped by every change (the UI's signal follows it).
-  mut version : Int
+  pub mut version : Int
   ///| The version last saved (or loaded): `dirty` compares with it.
-  mut saved_version : Int
+  pub mut saved_version : Int
   ///| The raw blocks as last loaded or saved: the base of a three-way merge.
-  mut base : Array[String]
+  pub mut base : Array[String]
 }
 
 pub fn EditDoc::open(source : String) -> EditDoc {
@@ -385,9 +384,9 @@ pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, n
   self.redo_steps.clear()
   let n = self.undo_steps.length()
   let merge = typing >= 0 &&
-    n > 0 &&
-    self.undo_steps[n - 1].typing == typing &&
-    now - self.undo_steps[n - 1].at <= coalesce_ms
+  n > 0 &&
+  self.undo_steps[n - 1].typing == typing &&
+  now - self.undo_steps[n - 1].at <= coalesce_ms
   if merge {
     let last = self.undo_steps[n - 1]
     self.undo_steps[n - 1] = Step::{
@@ -579,13 +578,13 @@ pub fn shortcut(block : Block) -> Option[(Block, Int)] {
       None
     }
     Block::BulletItem(i, t) =>
-      if t.starts_with("[ ] ") {
-        Some((Block::CheckItem(i, false, t.slice(4, t.length())), 4))
-      } else if t.starts_with("[x] ") {
-        Some((Block::CheckItem(i, true, t.slice(4, t.length())), 4))
-      } else {
-        None
-      }
+    if t.starts_with("[ ] ") {
+      Some((Block::CheckItem(i, false, t.slice(4, t.length())), 4))
+    } else if t.starts_with("[x] ") {
+      Some((Block::CheckItem(i, true, t.slice(4, t.length())), 4))
+    } else {
+      None
+    }
     _ => None
   }
 }

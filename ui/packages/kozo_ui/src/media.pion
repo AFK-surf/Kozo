@@ -1,0 +1,76 @@
+// A video block: a still poster at the file's aspect until it is played, then the system's player (player::Media
+// over ui::NativeView::video), streamed by the host straight from the server's Range-served asset URL.
+
+import "icons"
+import "kozo_core"
+import "player"
+import "signals"
+import "ui"
+import "view"
+
+fn video_poster(f : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  let playing = signals::signal(false)
+  let media = player::Media::new()
+  f.ground(fn() { paper_of(app.theme.get()).poster })
+  f.pick(
+    fn() { playing.get() },
+    fn(v : view::View, on : Bool) -> Unit {
+      if on {
+        match media.native() {
+          Some(n) => ignore(ui::native(v, n))
+          None => ()
+        }
+      } else {
+        v.over(true).lies_along(view::Lies::Middle).lines_up(Some(view::Along::Middle))
+        v.box(fn(button : view::View) -> Unit {
+          button
+          .width(64.0)
+          .height(64.0)
+          .radius(32.0)
+          .ground(0xF4F1EAEBL)
+          .lies_along(view::Lies::Middle)
+          .lines_up(Some(view::Along::Middle))
+          .says(Some(view::said(view::Role::Button, label="Play video")))
+          .on_press(fn() {
+            let src = match b.get().block {
+              kozo_core::Block::Video(_, s) => s
+              _ => ""
+            }
+            let url = media_url(app, src)
+            media.open(
+              player::MediaTrack::{
+                name: src,
+                mime: video_mime(src),
+                audio: false,
+                // The host reads the bytes itself (`direct`); a host without its own reader is told it cannot.
+                read: fn(_at : Double, _len : Int, answer : (Bytes, Double, Bool) -> Unit) -> () -> Unit {
+                  answer(Bytes::new(0), -2.0, false)
+                  fn() { () }
+                },
+                direct: url,
+              },
+              play=true,
+            )
+            playing.set(true)
+          })
+          button.box(fn(nudge : view::View) -> Unit {
+            nudge.padding((4.0, 0.0, 0.0, 0.0))
+            ignore(icons::icon_node(nudge, "play", size=24.0, ink=fn() { 0x221F1AFFL }))
+          })
+        })
+      }
+    },
+    at_once=true,
+  )
+}
+
+fn video_mime(src : String) -> String {
+  let lower = kozo_core::ascii_lower(src)
+  if lower.ends_with(".webm") {
+    "video/webm"
+  } else if lower.ends_with(".mov") {
+    "video/quicktime"
+  } else {
+    "video/mp4"
+  }
+}

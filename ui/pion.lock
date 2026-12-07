@@ -16,11 +16,32 @@ rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
 subdir = "packages/film"
 
 [[package]]
+name = "headless"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/headless"
+
+[[package]]
 name = "host"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
 rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
 subdir = "packages/host"
+
+[[package]]
+name = "hostapi"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/hostapi"
+
+[[package]]
+name = "icons"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/icons"
 
 [[package]]
 name = "json"
@@ -35,6 +56,20 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
 rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
 subdir = "packages/lg"
+
+[[package]]
+name = "motion"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/motion"
+
+[[package]]
+name = "player"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/player"
 
 [[package]]
 name = "signals"
@@ -56,6 +91,13 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
 rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
 subdir = "packages/ui"
+
+[[package]]
+name = "utf16"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/utf16"
 
 [[package]]
 name = "view"
