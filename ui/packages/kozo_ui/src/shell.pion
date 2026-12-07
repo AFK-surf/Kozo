@@ -31,6 +31,12 @@ pub fn build_app(root : view::View, app : App) -> Unit {
 
 ///| `host`: the window's root, where popovers are placed.
 fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
+  // ⌘S and ⌘\ wherever the focus is, a block's words first among them (a focused field keeps keys from `on_key`).
+  root.on_key_first(fn(k : view::Key) -> Bool {
+    let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
+    let mine = cmd && (k.mods & ui::mod_shift_key) == 0 && (k.code == ui::key_of_char('s') || k.code == ui::key_of_char('\\'))
+    mine && app_key(app, k)
+  })
   // A strip along the top edge, taking no presses: the pointer coming into it brings the chrome back.
   root.box(fn(strip : view::View) -> Unit {
     strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 24.0).points(false)
