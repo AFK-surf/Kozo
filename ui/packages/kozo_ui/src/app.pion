@@ -29,6 +29,25 @@ pub enum SheetKind {
   TokenIssued
   ///| The invite link just made, once.
   InviteLink
+  ///| A new folder in `folder_target` ("" the top).
+  NewFolder
+  ///| Rename or move the folder `folder_target`.
+  MoveFolder
+  ///| Delete the folder `folder_target`, its documents to the trash.
+  DeleteFolder
+}
+
+///| The drawer's rows as shown now, and where each is by its key.
+pub struct Rows {
+  version : Int
+  pub list : Array[kozo_core::TreeRow]
+  at : Map[String, Int]
+}
+
+pub impl Eq for Rows {
+  fn equal(self : Rows, other : Rows) -> Bool {
+    self.version == other.version
+  }
 }
 
 ///| Whether anyone is signed in: not yet known (the first `auth.me` is out), no (the sign-in page), yes.
@@ -117,7 +136,23 @@ pub struct App {
   pub pending_invite : signals::Ref[String]
   pub workspaces : signals::Signal[Array[kozo_core::Workspace]]
   pub workspace : signals::Signal[String]
-  pub docs : signals::Signal[Array[kozo_core::DocMeta]]
+  ///| The workspace's folders as far as they are opened, a folder and a page at a time (`ListFolder`): only what the
+  ///| drawer shows is ever listed, so 10,000 documents cost what the open folders hold.
+  pub tree : kozo_core::FolderTree
+  ///| Bumped as `tree` changes: what the drawer's rows follow.
+  pub tree_rev : signals::Signal[Int]
+  ///| The drawer's rows: the tree unfolded, or what the query finds.
+  pub rows : signals::Computed[Rows]
+  ///| The document to open first, once the workspace's top is listed ("": its first; a host's, or a link's).
+  pub open_first : signals::Ref[String]
+  ///| A folder whose first document opens once it is listed (nothing open yet, and nothing above it to open).
+  seeking : signals::Ref[String]
+  ///| What a folder sheet acts on: the folder a new one goes in, the folder moved or deleted.
+  pub folder_target : signals::Signal[String]
+  ///| A new folder's name, or a folder's new path.
+  pub folder_field : ui::Field
+  ///| The folder whose menu is up ("": none).
+  pub folder_menu : signals::Signal[String]
   pub trash : signals::Signal[Array[kozo_core::Trashed]]
   pub show_trash : signals::Signal[Bool]
   pub query : ui::Field
@@ -170,6 +205,10 @@ pub fn App::new(
   media_root~ : String = "",
   choose_server~ : Bool = false,
 ) -> App {
+  let tree = kozo_core::FolderTree::new()
+  let tree_rev = signals::signal(0)
+  let query = ui::Field::new()
+  let hits : signals::Signal[Array[kozo_core::SearchHit]] = signals::signal([])
   let app = App::{
     worker,
     origin,
@@ -209,11 +248,18 @@ pub fn App::new(
     pending_invite: signals::ref_new(""),
     workspaces: signals::signal([]),
     workspace: signals::signal(""),
-    docs: signals::signal([]),
+    tree,
+    tree_rev,
+    rows: rows_of(tree, tree_rev, query, hits),
+    open_first: signals::ref_new(""),
+    seeking: signals::ref_new(""),
+    folder_target: signals::signal(""),
+    folder_field: ui::Field::new(),
+    folder_menu: signals::signal(""),
     trash: signals::signal([]),
     show_trash: signals::signal(false),
-    query: ui::Field::new(),
-    hits: signals::signal([]),
+    query,
+    hits,
     share: signals::signal(None),
     notice: signals::signal(""),
     doc: kozo_core::EditDoc::open(""),
@@ -244,6 +290,43 @@ pub fn App::new(
   app.sync()
   worker.bind(fn(ev : kozo_core::ApiEvent) -> Unit { app.on_event(ev) })
   app
+}
+
+///| The drawer's rows, following the tree and the query: the tree unfolded; or what the query finds among what is
+///| loaded, at once, then what the server's search found beyond it.
+fn rows_of(
+  tree : kozo_core::FolderTree,
+  tree_rev : signals::Signal[Int],
+  query : ui::Field,
+  hits : signals::Signal[Array[kozo_core::SearchHit]],
+) -> signals::Computed[Rows] {
+  let made = signals::ref_new(0)
+  signals::computed(fn(_prev : Option[Rows]) -> Rows {
+    ignore(tree_rev.get())
+    let q = kozo_core::trim(query.text())
+    let list = if q == "" {
+      tree.rows()
+    } else {
+      let found = tree.filter(q)
+      let seen : Map[String, Bool] = Map::new()
+      for r in found {
+        seen.set(r.key(), true)
+      }
+      for h in hits.get() {
+        if !seen.contains("d:" + h.doc.path) {
+          seen.set("d:" + h.doc.path, true)
+          found.push(kozo_core::TreeRow::DocRow(h.doc, 0))
+        }
+      }
+      found
+    }
+    let at : Map[String, Int] = Map::new()
+    for i in 0..<list.length() {
+      at.set(list[i].key(), i)
+    }
+    made.v += 1
+    Rows::{ version: made.v, list, at }
+  })
 }
 
 ///| Starts the session: who is signed in (then their workspaces, or the sign-in page). A native app with no server
@@ -348,7 +431,8 @@ fn App::forget(self : App) -> Unit {
   self.invite_link.set("")
   self.workspaces.set([])
   self.workspace.set("")
-  self.docs.set([])
+  self.tree.reset()
+  self.bump()
   self.trash.set([])
   self.hits.set([])
   self.share.set(None)
@@ -393,7 +477,7 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
       None => return
     }
     SheetKind::NewWorkspace => self.new_ws_name.set("")
-    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink => ()
+    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder => ()
   }
   self.sheet.set(kind)
 }
@@ -594,8 +678,155 @@ fn App::saved_then(self : App) -> Unit {
   }
 }
 
-pub fn App::new_doc(self : App) -> Unit {
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), "", "")) })
+///| A new, empty document at the top, or in `folder`.
+pub fn App::new_doc(self : App, folder~ : String = "") -> Unit {
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), folder, "")) })
+}
+
+// --- the folder tree -----------------------------------------------------------
+
+fn App::bump(self : App) -> Unit {
+  self.tree_rev.set(self.tree_rev.untracked() + 1)
+}
+
+///| Asks for a page of `folder` (its first, or with `more` the next), unless one is on its way.
+pub fn App::load_folder(self : App, folder : String, more~ : Bool = false) -> Unit {
+  let ws = self.workspace.get()
+  if ws == "" {
+    return
+  }
+  match self.tree.begin_load(folder, more~) {
+    Some(cursor) => {
+      self.send(kozo_core::ApiCmd::ListFolder(ws, folder, cursor, kozo_core::folder_page))
+      self.bump()
+    }
+    None => ()
+  }
+}
+
+///| Opens or closes a folder in the drawer (listing it the first time).
+pub fn App::toggle_folder(self : App, folder : String) -> Unit {
+  if self.tree.toggle(folder) {
+    self.load_folder(folder)
+  }
+  self.bump()
+}
+
+///| Opens the folders above `path` in the drawer, listing those not listed yet.
+pub fn App::reveal_path(self : App, path : String) -> Unit {
+  for f in self.tree.expand_to(path) {
+    self.load_folder(f)
+  }
+  self.bump()
+}
+
+///| The drawer's row for `key` as shown now.
+pub fn App::row_of(self : App, key : String) -> Option[kozo_core::TreeRow] {
+  let r = self.rows.get()
+  match r.at.get(key) {
+    Some(i) => Some(r.list[i])
+    None => None
+  }
+}
+
+///| The keys of the drawer's rows, in order.
+pub fn App::row_keys(self : App) -> Array[String] {
+  let out : Array[String] = []
+  for r in self.rows.get().list {
+    out.push(r.key())
+  }
+  out
+}
+
+///| Every document the drawer has loaded (the palette's).
+pub fn App::loaded_docs(self : App) -> Array[kozo_core::DocMeta] {
+  ignore(self.tree_rev.get())
+  self.tree.docs()
+}
+
+///| What the tree shows again after the workspace changed elsewhere: every open folder, as much of it as is loaded.
+fn App::refresh_tree(self : App) -> Unit {
+  let ws = self.workspace.get()
+  for f in self.tree.open_folders() {
+    let n = self.tree.loaded_count(f)
+    let most = if n < kozo_core::folder_page { kozo_core::folder_page } else if n > 500 { 500 } else { n }
+    match self.tree.begin_load(f) {
+      Some(_) => self.send(kozo_core::ApiCmd::ListFolder(ws, f, "", most))
+      None => ()
+    }
+  }
+}
+
+///| Nothing open yet (a workspace just opened): the document asked for first, else the first in `folder` as listed,
+///| else the first below its first folder (listed on the way).
+fn App::open_something(self : App, folder : String) -> Unit {
+  if self.meta.get() is Some(_) || self.doc.dirty() || self.pending.v is Some(_) || self.opening.v != "" {
+    self.seeking.v = ""
+    return
+  }
+  let first = self.open_first.v
+  if first != "" && folder == "" {
+    self.open_first.v = ""
+    self.seeking.v = ""
+    self.reveal_path(first)
+    self.open_doc(first)
+    return
+  }
+  match self.tree.find(folder) {
+    Some(n) =>
+    if n.docs.length() > 0 {
+      self.seeking.v = ""
+      self.open_doc(n.docs[0].path)
+    } else if n.folders.length() > 0 {
+      let next = n.folders[0].path
+      self.seeking.v = next
+      ignore(self.tree.toggle(next))
+      self.load_folder(next)
+    } else {
+      self.seeking.v = ""
+    }
+    None => ()
+  }
+}
+
+///| Opens a folder sheet for `folder` (the parent of a new one, or the folder itself).
+pub fn App::folder_sheet(self : App, kind : SheetKind, folder : String) -> Unit {
+  self.folder_menu.set("")
+  self.folder_target.set(folder)
+  match kind {
+    SheetKind::NewFolder => self.folder_field.set("")
+    SheetKind::MoveFolder => self.folder_field.set(folder)
+    _ => ()
+  }
+  self.sheet.set(kind)
+}
+
+///| The new folder the sheet names: made in its folder.
+pub fn App::create_folder(self : App) -> Unit {
+  let name = kozo_core::trim(self.folder_field.text())
+  if name == "" {
+    return
+  }
+  let parent = self.folder_target.get()
+  self.send(kozo_core::ApiCmd::CreateFolder(self.workspace.get(), if parent == "" { name } else { parent + "/" + name }))
+}
+
+///| The folder the sheet is for, to the path it names: its documents' words written first (a write in flight would
+///| land at the old path).
+pub fn App::move_folder(self : App) -> Unit {
+  let from = self.folder_target.get()
+  let to = kozo_core::trim(self.folder_field.text())
+  if to == "" || to == from {
+    self.sheet.set(SheetKind::NoSheet)
+    return
+  }
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::MoveFolder(self.workspace.get(), from, to)) })
+}
+
+///| The folder the sheet is for, deleted: its documents to the trash (each restored from there to its folder).
+pub fn App::delete_folder(self : App) -> Unit {
+  let at = self.folder_target.get()
+  self.when_saved(fn() { self.send(kozo_core::ApiCmd::DeleteFolder(self.workspace.get(), at, true)) })
 }
 
 ///| Moves the open document to the trash, its last words written first (so restoring it brings them back).
@@ -630,7 +861,10 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
     self.share.set(None)
     self.members.set([])
     self.invites.set([])
-    self.send(kozo_core::ApiCmd::ListDocs(id))
+    self.tree.reset()
+    self.seeking.v = ""
+    self.bump()
+    self.load_folder("")
     self.send(kozo_core::ApiCmd::ListMembers(id))
     self.send(kozo_core::ApiCmd::Subscribe(id))
   })
@@ -678,7 +912,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
         let ws = self.workspace.get()
         if ws != "" {
-          self.send(kozo_core::ApiCmd::ListDocs(ws))
+          self.load_folder("")
           self.send(kozo_core::ApiCmd::ListMembers(ws))
           self.send(kozo_core::ApiCmd::Subscribe(ws))
           self.flush()
@@ -770,7 +1004,8 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.sheet.set(SheetKind::NoSheet)
         if self.workspace.get() == ws {
           self.workspace.set("")
-          self.docs.set([])
+          self.tree.reset()
+          self.bump()
           self.meta.set(None)
           self.doc.load("")
           self.fields.clear()
@@ -800,13 +1035,45 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.invites.set(list)
       }
     }
-    kozo_core::ApiEvent::Docs(ws, list) =>
+    // The whole tree at once is not how the drawer lists (it asks for a folder at a time).
+    kozo_core::ApiEvent::Docs(_, _) => ()
+    kozo_core::ApiEvent::FolderPage(ws, folder, cursor, folders, docs, next, more) =>
     if ws == self.workspace.get() {
-      self.docs.set(list)
-      // The first one opens on an empty page, never over words typed on it (they make a document of their own).
-      if self.meta.get() is None && !self.doc.dirty() && self.pending.v is None && self.opening.v == "" && list.length() > 0 {
-        self.open_doc(list[0].path)
+      self.tree.page(folder, cursor, folders, docs, next, more)
+      self.bump()
+      if cursor == "" && (folder == "" || folder == self.seeking.v) {
+        self.open_something(folder)
       }
+    }
+    kozo_core::ApiEvent::FolderCreated(ws, f) =>
+    if ws == self.workspace.get() {
+      self.tree.add_folder(f)
+      self.reveal_path(f.path + "/")
+      if self.sheet.get() == SheetKind::NewFolder {
+        self.sheet.set(SheetKind::NoSheet)
+      }
+      self.notice.set("Made folder \{f.path}.")
+    }
+    kozo_core::ApiEvent::FolderMoved(ws, from, to) =>
+    if ws == self.workspace.get() {
+      self.follow_folder(from, to)
+      if self.sheet.get() == SheetKind::MoveFolder {
+        self.sheet.set(SheetKind::NoSheet)
+        self.notice.set("Moved to \{to}.")
+      }
+    }
+    kozo_core::ApiEvent::FolderDeleted(ws, path) =>
+    if ws == self.workspace.get() {
+      self.tree.remove_folder(path)
+      self.bump()
+      if self.sheet.get() == SheetKind::DeleteFolder {
+        self.sheet.set(SheetKind::NoSheet)
+      }
+      let open = self.open_path()
+      if open.starts_with(path + "/") {
+        self.gone(open, "This document's folder was deleted elsewhere: your unsaved words are kept in a new one.")
+      }
+      self.send(kozo_core::ApiCmd::ListTrash(ws))
     }
     kozo_core::ApiEvent::Trash(ws, list) => if ws == self.workspace.get() { self.trash.set(list) }
     kozo_core::ApiEvent::DocOpened(m, body, assets) => {
@@ -858,6 +1125,10 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.meta.set(Some(m))
         self.sync()
       }
+      // Its line in the drawer: its folders opened, marked, titled as it is titled.
+      self.tree.active = m.path
+      ignore(self.tree.set_title(m.path, m.title))
+      self.reveal_path(m.path)
       match self.doc.font() {
         Some(f) => self.font.set(f)
         None => ()
@@ -912,8 +1183,8 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::EditRefused(_, why) => self.notice.set(why)
     kozo_core::ApiEvent::DocCreated(m) => {
-      let list = self.docs.get().copy()
-      list.push(m)
+      self.tree.add_doc(m)
+      self.bump()
       match self.pending.v {
         Some(p) =>
         if p.create {
@@ -921,9 +1192,9 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
           // are now (whatever was typed while it was made included), not replaced by its empty body.
           self.pending.v = None
           if p.ws == self.workspace.get() {
-            self.docs.set(list)
             if self.meta.get() is None {
               self.meta.set(Some(m))
+              self.tree.active = m.path
             }
           }
           self.save.set(SaveState::Unsaved)
@@ -932,7 +1203,6 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         }
         None => ()
       }
-      self.docs.set(list)
       self.drawer.set(false)
       self.palette.set(false)
       self.open_doc(m.path)
@@ -946,47 +1216,17 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::PathMoved(ws, from, to) => if ws == self.workspace.get() { self.follow_move(from, to) }
     kozo_core::ApiEvent::DocTrashed(path) => {
-      let list : Array[kozo_core::DocMeta] = []
-      for d in self.docs.get() {
-        if d.path != path {
-          list.push(d)
-        }
-      }
-      self.docs.set(list)
-      match self.meta.get() {
-        Some(cur) =>
-        if cur.path == path {
-          let in_flight = match self.pending.v {
-            Some(p) => p.path == path
-            None => false
-          }
-          if in_flight {
-            self.pending.v = None
-          }
-          self.meta.set(None)
-          if self.doc.dirty() || in_flight {
-            // Gone elsewhere with words here not yet in it: they are kept, as a new document of their own.
-            self.doc.saved_version = -1
-            self.notice.set("This document went to the trash elsewhere: your unsaved words are kept in a new one.")
-            self.sync()
-            self.flush()
-          } else {
-            self.doc.load("")
-            self.fields.clear()
-            self.save.set(SaveState::Saved)
-            self.sync()
-            if list.length() > 0 {
-              self.open_doc(list[0].path)
-            }
-          }
-        }
-        None => ()
+      self.tree.remove_doc(path)
+      self.bump()
+      if self.open_path() == path {
+        self.gone(path, "This document went to the trash elsewhere: your unsaved words are kept in a new one.")
       }
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
-    kozo_core::ApiEvent::DocRestored(_) => {
-      // It is back in the list: that says it.
-      self.send(kozo_core::ApiCmd::ListDocs(self.workspace.get()))
+    kozo_core::ApiEvent::DocRestored(m) => {
+      // Back in its folder: that says it.
+      self.tree.add_doc(m)
+      self.bump()
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
     kozo_core::ApiEvent::Found(_, hits) => self.hits.set(hits)
@@ -1005,8 +1245,8 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.settle()
     }
     kozo_core::ApiEvent::Imported(paths, warnings) => {
-      // Their titles are in the files: listed again.
-      self.send(kozo_core::ApiCmd::ListDocs(self.workspace.get()))
+      // Where they landed: listed again.
+      self.refresh_tree()
       let n = paths.length()
       let what = if n == 1 { "1 document" } else { "\{n} documents" }
       self.notice.set(if warnings.length() > 0 { "Imported \{what}. \{warnings[0]}" } else { "Imported \{what}." })
@@ -1038,7 +1278,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       Some(sh) => if sh.token == token { self.share.set(None) }
       None => ()
     }
-    kozo_core::ApiEvent::WorkspaceChanged(ws) => if ws == self.workspace.get() { self.send(kozo_core::ApiCmd::ListDocs(ws)) }
+    kozo_core::ApiEvent::WorkspaceChanged(ws) => if ws == self.workspace.get() { self.refresh_tree() }
     kozo_core::ApiEvent::DocChanged(ws, path, rev) => {
       match self.meta.get() {
         Some(m) =>
@@ -1070,26 +1310,31 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       if op == "doc.get" {
         self.opening.v = ""
       }
+      if op == "doc.list" {
+        // A page that did not come may be asked for again (its folder's row says it is no longer on its way).
+        for f in self.tree.open_folders() {
+          self.tree.load_failed(f)
+        }
+        self.tree.load_failed("")
+        self.bump()
+      }
       self.notice.set(why)
     }
   }
 }
 
 ///| The open document's path ("": none).
-fn App::open_path(self : App) -> String {
+pub fn App::open_path(self : App) -> String {
   match self.meta.get() {
     Some(m) => m.path
     None => ""
   }
 }
 
-///| A document moved (ours or anyone's): the list, and the open one, follow it.
+///| A document moved (ours or anyone's): the drawer, and the open one, follow it.
 fn App::follow_move(self : App, from : String, to : String) -> Unit {
-  let list : Array[kozo_core::DocMeta] = []
-  for d in self.docs.get() {
-    list.push(if d.path == from { d.at(to) } else { d })
-  }
-  self.docs.set(list)
+  self.tree.move_doc(from, to)
+  self.bump()
   match self.meta.get() {
     Some(cur) => if cur.path == from { self.meta.set(Some(cur.at(to))) }
     None => ()
@@ -1103,13 +1348,77 @@ fn App::follow_move(self : App, from : String, to : String) -> Unit {
   }
 }
 
-///| `m` in the document list where `path` was.
-fn App::update_meta(self : App, path : String, m : kozo_core::DocMeta) -> Unit {
-  let list : Array[kozo_core::DocMeta] = []
-  for d in self.docs.get() {
-    list.push(if d.path == path { m } else { d })
+///| A folder moved (ours or anyone's): the drawer follows it, and the open document, its share and a write in flight
+///| with it, where they are below it.
+fn App::follow_folder(self : App, from : String, to : String) -> Unit {
+  self.tree.move_folder(from, to)
+  self.bump()
+  match self.meta.get() {
+    Some(cur) => {
+      let at = kozo_core::rebase_path(cur.path, from, to)
+      if at != cur.path {
+        self.meta.set(Some(cur.at(at)))
+        if self.opening.v == cur.path {
+          self.opening.v = at
+        }
+      }
+    }
+    None => ()
   }
-  self.docs.set(list)
+  match self.pending.v {
+    Some(p) => {
+      let at = kozo_core::rebase_path(p.path, from, to)
+      if at != p.path {
+        self.pending.v = Some(InFlight::{ ws: p.ws, path: at, create: p.create, version: p.version, sources: p.sources })
+      }
+    }
+    None => ()
+  }
+  match self.share.get() {
+    Some(sh) => {
+      let at = kozo_core::rebase_path(sh.path, from, to)
+      if at != sh.path {
+        self.share.set(Some(kozo_core::Share::{ token: sh.token, path: at, url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }))
+      }
+    }
+    None => ()
+  }
+}
+
+///| The open document is gone (to the trash, or with its folder) elsewhere: words here not yet in it are kept, as a
+///| new document of their own; else another opens.
+fn App::gone(self : App, path : String, why : String) -> Unit {
+  let in_flight = match self.pending.v {
+    Some(p) => p.path == path
+    None => false
+  }
+  if in_flight {
+    self.pending.v = None
+  }
+  self.meta.set(None)
+  self.tree.active = ""
+  if self.doc.dirty() || in_flight {
+    self.doc.saved_version = -1
+    self.notice.set(why)
+    self.sync()
+    self.flush()
+  } else {
+    self.doc.load("")
+    self.fields.clear()
+    self.save.set(SaveState::Saved)
+    self.sync()
+    match self.tree.first_doc(kozo_core::folder_of(path)) {
+      Some(d) => self.open_doc(d.path)
+      None => ()
+    }
+  }
+}
+
+///| `m` in the drawer where `path` was: its title as the document now says it.
+fn App::update_meta(self : App, path : String, m : kozo_core::DocMeta) -> Unit {
+  if path == m.path && self.tree.set_title(path, m.title) {
+    self.bump()
+  }
 }
 
 ///| The pixel size of a media block's file, when the server said it.
@@ -1128,6 +1437,7 @@ pub fn mock_app(
   signed_in~ : Bool = true,
   choose_server~ : Bool = false,
   providers? : Array[kozo_core::Provider],
+  open~ : String = "notes/paper-and-ink.md",
 ) -> (App, kozo_core::MockServer) {
   let server = kozo_core::MockServer::new(signed_in~)
   match providers {
@@ -1140,6 +1450,8 @@ pub fn mock_app(
     }
   })
   let app = App::new(worker, origin~, media_root~, choose_server~)
+  // The fixture's showcase document opens first (a real server's workspace opens its first document).
+  app.open_first.v = open
   // Signing in, here, is the mock's session coming back.
   app.sign_in.v = fn(_url : String) {
     server.set_signed_in(true)

@@ -2,6 +2,7 @@
 // new workspace, its members and invites, API tokens for agents, and moving a document. Inside them every control is
 // the flat, solid kind (one layer of glass, never glass on glass). Storage is the instance's, never shown here.
 
+import "headless"
 import "icons"
 import "kozo_core"
 import "lg"
@@ -53,7 +54,7 @@ fn build_drawer(root : view::View, app : App) -> Unit {
       <lg::Button in={f} height={footer_h(f)} flat label="Import" on_press=>{ app.notice.set("Drop a .md or .zip file on the page to import it.") } />
     }}
   >
-    <DrawerBody app={app} />
+    <DrawerBody app={app} root={root} />
   </lg::Drawer>
 }
 
@@ -66,9 +67,9 @@ pub fn role_label(role : String) -> String {
   }
 }
 
-fn DrawerBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+fn DrawerBody(parent : view::View, app~ : App, root~ : view::View, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(body : view::View) -> Unit {
-    body.gap(14.0)
+    body.gap(12.0).fill()
     // Workspaces.
     ignore(lg::liquid_list_node(
       body,
@@ -88,64 +89,226 @@ fn DrawerBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
       header=fn() { "WORKSPACES" },
       flat=true,
     ))
-    <lg::TextField in={body} field={app.query} placeholder="Search documents" clearable flat />
-    body.pick(
-      fn() { app.hits.get().length() > 0 || kozo_core::trim(app.query.text()) != "" },
-      fn(v : view::View, searching : Bool) -> Unit {
-        if searching {
-          ignore(lg::liquid_list_node(v, fn() {
-            let rows : Array[lg::LiquidListRow] = []
-            for h in app.hits.get() {
-              let path = h.doc.path
-              rows.push(lg::LiquidListRow::new(title=h.doc.title, subtitle=h.snippet, on_press=fn() {
-                app.drawer.set(false)
-                app.open_doc(path)
-              }))
-            }
-            rows
-          }, header=fn() { "RESULTS" }, flat=true))
-        } else {
-          doc_tree(v, app)
-        }
-      },
-      at_once=true,
-    )
+    // Find or filter, and the two things made here.
+    body.box(fn(bar : view::View) -> Unit {
+      bar.row(true).align_items(view::Along::Middle).gap(4.0)
+      bar.box(fn(f : view::View) -> Unit {
+        f.grow(1.0).basis(0.0).min_width(0.0)
+        ignore(<lg::TextField in={f} field={app.query} placeholder="Filter or search" clearable flat />)
+      })
+      tool_button(bar, "folder-plus", "New folder", fn() { app.folder_sheet(SheetKind::NewFolder, "") })
+      tool_button(bar, "compose", "New document", fn() { app.new_doc() })
+    })
+    // The documents, a folder at a time; only the rows in sight are made.
+    body.box(fn(list : view::View) -> Unit {
+      list.fill()
+      ignore(list.list_reused(
+        fn() { app.row_keys() },
+        fn(slot : view::View, key : () -> String) -> Unit { tree_row(slot, root, app, key) },
+        est=tree_row_h,
+        shape=fn(k : String) -> Int { if k.starts_with("f:") { 0 } else if k.starts_with("d:") { 1 } else { 2 } },
+        foot=fn(foot : view::View) -> Unit { drawer_foot(foot, app) },
+      ))
+    })
   })
 }
 
-///| Documents by folder, the open one marked; then the trash.
-fn doc_tree(v : view::View, app : App) -> Unit {
-  v.gap(14.0)
-  v.each(
-    fn() { folders_of(app.docs.get()) },
-    fn(f : String) -> String { f },
-    fn(slot : view::View, folder : signals::Signal[String]) -> Unit {
-      let name = folder.untracked()
-      ignore(lg::liquid_list_node(
-        slot,
-        fn() {
-          let rows : Array[lg::LiquidListRow] = []
-          for d in app.docs.get() {
-            if d.folder() == name {
-              let path = d.path
-              let open = match app.meta.get() {
-                Some(m) => m.path == path
-                None => false
-              }
-              rows.push(lg::LiquidListRow::new(title=d.title, icon=icon("file-text"), active=open, on_press=fn() {
-                app.drawer.set(false)
-                app.open_doc(path)
-              }))
+///| A flat icon button of the drawer's toolbar (one layer of glass: the drawer's).
+fn tool_button(bar : view::View, name : String, label : String, press : () -> Unit) -> Unit {
+  bar.box(fn(slot : view::View) -> Unit {
+    slot.shrink(0.0)
+    tool_button_in(slot, name, label, press)
+  })
+}
+
+fn tool_button_in(bar : view::View, name : String, label : String, press : () -> Unit) -> Unit {
+  ignore(lg::Button(bar, label=label, on_press=press, flat=true, ghost=true, height=32.0, pad_x=8.0, children=fn(c : view::View) -> Unit {
+    ignore(icons::icon_node(c, name, size=17.0, ink=fn() { lg::colors_in(c).content }))
+  }))
+}
+
+///| One line of the folder tree: its height (fixed: the list is windowed by it).
+pub let tree_row_h : Double = 34.0
+
+///| How far each level of folders steps in, and the most levels shown so (deeper ones line up with the 6th).
+let tree_indent : Double = 14.0
+
+let tree_indent_most : Int = 6
+
+fn indent_of(depth : Int) -> Double {
+  (if depth > tree_indent_most { tree_indent_most } else { depth }).to_double() * tree_indent
+}
+
+///| A line of the tree, made once for its kind and taken again for other keys of that kind as the list scrolls: what
+///| it shows follows `key()`.
+fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String) -> Unit {
+  let row = fn() -> Option[kozo_core::TreeRow] { app.row_of(key()) }
+  let kind = signals::untracked(key).slice(0, 1)
+  slot.box(fn(line : view::View) -> Unit {
+    line.row(true).align_items(view::Along::Middle).height(tree_row_h).gap(2.0)
+    let main = headless::button(
+      line,
+      fn() {
+        match row() {
+          Some(kozo_core::TreeRow::FolderRow(_, name, _, open, _)) => if open { "Close folder \{name}" } else { "Open folder \{name}" }
+          Some(kozo_core::TreeRow::DocRow(d, _)) => d.title
+          Some(kozo_core::TreeRow::MoreRow(_, _, _)) => "Show more"
+          None => ""
+        }
+      },
+      fn(_e) -> Unit {
+        match row() {
+          Some(kozo_core::TreeRow::FolderRow(path, _, _, _, _)) =>
+          // Found by a filter: shown where it is in the tree.
+          if kozo_core::trim(app.query.text()) != "" {
+            app.query.set("")
+            app.reveal_path(path + "/")
+            if !app.tree.node(path).expanded {
+              app.toggle_folder(path)
             }
+          } else {
+            app.toggle_folder(path)
           }
-          rows
+          Some(kozo_core::TreeRow::DocRow(d, _)) => {
+            app.drawer.set(false)
+            app.open_doc(d.path)
+          }
+          Some(kozo_core::TreeRow::MoreRow(folder, _, _)) => app.load_folder(folder, more=true)
+          None => ()
+        }
+      },
+      fn(r : view::View, btn : headless::Button) -> Unit {
+        r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_h).gap(7.0).radius(9.0)
+        r.padding(fn() {
+          let depth = match row() {
+            Some(x) => x.depth()
+            None => 0
+          }
+          (8.0 + indent_of(depth), 0.0, 8.0, 0.0)
+        })
+        r.ground(fn() {
+          let pal = lg::surface_in(r)
+          let active = match row() {
+            Some(kozo_core::TreeRow::DocRow(d, _)) => d.path == app.open_path()
+            _ => false
+          }
+          if active {
+            pal.row_selected
+          } else if btn.pressed() || btn.hovered() {
+            pal.row_hover
+          } else {
+            0L
+          }
+        })
+        r.ring_inset_is(true).ring(fn() { if btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+        // A folder's disclosure, turned a quarter while it is open.
+        if kind == "f" {
+          r.box(fn(ch : view::View) -> Unit {
+            ch.width(12.0).height(12.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
+            icons::icon_node(ch, "chevron-right", size=12.0, ink=fn() { lg::alpha(lg::colors_in(ch).content, 0.5) }).turn(fn() {
+              match row() {
+                Some(kozo_core::TreeRow::FolderRow(_, _, _, true, _)) => 1.5707963267948966
+                _ => 0.0
+              }
+            })
+            |> ignore
+          })
+        }
+        r.box(fn(ic : view::View) -> Unit {
+          ic.shrink(0.0)
+          let name = match kind {
+            "f" => "folder"
+            "d" => "file-text"
+            _ => "more-horizontal"
+          }
+          ignore(icons::icon_node(ic, name, size=15.0, ink=fn() { lg::alpha(lg::colors_in(ic).content, if kind == "d" { 0.62 } else { 0.72 }) }))
+        })
+        r.box(fn(w : view::View) -> Unit {
+          w.grow(1.0).min_width(0.0)
+          w
+          .words(
+            fn() {
+              match row() {
+                Some(kozo_core::TreeRow::FolderRow(_, name, _, _, loading)) => if loading { name + " …" } else { name }
+                Some(kozo_core::TreeRow::DocRow(d, _)) => d.title
+                Some(kozo_core::TreeRow::MoreRow(_, _, loading)) => if loading { "Loading…" } else { "Show more" }
+                None => ""
+              }
+            },
+            look=lg::words_at(13.5, weight=if kind == "f" { 560 } else { 430 }),
+          )
+          .allow_ellipsis(true)
+          .ink(fn() { lg::alpha(lg::colors_in(w).content, if kind == "m" { 0.6 } else { 0.92 }) })
+        })
+      },
+    )
+    // A folder's own actions, beside it: new document or folder in it, rename or move, delete.
+    if kind == "f" {
+      let path = fn() -> String {
+        match row() {
+          Some(kozo_core::TreeRow::FolderRow(p, _, _, _, _)) => p
+          _ => ""
+        }
+      }
+      line.box(fn(more : view::View) -> Unit {
+        more.shrink(0.0)
+        let menu = folder_menu_button(more, root, app, path)
+        let reveal = headless::hover_reveal(line, more, also=[menu], always=fn() { app.folder_menu.get() == path() && path() != "" || more.window_w() < 600.0 })
+        more.alpha(fn() { if reveal.shown() { 1.0 } else { 0.0 } })
+      })
+    }
+    ignore(main)
+  })
+}
+
+fn folder_menu_button(parent : view::View, root : view::View, app : App, path : () -> String) -> view::View {
+  lg::liquid_popover_button_node(
+    parent,
+    root,
+    fn() { path() != "" && app.folder_menu.get() == path() },
+    fn(on : Bool) { app.folder_menu.set(if on { path() } else { "" }) },
+    fn() { "Folder actions" },
+    fn(c : view::View) -> Unit {
+      ignore(lg::liquid_list_node(
+        c,
+        fn() {
+          let at = path()
+          [
+            lg::LiquidListRow::new(title="New document here", icon=icon("compose"), on_press=fn() {
+              app.folder_menu.set("")
+              app.new_doc(folder=at)
+            }),
+            lg::LiquidListRow::new(title="New folder inside", icon=icon("folder-plus"), on_press=fn() {
+              app.folder_sheet(SheetKind::NewFolder, at)
+            }),
+            lg::LiquidListRow::new(title="Rename or move…", icon=icon("pen"), on_press=fn() {
+              app.folder_sheet(SheetKind::MoveFolder, at)
+            }),
+            lg::LiquidListRow::new(title="Delete…", icon=icon("trash"), destructive=true, on_press=fn() {
+              app.folder_sheet(SheetKind::DeleteFolder, at)
+            }),
+          ]
         },
-        header=fn() { if name == "" { "DOCUMENTS" } else { kozo_core::ascii_upper(name) } },
+        header=fn() { path() },
         flat=true,
       ))
     },
-    at_once=true,
+    icon=fn(v : view::View, ink : () -> Int64) { ignore(icons::icon_node(v, "more-horizontal", size=15.0, ink~)) },
+    show_label=false,
+    flat=true,
+    ghost=true,
+    height=28.0,
+    pad_x=6.0,
+    content_label=fn() { "Folder actions" },
+    placement=headless::Placement::BelowEnd,
+    width=248.0,
+    radius=22.0,
   )
+}
+
+///| Below the documents, scrolling with them: the trash, then the workspace's people, the agents' tokens, the way out.
+fn drawer_foot(v : view::View, app : App) -> Unit {
+  v.gap(14.0).padding((0.0, 14.0, 0.0, 4.0))
   ignore(lg::liquid_list_node(
     v,
     fn() {
@@ -170,7 +333,6 @@ fn doc_tree(v : view::View, app : App) -> Unit {
     },
     flat=true,
   ))
-  // The workspace's people, the agents' tokens, and the way out.
   ignore(lg::liquid_list_node(
     v,
     fn() {
@@ -193,18 +355,6 @@ fn doc_tree(v : view::View, app : App) -> Unit {
   ))
 }
 
-fn folders_of(docs : Array[kozo_core::DocMeta]) -> Array[String] {
-  let out : Array[String] = []
-  for d in docs {
-    if !out.contains(d.folder()) {
-      out.push(d.folder())
-    }
-  }
-  // Loose documents first, then folders by name.
-  out.sort()
-  out
-}
-
 // --- the command palette ----------------------------------------------------------------
 
 ///| One thing the palette can do.
@@ -217,7 +367,7 @@ struct Command {
 
 fn commands(app : App) -> Array[Command] {
   let out : Array[Command] = []
-  for d in app.docs.get() {
+  for d in app.loaded_docs() {
     let path = d.path
     out.push(Command::{ title: d.title, detail: path, icon: "file-text", run: fn() { app.open_doc(path) } })
   }
@@ -864,6 +1014,99 @@ fn MoveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
       }
     })
     caption(body, fn() { "Its file in the workspace, e.g. notes/paper-and-ink.md. Links shared from it keep working." }, size=12.0, weight=450, alpha=0.55)
+  })
+}
+
+// --- folders: a new one, renamed or moved, deleted ----------------------------------------
+
+fn where_label(folder : String) -> String {
+  if folder == "" { "At the top of the workspace." } else { "In \{folder}." }
+}
+
+fn build_folder_sheets(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::NewFolder}
+    on_close=>{app.sheet.set(SheetKind::NoSheet)}
+    title="New folder"
+    width={440.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.sheet.set(SheetKind::NoSheet) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Create" on_press=>{ app.create_folder() } />
+    }}
+  >
+    <FolderNameBody app={app} placeholder="Folder name" hint=>{ where_label(app.folder_target.get()) } on_enter=>{ app.create_folder() } />
+  </lg::Sheet>
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::MoveFolder}
+    on_close=>{app.sheet.set(SheetKind::NoSheet)}
+    title="Rename or move folder"
+    width={480.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.sheet.set(SheetKind::NoSheet) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Move" on_press=>{ app.move_folder() } />
+    }}
+  >
+    <FolderNameBody
+      app={app}
+      placeholder="folder/name"
+      hint=>{ "Everything in it moves along. Links shared from its documents keep working." }
+      on_enter=>{ app.move_folder() }
+    />
+  </lg::Sheet>
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::DeleteFolder}
+    on_close=>{app.sheet.set(SheetKind::NoSheet)}
+    title_by=>{ "Delete \{kozo_core::base_of(app.folder_target.get())}?" }
+    width={440.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.sheet.set(SheetKind::NoSheet) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Move to trash" on_press=>{ app.delete_folder() } />
+    }}
+  >
+    <DeleteFolderBody app={app} />
+  </lg::Sheet>
+}
+
+fn FolderNameBody(
+  parent : view::View,
+  app~ : App,
+  placeholder~ : String,
+  hint~ : () -> String,
+  on_enter~ : () -> Unit,
+  loc~ : String = "",
+) -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(10.0)
+    let input = <lg::TextField in={body} field={app.folder_field} placeholder={placeholder} flat />
+    ignore(ui::after(body, 16.0, fn() { app.folder_field.focus() }))
+    input.on_focused_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_enter {
+        on_enter()
+        true
+      } else {
+        false
+      }
+    })
+    caption(body, hint, size=12.0, weight=450, alpha=0.55)
+  })
+}
+
+fn DeleteFolderBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(10.0)
+    caption(
+      body,
+      fn() { "\{app.folder_target.get()} and the folders in it go. Its documents go to the trash: restore any of them from there, back to its folder." },
+      size=13.0,
+      weight=450,
+      alpha=0.75,
+    )
   })
 }
 
