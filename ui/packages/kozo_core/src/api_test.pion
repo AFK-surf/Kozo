@@ -512,6 +512,17 @@ test "media, interchange and share answers decode into events" {
   }
 }
 
+test "an empty 2xx answer to a public link still answers its switch" {
+  match one(ApiCmd::CreateShare("w", "notes/a.md"), 200, "") {
+    ApiEvent::Failed(op, msg) => debug_assert(op == "share.create" && msg == "empty response", op)
+    _ => debug_assert(false, "share.create empty")
+  }
+  match one(ApiCmd::RevokeShare("w", "tk_1"), 204, "") {
+    ApiEvent::ShareRevoked(w, t) => debug_assert(w == "w" && t == "tk_1", t)
+    _ => debug_assert(false, "share.revoke empty")
+  }
+}
+
 test "SSE events decode by their event name" {
   match decode_sse("w", "doc.changed", "{\"path\":\"notes/a.md\",\"rev\":\"r\",\"actor\":\"usr_1\",\"ts\":1}") {
     Some(ApiEvent::DocChanged(w, p, r)) => debug_assert(w == "w" && p == "notes/a.md" && r == "r", "changed")
