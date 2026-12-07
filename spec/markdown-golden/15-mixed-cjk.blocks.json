@@ -1,0 +1,86 @@
+{
+  "frontmatter": {
+    "id": null,
+    "title": "中英文混排 Mixed",
+    "font": "sans",
+    "tags": [],
+    "raw": "---\ntitle: 中英文混排 Mixed\nfont: sans\ntags: []\n---\n\n"
+  },
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "为什么用 Markdown？",
+      "raw": "## 为什么用 Markdown？\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "Kozo 把文档存成普通的 `.md` 文件，any editor can open it。\n标点「」、emoji 👩‍💻 与 full-width ＡＢＣ 都原样保留。",
+      "raw": "Kozo 把文档存成普通的 `.md` 文件，any editor can open it。\n标点「」、emoji 👩‍💻 与 full-width ＡＢＣ 都原样保留。\n\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "本地 Local FS",
+      "raw": "- 本地 Local FS\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "远程 SSH / SFTP",
+      "raw": "- 远程 SSH / SFTP\n\n"
+    },
+    {
+      "type": "ordered_item",
+      "indent": 0,
+      "number": 1,
+      "text": "打开 open",
+      "raw": "1. 打开 open\n"
+    },
+    {
+      "type": "ordered_item",
+      "indent": 0,
+      "number": 2,
+      "text": "写作 write",
+      "raw": "2. 写作 write\n\n"
+    },
+    {
+      "type": "check_item",
+      "indent": 0,
+      "checked": true,
+      "text": "无损 round-trip",
+      "raw": "- [x] 无损 round-trip\n\n"
+    },
+    {
+      "type": "blockquote",
+      "text": "纸上得来终觉浅，\n绝知此事要躬行。",
+      "raw": "> 纸上得来终觉浅，\n> 绝知此事要躬行。\n\n"
+    },
+    {
+      "type": "divider",
+      "raw": "---\n\n"
+    },
+    {
+      "type": "code_block",
+      "lang": "",
+      "text": "代码 code",
+      "raw": "```\n代码 code\n```\n\n"
+    },
+    {
+      "type": "image",
+      "alt": "图",
+      "src": "assets/ab/ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f.webp",
+      "raw": "![图](assets/ab/ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f.webp)\n"
+    },
+    {
+      "type": "video",
+      "alt": "片",
+      "src": "assets/c0/c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de.mov",
+      "raw": "![片](assets/c0/c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de.mov)\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "| 列 | Col |\n|---|---|\n| 一 | 1 |\n"
+    }
+  ]
+}

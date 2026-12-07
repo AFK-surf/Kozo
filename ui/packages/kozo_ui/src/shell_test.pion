@@ -1,0 +1,40 @@
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+fn tester(shell : Shell, w : Double, h : Double) -> ui::Tester {
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_shell(root, shell) }, w=w, h=h, theme=lg::ui_theme)
+  t.frame()
+  t.frame()
+  t
+}
+
+// Desktop, phone, and a window shorter than the document (which then scrolls).
+let sizes : Array[(Double, Double)] = [(1200.0, 800.0), (390.0, 844.0), (900.0, 260.0)]
+
+test "every font and paper passes the Apple UI gate at every size" {
+  for size in sizes {
+    let shell = Shell::new()
+    let t = tester(shell, size.0, size.1)
+    lg::assert_apple_ui(t, label="kozo_shell")
+    for f in kozo_core::font_presets {
+      t.click(view::Role::Button, label=font_label(f))
+      t.frames(30)
+      debug_assert(shell.font.untracked() == f, "pressing \{font_label(f)} sets the font")
+      for p in kozo_core::paper_themes {
+        t.click(view::Role::Button, label=theme_label(p))
+        t.frames(30)
+        debug_assert(shell.theme.untracked() == p, "pressing \{theme_label(p)} sets the paper")
+        lg::assert_apple_ui(t, label="kozo_shell")
+      }
+    }
+    t.dispose()
+  }
+}
+
+test "the chrome is exactly two floating glass islands" {
+  let t = tester(Shell::new(), 1200.0, 800.0)
+  debug_assert(lg::count_liquid_glass(t) == 2, "glass islands: \{lg::count_liquid_glass(t)}")
+  t.dispose()
+}

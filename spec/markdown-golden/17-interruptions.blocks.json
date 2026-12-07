@@ -1,0 +1,43 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "paragraph",
+      "text": "A leading blank line belongs to the first block.",
+      "raw": "\nA leading blank line belongs to the first block.\n"
+    },
+    {
+      "type": "heading",
+      "level": 2,
+      "text": "A heading ends a paragraph",
+      "raw": "## A heading ends a paragraph\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "So does a list:",
+      "raw": "So does a list:\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "item",
+      "raw": "- item\n"
+    },
+    {
+      "type": "blockquote",
+      "text": "and a quote",
+      "raw": "> and a quote\n"
+    },
+    {
+      "type": "code_block",
+      "lang": "",
+      "text": "code",
+      "raw": "```\ncode\n```\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "It was\n2026. A year, not a list item.",
+      "raw": "It was\n2026. A year, not a list item.\n"
+    }
+  ]
+}

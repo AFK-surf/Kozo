@@ -1,0 +1,12 @@
+# wasm32 entry point, outside the workspace. Its pins must equal ui/pion.toml's (scripts/check-ci-policy.sh).
+[package]
+name = "kozo_web"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+kozo_ui = { path = "../kozo_ui" }
+host_web = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/host_web" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/lg" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/view" }

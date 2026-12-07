@@ -1,0 +1,73 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "first",
+      "raw": "- first\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 1,
+      "text": "nested",
+      "raw": "  - nested\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 2,
+      "text": "deeper",
+      "raw": "    - deeper\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "second, wrapped\nonto another line",
+      "raw": "- second, wrapped\n  onto another line\n\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "loose star",
+      "raw": "* loose star\n\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "plus",
+      "raw": "+ plus\n\n"
+    },
+    {
+      "type": "ordered_item",
+      "indent": 0,
+      "number": 1,
+      "text": "one",
+      "raw": "1. one\n"
+    },
+    {
+      "type": "ordered_item",
+      "indent": 0,
+      "number": 2,
+      "text": "two",
+      "raw": "2. two\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 1,
+      "text": "under two",
+      "raw": "   - under two\n"
+    },
+    {
+      "type": "ordered_item",
+      "indent": 0,
+      "number": 10,
+      "text": "ten",
+      "raw": "10. ten\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "After the lists.",
+      "raw": "After the lists.\n"
+    }
+  ]
+}

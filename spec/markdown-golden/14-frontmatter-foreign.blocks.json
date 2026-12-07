@@ -1,0 +1,20 @@
+{
+  "frontmatter": {
+    "id": null,
+    "title": "Imported note",
+    "font": null,
+    "tags": [],
+    "raw": "---\ntitle: Imported note\naliases:\n  - kept verbatim\nfont: comic\n---\n"
+  },
+  "blocks": [
+    {
+      "type": "paragraph",
+      "text": "Unknown keys and fonts are preserved in `raw`, not interpreted.",
+      "raw": "Unknown keys and fonts are preserved in `raw`, not interpreted.\n\n"
+    },
+    {
+      "type": "divider",
+      "raw": "---\n"
+    }
+  ]
+}

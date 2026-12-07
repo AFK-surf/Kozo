@@ -1,0 +1,39 @@
+///| The choices a reader or writer makes about how a document looks.
+
+///| Font of a document, stored in its frontmatter as `font`.
+#derive(Eq)
+pub enum FontPreset {
+  Sans
+  Serif
+  Mono
+}
+
+pub let font_presets : Array[FontPreset] = [FontPreset::Sans, FontPreset::Serif, FontPreset::Mono]
+
+///| The frontmatter spelling.
+pub fn FontPreset::name(self : FontPreset) -> String {
+  match self {
+    FontPreset::Sans => "sans"
+    FontPreset::Serif => "serif"
+    FontPreset::Mono => "mono"
+  }
+}
+
+pub fn FontPreset::of_name(name : String) -> Option[FontPreset] {
+  for f in font_presets {
+    if f.name() == name {
+      return Some(f)
+    }
+  }
+  None
+}
+
+///| Paper the document is drawn on.
+#derive(Eq)
+pub enum PaperTheme {
+  Light
+  Dark
+  Sepia
+}
+
+pub let paper_themes : Array[PaperTheme] = [PaperTheme::Light, PaperTheme::Dark, PaperTheme::Sepia]

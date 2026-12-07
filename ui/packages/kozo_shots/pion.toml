@@ -1,0 +1,28 @@
+[package]
+name = "kozo_shots"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+kozo_core = { path = "../kozo_core" }
+kozo_ui = { path = "../kozo_ui" }
+film = { workspace = true }
+host = { workspace = true }
+lg = { workspace = true }
+ui = { workspace = true }
+view = { workspace = true }
+
+[link.macos]
+frameworks = [
+  "Foundation",
+  "Cocoa",
+  "Metal",
+  "QuartzCore",
+  "CoreText",
+  "CoreGraphics",
+  "ImageIO",
+  "AVFoundation",
+  "CoreMedia",
+  "CoreVideo",
+  "WebKit",
+]

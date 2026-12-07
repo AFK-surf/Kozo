@@ -1,0 +1,42 @@
+fn with_block(block : String) -> String {
+  "{\"frontmatter\":null,\"blocks\":[\{block}]}"
+}
+
+fn error_of(source : String) -> String {
+  match document_of_json(source) {
+    Ok(_) => ""
+    Err(e) => e
+  }
+}
+
+test "font presets round-trip through their frontmatter names" {
+  for f in font_presets {
+    debug_assert(FontPreset::of_name(f.name()) == Some(f), f.name())
+  }
+  debug_assert(FontPreset::of_name("comic") is None, "unknown font")
+}
+
+test "the block set is closed at 11 types" {
+  debug_assert(block_types.length() == 11, "11 types")
+}
+
+test "a document keeps its source" {
+  let source = "{\"frontmatter\":{\"id\":null,\"title\":\"t\",\"font\":\"serif\",\"tags\":[\"a\"],\"raw\":\"---\\n---\\n\"},\"blocks\":[{\"type\":\"heading\",\"level\":2,\"text\":\"Hi\",\"raw\":\"## Hi\\n\\n\"},{\"type\":\"divider\",\"raw\":\"---\\n\"}]}"
+  match document_of_json(source) {
+    Ok(doc) => {
+      debug_assert(doc.serialize() == "---\n---\n## Hi\n\n---\n", "lossless")
+      debug_assert(doc.blocks[0].block == Block::Heading(2, "Hi"), "heading")
+    }
+    Err(e) => debug_assert(false, e)
+  }
+}
+
+test "anything outside the schema is refused" {
+  debug_assert(error_of(with_block("{\"type\":\"table\",\"raw\":\"\"}")) == "unknown block type `table`", "type")
+  debug_assert(error_of(with_block("{\"type\":\"divider\",\"raw\":\"\",\"x\":1}")) == "unknown field `x`", "extra")
+  debug_assert(error_of(with_block("{\"type\":\"paragraph\",\"raw\":\"\"}")) == "missing field `text`", "missing")
+  debug_assert(
+    error_of(with_block("{\"type\":\"heading\",\"level\":7,\"text\":\"\",\"raw\":\"\"}")) == "heading level 7",
+    "level",
+  )
+}

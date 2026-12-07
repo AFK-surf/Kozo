@@ -1,0 +1,25 @@
+{
+  "frontmatter": {
+    "id": "01JEXAMPLE0000000000000000",
+    "title": "晨间笔记: 第一篇",
+    "font": "serif",
+    "tags": [
+      "日记",
+      "writing"
+    ],
+    "raw": "---\nid: 01JEXAMPLE0000000000000000\ntitle: \"晨间笔记: 第一篇\"\nfont: serif\ntags: [日记, writing]\n---\n\n"
+  },
+  "blocks": [
+    {
+      "type": "heading",
+      "level": 1,
+      "text": "晨间笔记",
+      "raw": "# 晨间笔记\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "正文。",
+      "raw": "正文。\n"
+    }
+  ]
+}

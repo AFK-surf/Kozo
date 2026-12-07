@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Kozo's CI rules on top of the vendored Pion linter: kozo_rules.py ROOT [--self-test]"""
+import pathlib
+import re
+import sys
+
+CI = ".github/workflows/ci.yml"
+LANES = "scripts/ci-lanes.sh"
+BEAMC = "scripts/fetch-beamc.sh"
+BUILD = "scripts/build-server-beamc.sh"
+PION = "scripts/pion-env.sh"
+UI = "ui/pion.toml"
+WEB = "ui/packages/kozo_web/pion.toml"
+AGENTS = "AGENTS.md"
+FILES = [CI, LANES, BEAMC, BUILD, PION, UI, WEB, AGENTS]
+
+LANE_COMMANDS = [
+    "gleam format --check src test",
+    "gleam build --warnings-as-errors",
+    "gleam test",
+    "scripts/build-server-beamc.sh",
+    "scripts/smoke-beamc.sh",
+    'grep -rn "Glass::liquid" ui/',
+    '"$PIONC" fmt --check',
+    '"$PIONC" check --locked',
+    '"$PIONC" test --locked --only-pkg ui/packages/kozo_core',
+    '"$PIONC" test --locked --only-pkg ui/packages/kozo_ui',
+    "kozo_golden -- spec/markdown-golden",
+    "web build --json",
+]
+
+
+def check(files):
+    errors = []
+
+    def need(ok, message):
+        if not ok:
+            errors.append(message)
+
+    ci, lanes = files[CI], files[LANES]
+    workflows = [f for f in files if f.startswith(".github/workflows/")]
+    need(workflows == [CI], f"{CI} must be the only workflow, found {workflows}")
+    jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
+    need(jobs == ["ci"], f"ci.yml must have the single job `ci`, found {jobs}")
+    need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
+    need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "timeout-minutes must be 3")
+    need("continue-on-error" not in ci, "no continue-on-error")
+    need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run both lanes of ci-lanes.sh")
+    for command in LANE_COMMANDS:
+        need(command in lanes, f"ci-lanes.sh no longer runs `{command}`")
+    for name in (CI, LANES, BEAMC, BUILD):
+        need("cargo" not in files[name], f"{name}: beamc is never built from source")
+        need(not re.search(r"[})]\s*\|\|\s*\w+=|\|\|\s*(true|:)\s*$", strip_kills(files[name]), re.M),
+             f"{name}: a failing status is swallowed")
+
+    # AGENTS.md's "Pinned baseline" is the source of every version.
+    pins = dict(re.findall(r"`(invar|pion|gleam|otp|beamc)` `([^`]+)`", files[AGENTS]))
+    need(len(pins) == 5, f"AGENTS.md must pin invar, pion, gleam, otp and beamc, found {pins}")
+
+    def pinned(name, pattern, pin):
+        found = set(re.findall(pattern, files[name]))
+        need(found == {pins.get(pin)}, f"{name}: {pin} is {sorted(found)}, AGENTS.md says {pins.get(pin)}")
+
+    pinned(CI, r'OTP_VERSION: "([^"]+)"', "otp")
+    pinned(CI, r'GLEAM_VERSION: "([^"]+)"', "gleam")
+    pinned(BEAMC, r"^VERSION=(\S+)".replace("^", "(?m)^"), "beamc")
+    pinned(BUILD, r"/beamc-(v[\d.]+\d)", "beamc")
+    pinned(PION, r"PION_REV=(\w+)", "pion")
+    pinned(PION, r"INVAR_REV=(\w+)", "invar")
+    for manifest in (UI, WEB):
+        pinned(manifest, r'invar\.git", rev = "(\w+)"', "invar")
+    return errors
+
+
+def strip_kills(text):
+    """Cleanup of processes that may already be gone is the one allowed `|| true`."""
+    return "\n".join(line for line in text.splitlines() if "kill -" not in line and "2>/dev/null || true" not in line)
+
+
+def load(root):
+    files = {name: (root / name).read_text(encoding="utf-8") for name in FILES}
+    for path in sorted((root / ".github/workflows").iterdir()):
+        files.setdefault(f".github/workflows/{path.name}", path.read_text(encoding="utf-8"))
+    return files
+
+
+def self_test(files):
+    mutations = [
+        ("second job", CI, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
+        ("longer timeout", CI, "timeout-minutes: 3", "timeout-minutes: 5"),
+        ("one lane only", CI, "run: bash scripts/ci-lanes.sh\n", "run: bash scripts/ci-lanes.sh ui\n"),
+        ("swallowed failure", LANES, "  step scripts/smoke-beamc.sh\n", "  step scripts/smoke-beamc.sh || true\n"),
+        ("beamc from source", BEAMC, None, "\ncargo build --release\n"),
+        ("gleam drift", CI, 'GLEAM_VERSION: "', 'GLEAM_VERSION: "9'),
+        ("otp drift", CI, 'OTP_VERSION: "', 'OTP_VERSION: "9'),
+        ("beamc drift", BEAMC, "\nVERSION=v", "\nVERSION=v9"),
+        ("pion drift", PION, "PION_REV=", "PION_REV=0"),
+        ("invar drift", WEB, 'rev = "', 'rev = "0'),
+    ] + [(f"no `{c}`", LANES, c, "true") for c in LANE_COMMANDS]
+    failed = 0
+    for label, name, old, new in mutations:
+        text = files[name]
+        assert old is None or old in text, (label, old)
+        mutated = text + new if old is None else text.replace(old, new)
+        rejected = bool(check({**files, name: mutated}))
+        failed += not rejected
+        print(("PASS" if rejected else "FAIL"), "rejects:", label)
+    return failed
+
+
+def main():
+    files = load(pathlib.Path(sys.argv[1]))
+    errors = check(files)
+    for e in errors:
+        print("FAIL", e)
+    if errors:
+        return 1
+    print("PASS Kozo CI policy and version pins")
+    return 1 if "--self-test" in sys.argv[2:] and self_test(files) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

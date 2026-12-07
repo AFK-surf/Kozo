@@ -1,0 +1,12 @@
+// Kozo in the browser (wasm32 + WebGL2).
+
+import "host_web"
+import "kozo_ui"
+import "lg"
+import "ui"
+import "view"
+
+fn main() -> Unit {
+  host_web::install()
+  ui::run("Kozo", fn(root : view::View) { kozo_ui::build_shell(root, kozo_ui::Shell::new()) }, theme=lg::ui_theme)
+}

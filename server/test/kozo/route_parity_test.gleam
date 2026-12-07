@@ -1,0 +1,152 @@
+//// AGENTS.md §1.4: no business route may exist outside `ops.gleam`.
+
+import gleam/dict
+import gleam/dynamic/decode
+import gleam/http.{Delete, Get, Patch, Post, Put}
+import gleam/json
+import gleam/list
+import gleam/option.{Some}
+import gleam/string
+import kozo/http/router.{InfraRoute, MethodNotAllowed, NotFound, OpRoute}
+import kozo/mcp
+import kozo/openapi
+import kozo/ops
+import simplifile
+import wisp/simulate
+
+/// The only non-business routes the project allows.  Growing this list is an
+/// architecture decision, not a way to make the test pass.
+const allowed_infra = [
+  "GET /healthz", "GET /api/v1/openapi.json", "POST /mcp",
+  // static assets
+  "GET /", "GET /assets/{file}",
+  // GitHub OAuth
+  "GET /auth/github/login", "GET /auth/github/callback",
+  // public share and media bytes
+  "GET /s/{token}", "GET /s/{token}/assets/{hash}",
+  "GET /media/{workspace}/{hash}",
+]
+
+fn segments(path: String) -> List(String) {
+  string.split(path, "/") |> list.drop(1)
+}
+
+pub fn infra_routes_are_whitelisted_test() {
+  use #(method, path, _) <- list.each(router.infra_routes())
+  let route = http.method_to_string(method) |> string.uppercase
+  assert list.contains(allowed_infra, route <> " " <> path) as path
+}
+
+pub fn every_operation_is_routed_under_api_v1_test() {
+  use op <- list.each(ops.all())
+  assert string.starts_with(op.path, "/api/v1/") as op.name
+  let assert OpRoute(found, _) = router.route(op.method, segments(op.path))
+    as op.name
+  assert found.name == op.name
+}
+
+pub fn operations_are_unambiguous_test() {
+  let names = list.map(ops.all(), fn(op) { op.name })
+  let tools = list.map(ops.all(), ops.tool_name)
+  let routes = list.map(ops.all(), fn(op) { #(op.method, op.path) })
+  assert list.unique(names) == names
+  assert list.unique(tools) == tools
+  assert list.unique(routes) == routes
+}
+
+/// Path parameters in the template and in `params` are the same set.
+pub fn path_parameters_are_declared_test() {
+  use op <- list.each(ops.all())
+  let in_path =
+    segments(op.path)
+    |> list.filter(string.starts_with(_, "{"))
+    |> list.map(fn(s) { s |> string.drop_start(1) |> string.drop_end(1) })
+  let declared =
+    list.filter(op.params, fn(p) { p.location == ops.Path })
+    |> list.map(fn(p) { p.name })
+  assert list.sort(in_path, string.compare)
+    == list.sort(declared, string.compare)
+    as op.name
+}
+
+/// Only `route` may turn a path into behaviour, so a handler elsewhere that
+/// reads the path is a route the tests above cannot see.
+pub fn only_the_router_reads_request_paths_test() {
+  let assert Ok(files) = simplifile.get_files("src")
+  let offenders =
+    list.filter(files, fn(file) {
+      let assert Ok(text) = simplifile.read(file)
+      file != "src/kozo/http/router.gleam"
+      && list.any(
+        ["path_segments", "req.path", "request.path"],
+        string.contains(text, _),
+      )
+    })
+  assert offenders == []
+  let assert Ok(text) = simplifile.read("src/kozo/http/router.gleam")
+  assert list.length(string.split(text, "path_segments")) == 2
+}
+
+pub fn unknown_routes_and_methods_test() {
+  list.each([Get, Post, Put, Patch, Delete], fn(method) {
+    let assert NotFound = router.route(method, ["api", "v1", "nope"])
+    let assert NotFound = router.route(method, ["system", "health"])
+  })
+  let assert MethodNotAllowed([Get]) =
+    router.route(Delete, ["api", "v1", "system", "health"])
+  let assert InfraRoute(router.Healthz) = router.route(Get, ["healthz"])
+}
+
+pub fn openapi_lists_exactly_the_operations_test() {
+  let assert Ok(paths) =
+    json.parse(
+      json.to_string(openapi.document()),
+      decode.at(
+        ["paths"],
+        decode.dict(
+          decode.string,
+          decode.dict(decode.string, decode.at(["operationId"], decode.string)),
+        ),
+      ),
+    )
+  let ids = list.flat_map(dict.values(paths), dict.values)
+  assert list.sort(ids, string.compare)
+    == list.sort(list.map(ops.all(), fn(op) { op.name }), string.compare)
+}
+
+pub fn mcp_initialize_and_call_test() {
+  let assert #(200, Some(answer)) =
+    mcp.handle(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+    )
+  assert json.parse(
+      json.to_string(answer),
+      decode.at(["result", "protocolVersion"], decode.string),
+    )
+    == Ok("2025-06-18")
+  assert mcp.handle(
+      "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+    ).0
+    == 202
+  assert mcp.handle("{").0 == 400
+}
+
+/// The same operation through REST and through MCP gives the same answer.
+pub fn rest_and_mcp_agree_test() {
+  let rest = router.handle(simulate.request(Get, "/api/v1/system/health"))
+  assert rest.status == 200
+  let call =
+    simulate.request(Post, "/mcp")
+    |> simulate.string_body(
+      "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"system_health\"}}",
+    )
+  let response = router.handle(call)
+  assert response.status == 200
+  let health = decode.dict(decode.string, decode.string)
+  let assert Ok(from_rest) = json.parse(simulate.read_body(rest), health)
+  assert json.parse(
+      simulate.read_body(response),
+      decode.at(["result", "structuredContent"], health),
+    )
+    == Ok(from_rest)
+}

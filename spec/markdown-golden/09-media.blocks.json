@@ -1,0 +1,34 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "image",
+      "alt": "封面图",
+      "src": "assets/ab/ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f.png",
+      "raw": "![封面图](assets/ab/ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f.png)\n\n"
+    },
+    {
+      "type": "video",
+      "alt": "",
+      "src": "assets/c0/c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de.mp4",
+      "raw": "![](assets/c0/c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de.mp4)\n\n"
+    },
+    {
+      "type": "video",
+      "alt": "Demo",
+      "src": "assets/c0/c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de.WebM",
+      "raw": "![Demo](assets/c0/c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de.WebM)\n\n"
+    },
+    {
+      "type": "image",
+      "alt": "",
+      "src": "https://example.com/a.jpg",
+      "raw": "![](https://example.com/a.jpg)\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "An image ![inline](assets/ab/ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f.png) in prose stays a paragraph.",
+      "raw": "An image ![inline](assets/ab/ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f.png) in prose stays a paragraph.\n"
+    }
+  ]
+}

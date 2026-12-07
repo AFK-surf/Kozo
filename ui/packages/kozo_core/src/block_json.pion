@@ -1,0 +1,159 @@
+///| Strict reader of the `.blocks.json` form of a document: an unknown type, a missing field and an extra field are
+///| all errors, so neither side of the contract can grow a construct alone.
+
+import "json"
+
+pub fn document_of_json(source : String) -> Result[Document, String] {
+  let root = match json::parse(source) {
+    Ok(v) => v
+    Err(_) => return Err("not JSON")
+  }
+  exact_keys(root, ["frontmatter", "blocks"])?
+  let frontmatter = match root.get("frontmatter") {
+    Some(f) => if f.is_null() { None } else { Some(frontmatter_of(f)?) }
+    None => None
+  }
+  let blocks : Array[SourcedBlock] = []
+  for item in array_field(root, "blocks")? {
+    blocks.push(SourcedBlock::{ block: block_of(item)?, raw: str_field(item, "raw")? })
+  }
+  Ok(Document::{ frontmatter, blocks })
+}
+
+fn frontmatter_of(v : json::Json) -> Result[Frontmatter, String] {
+  exact_keys(v, ["id", "title", "font", "tags", "raw"])?
+  let font = match optional_str(v, "font")? {
+    Some(name) =>
+    match FontPreset::of_name(name) {
+      Some(f) => Some(f)
+      None => return Err("unknown font `\{name}`")
+    }
+    None => None
+  }
+  let tags : Array[String] = []
+  for item in array_field(v, "tags")? {
+    match item.as_str() {
+      Some(tag) => tags.push(tag)
+      None => return Err("a tag is not a string")
+    }
+  }
+  Ok(Frontmatter::{
+    id: optional_str(v, "id")?,
+    title: optional_str(v, "title")?,
+    font,
+    tags,
+    raw: str_field(v, "raw")?,
+  })
+}
+
+fn block_of(v : json::Json) -> Result[Block, String] {
+  let kind = str_field(v, "type")?
+  let fields = fn(names : Array[String]) -> Result[Unit, String] {
+    let keys = ["type", "raw"]
+    for n in names {
+      keys.push(n)
+    }
+    exact_keys(v, keys)
+  }
+  match kind {
+    "paragraph" => {
+      fields(["text"])?
+      Ok(Block::Paragraph(str_field(v, "text")?))
+    }
+    "heading" => {
+      fields(["level", "text"])?
+      let level = int_field(v, "level")?
+      if level < 1 || level > 6 {
+        return Err("heading level \{level}")
+      }
+      Ok(Block::Heading(level, str_field(v, "text")?))
+    }
+    "bullet_item" => {
+      fields(["indent", "text"])?
+      Ok(Block::BulletItem(int_field(v, "indent")?, str_field(v, "text")?))
+    }
+    "ordered_item" => {
+      fields(["indent", "number", "text"])?
+      Ok(Block::OrderedItem(int_field(v, "indent")?, int_field(v, "number")?, str_field(v, "text")?))
+    }
+    "check_item" => {
+      fields(["indent", "checked", "text"])?
+      match v.get_bool("checked") {
+        Some(checked) => Ok(Block::CheckItem(int_field(v, "indent")?, checked, str_field(v, "text")?))
+        None => Err("`checked` is not a boolean")
+      }
+    }
+    "blockquote" => {
+      fields(["text"])?
+      Ok(Block::Blockquote(str_field(v, "text")?))
+    }
+    "code_block" => {
+      fields(["lang", "text"])?
+      Ok(Block::CodeBlock(str_field(v, "lang")?, str_field(v, "text")?))
+    }
+    "divider" => {
+      fields([])?
+      Ok(Block::Divider)
+    }
+    "image" => {
+      fields(["alt", "src"])?
+      Ok(Block::Image(str_field(v, "alt")?, str_field(v, "src")?))
+    }
+    "video" => {
+      fields(["alt", "src"])?
+      Ok(Block::Video(str_field(v, "alt")?, str_field(v, "src")?))
+    }
+    "raw_block" => {
+      fields([])?
+      Ok(Block::RawBlock)
+    }
+    other => Err("unknown block type `\{other}`")
+  }
+}
+
+fn exact_keys(v : json::Json, keys : Array[String]) -> Result[Unit, String] {
+  match v.as_obj() {
+    Some(obj) => {
+      for k in keys {
+        if !obj.contains_key(k) {
+          return Err("missing field `\{k}`")
+        }
+      }
+      for k in obj.keys() {
+        if !keys.contains(k) {
+          return Err("unknown field `\{k}`")
+        }
+      }
+      Ok(())
+    }
+    None => Err("not an object")
+  }
+}
+
+fn array_field(v : json::Json, key : String) -> Result[Array[json::Json], String] {
+  match v.get_array(key) {
+    Some(items) => Ok(items)
+    None => Err("`\{key}` is not an array")
+  }
+}
+
+fn str_field(v : json::Json, key : String) -> Result[String, String] {
+  match v.get_str(key) {
+    Some(s) => Ok(s)
+    None => Err("`\{key}` is not a string")
+  }
+}
+
+fn optional_str(v : json::Json, key : String) -> Result[Option[String], String] {
+  match v.get(key) {
+    Some(f) => if f.is_null() { Ok(None) } else { Ok(Some(str_field(v, key)?)) }
+    None => Err("missing field `\{key}`")
+  }
+}
+
+fn int_field(v : json::Json, key : String) -> Result[Int, String] {
+  match v.get_i64(key) {
+    Some(n) => if n >= 0L && n <= 999999999L { Ok(n.to_int()) } else { Err("`\{key}` is out of range") }
+    None => Err("`\{key}` is not an integer")
+  }
+}

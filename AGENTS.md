@@ -24,7 +24,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
 
 4. **Agent-First Mechanical Parity (`ops.gleam`)**:
    - Every user-facing capability MUST be declared once in `server/src/kozo/ops.gleam`, which projects REST (`/api/v1/*`), OpenAPI 3.1 (`/api/v1/openapi.json`), and MCP Streamable HTTP (`/mcp` tools).
-   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, GitHub OAuth callbacks, `/s/<token>` public share, and raw media byte streaming).
+   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, GitHub OAuth callbacks, `/s/<token>` public share, raw media byte streaming, `/healthz`, `/api/v1/openapi.json`, and `/mcp`).
    - Web UI calls only registered ops + SSE (`/api/v1/workspaces/:ws/events`).
 
 5. **Closed 11-Block Markdown & Lossless Preservation**:
@@ -41,7 +41,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
    - Every visible UI change MUST include offscreen PNG evidence (`film::picture` / `invar shot`) verified visually before merge.
 
 7. **Toolchain & CI Hard Limits**:
-   - **`beamc`**: ALWAYS use prebuilt release binary **`AFK-surf/beamc` `v2026.12.7`** (`scripts/fetch-beamc.sh`). NEVER build `beamc` from Rust source locally or in CI.
+   - **`beamc`**: ALWAYS use prebuilt release binary **`AFK-surf/beamc` `v2026.12.7`** (`scripts/fetch-beamc.sh`). NEVER build `beamc` from Rust source locally or in CI. `scripts/smoke-beamc.sh` must pass in the native executable; never substitute stock `erl`. OTP's `zstd` module is unavailable (its NIF is not in `beamrt`): server code must not use it.
    - **CI `< 3 minutes` hard cap**: Single job in `.github/workflows/ci.yml` (`timeout-minutes: 3`, warn if `> 60s`). NEVER split jobs or add matrix shards to bypass the timeout; parallelize orthogonal lanes inside the single job and cache toolchains (`beamc v2026.12.7`, `pion`, `gleam`, `otp`, `apt`).
    - **Pinned baseline**: `invar` `7ede783448ad7564eece8f5752a4d32d3aad6011`, `pion` `e5eaa5e0c82ea9c66d0163b7a7ed7a66022477f0`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.7`.
 

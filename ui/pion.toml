@@ -1,0 +1,26 @@
+# Kozo UI: pure Pion on AFK-surf/invar.
+#
+# - packages/kozo_core    pure document model: presets, themes, the 11 block types
+# - packages/kozo_golden  runs spec/markdown-golden through kozo_core (tests have no file access)
+# - packages/kozo_ui      views, on lg components only
+# - packages/kozo_shots   offscreen PNG evidence of the views (film::picture)
+# - packages/kozo_web     wasm32 entry point; not a member, its WebGL2 externs exist only in a browser
+
+[workspace]
+members = [
+  "packages/kozo_core",
+  "packages/kozo_golden",
+  "packages/kozo_ui",
+  "packages/kozo_shots",
+]
+
+# Every invar package is pinned to the AGENTS.md baseline revision.
+[workspace.dependencies]
+film = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/film" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/host" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/lg" }
+signals = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/signals" }
+text = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/text" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "7ede783448ad7564eece8f5752a4d32d3aad6011", subdir = "packages/view" }
+json = { git = "https://github.com/AFK-surf/pion-packages.git", tag = "json-v0.1.1", subdir = "packages/json" }

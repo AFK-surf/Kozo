@@ -1,0 +1,31 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "raw_block",
+      "raw": "Setext heading\n==============\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "A footnote.[^1]",
+      "raw": "A footnote.[^1]\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "[^1]: The note.\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "[ref]: https://example.com\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "    indented code\n    more\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "End.",
+      "raw": "End.\n"
+    }
+  ]
+}
