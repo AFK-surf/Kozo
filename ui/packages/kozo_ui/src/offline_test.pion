@@ -118,7 +118,11 @@ test "back in reach, someone changed the same line: theirs at its path, ours on 
   r.app.open_doc(essay)
   r.t.frames(20)
   debug_assert(r.words() == essay_body("他写的。"), "the original opens as theirs")
-  r.t.dispose()
+  r.app.open_doc(copy)
+  r.t.frames(20)
+  let b = r.again("page2")
+  debug_assert(b.app.open_path() == copy, "and the app starts where they were: \{b.app.open_path()}")
+  b.t.dispose()
 }
 
 test "no store on the device: online as ever, and offline words are known to be only here" {

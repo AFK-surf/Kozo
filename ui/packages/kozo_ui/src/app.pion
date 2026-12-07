@@ -163,6 +163,8 @@ pub struct App {
   pub hits : signals::Signal[Array[kozo_core::SearchHit]]
   pub share : signals::Signal[Option[kozo_core::Share]]
   pub notice : signals::Signal[String]
+  ///| The notice stays until it is dismissed.
+  pub lasting : signals::Ref[Bool]
   // the open document
   pub doc : kozo_core::EditDoc
   pub meta : signals::Signal[Option[kozo_core::DocMeta]]
@@ -187,6 +189,8 @@ pub struct App {
   captured : signals::Ref[Int]
   ///| `sync`'s wishes are being seen to (what comes of them meanwhile waits its turn).
   turning : signals::Ref[Bool]
+  ///| The open document got another path: where the app starts next time changes with it.
+  renamed : signals::Ref[Bool]
   ///| Others who were signed in on this page, with words the device would not keep.
   books : Map[String, kozo_core::Sync]
   ///| No server in reach, as far as known.
@@ -292,6 +296,7 @@ pub fn App::new(
     hits,
     share: signals::signal(None),
     notice: signals::signal(""),
+    lasting: signals::ref_new(false),
     doc: kozo_core::EditDoc::open(""),
     meta: signals::signal(None),
     blocks: signals::signal([]),
@@ -306,6 +311,7 @@ pub fn App::new(
     entry: signals::ref_new(None),
     captured: signals::ref_new(0),
     turning: signals::ref_new(false),
+    renamed: signals::ref_new(false),
     books: Map::new(),
     offline: signals::signal(false),
     restless: signals::signal(false),
@@ -596,8 +602,9 @@ pub fn App::index_of(self : App, id : Int) -> Int {
 
 ///| After a change to the document's structure: every field that shows a block holds its words, and the caret's block
 ///| is focused at the caret. A block whose field is not built yet (a new one) or is built again (its shape changed: a
-///| paragraph become code) takes the focus as its field is built (`focus_next`, read by `words_field`).
-pub fn App::settle(self : App) -> Unit {
+///| paragraph become code) takes the focus as its field is built (`focus_next`, read by `words_field`). With `focus` false
+///| the words changed by themselves, with no one writing here: nothing is focused.
+pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
   for b in self.doc.blocks {
     match self.fields.get(b.id) {
       Some(f) => if f.text() != b.edit_text() { f.set(b.edit_text()) }
@@ -606,7 +613,7 @@ pub fn App::settle(self : App) -> Unit {
   }
   let c = self.doc.caret
   self.focus_next.v = (-1, 0)
-  if c.block >= 0 && c.block < self.doc.blocks.length() {
+  if focus && c.block >= 0 && c.block < self.doc.blocks.length() {
     let b = self.doc.blocks[c.block]
     let mut rebuilt = true
     for shown in self.blocks.untracked() {
@@ -733,6 +740,10 @@ fn App::turn(self : App) -> Unit {
     }
     None => ()
   }
+  if self.renamed.v {
+    self.renamed.v = false
+    self.keep_session()
+  }
   self.save.set(self.save_now())
   let kept = self.sync.v.cached_count()
   if kept != self.kept_count.v {
@@ -756,9 +767,16 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
     kozo_core::SyncOut::Text(e) =>
     if self.shows(e) {
       // Every field shown holds the merged words (else the next keystroke writes its old words over theirs).
+      let mut writing = false
+      for id in self.fields.keys() {
+        match self.fields.get(id) {
+          Some(f) => writing = writing || signals::untracked(fn() { f.focused() })
+          None => ()
+        }
+      }
       self.doc.take(e.local_body)
       self.captured.v = self.doc.version
-      self.settle()
+      self.settle(focus=writing)
     }
     kozo_core::SyncOut::Instead(e, x) => if self.shows(e) { self.show_entry(x) }
     kozo_core::SyncOut::Renamed(e, from, to) =>
@@ -766,6 +784,7 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
       self.tree.move_doc(from, to)
       if self.shows(e) {
         self.tree.active = to
+        self.renamed.v = true
         // Its public link was the document's it was.
         if e.pending_create {
           self.share.set(None)
@@ -784,7 +803,11 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
       self.tree.add_doc(m)
       self.bump()
     }
-    kozo_core::SyncOut::Say(words) => self.notice.set(words)
+    kozo_core::SyncOut::Say(words) => {
+      // About their words: it stays till they have seen it.
+      self.lasting.v = true
+      self.notice.set(words)
+    }
   }
 }
 
@@ -1355,15 +1378,15 @@ fn App::open_something(self : App, folder : String) -> Unit {
         self.seeking.v = ""
         self.open_doc(here[0])
       } else if n.folders.length() > 0 {
-      let next = n.folders[0].path
-      self.seeking.v = next
-      if !self.tree.node(next).expanded {
-        ignore(self.tree.toggle(next))
+        let next = n.folders[0].path
+        self.seeking.v = next
+        if !self.tree.node(next).expanded {
+          ignore(self.tree.toggle(next))
+        }
+        self.load_folder(next)
+      } else {
+        self.seeking.v = ""
       }
-      self.load_folder(next)
-    } else {
-      self.seeking.v = ""
-    }
     }
     None => ()
   }
