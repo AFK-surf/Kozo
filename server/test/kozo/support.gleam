@@ -5,7 +5,8 @@ import gleam/list
 import gleam/option.{Some}
 import kozo/app
 import kozo/auth/context
-import kozo/auth/github
+import kozo/auth/login
+import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/users
 import kozo/config
@@ -70,16 +71,22 @@ pub fn services() -> context.Services {
   services_with("http://127.0.0.1:9")
 }
 
-/// Sign a GitHub profile in directly (no OAuth round trip).
+/// Sign a GitHub account in directly (no OAuth round trip).
 pub fn sign_in(
   services: context.Services,
   github_id: Int,
-  login: String,
+  name: String,
 ) -> session.Pair {
   let assert Ok(#(_, pair)) =
-    github.sign_in(
+    login.sign_in(
       services,
-      github.Profile(github_id, login, login, login <> "@example.com", ""),
+      provider.ExternalProfile(
+        "github",
+        int.to_string(github_id),
+        name,
+        name <> "@example.com",
+        "",
+      ),
     )
   pair
 }

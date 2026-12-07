@@ -22,8 +22,8 @@ const allowed_infra = [
   "GET /healthz", "GET /api/v1/openapi.json", "POST /mcp",
   // static assets
   "GET /", "GET /assets/{file}",
-  // GitHub OAuth web flow and signing out of the web session
-  "GET /auth/github", "GET /auth/github/callback", "POST /auth/refresh",
+  // sign-in providers' web flow (`kozo/auth/provider`) and the web session
+  "GET /auth/{provider}", "GET /auth/{provider}/callback", "POST /auth/refresh",
   "POST /auth/logout",
   // public share (`/s/{token}` also answers `/s/<token>.md`)
   "GET /s/{token}", "GET /s/{token}/assets/{hash}",

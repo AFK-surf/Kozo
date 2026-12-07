@@ -9,7 +9,8 @@ import gleam/json
 import gleam/list
 import gleam/option.{Some}
 import gleam/string
-import kozo/auth/context.{Conflict, Forbidden, Invalid, Missing}
+import kozo/auth/context
+import kozo/auth/problem.{Conflict, Forbidden, Invalid, Missing}
 import kozo/auth/session
 import kozo/auth/users
 import kozo/http/router

@@ -1,11 +1,13 @@
 //// Who is calling and what the server offers them: the `AuthContext` every
-//// operation runs with, and the `Problem`s operations answer with.
+//// operation runs with.
 
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import kozo/auth/problem.{type Problem, Forbidden, Unauthenticated}
+import kozo/auth/provider.{type AuthProvider}
 import kozo/auth/signing.{type Keyring}
 import kozo/events/hubs.{type Hubs}
-import kozo/storage/port.{type Storage, type StorageError}
+import kozo/storage/port.{type Storage}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Scope, type Token, type User}
 
@@ -18,7 +20,9 @@ pub type Services {
     control: Control,
     /// Signs web access tokens and OAuth state; kept in the storage.
     keys: Keyring,
-    github: GitHub,
+    /// The enabled sign-in providers (`/auth/{id}`), in the order the
+    /// sign-in page offers them.  Adding a way to sign in is adding one.
+    providers: List(AuthProvider),
     /// Lifetime of web access tokens (`kozo_access`), default 15 minutes.
     access_ttl_ms: Int,
     /// Lifetime of web refresh tokens (`kozo_refresh`), default 30 days.
@@ -27,33 +31,6 @@ pub type Services {
     public_url: String,
     /// The event hubs of this process, one per workspace with listeners.
     events: Hubs,
-  )
-}
-
-pub type GitHub {
-  GitHub(
-    client_id: String,
-    client_secret: String,
-    /// Where GitHub sends the browser back: `<public url>/auth/github/callback`.
-    redirect_uri: String,
-    authorize_url: String,
-    token_url: String,
-    api_url: String,
-  )
-}
-
-pub fn github_defaults(
-  client_id: String,
-  client_secret: String,
-  public_url: String,
-) -> GitHub {
-  GitHub(
-    client_id:,
-    client_secret:,
-    redirect_uri: public_url <> "/auth/github/callback",
-    authorize_url: "https://github.com/login/oauth/authorize",
-    token_url: "https://github.com/login/oauth/access_token",
-    api_url: "https://api.github.com",
   )
 }
 
@@ -80,22 +57,6 @@ pub type Credential {
   WebSession(sid: String)
   /// A personal access token.
   PersonalToken(Token)
-}
-
-/// Why an operation did not happen.
-pub type Problem {
-  /// 400
-  Invalid(message: String)
-  /// 401: no or an unknown, expired or revoked credential.
-  Unauthenticated(message: String)
-  /// 403: known caller, not allowed (role or token scope).
-  Forbidden(message: String)
-  /// 404, also for workspaces the caller cannot see.
-  Missing(message: String)
-  /// 409
-  Conflict(message: String)
-  /// 502/503: a dependency (GitHub, an SSH server) failed.
-  Unavailable(message: String)
 }
 
 /// How an operation is guarded before it runs.
@@ -152,22 +113,4 @@ pub const all_scopes = model.all_scopes
 
 pub fn scope_name(scope: Scope) -> String {
   model.scope_name(scope)
-}
-
-pub fn storage_problem(e: StorageError) -> Problem {
-  case e {
-    port.NotFound -> Missing("not found")
-    port.PermissionDenied -> Forbidden("the storage refused access")
-    port.InvalidPath(m) -> Invalid(m)
-    port.AlreadyExists -> Conflict("already exists")
-    port.ConnectionFailed(m) -> Unavailable(m)
-    port.HostKeyMismatch(expected:, actual:) ->
-      Unavailable(
-        "host key mismatch: pinned "
-        <> expected
-        <> ", server offered "
-        <> actual,
-      )
-    port.IoError(m) -> Unavailable(m)
-  }
 }

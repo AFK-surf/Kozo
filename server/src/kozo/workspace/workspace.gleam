@@ -13,10 +13,8 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
-import kozo/auth/context.{
-  type AuthContext, type Problem, type Services, Conflict, Forbidden, Invalid,
-  Missing,
-}
+import kozo/auth/context.{type AuthContext, type Services}
+import kozo/auth/problem.{type Problem, Conflict, Forbidden, Invalid, Missing}
 import kozo/auth/tokens
 import kozo/auth/users
 import kozo/store/control.{type Control, Put, Remove}
@@ -35,7 +33,7 @@ pub fn create_personal(
   user: User,
 ) -> Result(Workspace, Problem) {
   let name = case user.name {
-    "" -> user.login
+    "" -> "My workspace"
     n -> n
   }
   create_for(services.control, services, user, name)
@@ -67,11 +65,11 @@ fn create_for(
   use _ <- result.try(index_add(c, user.id, ws_id))
   use _ <- result.try(
     control.write(c, model.workspace_path(ws_id), model.workspace_to_json(ws))
-    |> result.map_error(context.storage_problem),
+    |> result.map_error(problem.storage_problem),
   )
   use _ <- result.map(
     { context.workspace_storage(services.storage, ws_id) }.mkdir_p("")
-    |> result.map_error(context.storage_problem),
+    |> result.map_error(problem.storage_problem),
   )
   control.audit(
     c,
@@ -129,7 +127,7 @@ pub fn list_mine(
   use user <- result.try(context.require_user(ctx))
   use user <- result.map(
     users.get(ctx.store, user.id)
-    |> result.replace_error(context.Unauthenticated("no such user")),
+    |> result.replace_error(problem.Unauthenticated("no such user")),
   )
   list.filter_map(user.workspace_ids, fn(ws_id) {
     use ws <- result.try(
@@ -171,7 +169,7 @@ fn change(
     model.workspace_path(ws_id),
     model.workspace_decoder(),
     model.workspace_to_json,
-    context.storage_problem,
+    problem.storage_problem,
     fn(found) {
       case found {
         None -> Error(Missing("no such workspace"))
@@ -437,7 +435,7 @@ pub fn accept_invite(
       model.workspace_path(ws_id),
       model.workspace_decoder(),
       model.workspace_to_json,
-      context.storage_problem,
+      problem.storage_problem,
       fn(found) {
         use ws <- result.try(option.to_result(found, gone))
         use invite <- result.try(
@@ -524,8 +522,8 @@ pub fn to_json(ws: Workspace, role: Role) -> Json {
 pub fn member_json(m: Membership, u: User) -> Json {
   json.object([
     #("user_id", json.string(u.id)),
-    #("login", json.string(u.login)),
     #("name", json.string(u.name)),
+    #("email", json.string(u.email)),
     #("avatar_url", json.string(u.avatar_url)),
     #("role", json.string(model.role_name(m.role))),
     #("joined_at", json.int(m.joined_at)),

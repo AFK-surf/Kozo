@@ -3,25 +3,29 @@
 //// field's meaning means bumping it and migrating on read.
 
 import gleam/dynamic/decode.{type Decoder}
-import gleam/int
 import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option}
 import gleam/string
+import kozo/store/id
 
 pub const schema_version = 1
 
 // ---------------------------------------------------------------- users
 
+/// A person, `.kozo/users/<id>.json`.  Nothing about them is unique but
+/// `id`: `name` is what others see, taken from the provider at sign-in and
+/// never checked against anyone else's.
 pub type User {
   User(
-    /// `gh_<github id>`.
+    /// `usr_` and a random ULID, chosen at the first sign-in.
     id: String,
-    github_id: Int,
-    login: String,
     name: String,
     email: String,
     avatar_url: String,
+    /// The provider accounts that sign this user in; each also has its own
+    /// `.kozo/identities/` file pointing here.
+    identities: List(Identity),
     created_at: Int,
     /// Index of the workspaces the user may belong to.  The workspace's
     /// member list decides; stale entries are skipped.
@@ -31,31 +35,92 @@ pub type User {
   )
 }
 
-pub fn user_id(github_id: Int) -> String {
-  "gh_" <> int.to_string(github_id)
+/// One provider account of a user, as the provider last described it.
+pub type Identity {
+  Identity(
+    provider: String,
+    subject: String,
+    display: String,
+    email: String,
+    linked_at: Int,
+  )
+}
+
+/// `.kozo/identities/<provider>/<sha256 hex of subject>.json`: which user a
+/// provider account signs in as.
+pub type IdentityLink {
+  IdentityLink(user_id: String, provider: String, subject: String)
 }
 
 /// The file of a user id, or `Error` if it is not one.
 pub fn user_path(user_id: String) -> Result(String, Nil) {
   case user_id {
-    "gh_" <> digits ->
-      case int.parse(digits) {
-        Ok(n) if n > 0 -> Ok(".kozo/users/" <> int.to_string(n) <> ".json")
-        _ -> Error(Nil)
+    "usr_" <> rest ->
+      case rest != "" && string.length(rest) <= 32 && crockford_only(rest) {
+        True -> Ok(".kozo/users/" <> user_id <> ".json")
+        False -> Error(Nil)
       }
     _ -> Error(Nil)
   }
+}
+
+fn crockford_only(s: String) -> Bool {
+  string.to_graphemes(s)
+  |> list.all(string.contains("0123456789ABCDEFGHJKMNPQRSTVWXYZ", _))
+}
+
+/// `[a-z0-9_]`, 1 to 32 characters: what may name a sign-in provider.
+pub fn valid_provider_id(provider: String) -> Bool {
+  let n = string.length(provider)
+  n >= 1
+  && n <= 32
+  && string.to_graphemes(provider)
+  |> list.all(string.contains("abcdefghijklmnopqrstuvwxyz0123456789_", _))
+}
+
+/// The file of a provider account.  The subject is hashed, so any
+/// characters a provider uses (an email, an OIDC `sub`) make a safe name.
+pub fn identity_path(provider: String, subject: String) -> Result(String, Nil) {
+  case valid_provider_id(provider) && subject != "" {
+    True ->
+      Ok(
+        ".kozo/identities/"
+        <> provider
+        <> "/"
+        <> id.sha256_hex(subject)
+        <> ".json",
+      )
+    False -> Error(Nil)
+  }
+}
+
+fn identity_to_json(i: Identity) -> Json {
+  json.object([
+    #("provider", json.string(i.provider)),
+    #("subject", json.string(i.subject)),
+    #("display", json.string(i.display)),
+    #("email", json.string(i.email)),
+    #("linked_at", json.int(i.linked_at)),
+  ])
+}
+
+fn identity_decoder() -> Decoder(Identity) {
+  use provider <- decode.field("provider", decode.string)
+  use subject <- decode.field("subject", decode.string)
+  use display <- decode.field("display", decode.string)
+  use email <- decode.field("email", decode.string)
+  use linked_at <- decode.field("linked_at", decode.int)
+  decode.success(Identity(provider:, subject:, display:, email:, linked_at:))
 }
 
 pub fn user_to_json(u: User) -> Json {
   json.object([
     #("v", json.int(schema_version)),
     #("id", json.string(u.id)),
-    #("github_id", json.int(u.github_id)),
-    #("login", json.string(u.login)),
     #("name", json.string(u.name)),
     #("email", json.string(u.email)),
     #("avatar_url", json.string(u.avatar_url)),
+    #("identities", json.array(u.identities, identity_to_json)),
     #("created_at", json.int(u.created_at)),
     #("workspace_ids", json.array(u.workspace_ids, json.string)),
     #("token_hashes", json.array(u.token_hashes, json.string)),
@@ -64,25 +129,39 @@ pub fn user_to_json(u: User) -> Json {
 
 pub fn user_decoder() -> Decoder(User) {
   use id <- decode.field("id", decode.string)
-  use github_id <- decode.field("github_id", decode.int)
-  use login <- decode.field("login", decode.string)
   use name <- decode.field("name", decode.string)
   use email <- decode.field("email", decode.string)
   use avatar_url <- decode.field("avatar_url", decode.string)
+  use identities <- decode.field("identities", decode.list(identity_decoder()))
   use created_at <- decode.field("created_at", decode.int)
   use workspace_ids <- decode.field("workspace_ids", decode.list(decode.string))
   use token_hashes <- decode.field("token_hashes", decode.list(decode.string))
   decode.success(User(
     id:,
-    github_id:,
-    login:,
     name:,
     email:,
     avatar_url:,
+    identities:,
     created_at:,
     workspace_ids:,
     token_hashes:,
   ))
+}
+
+pub fn identity_link_to_json(l: IdentityLink) -> Json {
+  json.object([
+    #("v", json.int(schema_version)),
+    #("user_id", json.string(l.user_id)),
+    #("provider", json.string(l.provider)),
+    #("subject", json.string(l.subject)),
+  ])
+}
+
+pub fn identity_link_decoder() -> Decoder(IdentityLink) {
+  use user_id <- decode.field("user_id", decode.string)
+  use provider <- decode.field("provider", decode.string)
+  use subject <- decode.field("subject", decode.string)
+  decode.success(IdentityLink(user_id:, provider:, subject:))
 }
 
 // ---------------------------------------------------------------- tokens

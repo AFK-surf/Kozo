@@ -12,7 +12,8 @@ import gleam/result
 import gleam/string
 import kozo/app
 import kozo/auth/context
-import kozo/auth/github
+import kozo/auth/login
+import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/tokens
 import kozo/auth/users
@@ -251,12 +252,20 @@ fn control_plane_on(
   use _ <- result.try(storage.test_connection() |> describe)
   let cfg = config.load()
   use services <- result.try(app.services(storage, cfg))
-  use #(_, pair) <- result.try(
-    github.sign_in(
-      services,
-      github.Profile(1, "lin", "Lin", "lin@example.com", ""),
-    )
+  let lin =
+    provider.ExternalProfile("github", "1", "Lin", "lin@example.com", "")
+  use #(first, pair) <- result.try(login.sign_in(services, lin) |> describe)
+  // Signing in again is the same user; another account named Lin is not.
+  use #(again, _) <- result.try(login.sign_in(services, lin) |> describe)
+  use #(other, _) <- result.try(
+    login.sign_in(services, provider.ExternalProfile(..lin, subject: "2"))
     |> describe,
+  )
+  use _ <- result.try(
+    case first.id == again.id && first.id != other.id && other.name == "Lin" {
+      True -> Ok(Nil)
+      False -> Error("identity lookup gave the wrong user")
+    },
   )
   use access <- result.try(
     session.check_access(services.keys, pair.access)
