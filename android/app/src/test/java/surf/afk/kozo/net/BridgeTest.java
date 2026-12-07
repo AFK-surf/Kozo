@@ -66,6 +66,8 @@ public final class BridgeTest {
         final AtomicInteger refreshes = new AtomicInteger();
         final AtomicInteger counter = new AtomicInteger();
         volatile boolean refreshWorks = true;
+        /** What /auth/refresh answers instead of doing it (0: it does it). */
+        volatile int refreshStatus;
         volatile String refreshToken = "r1";
         final List<String> seen = new CopyOnWriteArrayList<>();
         final AtomicLong uploaded = new AtomicLong();
@@ -138,6 +140,7 @@ public final class BridgeTest {
             }
             if (m.equals("POST") && p.equals("/auth/refresh")) {
                 refreshes.incrementAndGet();
+                if (refreshStatus != 0) { send(x, refreshStatus, "{}"); return; }
                 try { Thread.sleep(150); } catch (InterruptedException ignored) { }
                 if (!refreshWorks || !refreshToken.equals(cookie(x, "kozo_refresh"))) { send(x, 401, "{\"code\":\"unauthenticated\"}"); return; }
                 issue(x);
@@ -183,7 +186,7 @@ public final class BridgeTest {
                 OutputStream o = x.getResponseBody();
                 o.write((": hello\n\nevent: doc.changed\ndata: {\"path\":\"notes/a.md\",\n"
                         + "data: \"rev\":\"r2\"}\n\nevent: something.else\ndata: {}\n\n"
-                        + "event: workspace.changed\ndata: {}\n\n").getBytes(StandardCharsets.UTF_8));
+                        + "event: folder.moved\ndata: {\"from\":\"a\"}\n\nevent: workspace.changed\ndata: {}\n\n").getBytes(StandardCharsets.UTF_8));
                 o.flush();
                 try { events.await(10, TimeUnit.SECONDS); } catch (InterruptedException ignored) { }
                 x.close();
@@ -250,6 +253,167 @@ public final class BridgeTest {
             Thread.sleep(10);
         }
         throw new AssertionError("no answer with " + needle + " in " + all);
+    }
+
+    // --- the device's store ------------------------------------------------------------------------------------
+
+    static final String LIN = "https%3A%2F%2Fkozo.example/usr_1", MIRA = "https%3A%2F%2Fkozo.example/usr_10";
+
+    static String doc(String key, long seq, boolean dirty, String body) {
+        return Json.object("key", key, "seq", seq, "dirty", dirty, "updated", 1L, "head", "{\"title\":\"纸\"}", "body", body);
+    }
+
+    static Object ask(LocalStore s, String op, Object... kv) {
+        Object[] all = new Object[kv.length + 4];
+        all[0] = "id"; all[1] = 7L; all[2] = "op"; all[3] = op;
+        System.arraycopy(kv, 0, all, 4, kv.length);
+        return Json.parse(s.answer(Json.object(all)));
+    }
+
+    static Object commit(LocalStore s, String puts, String dels) {
+        return ask(s, "commit", "put", new Json.Raw("[" + puts + "]"), "del", new Json.Raw("[" + dels + "]"));
+    }
+
+    static List<?> docsOf(LocalStore s, String owner) {
+        return (List<?>) ((Map<?, ?>) ask(s, "open", "owner", owner)).get("docs");
+    }
+
+    static String bodyOf(LocalStore s, String key) {
+        Object d = ((Map<?, ?>) ask(s, "get", "key", key)).get("doc");
+        return d == null ? null : Json.str(d, "body");
+    }
+
+    static java.io.File fileOf(java.io.File root, String owner, String key) {
+        return new java.io.File(new java.io.File(new java.io.File(root, LocalStore.name(owner)), "docs"), LocalStore.name(key));
+    }
+
+    static void remove(java.io.File f) {
+        java.io.File[] below = f.listFiles();
+        if (below != null) for (java.io.File b : below) remove(b);
+        f.delete();
+    }
+
+    static void stores() throws Exception {
+        java.io.File root = java.nio.file.Files.createTempDirectory("kozo-store").toFile();
+        String key = LIN + "/ws_1/notes%2F..%2F..%2F%E7%BA%B8.md";
+        String words = "# 纸与字\r\n\"引\"\\\t\u0001\n";
+        try {
+            test("store: written and read again by the next start, unsent whole, the rest by their heads", () -> {
+                LocalStore s = new LocalStore(root);
+                Object r = commit(s, doc(key, 0, true, words) + "," + doc(LIN + "/ws_1/clean.md", 0, false, "c"), "");
+                check(Json.bool(r, "ok") && r.toString().contains("seqs=[1, 2]"), r.toString());
+                check(Json.bool(ask(s, "keep_folder", "key", LIN + "/ws_1/", "value", "{}"), "ok"), "folder");
+                check(Json.bool(ask(s, "keep_session", "key", "o", "value", "{\"u\":1}"), "ok"), "session");
+                LocalStore t = new LocalStore(root);
+                List<?> docs = docsOf(t, LIN);
+                check(docs.size() == 2, docs.toString());
+                for (Object d : docs) check(Json.str(d, "body").equals(Json.bool(d, "dirty") ? words : ""), d.toString());
+                check(words.equals(bodyOf(t, key)) && "c".equals(bodyOf(t, LIN + "/ws_1/clean.md")) && bodyOf(t, LIN + "/x") == null, "each whole");
+                check(Json.str(ask(t, "session", "key", "o"), "value").equals("{\"u\":1}"), "session read");
+                check(commit(t, doc(key, 1, true, words + "2"), "").toString().contains("seqs=[3]"), "counted on");
+            });
+
+            test("store: nothing of one person's is another's; signing out keeps what is unsent", () -> {
+                LocalStore s = new LocalStore(root);
+                check(docsOf(s, MIRA).isEmpty() && docsOf(s, "https%3A%2F%2Fother.example/usr_1").isEmpty(), "nothing");
+                commit(s, doc(MIRA + "/ws_1/a.md", 0, false, "mira"), "");
+                ask(s, "forget", "owner", LIN);
+                List<?> left = docsOf(s, LIN);
+                check(left.size() == 1 && Json.str(left.get(0), "body").equals(words + "2"), left.toString());
+                check(docsOf(s, MIRA).size() == 1, "hers untouched");
+            });
+
+            test("store: the app ended while writing: a half file beside is let go of, the one in place is whole", () -> {
+                java.io.File f = fileOf(root, LIN, key);
+                java.io.File tmp = new java.io.File(f.getPath() + ".tmp");
+                byte[] whole = java.nio.file.Files.readAllBytes(f.toPath());
+                for (int cut : new int[] {0, 1, 40, whole.length / 2, whole.length - 1}) {
+                    java.nio.file.Files.write(tmp.toPath(), java.util.Arrays.copyOf(whole, cut));
+                    LocalStore s = new LocalStore(root);
+                    check(docsOf(s, LIN).size() == 1 && bodyOf(s, key).equals(words + "2") && !tmp.exists(), "cut at " + cut);
+                }
+            });
+
+            test("store: ended after writing, before the move: the newer words are taken", () -> {
+                LocalStore s = new LocalStore(root);
+                java.io.File f = fileOf(root, LIN, key);
+                java.io.File tmp = new java.io.File(f.getPath() + ".tmp");
+                byte[] old = java.nio.file.Files.readAllBytes(f.toPath());
+                commit(s, doc(key, 3, true, "newest"), "");
+                java.nio.file.Files.move(f.toPath(), tmp.toPath());
+                java.nio.file.Files.write(f.toPath(), old);
+                check(bodyOf(new LocalStore(root), key).equals(words + "2"), "as if ended there");
+                LocalStore t = new LocalStore(root);
+                check(docsOf(t, LIN).toString().contains("newest") && !tmp.exists(), "taken");
+                // An older one beside never replaces it.
+                java.nio.file.Files.write(tmp.toPath(), old);
+                LocalStore u = new LocalStore(root);
+                docsOf(u, LIN);
+                check(bodyOf(u, key).equals("newest") && !tmp.exists(), "not gone back");
+            });
+
+            test("store: a rename writes the new before it lets go of the old", () -> {
+                LocalStore s = new LocalStore(root) {
+                    @Override void write(java.io.File f, byte[] data) throws IOException {
+                        check(fileOf(root, LIN, key).isFile(), "the old one is still there");
+                        super.write(f, data);
+                    }
+                };
+                docsOf(s, LIN);
+                Object r = commit(s, doc(LIN + "/ws_1/b.md", 0, true, "newest"), Json.object("key", key, "to", LIN + "/ws_1/b.md", "seq", 4L));
+                check(Json.bool(r, "ok") && bodyOf(s, key) == null && bodyOf(s, LIN + "/ws_1/b.md").equals("newest"), r.toString());
+            });
+
+            test("store: no room: what the server has goes first; none at all is said, what is there stays", () -> {
+                final int[] failing = {1};
+                LocalStore s = new LocalStore(root) {
+                    @Override void write(java.io.File f, byte[] data) throws IOException {
+                        if (failing[0] > 0) {
+                            failing[0]--;
+                            throw new IOException("No space left on device");
+                        }
+                        super.write(f, data);
+                    }
+                };
+                Object stale = commit(s, doc(LIN + "/ws_1/b.md", 1, true, "older"), "");
+                check(!Json.bool(stale, "ok") && stale.toString().contains("newest"), "made on an older one: refused, with what is there");
+                long seq = Json.num(docsOf(s, LIN).get(0), "seq", 0);
+                check(Json.bool(commit(s, doc(LIN + "/ws_1/b.md", seq, true, "more"), ""), "ok"), "kept at the second try");
+                check(docsOf(s, MIRA).isEmpty() && bodyOf(s, LIN + "/ws_1/b.md").equals("more"), "a clean one made room");
+                failing[0] = 2;
+                Object r = commit(s, doc(LIN + "/ws_1/b.md", 0, true, "lost?"), "");
+                check(!Json.bool(r, "ok") && Json.str(r, "error").contains("No space"), r.toString());
+                check(bodyOf(s, LIN + "/ws_1/b.md").equals("more"), "as it was: " + bodyOf(s, LIN + "/ws_1/b.md"));
+            });
+
+            test("store: no folder to write in, a question that is none: answered, never thrown", () -> {
+                java.io.File file = new java.io.File(root, "a-file");
+                java.nio.file.Files.write(file.toPath(), new byte[] {1});
+                LocalStore s = new LocalStore(file);
+                check(!Json.bool(commit(s, doc(key, 0, true, "x"), ""), "ok") && docsOf(s, LIN).isEmpty(), "not kept");
+                check(s.answer("{").contains("\"ok\":false") && new LocalStore(null).answer("{\"id\":1,\"op\":\"commit\",\"put\":[]}").contains("store"), "answered");
+            });
+
+            test("core: the store on its own thread, in order, with no server at all; the network said", () -> {
+                FakePlatform p = new FakePlatform();
+                KozoCore core = new KozoCore(p, "http://127.0.0.1:1", "", "");
+                core.setStore(new LocalStore(root));
+                for (long i = 1; i <= 20; i++) {
+                    core.tell("kozo.store", Json.object("id", i, "op", "commit", "put", new Json.Raw("[" + doc(LIN + "/ws_1/fast.md", 0, true, "v" + i) + "]"), "del", new Json.Raw("[]")));
+                }
+                core.tell("kozo.store", Json.object("id", 21L, "op", "get", "key", LIN + "/ws_1/fast.md"));
+                check(await(core, "\"store\":21").contains("\"body\":\"v20\""), "the last one");
+                core.host("offline");
+                check(await(core, "offline").contains("\"host\":\"offline\""), "said");
+                KozoCore bare = new KozoCore(p, "", "", "");
+                bare.tell("kozo.store", Json.object("id", 1L, "op", "open", "owner", LIN));
+                check(await(bare, "\"store\":1").contains("\"store\":1"), "answered without one");
+                core.close();
+                bare.close();
+            });
+        } finally {
+            remove(root);
+        }
     }
 
     static KozoCore.Source generated(long n) {
@@ -323,6 +487,8 @@ public final class BridgeTest {
             check(s.line("").name.equals("message"), "default name");
         });
 
+        stores();
+
         try (Stub stub = new Stub()) {
             test("password sign-in: its cookies kept, kozo_refresh sent only to /auth", () -> {
                 Creds c = new Creds();
@@ -365,6 +531,23 @@ public final class BridgeTest {
                 } finally {
                     stub.refreshWorks = true;
                 }
+            });
+
+            test("a refresh not answered says nothing of the session: offline, the cookies kept", () -> {
+                Creds c = new Creds();
+                CookieJar jar = new CookieJar();
+                KozoClient k = new KozoClient(jar, c);
+                k.setOrigin(stub.origin);
+                k.request("POST", "/auth/password", "{\"password\":\"paper and ink\"}");
+                stub.access.clear();
+                stub.refreshStatus = 503;
+                try {
+                    KozoClient.Response r = k.request("GET", "/api/v1/auth/me", null);
+                    check(r.status == 0 && r.text().contains("\"code\":\"offline\"") && c.ended.get() == 0, r.status + " " + r.text());
+                } finally {
+                    stub.refreshStatus = 0;
+                }
+                check(k.request("GET", "/api/v1/auth/me", null).status == 200, "renewed once the server is back");
             });
 
             test("409 conflict passed through with its body, nothing renewed", () -> {
@@ -485,7 +668,7 @@ public final class BridgeTest {
                 core.tell("kozo.subscribe", "ws_1");
                 String a = await(core, "workspace.changed");
                 stub.events.countDown();
-                check(a.contains("\"event\":\"doc.changed\"") && a.contains("\\\"rev\\\":\\\"r2\\\"") && !a.contains("something.else"), a);
+                check(a.contains("\"event\":\"doc.changed\"") && a.contains("\\\"rev\\\":\\\"r2\\\"") && !a.contains("something.else") && a.contains("folder.moved"), a);
                 core.close();
             });
 

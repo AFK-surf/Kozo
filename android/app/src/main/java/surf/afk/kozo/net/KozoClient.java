@@ -104,6 +104,7 @@ public final class KozoClient {
 
     public static final int CONNECT_TIMEOUT_MS = 15_000;
     public static final int READ_TIMEOUT_MS = 60_000;
+    public static final int ME_TIMEOUT_MS = 8_000;
 
     private final CookieJar jar;
     private final Credentials creds;
@@ -112,7 +113,10 @@ public final class KozoClient {
     private final Object refreshing = new Object();
     /** Moves on with every refresh: a request that began before one shares its outcome instead of refreshing again. */
     private volatile long refreshes;
-    private boolean lastRefreshOk;
+    private Renewal lastRefresh = Renewal.OFFLINE;
+
+    /** What became of a renewal. Not answered (no network, a server in trouble) it says nothing of the session. */
+    enum Renewal { RENEWED, ENDED, OFFLINE }
 
     public KozoClient(CookieJar jar, Credentials creds, LongSupplier clock) {
         this.jar = jar;
@@ -179,8 +183,10 @@ public final class KozoClient {
                 return s;
             }
             if (attempt > 0 || path.startsWith("/auth/")) return s;
-            if (!refresh(seen)) return s;
+            Renewal how = refresh(seen);
+            if (how == Renewal.ENDED) return s;
             s.close();
+            if (how == Renewal.OFFLINE) throw new IOException("the session could not be renewed");
         }
     }
 
@@ -188,8 +194,10 @@ public final class KozoClient {
                         Map<String, String> headers, int readTimeoutMs, String token) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(o + path).openConnection();
         c.setInstanceFollowRedirects(false);
-        c.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        c.setReadTimeout(readTimeoutMs);
+        // (auth.me is what the app starts with: no server soon is no server)
+        boolean first = path.equals("/api/v1/auth/me");
+        c.setConnectTimeout(first ? ME_TIMEOUT_MS : CONNECT_TIMEOUT_MS);
+        c.setReadTimeout(first ? ME_TIMEOUT_MS : readTimeoutMs);
         c.setUseCaches(false);
         c.setRequestMethod(method);
         if (!token.isEmpty()) {
@@ -233,22 +241,23 @@ public final class KozoClient {
     }
 
     /**
-     * One {@code POST /auth/refresh} for every request that failed since {@code seen}: true when the session goes on
-     * (renewed, or renewed by another a moment ago: 409).
+     * One {@code POST /auth/refresh} for every request that failed since {@code seen}: the session goes on (renewed, or
+     * renewed by another a moment ago: 409), is over (refused: 401, 403), or is as it was (no answer).
      */
-    boolean refresh(long seen) {
+    Renewal refresh(long seen) {
         synchronized (refreshing) {
-            if (refreshes != seen) return lastRefreshOk;
-            boolean ok;
+            if (refreshes != seen) return lastRefresh;
+            Renewal how;
             try (Stream s = once(origin, "POST", "/auth/refresh", null, null, null, READ_TIMEOUT_MS, "")) {
-                ok = (s.status >= 200 && s.status < 300) || s.status == 409;
+                how = (s.status >= 200 && s.status < 300) || s.status == 409 ? Renewal.RENEWED
+                        : s.status == 401 || s.status == 403 ? Renewal.ENDED : Renewal.OFFLINE;
             } catch (IOException e) {
-                ok = false;
+                how = Renewal.OFFLINE;
             }
-            lastRefreshOk = ok;
+            lastRefresh = how;
             refreshes = seen + 1;
-            if (!ok) creds.sessionEnded();
-            return ok;
+            if (how == Renewal.ENDED) creds.sessionEnded();
+            return how;
         }
     }
 }

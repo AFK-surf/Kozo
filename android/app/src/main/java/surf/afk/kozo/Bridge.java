@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.AssetManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.util.Log;
 
 import java.io.File;
@@ -20,6 +22,7 @@ import java.util.function.Consumer;
 import dev.invar.KozoHost;
 import dev.invar.NativeViews;
 import surf.afk.kozo.net.KozoCore;
+import surf.afk.kozo.net.LocalStore;
 import surf.afk.kozo.net.MediaProxy;
 
 /**
@@ -55,6 +58,8 @@ public final class Bridge {
         String cookies = Secrets.read(app, prefs.getString("cookies", ""));
         core = new KozoCore(new Platform(), origin, token, cookies);
         core.setFontsDir(fonts(app));
+        core.setStore(new LocalStore(new File(app.getFilesDir(), "kozo-offline")));
+        followNetwork(app, core);
         try {
             media = new MediaProxy(core.client(), core::workspace);
             core.setMediaRoot(media.root());
@@ -64,6 +69,24 @@ public final class Bridge {
         // A video's bytes, read by the host itself where the program names the media reader's URL (NativeViews' Direct).
         NativeViews.setDirect(Bridge::readVideo);
         nativeInstall();
+    }
+
+    /** The network there or gone, as the system says it (the program finds out for itself besides). */
+    private static void followNetwork(Context ctx, KozoCore core) {
+        try {
+            ConnectivityManager net = ctx.getSystemService(ConnectivityManager.class);
+            net.registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network n) {
+                    core.host("online");
+                }
+
+                @Override public void onLost(Network n) {
+                    core.host("offline");
+                }
+            });
+        } catch (RuntimeException e) {
+            Log.w(TAG, "network state: " + e);
+        }
     }
 
     // --- called from native/kozo_bridge.c, on the program's thread -----------------------------------------
