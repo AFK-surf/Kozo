@@ -24,7 +24,7 @@ pub fn document() -> Json {
       "info",
       json.object([
         #("title", json.string("Kozo API")),
-        #("version", json.string(version.current)),
+        #("version", json.string(version.current())),
       ]),
     ),
     #("paths", json.object(paths)),

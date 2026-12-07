@@ -319,7 +319,7 @@ def main():
                 env = dict(base_env, KOZO_STORAGE=f"ssh://{user}@127.0.0.1:{port}{top}/ssh-storage", KOZO_SSH_KEY_FILE=key)
                 os.makedirs(f"{top}/ssh-storage")
                 fp = subprocess.run(["./kozo", "ssh-fingerprint"], cwd=work, env=env, capture_output=True, text=True, timeout=30)
-                if fp.returncode != 0 or not fp.stdout.startswith("SHA256:"):
+                if fp.returncode != 0 or not fp.stdout.startswith("SHA256:") or fp.stderr:
                     fail(f"kozo ssh-fingerprint: {fp.returncode} {fp.stdout} {fp.stderr}")
                 want = subprocess.run(["ssh-keygen", "-lf", os.path.join(os.path.dirname(key), "host.pub")],
                                       capture_output=True, text=True).stdout.split()[1]

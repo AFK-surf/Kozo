@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The parts of the pinned OTP source the single-file executable builds from: the crypto and
-# asn1 NIF sources (linked in statically) and their Erlang modules. Fetched once, checked
+# asn1 NIF sources (linked in statically), their Erlang modules and kernel's. Fetched once, checked
 # against a pinned SHA-256, and kept unpacked; prints the directory.
 #
 #   scripts/fetch-otp-src.sh      # -> ${KOZO_OTP_SRC_DIR:-~/.cache/kozo/otp-src-29.1.2}
@@ -9,9 +9,10 @@ set -euo pipefail
 VERSION=29.1.2
 SHA256=c79966661e35fe4aff8ec003db63682e3b33b10b672220d51bf93c0a9244b049
 DEST="${KOZO_OTP_SRC_DIR:-$HOME/.cache/kozo/otp-src-$VERSION}"
-PARTS=(lib/crypto/c_src lib/crypto/src lib/asn1/c_src lib/asn1/src)
+PARTS=(lib/crypto/c_src lib/crypto/src lib/asn1/c_src lib/asn1/src lib/kernel/src)
 
-if [ -f "$DEST/.complete" ]; then
+# The marker names what was unpacked: a directory from before a part was added is refetched.
+if [ -f "$DEST/.complete" ] && [ "$(cat "$DEST/.complete")" = "${PARTS[*]}" ]; then
   echo "$DEST"
   exit 0
 fi
@@ -32,7 +33,7 @@ if [ "$got" != "$SHA256" ]; then
 fi
 mkdir "$tmp/src"
 tar -xzf "$tmp/otp.tar.gz" -C "$tmp/src" --strip-components 1 "${PARTS[@]/#/otp_src_$VERSION/}"
-touch "$tmp/src/.complete"
+echo "${PARTS[*]}" > "$tmp/src/.complete"
 rm -rf "$DEST"
 mv "$tmp/src" "$DEST"
 echo "$DEST"

@@ -85,7 +85,7 @@ fn initialize(params: Dynamic) -> Json {
       "serverInfo",
       json.object([
         #("name", json.string("kozo")),
-        #("version", json.string(version.current)),
+        #("version", json.string(version.current())),
       ]),
     ),
   ])

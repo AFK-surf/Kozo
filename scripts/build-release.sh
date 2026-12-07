@@ -10,7 +10,7 @@
 #       crashes on the NIFs for aarch64, 21 does not) and an LLD that knows -z nobtcfi
 #       (KOZO_LLD, default: the one in Rust's toolchain); checked with llvm-readelf
 #
-# Passes KOZO_WEB_DIR through to scripts/build-server-beamc.sh.
+# Passes KOZO_WEB_DIR and KOZO_VERSION through to scripts/build-server-beamc.sh.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

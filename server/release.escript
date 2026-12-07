@@ -11,8 +11,12 @@
 %%   OUT_DIR/keep.txt            the modules beamc keeps when it tree-shakes
 %%
 %% A module in OVERRIDE_DIR/*.beam replaces the application's own (OTP's crypto and
-%% asn1rt_nif built to find their static NIF, the real kozo_web_assets).
+%% asn1rt_nif built to find their static NIF, its standard_error registered before it
+%% returns, the real kozo_web_assets).
 %% Nothing is read from this release at run time: no .boot, .app or .beam file.
+%%
+%% KOZO_VERSION (vYYYY.M.N, optionally -suffix) is the version the executable reports;
+%% without it, gleam.toml's.
 -mode(compile).
 
 main([Shipment, OverrideDir, Out]) ->
@@ -72,7 +76,19 @@ closure([App | Rest], Order) ->
 spec(App) ->
     {ok, [{application, App, Keys}]} =
         file:consult(filename:join(code:lib_dir(App), "ebin/" ++ atom_to_list(App) ++ ".app")),
-    {application, App, Keys}.
+    {application, App, version(App, Keys)}.
+
+version(kozo, Keys) ->
+    case os:getenv("KOZO_VERSION", "") of
+        "" -> Keys;
+        "v" ++ Vsn = Version ->
+            case re:run(Vsn, "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$", [dollar_endonly]) of
+                {match, _} -> lists:keystore(vsn, 1, Keys, {vsn, Vsn});
+                nomatch -> error({bad_kozo_version, Version})
+            end;
+        Version -> error({bad_kozo_version, Version})
+    end;
+version(_, Keys) -> Keys.
 
 beam(Module) ->
     case code:which(Module) of

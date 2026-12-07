@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # OTP's crypto and asn1rt_nif NIF libraries, built from the pinned OTP source as static
-# objects for the single-file executable, and their two Erlang modules made to start
-# without an application directory on disk.
+# objects for the single-file executable, and the OTP modules it replaces: those two made to
+# start without an application directory on disk, standard_error made to start in order.
 #
 #   scripts/build-static-nifs.sh OUT_DIR
 #     OUT_DIR/link/kozo_static_nifs.o    registers both libraries with beamrt before main
 #     OUT_DIR/link/libkozo_nifs.a        crypto + asn1rt_nif, -DSTATIC_ERLANG_NIF
-#     OUT_DIR/beams/{crypto,asn1rt_nif}.beam
+#     OUT_DIR/beams/{crypto,asn1rt_nif,standard_error}.beam
 #
 # Environment: CC (default cc) with KOZO_NIF_CFLAGS (a cross target's --target/--sysroot),
 # AR (default ar), KOZO_OPENSSL_INCLUDE (OpenSSL or LibreSSL headers, if not on the default
@@ -48,23 +48,55 @@ for pid in "${pids[@]}"; do
 done
 "$AR" rcs "$OUT/link/libkozo_nifs.a" "$OUT"/obj/*.o
 
-# Both modules join code:priv_dir/1 into the library path before erlang:load_nif/2, which
-# then finds the static library by module name. With no application directory on disk,
-# priv_dir is {error, bad_name}: give them a path instead (it is never opened).
-patch_priv_dir() { # SOURCE APP OUT
-  python3 -I - "$1" "$2" "$3" <<'PY'
+# OTP modules with one exact change each. A source that does not hold the old text exactly
+# once fails the build.
+patch_module() { # SOURCE OLD NEW
+  python3 -I - "$SRC/$1" "$2" "$3" "$OUT/obj/$(basename "$1")" <<'PY'
 import sys
-source, app, out = sys.argv[1:]
+source, old, new, out = sys.argv[1:]
 text = open(source, encoding="utf-8").read()
-old = f"PrivDir = code:priv_dir({app}),"
-new = (f"PrivDir = case code:priv_dir({app}) of "
-       "{error, _} -> \"/kozo-static-nif\"; Dir -> Dir end,")
 if text.count(old) != 1:
-    sys.exit(f"build-static-nifs: expected one '{old}' in {source}")
+    sys.exit(f"build-static-nifs: expected exactly one match in {source} of:\n{old}")
 open(out, "w", encoding="utf-8").write(text.replace(old, new))
 PY
 }
-patch_priv_dir "$SRC/lib/crypto/src/crypto.erl" crypto "$OUT/obj/crypto.erl"
-patch_priv_dir "$SRC/lib/asn1/src/asn1rt_nif.erl" asn1 "$OUT/obj/asn1rt_nif.erl"
-erlc +deterministic -o "$OUT/beams" "$OUT/obj/crypto.erl" "$OUT/obj/asn1rt_nif.erl"
+
+# crypto and asn1rt_nif join code:priv_dir/1 into the library path before erlang:load_nif/2,
+# which then finds the static library by module name. With no application directory on disk,
+# priv_dir is {error, bad_name}: give them a path instead (it is never opened).
+for module in crypto:lib/crypto/src/crypto.erl asn1:lib/asn1/src/asn1rt_nif.erl; do
+  app="${module%%:*}"
+  patch_module "${module#*:}" "PrivDir = code:priv_dir($app)," \
+    "PrivDir = case code:priv_dir($app) of {error, _} -> \"/kozo-static-nif\"; Dir -> Dir end,"
+done
+
+# standard_error's supervisor returns before the process it spawned has registered its name.
+# kernel_sup goes on to user_drv, whose io:setopts(standard_error, _) then finds no such
+# process, and its crash report lands on stdout (no logger handler is up yet). Return only
+# once the name is registered.
+patch_module lib/kernel/src/standard_error.erl \
+'start() ->
+    spawn(fun server/0).
+
+server() ->
+    process_flag(trap_exit, true),
+    register(?NAME, self()),
+' \
+'start() ->
+    Parent = self(),
+    {Pid, Ref} = spawn_monitor(fun() -> server(Parent) end),
+    receive
+        {?NAME, Pid, ready} ->
+            erlang:demonitor(Ref, [flush]),
+            Pid;
+        {'"'DOWN'"', Ref, process, Pid, Reason} ->
+            exit(Reason)
+    end.
+
+server(Parent) ->
+    process_flag(trap_exit, true),
+    register(?NAME, self()),
+    Parent ! {?NAME, self(), ready},
+'
+erlc +deterministic -o "$OUT/beams" "$OUT/obj/crypto.erl" "$OUT/obj/asn1rt_nif.erl" "$OUT/obj/standard_error.erl"
 echo "static nifs $OUT"
