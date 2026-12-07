@@ -13,6 +13,7 @@ import gleam/string
 import kozo/auth/context.{type Services, GitHub, Services}
 import kozo/auth/signing
 import kozo/config.{type Config}
+import kozo/events/hubs
 import kozo/http/router
 import kozo/storage/instance
 import kozo/storage/otp_ssh
@@ -21,7 +22,6 @@ import kozo/store/control
 import logging
 import mist
 import wisp
-import wisp/wisp_mist
 
 pub const access_ttl_ms = 900_000
 
@@ -43,7 +43,11 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
       cfg.github_client_secret,
       cfg.public_url,
     )
-  Ok(Services(
+  use events <- result.map(
+    hubs.start()
+    |> result.map_error(fn(e) { "cannot start events: " <> string.inspect(e) }),
+  )
+  Services(
     storage:,
     control: c,
     keys:,
@@ -58,7 +62,9 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
     ),
     access_ttl_ms:,
     refresh_ttl_ms:,
-  ))
+    public_url: cfg.public_url,
+    events: events.data,
+  )
 }
 
 /// The instance storage of a configuration.
@@ -106,8 +112,7 @@ pub fn start(
   use started <- result.map(
     supervisor.new(supervisor.OneForOne)
     |> supervisor.add(
-      wisp_mist.handler(router.handle(_, services), secret_key_base)
-      |> mist.new
+      mist.new(router.serve(_, services, secret_key_base))
       |> mist.bind(cfg.bind)
       |> mist.port(cfg.port)
       |> mist.supervised,

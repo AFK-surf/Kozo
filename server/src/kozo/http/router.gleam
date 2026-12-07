@@ -5,7 +5,7 @@
 import gleam/dict
 import gleam/dynamic
 import gleam/dynamic/decode
-import gleam/http.{type Method, Get, Post}
+import gleam/http.{type Method, Get, Post, Put}
 import gleam/http/request
 import gleam/http/response
 import gleam/int
@@ -19,11 +19,23 @@ import kozo/auth/github
 import kozo/auth/session
 import kozo/auth/tokens
 import kozo/auth/users
+import kozo/doc/service
+import kozo/events/hubs
+import kozo/events/sse
 import kozo/mcp
+import kozo/media/asset
+import kozo/media/http as media_http
 import kozo/openapi
 import kozo/ops.{type Op}
+import kozo/share/http as share_http
+import kozo/share/share
+import kozo/share/store as share_store
 import kozo/store/control
+import kozo/store/model
+import kozo/workspace/access
+import mist
 import wisp.{type Request, type Response}
+import wisp/wisp_mist
 
 pub type Infra {
   Healthz
@@ -33,11 +45,19 @@ pub type Infra {
   GitHubCallback
   Refresh
   Logout
+  /// Raw media bytes, streamed both ways.
+  AssetUpload
+  AssetDownload
+  /// Server-sent events of a workspace.
+  Events
+  /// The public share routes.
+  SharePage
+  ShareAsset
 }
 
 pub type Route {
   OpRoute(op: Op, path_args: List(#(String, String)))
-  InfraRoute(Infra)
+  InfraRoute(kind: Infra, path_args: List(#(String, String)))
   MethodNotAllowed(allowed: List(Method))
   NotFound
 }
@@ -51,6 +71,11 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Get, "/auth/github/callback", GitHubCallback),
     #(Post, "/auth/refresh", Refresh),
     #(Post, "/auth/logout", Logout),
+    #(Put, "/api/v1/workspaces/{workspace_id}/assets", AssetUpload),
+    #(Get, "/api/v1/workspaces/{workspace_id}/assets/{hash}", AssetDownload),
+    #(Get, "/api/v1/workspaces/{workspace_id}/events", Events),
+    #(Get, "/s/{token}", SharePage),
+    #(Get, "/s/{token}/assets/{hash}", ShareAsset),
   ]
 }
 
@@ -59,7 +84,8 @@ pub fn route(method: Method, segments: List(String)) -> Route {
   let infra =
     list.filter_map(infra_routes(), fn(r) {
       let #(m, path, kind) = r
-      match(path, segments) |> result.map(fn(_) { #(m, InfraRoute(kind)) })
+      match(path, segments)
+      |> result.map(fn(args) { #(m, InfraRoute(kind, args)) })
     })
   let business =
     list.filter_map(ops.all(), fn(op) {
@@ -93,12 +119,119 @@ fn match(
   |> result.map(option.values)
 }
 
+/// The request path as segments: the one place a path is read.
+fn segments(req: request.Request(body)) -> List(String) {
+  request.path_segments(req)
+}
+
+/// The server's entry point.  Media, events and shares are answered on the
+/// connection itself, so that nothing large is ever held whole; everything
+/// else is an ordinary request and response.
+pub fn serve(
+  req: request.Request(mist.Connection),
+  services: Services,
+  secret_key_base: String,
+) -> response.Response(mist.ResponseData) {
+  case route(req.method, segments(req)) {
+    InfraRoute(AssetUpload, args) -> {
+      use ws <- streaming(req, services, args, model.ScopeWrite)
+      media_http.upload(req, ws.storage, asset.max_bytes)
+    }
+    InfraRoute(AssetDownload, args) -> {
+      use ws <- streaming(req, services, args, model.ScopeRead)
+      media_http.download(req, ws.storage, arg(args, "hash"))
+    }
+    InfraRoute(Events, args) -> {
+      use _ <- streaming(req, services, args, model.ScopeRead)
+      case hubs.of(services.events, arg(args, "workspace_id")) {
+        Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
+        Error(_) ->
+          media_http.problem(503, "unavailable", "events are not available")
+      }
+    }
+    InfraRoute(SharePage, args) ->
+      shared(
+        req,
+        services,
+        share.page_route(arg(args, "token"), share_http.accept(req)),
+      )
+    InfraRoute(ShareAsset, args) ->
+      shared(req, services, share.Asset(arg(args, "token"), arg(args, "hash")))
+    _ -> wisp_mist.handler(handle(_, services), secret_key_base)(req)
+  }
+}
+
+fn arg(args: List(#(String, String)), name: String) -> String {
+  list.key_find(args, name) |> result.unwrap("")
+}
+
+/// A workspace the caller may use with `scope`, for the streamed routes: the
+/// same credentials and the same roles as the operations.
+fn streaming(
+  req: request.Request(mist.Connection),
+  services: Services,
+  args: List(#(String, String)),
+  scope: model.Scope,
+  next: fn(service.Workspace) -> response.Response(mist.ResponseData),
+) -> response.Response(mist.ResponseData) {
+  let ws_id = arg(args, "workspace_id")
+  let allowed = {
+    use ctx <- result.try(identify(req, services))
+    use _ <- result.try(
+      context.check(ctx, context.Authenticated(scope))
+      |> result.map_error(refusal),
+    )
+    access.storage(ctx, ws_id, model.Member) |> result.map_error(refusal)
+  }
+  case allowed {
+    Ok(storage) ->
+      next(service.workspace(ws_id, storage, fn(_) { Nil }, fn(_, _) { Nil }))
+    Error(Refusal(status:, code:, message:, headers:)) ->
+      list.fold(
+        headers,
+        media_http.problem(status, code, message),
+        fn(resp, header) { response.set_header(resp, header.0, header.1) },
+      )
+  }
+}
+
+fn refusal(problem: context.Problem) -> Refusal {
+  let #(status, code, message) = ops.failure_status(ops.from_problem(problem))
+  Refusal(status:, code:, message:, headers: [])
+}
+
+/// A public share: no credentials, the token is the capability.
+fn shared(
+  req: request.Request(mist.Connection),
+  services: Services,
+  found: share.Route,
+) -> response.Response(mist.ResponseData) {
+  share_http.handle(
+    req,
+    share_store.shares(services.control),
+    fn(ws_id) {
+      // A deleted workspace keeps its files but shares nothing.
+      use _ <- result.map(
+        access.read(services.control, ws_id) |> result.replace_error(Nil),
+      )
+      service.workspace(
+        ws_id,
+        context.workspace_storage(services.storage, ws_id),
+        fn(_) { Nil },
+        fn(_, _) { Nil },
+      )
+    },
+    share.Site(origin: services.public_url, fonts_href: None),
+    found,
+  )
+}
+
 pub fn handle(req: Request, services: Services) -> Response {
   use <- wisp.rescue_crashes
-  case route(req.method, wisp.path_segments(req)) {
-    InfraRoute(Healthz) -> wisp.ok() |> wisp.string_body("ok")
-    InfraRoute(OpenApi) -> respond(200, openapi.document())
-    InfraRoute(Mcp) -> {
+  case route(req.method, segments(req)) {
+    InfraRoute(Healthz, _) -> wisp.ok() |> wisp.string_body("ok")
+    InfraRoute(OpenApi, _) -> respond(200, openapi.document())
+    InfraRoute(Mcp, _) -> {
       use ctx <- authenticated(req, services)
       use body <- wisp.require_string_body(req)
       case mcp.handle(body, ctx) {
@@ -106,10 +239,21 @@ pub fn handle(req: Request, services: Services) -> Response {
         #(status, None) -> wisp.response(status)
       }
     }
-    InfraRoute(GitHubLogin) -> github_login(req, services)
-    InfraRoute(GitHubCallback) -> github_callback(req, services)
-    InfraRoute(Refresh) -> refresh(req, services)
-    InfraRoute(Logout) -> logout(req, services)
+    InfraRoute(GitHubLogin, _) -> github_login(req, services)
+    InfraRoute(GitHubCallback, _) -> github_callback(req, services)
+    InfraRoute(Refresh, _) -> refresh(req, services)
+    InfraRoute(Logout, _) -> logout(req, services)
+    // Streamed routes need the connection: only `serve` answers them.
+    InfraRoute(AssetUpload, _)
+    | InfraRoute(AssetDownload, _)
+    | InfraRoute(Events, _)
+    | InfraRoute(SharePage, _)
+    | InfraRoute(ShareAsset, _) ->
+      problem(
+        501,
+        "not_streamed",
+        "this route is only served over a connection",
+      )
     OpRoute(op, path_args) -> {
       use ctx <- authenticated(req, services)
       run_op(req, ctx, op, path_args)
@@ -127,7 +271,7 @@ type Presented {
   Nothing
 }
 
-fn presented(req: Request) -> Presented {
+fn presented(req: request.Request(body)) -> Presented {
   case request.get_header(req, "authorization") {
     Ok(value) ->
       case string.split_once(value, " ") {
@@ -146,26 +290,35 @@ fn presented(req: Request) -> Presented {
   }
 }
 
-fn cookie_of(req: Request, name: String) -> Result(String, Nil) {
+fn cookie_of(req: request.Request(body), name: String) -> Result(String, Nil) {
   list.key_find(request.get_cookies(req), name)
+}
+
+/// A request turned away before any operation ran.
+type Refusal {
+  Refusal(
+    status: Int,
+    code: String,
+    message: String,
+    headers: List(#(String, String)),
+  )
 }
 
 /// The caller's `AuthContext`.  A bearer token that is not valid is refused
 /// outright (401) rather than treated as anonymous; an expired access
 /// cookie is anonymous (the browser refreshes it).  Cookie-authenticated
 /// writes from another site are refused (on top of `SameSite=Lax`).
-fn authenticated(
-  req: Request,
+fn identify(
+  req: request.Request(body),
   services: Services,
-  next: fn(AuthContext) -> Response,
-) -> Response {
+) -> Result(AuthContext, Refusal) {
   let anonymous = context.anonymous(services)
   case presented(req) {
-    Nothing -> next(anonymous)
+    Nothing -> Ok(anonymous)
     Bearer(secret) ->
       case tokens.authenticate(anonymous, secret) {
         Ok(#(user, token)) ->
-          next(
+          Ok(
             AuthContext(
               ..anonymous,
               user: Some(user),
@@ -174,22 +327,29 @@ fn authenticated(
             ),
           )
         Error(_) ->
-          problem(401, "unauthenticated", "unknown, expired or revoked token")
-          |> response.set_header("www-authenticate", "Bearer")
+          Error(
+            Refusal(
+              401,
+              "unauthenticated",
+              "unknown, expired or revoked token",
+              [#("www-authenticate", "Bearer")],
+            ),
+          )
       }
     AccessCookie(token) ->
       case
         req.method != Get
         && request.get_header(req, "sec-fetch-site") == Ok("cross-site")
       {
-        True -> problem(403, "forbidden", "cross-site request refused")
+        True ->
+          Error(Refusal(403, "forbidden", "cross-site request refused", []))
         False ->
           case session.check_access(services.keys, token) {
-            Error(_) -> next(anonymous)
+            Error(_) -> Ok(anonymous)
             Ok(access) ->
               case users.get(services.control, access.user_id) {
                 Ok(user) ->
-                  next(
+                  Ok(
                     AuthContext(
                       ..anonymous,
                       user: Some(user),
@@ -197,10 +357,24 @@ fn authenticated(
                       token_scopes: context.all_scopes,
                     ),
                   )
-                Error(_) -> next(anonymous)
+                Error(_) -> Ok(anonymous)
               }
           }
       }
+  }
+}
+
+fn authenticated(
+  req: Request,
+  services: Services,
+  next: fn(AuthContext) -> Response,
+) -> Response {
+  case identify(req, services) {
+    Ok(ctx) -> next(ctx)
+    Error(Refusal(status:, code:, message:, headers:)) ->
+      list.fold(headers, problem(status, code, message), fn(resp, header) {
+        response.set_header(resp, header.0, header.1)
+      })
   }
 }
 
@@ -367,12 +541,16 @@ fn logout(req: Request, services: Services) -> Response {
 
 // ---------------------------------------------------------------- operations
 
+const max_op_body_bytes = 67_108_864
+
 fn run_op(
   req: Request,
   ctx: AuthContext,
   op: Op,
   path_args: List(#(String, String)),
 ) -> Response {
+  // A document may be 16 MiB, and an imported archive arrives as base64.
+  let req = wisp.set_max_body_size(req, max_op_body_bytes)
   use body <- wisp.require_string_body(req)
   let body_args = case body {
     "" -> Ok(dict.new())
@@ -391,7 +569,18 @@ fn run_op(
         Ok(value) -> respond(200, value)
         Error(failure) -> {
           let #(status, code, message) = ops.failure_status(failure)
-          problem(status, code, message)
+          case ops.failure_details(failure) {
+            None -> problem(status, code, message)
+            Some(details) ->
+              respond(
+                status,
+                json.object([
+                  #("code", json.string(code)),
+                  #("message", json.string(message)),
+                  #("details", details),
+                ]),
+              )
+          }
         }
       }
     }

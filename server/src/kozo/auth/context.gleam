@@ -4,6 +4,7 @@
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import kozo/auth/signing.{type Keyring}
+import kozo/events/hubs.{type Hubs}
 import kozo/storage/port.{type Storage, type StorageError}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Scope, type Token, type User}
@@ -22,6 +23,10 @@ pub type Services {
     access_ttl_ms: Int,
     /// Lifetime of web refresh tokens (`kozo_refresh`), default 30 days.
     refresh_ttl_ms: Int,
+    /// Where browsers reach this server, without a trailing slash.
+    public_url: String,
+    /// The event hubs of this process, one per workspace with listeners.
+    events: Hubs,
   )
 }
 

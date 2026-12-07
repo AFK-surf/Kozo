@@ -25,9 +25,13 @@ const allowed_infra = [
   // GitHub OAuth web flow and signing out of the web session
   "GET /auth/github", "GET /auth/github/callback", "POST /auth/refresh",
   "POST /auth/logout",
-  // public share and media bytes
+  // public share (`/s/{token}` also answers `/s/<token>.md`)
   "GET /s/{token}", "GET /s/{token}/assets/{hash}",
-  "GET /media/{workspace}/{hash}",
+  // raw media bytes, streamed: upload and Range download
+  "PUT /api/v1/workspaces/{workspace_id}/assets",
+  "GET /api/v1/workspaces/{workspace_id}/assets/{hash}",
+  // server-sent events
+  "GET /api/v1/workspaces/{workspace_id}/events",
 ]
 
 fn segments(path: String) -> List(String) {
@@ -97,7 +101,7 @@ pub fn unknown_routes_and_methods_test() {
   })
   let assert MethodNotAllowed([Get]) =
     router.route(Delete, ["api", "v1", "system", "health"])
-  let assert InfraRoute(router.Healthz) = router.route(Get, ["healthz"])
+  let assert InfraRoute(router.Healthz, _) = router.route(Get, ["healthz"])
 }
 
 pub fn openapi_lists_exactly_the_operations_test() {

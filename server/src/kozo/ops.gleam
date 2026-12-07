@@ -4,10 +4,11 @@
 //// projections of `all()`, and each of them executes the operation's own
 //// `run`.  Adding a capability means adding one entry here.
 
+import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
-import gleam/http.{type Method, Delete, Get, Patch, Post}
+import gleam/http.{type Method, Delete, Get, Patch, Post, Put}
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
@@ -19,6 +20,15 @@ import kozo/auth/context.{
 }
 import kozo/auth/github
 import kozo/auth/tokens
+import kozo/doc/markdown
+import kozo/doc/service
+import kozo/events/hubs
+import kozo/media/asset
+import kozo/media/http as media_http
+import kozo/media/transfer
+import kozo/media/zip
+import kozo/share/share
+import kozo/share/store as share_store
 import kozo/store/model
 import kozo/version
 import kozo/workspace/access
@@ -29,6 +39,8 @@ pub type Type {
   Int
   Bool
   StrList
+  /// Any other shape, as its JSON Schema.
+  Schema(Json)
 }
 
 pub type Location {
@@ -55,6 +67,9 @@ pub type Failure {
   NotFound(message: String)
   Conflict(message: String)
   Unavailable(message: String)
+  /// Any other refusal, with what the caller needs to act on it (the
+  /// current file on a stale write, the edit that did not match).
+  Rejected(status: Int, code: String, message: String, details: Json)
 }
 
 pub fn from_problem(p: Problem) -> Failure {
@@ -77,6 +92,16 @@ pub fn failure_status(f: Failure) -> #(Int, String, String) {
     NotFound(m) -> #(404, "not_found", m)
     Conflict(m) -> #(409, "conflict", m)
     Unavailable(m) -> #(503, "unavailable", m)
+    Rejected(status:, code:, message:, ..) -> #(status, code, message)
+  }
+}
+
+/// What a failure carries besides its message, as the `details` of the
+/// error body.
+pub fn failure_details(f: Failure) -> Option(Json) {
+  case f {
+    Rejected(details:, ..) -> Some(details)
+    _ -> None
   }
 }
 
@@ -136,7 +161,7 @@ pub fn all() -> List(Op) {
         )
       },
     ),
-    ..control_plane()
+    ..list.append(control_plane(), documents())
   ]
 }
 
@@ -489,6 +514,991 @@ fn control_plane() -> List(Op) {
   ]
 }
 
+// ---------------------------------------------------------------- documents
+
+/// The documents of a workspace the caller is a member of.  Events go to
+/// the workspace's listeners; a move takes the document's shares along.
+fn workspace_docs(
+  ctx: AuthContext,
+  ws_id: String,
+) -> Result(service.Workspace, Failure) {
+  access.storage(ctx, ws_id, model.Member)
+  |> result.map_error(from_problem)
+  |> result.map(fn(storage) {
+    service.workspace(
+      ws_id,
+      storage,
+      hubs.publish(ctx.services.events, ws_id, _),
+      share.follow_moves(share_store.shares(ctx.store), ws_id),
+    )
+  })
+}
+
+fn actor(ctx: AuthContext) -> String {
+  case ctx.user {
+    Some(user) -> user.id
+    None -> ""
+  }
+}
+
+fn doc_failure(error: service.DocError) -> Failure {
+  case error {
+    service.NotFound -> NotFound("no such document")
+    service.Invalid(message) -> InvalidArgument(message)
+    service.Conflict(current_rev:, current_content:) ->
+      Rejected(
+        409,
+        "conflict",
+        "the document changed: `base_rev` is not its current `rev`",
+        json.object([
+          #("current_rev", json.string(current_rev)),
+          #("current_content", json.string(current_content)),
+        ]),
+      )
+    service.EditNoMatch(index:, old_text:) ->
+      Rejected(
+        422,
+        "edit_no_match",
+        "edit " <> int.to_string(index) <> ": `old_text` is not in the document",
+        json.object([
+          #("index", json.int(index)),
+          #("old_text", json.string(old_text)),
+        ]),
+      )
+    service.EditAmbiguous(index:, old_text:, matches:) ->
+      Rejected(
+        422,
+        "edit_ambiguous",
+        "edit "
+          <> int.to_string(index)
+          <> ": `old_text` occurs more than once; include more of the text around it",
+        json.object([
+          #("index", json.int(index)),
+          #("old_text", json.string(old_text)),
+          #("matches", json.int(matches)),
+        ]),
+      )
+    service.EditEmpty(index:) ->
+      Rejected(
+        422,
+        "edit_empty",
+        "edit " <> int.to_string(index) <> ": `old_text` is empty",
+        json.object([#("index", json.int(index))]),
+      )
+    service.NotText(path:) ->
+      Rejected(
+        422,
+        "not_text",
+        "not UTF-8 text, or larger than 16 MiB: " <> path,
+        json.object([#("path", json.string(path))]),
+      )
+    service.Storage(e) -> from_problem(context.storage_problem(e))
+  }
+}
+
+fn media_failure(error: asset.MediaError) -> Failure {
+  case error {
+    asset.NotFound -> NotFound("no such asset")
+    asset.Storage(e) -> from_problem(context.storage_problem(e))
+    asset.Unsupported -> InvalidArgument("not a supported image or video")
+    asset.Empty -> InvalidArgument("empty")
+    asset.TooLarge(_) -> InvalidArgument("too large")
+  }
+}
+
+fn docs(r: Result(a, service.DocError), next: fn(a) -> Result(Json, Failure)) {
+  case r {
+    Ok(v) -> next(v)
+    Error(e) -> Error(doc_failure(e))
+  }
+}
+
+fn folder_of(path: String) -> String {
+  case list.reverse(string.split(path, "/")) {
+    [_, ..folders] -> string.join(list.reverse(folders), "/")
+    [] -> ""
+  }
+}
+
+fn font_json(font: Option(markdown.Font)) -> Json {
+  json.nullable(font, fn(f) { json.string(markdown.font_name(f)) })
+}
+
+fn doc_json(doc: service.Doc) -> Json {
+  json.object([
+    #("path", json.string(doc.path)),
+    #("folder", json.string(folder_of(doc.path))),
+    #("title", json.string(doc.title)),
+    #("font", font_json(doc.font)),
+    #("tags", json.array(doc.tags, json.string)),
+    #("rev", json.string(doc.rev)),
+    #("size", json.int(doc.size)),
+    #("updated_at", json.int(doc.mtime_ms)),
+    #(
+      "assets",
+      json.array(doc.assets, fn(a) { json.string(asset.path_of(a.0, a.1)) }),
+    ),
+    #("content", json.string(doc.content)),
+  ])
+}
+
+fn doc_answer(doc: service.Doc) -> Result(Json, Failure) {
+  Ok(json.object([#("doc", doc_json(doc))]))
+}
+
+fn doc_schema() -> Json {
+  object_schema([
+    #("path", type_schema(Str)),
+    #("folder", type_schema(Str)),
+    #("title", type_schema(Str)),
+    #("font", nullable_schema(Str)),
+    #("tags", type_schema(StrList)),
+    #("rev", type_schema(Str)),
+    #("size", type_schema(Int)),
+    #("updated_at", type_schema(Int)),
+    #("assets", type_schema(StrList)),
+    #("content", type_schema(Str)),
+  ])
+}
+
+fn nullable_schema(t: Type) -> Json {
+  let name = case t {
+    Int -> "integer"
+    Bool -> "boolean"
+    _ -> "string"
+  }
+  json.object([
+    #("type", json.array([name, "null"], json.string)),
+  ])
+}
+
+fn listed_schema() -> Json {
+  object_schema([
+    #("path", type_schema(Str)),
+    #("folder", type_schema(Str)),
+    #("title", type_schema(Str)),
+    #("font", nullable_schema(Str)),
+    #("tags", type_schema(StrList)),
+    #("size", type_schema(Int)),
+    #("updated_at", type_schema(Int)),
+  ])
+}
+
+fn listed_json(summary: service.Summary) -> Json {
+  json.object([
+    #("path", json.string(summary.path)),
+    #("folder", json.string(folder_of(summary.path))),
+    #("title", json.string(summary.title)),
+    #("font", font_json(summary.font)),
+    #("tags", json.array(summary.tags, json.string)),
+    #("size", json.int(summary.size)),
+    #("updated_at", json.int(summary.mtime_ms)),
+  ])
+}
+
+fn trashed_schema() -> Json {
+  object_schema([
+    #("name", type_schema(Str)),
+    #("original_path", nullable_schema(Str)),
+    #("size", type_schema(Int)),
+    #("deleted_at", type_schema(Int)),
+  ])
+}
+
+fn trashed_json(t: service.Trashed) -> Json {
+  json.object([
+    #("name", json.string(t.name)),
+    #("original_path", json.nullable(t.original_path, json.string)),
+    #("size", json.int(t.size)),
+    #("deleted_at", json.int(t.deleted_at_ms)),
+  ])
+}
+
+fn share_schema() -> Json {
+  object_schema([
+    #("token", type_schema(Str)),
+    #("path", type_schema(Str)),
+    #("url", type_schema(Str)),
+    #("markdown_url", type_schema(Str)),
+    #("created_by", type_schema(Str)),
+    #("created_at", type_schema(Int)),
+  ])
+}
+
+fn share_json(ctx: AuthContext, s: model.Share) -> Json {
+  let url = ctx.services.public_url <> "/s/" <> s.token
+  json.object([
+    #("token", json.string(s.token)),
+    #("path", json.string(s.path)),
+    #("url", json.string(url)),
+    #("markdown_url", json.string(url <> ".md")),
+    #("created_by", json.string(s.created_by)),
+    #("created_at", json.int(s.created_at)),
+  ])
+}
+
+fn file_schema() -> Json {
+  object_schema([
+    #("name", type_schema(Str)),
+    #("content_type", type_schema(Str)),
+    #("data_base64", type_schema(Str)),
+  ])
+}
+
+fn file_answer(file: transfer.File) -> Result(Json, Failure) {
+  Ok(
+    json.object([
+      #("name", json.string(file.name)),
+      #("content_type", json.string(file.content_type)),
+      #("data_base64", json.string(bit_array.base64_encode(file.bytes, True))),
+    ]),
+  )
+}
+
+fn imported_schema() -> Json {
+  object_schema([
+    #("docs", array_schema(type_schema(Str))),
+    #("assets", type_schema(Int)),
+    #("warnings", type_schema(StrList)),
+  ])
+}
+
+fn imported_answer(
+  outcome: Result(transfer.Imported, transfer.TransferError),
+) -> Result(Json, Failure) {
+  case outcome {
+    Ok(done) ->
+      Ok(
+        json.object([
+          #("docs", json.array(done.docs, fn(d) { json.string(d.path) })),
+          #("assets", json.int(done.assets)),
+          #("warnings", json.array(done.warnings, json.string)),
+        ]),
+      )
+    Error(transfer.Doc(e)) -> Error(doc_failure(e))
+    Error(transfer.NotText(name)) ->
+      Error(InvalidArgument("not UTF-8 text: " <> name))
+    Error(transfer.NoDocuments) ->
+      Error(InvalidArgument("the archive holds no .md file"))
+    Error(transfer.Zip(zip.UnsafePath(name))) ->
+      Error(InvalidArgument(
+        "the archive names a path outside itself, nothing was imported: "
+        <> name,
+      ))
+    Error(transfer.Zip(zip.TooLarge)) ->
+      Error(InvalidArgument("the archive unpacks to too many files or bytes"))
+    Error(transfer.Zip(zip.NotZip(reason))) ->
+      Error(InvalidArgument("cannot read the archive: " <> reason))
+    Error(transfer.Zip(zip.Damaged(name))) ->
+      Error(InvalidArgument("the archive is damaged at " <> name))
+  }
+}
+
+const doc_path_param =
+  Param(
+    "path",
+    Query,
+    Str,
+    True,
+    "The document's path in the workspace, e.g. `notes/paper-and-ink.md`.",
+  )
+
+fn edits_schema() -> Json {
+  array_schema(
+    json.object([
+      #("type", json.string("object")),
+      #(
+        "properties",
+        json.object([
+          #("old_text", type_schema(Str)),
+          #("new_text", type_schema(Str)),
+        ]),
+      ),
+      #("required", json.array(["old_text", "new_text"], json.string)),
+      #("additionalProperties", json.bool(False)),
+    ]),
+  )
+}
+
+fn edits_arg(args: Args) -> Result(List(service.Edit), Failure) {
+  let edit = {
+    use old_text <- decode.field("old_text", decode.string)
+    use new_text <- decode.field("new_text", decode.string)
+    decode.success(service.Edit(old_text:, new_text:))
+  }
+  decode_arg(
+    args,
+    "edits",
+    decode.list(edit),
+    "a list of { old_text, new_text }",
+  )
+  |> required("edits")
+}
+
+fn opt_str_list(
+  args: Args,
+  name: String,
+) -> Result(Option(List(String)), Failure) {
+  decode_arg(args, name, decode.list(decode.string), "a list of strings")
+}
+
+fn opt_font(args: Args) -> Result(Option(markdown.Font), Failure) {
+  use name <- result.try(opt_str(args, "font"))
+  case name {
+    None -> Ok(None)
+    Some(name) ->
+      markdown.font_from_name(name)
+      |> result.map(Some)
+      |> result.replace_error(InvalidArgument(
+        "`font` must be sans, serif or mono",
+      ))
+  }
+}
+
+fn documents() -> List(Op) {
+  let read = Authenticated(model.ScopeRead)
+  let write = Authenticated(model.ScopeWrite)
+  let sharing = Authenticated(model.ScopeShare)
+  let body_path = Param(..doc_path_param, location: Body)
+  let base_rev =
+    Param(
+      "base_rev",
+      Body,
+      Str,
+      False,
+      "The `rev` the caller last read; a mismatch answers 409 `conflict` with `details.current_rev` and `details.current_content`.",
+    )
+  [
+    Op(
+      name: "doc.list",
+      method: Get,
+      path: ws_path("/docs"),
+      summary: "The documents (.md files) of a workspace, or of one folder and below. A document is identified by its `path`.",
+      policy: read,
+      params: [
+        ws_param,
+        Param("folder", Query, Str, False, "Only this folder and below."),
+        Param(
+          "detail",
+          Query,
+          Bool,
+          False,
+          "True reads the start of each file for its title, font and tags. Default false: from the directory listing alone, titled by file name.",
+        ),
+      ],
+      returns: object_schema([#("docs", array_schema(listed_schema()))]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use folder <- arg(opt_str(args, "folder"))
+        use detail <- arg(opt_bool(args, "detail"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use entries <- docs(service.list(ws, option.unwrap(folder, "")))
+        let listed =
+          list.map(entries, fn(entry) {
+            case option.unwrap(detail, False) {
+              True -> service.summarize(ws, entry)
+              False -> service.unread(entry)
+            }
+          })
+        Ok(json.object([#("docs", json.array(listed, listed_json))]))
+      },
+    ),
+    Op(
+      name: "doc.get",
+      method: Get,
+      path: ws_path("/doc"),
+      summary: "One document: its whole Markdown `content` and its `rev` (sha256 of the file).",
+      policy: read,
+      params: [ws_param, doc_path_param],
+      returns: object_schema([#("doc", doc_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use doc <- docs(service.get(ws, path))
+        doc_answer(doc)
+      },
+    ),
+    Op(
+      name: "doc.create",
+      method: Post,
+      path: ws_path("/docs"),
+      summary: "Create a document named after its title (`<folder>/<slug>.md`, `-2`, `-3`... if taken). To write to an exact path use doc.write without `base_rev`.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("folder", Body, Str, False, "Default: the workspace root."),
+        Param("title", Body, Str, True, "Names the file."),
+        Param(
+          "content",
+          Body,
+          Str,
+          False,
+          "The Markdown; default a level-1 heading with the title.",
+        ),
+        Param("font", Body, Str, False, "sans, serif or mono."),
+        Param("tags", Body, StrList, False, "Written to the frontmatter."),
+      ],
+      returns: object_schema([#("doc", doc_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use folder <- arg(opt_str(args, "folder"))
+        use title <- arg(str(args, "title"))
+        use content <- arg(opt_str(args, "content"))
+        use font <- arg(opt_font(args))
+        use tags <- arg(opt_str_list(args, "tags"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use doc <- docs(service.create(
+          ws,
+          folder: option.unwrap(folder, ""),
+          title:,
+          body: option.unwrap(content, ""),
+          font:,
+          tags: option.unwrap(tags, []),
+          actor: actor(ctx),
+        ))
+        doc_answer(doc)
+      },
+    ),
+    Op(
+      name: "doc.write",
+      method: Put,
+      path: ws_path("/doc"),
+      summary: "Replace a document's whole content. Needs `base_rev` (409 `conflict` with the current file if it is stale); without `base_rev` it only creates a document that does not exist yet.",
+      policy: write,
+      params: [
+        ws_param,
+        body_path,
+        Param("content", Body, Str, True, "The whole Markdown file."),
+        base_rev,
+      ],
+      returns: object_schema([#("doc", doc_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use content <- arg(str(args, "content"))
+        use base_rev <- arg(opt_str(args, "base_rev"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use doc <- docs(service.write(
+          ws,
+          path:,
+          content:,
+          base_rev:,
+          actor: actor(ctx),
+        ))
+        doc_answer(doc)
+      },
+    ),
+    Op(
+      name: "doc.edit",
+      method: Post,
+      path: ws_path("/doc/edit"),
+      summary: "Replace exact pieces of text. Each `old_text` must occur exactly once (422 `edit_no_match` / `edit_ambiguous` otherwise, nothing written); edits apply in order, all or none.",
+      policy: write,
+      params: [
+        ws_param,
+        body_path,
+        Param(
+          "edits",
+          Body,
+          Schema(edits_schema()),
+          True,
+          "`[{ old_text, new_text }]`.",
+        ),
+        base_rev,
+      ],
+      returns: object_schema([#("doc", doc_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use edits <- arg(edits_arg(args))
+        use base_rev <- arg(opt_str(args, "base_rev"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use doc <- docs(service.edit(
+          ws,
+          path:,
+          edits:,
+          base_rev:,
+          actor: actor(ctx),
+        ))
+        doc_answer(doc)
+      },
+    ),
+    Op(
+      name: "doc.update",
+      method: Patch,
+      path: ws_path("/doc"),
+      summary: "Set a document's title, font or tags in its frontmatter (created if the file has none); what is not given stays.",
+      policy: write,
+      params: [
+        ws_param,
+        body_path,
+        Param("title", Body, Str, False, "The frontmatter title."),
+        Param("font", Body, Str, False, "sans, serif or mono."),
+        Param("tags", Body, StrList, False, "Replaces the tags."),
+      ],
+      returns: object_schema([#("doc", doc_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use title <- arg(opt_str(args, "title"))
+        use font <- arg(opt_font(args))
+        use tags <- arg(opt_str_list(args, "tags"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use doc <- docs(service.update_meta(
+          ws,
+          path:,
+          title:,
+          font:,
+          tags:,
+          actor: actor(ctx),
+        ))
+        doc_answer(doc)
+      },
+    ),
+    Op(
+      name: "doc.move",
+      method: Post,
+      path: ws_path("/doc/move"),
+      summary: "Move or rename a document. `to` ending in `/` (or empty, the root) is a folder and keeps the name; otherwise its last part is the new name (slugified; `-2`... if taken). Public shares follow.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("from", Body, Str, True, "The document's current path."),
+        Param("to", Body, Str, True, "A folder (`archive/`) or a new path."),
+      ],
+      returns: object_schema([
+        #("from", type_schema(Str)),
+        #("to", type_schema(Str)),
+      ]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use from <- arg(str(args, "from"))
+        use to <- arg(str(args, "to"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use moved <- docs(service.move(ws, from:, to:, actor: actor(ctx)))
+        Ok(
+          json.object([
+            #("from", json.string(moved.from)),
+            #("to", json.string(moved.to)),
+          ]),
+        )
+      },
+    ),
+    Op(
+      name: "doc.delete",
+      method: Delete,
+      path: ws_path("/doc"),
+      summary: "Move a document to the trash (`.trash/`); doc.trash.restore brings it back.",
+      policy: write,
+      params: [ws_param, doc_path_param],
+      returns: object_schema([#("trashed", trashed_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use trashed <- docs(service.delete(ws, path, actor(ctx)))
+        Ok(json.object([#("trashed", trashed_json(trashed))]))
+      },
+    ),
+    Op(
+      name: "doc.search",
+      method: Get,
+      path: ws_path("/search"),
+      summary: "Find a piece of text in every document (any script; ASCII letters in either case). Offsets are UTF-8 byte offsets into the file.",
+      policy: read,
+      params: [
+        ws_param,
+        Param("q", Query, Str, True, "The text to find."),
+        Param("limit", Query, Int, False, "1 to 200; default 50."),
+      ],
+      returns: object_schema([
+        #(
+          "hits",
+          array_schema(
+            object_schema([
+              #("path", type_schema(Str)),
+              #("title", type_schema(Str)),
+              #("title_match", type_schema(Bool)),
+              #("count", type_schema(Int)),
+              #("offsets", array_schema(type_schema(Int))),
+              #("snippet", type_schema(Str)),
+              #("snippet_offset", nullable_schema(Int)),
+            ]),
+          ),
+        ),
+      ]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use q <- arg(str(args, "q"))
+        use limit <- arg(opt_int(args, "limit"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use hits <- docs(service.search(ws, q, option.unwrap(limit, 50)))
+        Ok(
+          json.object([
+            #(
+              "hits",
+              json.array(hits, fn(hit) {
+                json.object([
+                  #("path", json.string(hit.path)),
+                  #("title", json.string(hit.title)),
+                  #("title_match", json.bool(hit.title_match)),
+                  #("count", json.int(hit.count)),
+                  #("offsets", json.array(hit.offsets, json.int)),
+                  #("snippet", json.string(hit.snippet)),
+                  #(
+                    "snippet_offset",
+                    json.nullable(hit.snippet_offset, json.int),
+                  ),
+                ])
+              }),
+            ),
+          ]),
+        )
+      },
+    ),
+    Op(
+      name: "doc.trash.list",
+      method: Get,
+      path: ws_path("/trash"),
+      summary: "The deleted documents, most recent first.",
+      policy: read,
+      params: [ws_param],
+      returns: object_schema([#("trash", array_schema(trashed_schema()))]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use trash <- docs(service.trash_list(ws))
+        Ok(json.object([#("trash", json.array(trash, trashed_json))]))
+      },
+    ),
+    Op(
+      name: "doc.trash.restore",
+      method: Post,
+      path: ws_path("/trash/restore"),
+      summary: "Put a deleted document back where it was (under a free name if that is taken).",
+      policy: write,
+      params: [
+        ws_param,
+        Param("name", Body, Str, True, "The trash entry's `name`."),
+      ],
+      returns: object_schema([#("doc", doc_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use name <- arg(str(args, "name"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use doc <- docs(service.trash_restore(ws, name, actor(ctx)))
+        doc_answer(doc)
+      },
+    ),
+    Op(
+      name: "doc.trash.purge",
+      method: Post,
+      path: ws_path("/trash/purge"),
+      summary: "Delete one trashed document for good, or all of them when no `name` is given.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("name", Body, Str, False, "One trash entry; default all."),
+      ],
+      returns: object_schema([#("purged", type_schema(Int))]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use name <- arg(opt_str(args, "name"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use purged <- docs(service.trash_purge(ws, name))
+        Ok(json.object([#("purged", json.int(purged))]))
+      },
+    ),
+    Op(
+      name: "asset.list",
+      method: Get,
+      path: ws_path("/assets"),
+      summary: "The stored images and videos. Upload with `PUT` of the raw bytes to this same URL; fetch bytes with `GET .../assets/{hash}` (Range supported).",
+      policy: read,
+      params: [ws_param],
+      returns: object_schema([
+        #(
+          "assets",
+          array_schema(
+            object_schema([
+              #("hash", type_schema(Str)),
+              #("ext", type_schema(Str)),
+              #("path", type_schema(Str)),
+              #("size", type_schema(Int)),
+              #("updated_at", type_schema(Int)),
+            ]),
+          ),
+        ),
+      ]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use stored <- arg(
+          asset.all(ws.storage) |> result.map_error(media_failure),
+        )
+        Ok(
+          json.object([
+            #(
+              "assets",
+              json.array(stored, fn(a) {
+                json.object([
+                  #("hash", json.string(a.hash)),
+                  #("ext", json.string(a.ext)),
+                  #("path", json.string(asset.path_of(a.hash, a.ext))),
+                  #("size", json.int(a.size)),
+                  #("updated_at", json.int(a.mtime_ms)),
+                ])
+              }),
+            ),
+          ]),
+        )
+      },
+    ),
+    Op(
+      name: "asset.info",
+      method: Get,
+      path: ws_path("/assets/{hash}/info"),
+      summary: "One asset's type, size and, for images, pixel dimensions.",
+      policy: read,
+      params: [ws_param, Param("hash", Path, Str, True, "The asset's sha256.")],
+      returns: asset_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use hash <- arg(str(args, "hash"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use found <- arg(
+          asset.ext_of(ws.storage, hash)
+          |> result.try(asset.describe(ws.storage, hash, _))
+          |> result.map_error(media_failure),
+        )
+        Ok(media_http.asset_json(found))
+      },
+    ),
+    Op(
+      name: "asset.delete",
+      method: Delete,
+      path: ws_path("/assets/{hash}"),
+      summary: "Delete a stored asset. Refused with 409 `asset_in_use` (and the documents in `details.paths`) while a document mentions it, unless `force` is true.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("hash", Path, Str, True, "The asset's sha256."),
+        Param("force", Query, Bool, False, "Delete even if documents use it."),
+      ],
+      returns: ok_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use hash <- arg(str(args, "hash"))
+        use force <- arg(opt_bool(args, "force"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use _ <- arg(
+          asset.ext_of(ws.storage, hash) |> result.map_error(media_failure),
+        )
+        use users <- docs(case option.unwrap(force, False) {
+          True -> Ok([])
+          False -> service.search(ws, hash, 200)
+        })
+        case users {
+          [] -> {
+            use _ <- arg(
+              asset.delete(ws.storage, hash) |> result.map_error(media_failure),
+            )
+            ok()
+          }
+          _ ->
+            Error(Rejected(
+              409,
+              "asset_in_use",
+              "documents still mention this asset",
+              json.object([
+                #("paths", json.array(users, fn(hit) { json.string(hit.path) })),
+              ]),
+            ))
+        }
+      },
+    ),
+    Op(
+      name: "share.create",
+      method: Post,
+      path: ws_path("/shares"),
+      summary: "Share one document publicly at `/s/<token>` (a page; `.md` for the Markdown). Live: readers see the document as it is. Sharing again answers the same link.",
+      policy: sharing,
+      params: [ws_param, body_path],
+      returns: object_schema([#("share", share_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        case
+          share.create(
+            share_store.shares(ctx.store),
+            ws,
+            ws_id,
+            path,
+            actor(ctx),
+          )
+        {
+          Ok(made) -> Ok(json.object([#("share", share_json(ctx, made))]))
+          Error(e) -> Error(share_failure(e))
+        }
+      },
+    ),
+    Op(
+      name: "share.list",
+      method: Get,
+      path: ws_path("/shares"),
+      summary: "The workspace's public shares.",
+      policy: read,
+      params: [ws_param],
+      returns: object_schema([#("shares", array_schema(share_schema()))]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use _ <- arg(workspace_docs(ctx, ws_id))
+        let all = share.of_workspace(share_store.shares(ctx.store), ws_id)
+        Ok(json.object([#("shares", json.array(all, share_json(ctx, _)))]))
+      },
+    ),
+    Op(
+      name: "share.revoke",
+      method: Delete,
+      path: ws_path("/shares/{token}"),
+      summary: "Stop sharing: the link answers 404 from now on.",
+      policy: sharing,
+      params: [ws_param, Param("token", Path, Str, True, "The share's token.")],
+      returns: ok_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use token <- arg(str(args, "token"))
+        use _ <- arg(workspace_docs(ctx, ws_id))
+        case share.revoke(share_store.shares(ctx.store), ws_id, token) {
+          Ok(_) -> ok()
+          Error(e) -> Error(share_failure(e))
+        }
+      },
+    ),
+    Op(
+      name: "export.doc",
+      method: Get,
+      path: ws_path("/export/doc"),
+      summary: "One document as a file: `md` (the file itself) or `zip` (with the images and videos it uses).",
+      policy: read,
+      params: [
+        ws_param,
+        doc_path_param,
+        Param("format", Query, Str, False, "md (default) or zip."),
+      ],
+      returns: file_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use path <- arg(str(args, "path"))
+        use format <- arg(opt_str(args, "format"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        case option.unwrap(format, "md") {
+          "md" -> docs(transfer.export_markdown(ws, path), file_answer)
+          "zip" -> docs(transfer.export_doc_zip(ws, path), file_answer)
+          _ -> Error(InvalidArgument("`format` must be md or zip"))
+        }
+      },
+    ),
+    Op(
+      name: "export.workspace",
+      method: Get,
+      path: ws_path("/export/workspace"),
+      summary: "Every document of the workspace and the assets they use, as one ZIP.",
+      policy: read,
+      params: [ws_param],
+      returns: file_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        docs(transfer.export_workspace_zip(ws), file_answer)
+      },
+    ),
+    Op(
+      name: "import.markdown",
+      method: Post,
+      path: ws_path("/import/markdown"),
+      summary: "Add one Markdown file as a new document, named after the file.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("folder", Body, Str, False, "Default: the workspace root."),
+        Param("name", Body, Str, True, "The file's name, e.g. `Notes.md`."),
+        Param("content", Body, Str, True, "The file's text."),
+      ],
+      returns: imported_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use folder <- arg(opt_str(args, "folder"))
+        use name <- arg(str(args, "name"))
+        use content <- arg(str(args, "content"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        transfer.import_markdown(
+          ws,
+          folder: option.unwrap(folder, ""),
+          name:,
+          content: <<content:utf8>>,
+          actor: actor(ctx),
+        )
+        |> imported_answer
+      },
+    ),
+    Op(
+      name: "import.zip",
+      method: Post,
+      path: ws_path("/import/zip"),
+      summary: "Add every .md of a ZIP archive as documents, keeping its folders; images and videos they link to are stored as assets and the links rewritten.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("folder", Body, Str, False, "Default: the workspace root."),
+        Param("data_base64", Body, Str, True, "The archive, base64."),
+      ],
+      returns: imported_schema(),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use folder <- arg(opt_str(args, "folder"))
+        use data <- arg(str(args, "data_base64"))
+        use archive <- arg(
+          bit_array.base64_decode(data)
+          |> result.replace_error(InvalidArgument("`data_base64` is not base64")),
+        )
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        transfer.import_zip(
+          ws,
+          folder: option.unwrap(folder, ""),
+          archive:,
+          limits: zip.default_limits,
+          actor: actor(ctx),
+        )
+        |> imported_answer
+      },
+    ),
+  ]
+}
+
+fn share_failure(error: share.ShareError) -> Failure {
+  case error {
+    share.Doc(e) -> doc_failure(e)
+    share.NotFound -> NotFound("no such share")
+    share.Store(reason) -> Unavailable(reason)
+  }
+}
+
+fn asset_schema() -> Json {
+  object_schema([
+    #("hash", type_schema(Str)),
+    #("ext", type_schema(Str)),
+    #("path", type_schema(Str)),
+    #("mime", type_schema(Str)),
+    #("size", type_schema(Int)),
+    #("width", nullable_schema(Int)),
+    #("height", nullable_schema(Int)),
+    #("markdown", type_schema(Str)),
+  ])
+}
+
 // ---------------------------------------------------------------- arguments
 
 fn with(r: Result(a, Problem), next: fn(a) -> Result(Json, Failure)) {
@@ -653,6 +1663,7 @@ pub fn type_schema(t: Type) -> Json {
         #("type", json.string("array")),
         #("items", typed("string")),
       ])
+    Schema(schema) -> schema
   }
 }
 
