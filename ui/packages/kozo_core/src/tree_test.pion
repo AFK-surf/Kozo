@@ -105,7 +105,7 @@ test "a deep document opens its folders on the way, and changes land in place" {
   // A title learned from the document itself replaces its file name.
   debug_assert(t.set_title("t02/f01/f02/note-05.md", "晨间笔记"), "changed")
   match t.rows()[at] {
-    TreeRow::DocRow(d, _) => debug_assert(d.title == "晨间笔记", d.title)
+    TreeRow::DocRow(d, _, _) => debug_assert(d.title == "晨间笔记", d.title)
     _ => debug_assert(false, "a document")
   }
   // Made, moved, gone: in place, the rest as it was.
@@ -120,6 +120,9 @@ test "a deep document opens its folders on the way, and changes land in place" {
     Some(n) => debug_assert(n.folders[0].path == "t02/f01/a-new", "folders sorted first")
     None => ()
   }
+  // A folder made below a new one: both listed where they sort.
+  t.add_folder(FolderMeta::{ path: "a-new-top/inner", name: "inner" })
+  debug_assert(t.rows()[0].key() == "f:a-new-top", t.rows()[0].key())
   // A page asked for again from the start keeps what is open.
   ignore(t.begin_load("t02"))
   t.page("t02", "", [FolderMeta::{ path: "t02/f01", name: "f01" }], [], "", false)

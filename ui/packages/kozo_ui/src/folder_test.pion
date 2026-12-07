@@ -1,0 +1,228 @@
+// The documents drawer as a folder tree: 10,000 documents mount only the rows in sight, and folders are opened, paged,
+// made, filled, renamed, moved and deleted with the pointer, every state through the Apple UI gate.
+
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+///| 25 top folders each nesting 10 deep, 40 documents in each of the 250 (10,000), and `flat/` with `flat` more.
+fn seed_big(server : kozo_core::MockServer, flat~ : Int = 0) -> Unit {
+  let pad2 = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { n.to_string() } }
+  for t in 0..<25 {
+    let mut folder = "t\{pad2(t)}"
+    for level in 0..<10 {
+      if level > 0 {
+        folder = folder + "/f\{pad2(level)}"
+      }
+      for d in 0..<40 {
+        server.seed("ws_personal", "\{folder}/note-\{pad2(d)}.md", "# n\n")
+      }
+    }
+  }
+  for d in 0..<flat {
+    server.seed("ws_personal", "flat/page-\{d + 1000}.md", "# p\n")
+  }
+}
+
+fn drawer_tester(w : Double, h : Double, flat~ : Int = 0, big~ : Bool = true) -> (ui::Tester, App, kozo_core::MockServer) {
+  let (app, server) = mock_app()
+  if big {
+    seed_big(server, flat~)
+  } else {
+    for d in 0..<flat {
+      server.seed("ws_personal", "flat/page-\{d + 1000}.md", "# p\n")
+    }
+  }
+  // Listed again, as after `workspace.changed`.
+  app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
+  t.frames(20)
+  app.drawer.set(true)
+  t.frames(40)
+  (t, app, server)
+}
+
+///| Opens every folder, every page of each, as the drawer lists them (its answers come a frame later).
+fn open_all(t : ui::Tester, app : App) -> Unit {
+  for _ in 0..<40 {
+    let mut asked = false
+    for f in app.tree.open_folders() {
+      match app.tree.find(f) {
+        Some(n) => {
+          if n.has_more && !n.loading {
+            app.load_folder(f, more=true)
+            asked = true
+          }
+          for c in n.folders.copy() {
+            if !app.tree.node(c.path).expanded {
+              app.toggle_folder(c.path)
+              asked = true
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    t.frames(2)
+    if !asked {
+      return
+    }
+  }
+}
+
+fn mounted_notes(t : ui::Tester) -> Int {
+  t.all(view::Role::Button, has="note-").length()
+}
+
+test "10,000 documents in 250 folders: every one a row, only those in sight mounted, at every size" {
+  for size in [(1440.0, 900.0), (390.0, 844.0)] {
+    let (t, app, _) = drawer_tester(size.0, size.1)
+    open_all(t, app)
+    t.frames(20)
+    let rows = app.shown.v.list.length()
+    debug_assert(rows >= 10250, "every document and folder a row: \{rows}")
+    let first = mounted_notes(t)
+    debug_assert(first > 5 && first <= 60, "rows mounted at the top: \{first}")
+    lg::assert_apple_ui(t, label="kozo_tree_10k_top", allow_large_overlay=true)
+    // Far down the list, and further: as few, other ones.
+    for _ in 0..<6 {
+      t.wheel(size.0 / 8.0, size.1 / 2.0, 6000.0)
+      t.frames(12)
+      let n = mounted_notes(t)
+      debug_assert(n > 5 && n <= 60, "rows mounted while scrolled: \{n}")
+    }
+    debug_assert(t.scroll_faults().length() == 0, "scrolls cleanly")
+    lg::assert_apple_ui(t, label="kozo_tree_10k_scrolled", allow_large_overlay=true)
+    // Every view node of the drawer stays bounded however many rows there are.
+    debug_assert(t.all(view::Role::Button).length() < 160, "buttons in the tree: \{t.all(view::Role::Button).length()}")
+    t.dispose()
+  }
+}
+
+test "a folder of 250 opens a page at a time, and filtering finds what is loaded at once" {
+  let (t, app, _) = drawer_tester(390.0, 844.0, flat=250, big=false)
+  t.click(view::Role::Button, label="Open folder flat")
+  t.frames(20)
+  let loaded = fn() -> Int {
+    match app.tree.find("flat") {
+      Some(n) => n.docs.length()
+      None => 0
+    }
+  }
+  debug_assert(loaded() == kozo_core::folder_page, "its first page: \{loaded()}")
+  lg::assert_apple_ui(t, label="kozo_tree_page", allow_large_overlay=true)
+  // The rest, by its last row.
+  app.load_folder("flat", more=true)
+  t.frames(10)
+  debug_assert(loaded() == 200, "a second page: \{loaded()}")
+  app.load_folder("flat", more=true)
+  t.frames(10)
+  debug_assert(loaded() == 250, "all of it: \{loaded()}")
+  debug_assert(app.row_of("m:flat") is None, "no more to show")
+  // A filter narrows what is loaded as it is typed.
+  app.query.set("page-112")
+  t.frames(20)
+  let found = app.shown.v.list.length()
+  debug_assert(found == 10, "page-1120 … page-1129: \{found}")
+  lg::assert_apple_ui(t, label="kozo_tree_filtered", allow_large_overlay=true)
+  app.query.set("")
+  t.frames(10)
+  t.dispose()
+}
+
+test "folders are opened, made, filled, renamed, moved and deleted with the pointer" {
+  let (t, app, server) = drawer_tester(390.0, 844.0, big=false)
+  // Open a folder: its documents, by file name.
+  t.click(view::Role::Button, label="Open folder journal")
+  t.frames(20)
+  debug_assert(t.query(view::Role::Button, label="kyoto") is Some(_), "its document")
+  t.click(view::Role::Button, label="Close folder journal")
+  t.frames(20)
+  debug_assert(t.query(view::Role::Button, label="kyoto") is None, "folded")
+  // A new folder at the top.
+  t.click(view::Role::Button, label="New folder")
+  t.frames(40)
+  debug_assert(app.sheet.untracked() == SheetKind::NewFolder, "the sheet")
+  lg::assert_apple_ui(t, label="kozo_new_folder", allow_large_overlay=true)
+  t.type_text("Projects 2026")
+  t.key(ui::key_enter)
+  t.frames(40)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "made: \{app.notice.untracked()}")
+  debug_assert(t.query(view::Role::Button, has="projects-2026") is Some(_), "listed where it sorts")
+  // Its menu: a document in it.
+  t.click(view::Role::Button, label="Actions for projects-2026")
+  t.frames(40)
+  lg::assert_apple_ui(t, label="kozo_folder_menu", allow_large_overlay=true)
+  t.click(view::Role::Button, has="New document here")
+  t.frames(40)
+  debug_assert(app.open_path().starts_with("projects-2026/"), "opened in it: \{app.open_path()}")
+  let doc = app.open_path()
+  // Renamed and moved, the open document with it.
+  app.drawer.set(true)
+  t.frames(40)
+  t.click(view::Role::Button, label="Actions for projects-2026")
+  t.frames(40)
+  t.click(view::Role::Button, has="Rename or move")
+  t.frames(40)
+  debug_assert(app.folder_field.text() == "projects-2026", app.folder_field.text())
+  lg::assert_apple_ui(t, label="kozo_move_folder", allow_large_overlay=true)
+  app.folder_field.set("archive/old-projects")
+  t.click(view::Role::Button, label="Move")
+  t.frames(40)
+  let moved = "archive/old-projects/" + kozo_core::base_of(doc)
+  debug_assert(app.open_path() == moved, "the open document followed: \{app.open_path()}")
+  debug_assert(app.tree.find("archive/old-projects") is Some(_) || app.row_of("f:archive") is Some(_), "the tree followed")
+  app.drawer.set(true)
+  t.frames(40)
+  // Deleted: its documents to the trash.
+  t.click(view::Role::Button, label="Actions for archive")
+  t.frames(40)
+  t.click(view::Role::Button, has="Delete")
+  t.frames(40)
+  lg::assert_apple_ui(t, label="kozo_delete_folder", allow_large_overlay=true)
+  t.click(view::Role::Button, label="Move to trash")
+  t.frames(40)
+  debug_assert(app.row_of("f:archive") is None, "gone from the tree")
+  let mut trashed = false
+  for e in app.trash.untracked() {
+    trashed = trashed || e.original_path == moved
+  }
+  debug_assert(trashed, "its document in the trash")
+  debug_assert(app.open_path() != moved, "no longer open")
+  // A folder cannot go into itself: said, nothing moved.
+  app.folder_sheet(SheetKind::MoveFolder, "notes")
+  app.folder_field.set("notes/inner")
+  app.move_folder()
+  t.frames(20)
+  debug_assert(app.notice.untracked().contains("into itself"), app.notice.untracked())
+  app.sheet.set(SheetKind::NoSheet)
+  t.dispose()
+}
+
+test "a deep document opened from a search opens its folders on the way" {
+  let (t, app, _) = drawer_tester(1440.0, 900.0)
+  app.open_doc("t03/f01/f02/f03/note-07.md")
+  t.frames(30)
+  for f in ["t03", "t03/f01", "t03/f01/f02", "t03/f01/f02/f03"] {
+    match app.tree.find(f) {
+      Some(n) => debug_assert(n.expanded && n.loaded, f)
+      None => debug_assert(false, "opened: \{f}")
+    }
+  }
+  match app.row_of("d:t03/f01/f02/f03/note-07.md") {
+    Some(r) => debug_assert(r.depth() == 4, "4 deep: \{r.depth()}")
+    None => debug_assert(false, "shown")
+  }
+  // Its title, as the document says it, and marked as the open one.
+  match app.row_of("d:t03/f01/f02/f03/note-07.md") {
+    Some(kozo_core::TreeRow::DocRow(d, _, open)) =>
+    match app.meta.untracked() {
+      Some(m) => debug_assert(open && d.title == m.title, d.title)
+      None => debug_assert(false, "open")
+    }
+    _ => ()
+  }
+  lg::assert_apple_ui(t, label="kozo_tree_deep", allow_large_overlay=true)
+  t.dispose()
+}

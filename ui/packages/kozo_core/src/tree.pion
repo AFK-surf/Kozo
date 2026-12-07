@@ -33,8 +33,8 @@ pub struct FolderNode {
 pub enum TreeRow {
   ///| Path, name, depth, open, its first page on the way.
   FolderRow(String, String, Int, Bool, Bool)
-  ///| The document, its depth.
-  DocRow(DocMeta, Int)
+  ///| The document, its depth, whether it is the open one.
+  DocRow(DocMeta, Int, Bool)
   ///| The rest of a folder: its path, the depth of its items, a page asked for.
   MoreRow(String, Int, Bool)
 }
@@ -43,7 +43,7 @@ pub enum TreeRow {
 pub fn TreeRow::key(self : TreeRow) -> String {
   match self {
     TreeRow::FolderRow(path, _, _, _, _) => "f:" + path
-    TreeRow::DocRow(d, _) => "d:" + d.path
+    TreeRow::DocRow(d, _, _) => "d:" + d.path
     TreeRow::MoreRow(path, _, _) => "m:" + path
   }
 }
@@ -51,7 +51,7 @@ pub fn TreeRow::key(self : TreeRow) -> String {
 pub fn TreeRow::depth(self : TreeRow) -> Int {
   match self {
     TreeRow::FolderRow(_, _, depth, _, _) => depth
-    TreeRow::DocRow(_, depth) => depth
+    TreeRow::DocRow(_, depth, _) => depth
     TreeRow::MoreRow(_, depth, _) => depth
   }
 }
@@ -391,8 +391,18 @@ pub fn FolderTree::move_doc(self : FolderTree, from : String, to : String) -> Un
   }
 }
 
-///| A folder made: in its parent's list (when loaded), where it sorts.
+///| A folder made (and the folders above it, made with it where they were not there): each in its parent's list, when
+///| that is loaded, where it sorts.
 pub fn FolderTree::add_folder(self : FolderTree, f : FolderMeta) -> Unit {
+  let parts = f.path.split("/")
+  let mut at = ""
+  for i in 0..<parts.length() {
+    at = if at == "" { parts[i] } else { at + "/" + parts[i] }
+    self.add_one_folder(if at == f.path { f } else { FolderMeta::{ path: at, name: parts[i] } })
+  }
+}
+
+fn FolderTree::add_one_folder(self : FolderTree, f : FolderMeta) -> Unit {
   match self.nodes.get(folder_of(f.path)) {
     Some(n) =>
     if n.loaded {
@@ -524,7 +534,7 @@ fn FolderTree::rows_of(self : FolderTree, folder : String, depth : Int, out : Ar
     }
   }
   for d in n.docs {
-    out.push(TreeRow::DocRow(d, depth))
+    out.push(TreeRow::DocRow(d, depth, d.path == self.active))
   }
   if n.has_more {
     out.push(TreeRow::MoreRow(folder, depth, n.loading))
@@ -558,7 +568,7 @@ pub fn FolderTree::filter(self : FolderTree, query : String, most~ : Int = 500) 
       Some(n) => {
         for d in n.docs {
           if docs.length() < most && holds(ascii_lower(d.title + " " + d.path)) {
-            docs.push(TreeRow::DocRow(d, 0))
+            docs.push(TreeRow::DocRow(d, 0, d.path == self.active))
           }
         }
         for f in n.folders {

@@ -29,6 +29,59 @@ struct Shot {
   origin : String
   ///| The server signs in with a password (and GitHub).
   password : Bool
+  ///| Documents put on the mock server before the app lists its workspace.
+  seed : (kozo_core::MockServer) -> Unit
+}
+
+fn no_seed(_server : kozo_core::MockServer) -> Unit {
+  ()
+}
+
+///| A workspace of nested folders, as a writer keeps one.
+fn seed_folders(server : kozo_core::MockServer) -> Unit {
+  let ws = "ws_personal"
+  for p in [
+    "notes/daily/2026-12-06.md", "notes/daily/2026-12-07.md", "notes/daily/2026-12-08.md", "notes/essays/on-quiet-tools.md",
+    "notes/essays/the-crystal-goblet.md", "projects/kozo/folders-design.md", "projects/kozo/release-notes.md",
+    "projects/kozo/research/object-stores-and-empty-folders.md", "projects/website/copy.md", "reading/books/the-elements-of-typographic-style.md",
+    "reading/papers/a-very-long-paper-title-about-local-first-software-and-the-quiet-craft-of-writing-tools.md",
+  ] {
+    server.seed(ws, p, "# " + kozo_core::stem_of(p) + "\n")
+  }
+}
+
+///| 10,000 documents in 250 folders (25 at the top, each 10 deep, 40 documents in each), and a folder of 250.
+fn seed_10k(server : kozo_core::MockServer) -> Unit {
+  let pad2 = fn(n : Int) -> String { if n < 10 { "0" + n.to_string() } else { n.to_string() } }
+  for t in 0..<25 {
+    let mut folder = "library-" + pad2(t)
+    for level in 0..<10 {
+      if level > 0 {
+        folder = folder + "/level-" + pad2(level)
+      }
+      for d in 0..<40 {
+        server.seed("ws_personal", folder + "/note-" + pad2(d) + ".md", "# n\n")
+      }
+    }
+  }
+  for d in 0..<250 {
+    server.seed("ws_personal", "inbox/clipping-" + (d + 1000).to_string() + ".md", "# c\n")
+  }
+}
+
+///| The drawer open with folders opened down to the document open.
+fn open_tree(app : kozo_ui::App) -> Unit {
+  app.drawer.set(true)
+  app.open_doc("projects/kozo/research/object-stores-and-empty-folders.md")
+}
+
+fn open_tree_actions(app : kozo_ui::App) -> Unit {
+  app.folder_sheet(kozo_ui::SheetKind::FolderActions, "projects/kozo")
+}
+
+fn open_10k(app : kozo_ui::App) -> Unit {
+  app.drawer.set(true)
+  app.open_doc("library-03/level-01/level-02/level-03/level-04/level-05/note-07.md")
 }
 
 fn plain(_app : kozo_ui::App) -> Unit {
@@ -55,8 +108,9 @@ fn shot(
   native~ : Bool = false,
   origin~ : String = "https://kozo.example",
   password~ : Bool = false,
+  seed~ : (kozo_core::MockServer) -> Unit = no_seed,
 ) -> Shot {
-  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password }
+  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed }
 }
 
 let password_ways : Array[kozo_core::Provider] = [
@@ -149,6 +203,18 @@ fn shots() -> Array[Shot] {
   out.push(shot("phone-document-menu", 390.0, 844.0, dark, sans, set=fn(app) { app.doc_menu.set(true) }))
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
   out.push(shot("drawer", 1440.0, 900.0, light, serif, set=fn(app) { app.drawer.set(true) }))
+  // Folders: a nested tree with the open document marked, a folder's actions, 10,000 documents a page at a time.
+  out.push(shot("tree-desktop", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, script="wait 900\nmove 200 589\nwait 400"))
+  out.push(shot("tree-desktop-dark", 1440.0, 900.0, dark, sans, seed=seed_folders, set=open_tree, script="wait 900\nmove 200 589\nwait 400"))
+  out.push(shot("tree-folder-actions", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, later=open_tree_actions))
+  out.push(shot("tree-phone", 390.0, 844.0, light, sans, seed=seed_folders, set=open_tree))
+  out.push(shot("tree-phone-dark", 390.0, 844.0, dark, sans, seed=seed_folders, set=open_tree))
+  out.push(shot("tree-10k", 1440.0, 900.0, light, sans, seed=seed_10k, set=open_10k))
+  out.push(shot("tree-10k-paged-phone", 390.0, 844.0, sepia, sans, seed=seed_10k, set=fn(app) {
+    app.drawer.set(true)
+    app.toggle_folder("inbox")
+  }, script="wait 900\nwheel 3500\nwait 1200"))
+  out.push(shot("tree-10k-phone", 390.0, 844.0, light, sans, seed=seed_10k, set=open_10k))
   out.push(shot("drawer-dark", 1440.0, 900.0, dark, serif, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("drawer-team", 1440.0, 900.0, light, sans, set=open_members, later=fn(app) { app.drawer.set(true) }))
   out.push(shot("members", 1440.0, 900.0, light, sans, set=open_members, later=show_members))
@@ -196,11 +262,13 @@ fn shots() -> Array[Shot] {
 fn take(dir : String, media : String, s : Shot) -> Bool {
   let ok = film::picture(
     fn(root : view::View) -> Unit {
-      let (app, _) = if s.password {
+      let (app, server) = if s.password {
         kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, providers=password_ways)
       } else {
         kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin)
       }
+      (s.seed)(server)
+      app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
       kozo_ui::build_app(root, app)
       // After the document has opened (its frontmatter names a font of its own).
       ignore(ui::after(root, 60.0, fn() {
