@@ -226,3 +226,20 @@ test "a deep document opened from a search opens its folders on the way" {
   lg::assert_apple_ui(t, label="kozo_tree_deep", allow_large_overlay=true)
   t.dispose()
 }
+
+test "a document opened far down a list of 10,000 is brought into sight in the drawer" {
+  let (t, app, server) = drawer_tester(1440.0, 900.0)
+  server.seed("ws_personal", "t24/f01/f02/zz-far-away.md", "# far\n")
+  open_all(t, app)
+  debug_assert(t.query(view::Role::Button, label="zz-far-away") is None, "not in sight at first")
+  // Opened with the drawer away (from a search, a link): it comes back with the document in sight.
+  app.drawer.set(false)
+  t.frames(40)
+  app.open_doc("t24/f01/f02/zz-far-away.md")
+  t.frames(30)
+  app.drawer.set(true)
+  t.frames(60)
+  debug_assert(t.query(view::Role::Button, label="zz-far-away") is Some(_), "brought into sight")
+  lg::assert_apple_ui(t, label="kozo_tree_brought", allow_large_overlay=true)
+  t.dispose()
+}

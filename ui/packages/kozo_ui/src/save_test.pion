@@ -255,3 +255,68 @@ test "a document trashed elsewhere with words unsaved here keeps them as a new d
   debug_assert(r.body_on_server("ws_personal", p).contains("RESCUED"), r.body_on_server("ws_personal", p))
   r.t.dispose()
 }
+
+///| Moves `notes` to `essays` on the server and tells the app, as SSE `folder.moved` does.
+fn Rig::move_notes_elsewhere(self : Rig) -> Unit {
+  ignore(self.server.handle(kozo_core::ApiCmd::MoveFolder("ws_personal", "notes", "essays")))
+  self.app.on_event(kozo_core::ApiEvent::FolderMoved("ws_personal", "notes", "essays"))
+  self.t.frames(2)
+}
+
+test "a folder moved elsewhere after a save of its document was answered: saving goes on at the new path" {
+  let r = rig()
+  r.hold.v = true
+  r.type_in(1, " FIRST")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "a write in flight")
+  r.release()
+  r.hold.v = false
+  r.move_notes_elsewhere()
+  debug_assert(r.app.open_path() == "essays/paper-and-ink.md", r.app.open_path())
+  r.type_in(1, " SECOND")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "saved again, never stuck")
+  let body = r.body_on_server("ws_personal", "essays/paper-and-ink.md")
+  debug_assert(body.contains("FIRST") && body.contains("SECOND"), body)
+  r.t.dispose()
+}
+
+test "a folder moved elsewhere while a save of its document is in flight: never stuck saving, the words written at the new path" {
+  let r = rig()
+  r.hold.v = true
+  r.type_in(1, " FIRST")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "a write in flight")
+  r.move_notes_elsewhere()
+  // The write went to the old path: refused there, the words kept.
+  r.release()
+  r.hold.v = false
+  r.t.frames(5)
+  debug_assert(r.app.save.untracked() != SaveState::Saving, "not stuck saving")
+  r.type_in(1, " SECOND")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "saved at the new path")
+  let body = r.body_on_server("ws_personal", "essays/paper-and-ink.md")
+  debug_assert(body.contains("FIRST") && body.contains("SECOND"), body)
+  r.t.dispose()
+}
+
+test "a write's failure arriving while the words are being made a new document never drops that create" {
+  // (as after a document's folder went elsewhere with a write of it in flight: the words make a new document, and the
+  // old write's 404 comes after)
+  let r = rig()
+  let ws = r.empty_workspace()
+  r.hold.v = true
+  r.type_in(0, "Words of their own")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "the create in flight")
+  r.app.on_event(kozo_core::ApiEvent::Failed("doc.write", "no such document"))
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "a write's failure is not the create's")
+  r.hold.v = false
+  r.release()
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "made and written")
+  let docs = r.docs_on_server(ws)
+  debug_assert(docs.length() == 1 && r.body_on_server(ws, docs[0].path).contains("Words of their own"), "one document, the words in it")
+  r.t.dispose()
+}

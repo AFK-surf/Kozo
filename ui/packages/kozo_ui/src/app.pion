@@ -4,6 +4,7 @@
 import "kozo_core"
 import "signals"
 import "ui"
+import "view"
 
 #derive(Eq)
 pub enum SaveState {
@@ -148,6 +149,10 @@ pub struct App {
   seeking : signals::Ref[String]
   ///| What a folder sheet acts on: the folder a new one goes in, the folder moved or deleted.
   pub folder_target : signals::Signal[String]
+  ///| The drawer list's place: what brings a row into sight.
+  pub tree_place : view::ListPlace[String]
+  ///| The row to bring into sight once it is listed (the document just opened; "" none).
+  bring_next : signals::Ref[String]
   ///| A new folder's name, or a folder's new path.
   pub folder_field : ui::Field
   pub trash : signals::Signal[Array[kozo_core::Trashed]]
@@ -253,6 +258,8 @@ pub fn App::new(
     open_first: signals::ref_new(""),
     seeking: signals::ref_new(""),
     folder_target: signals::signal(""),
+    tree_place: view::ListPlace::new(),
+    bring_next: signals::ref_new(""),
     folder_field: ui::Field::new(),
     trash: signals::signal([]),
     show_trash: signals::signal(false),
@@ -679,6 +686,12 @@ pub fn App::refresh_rows(self : App) -> Unit {
     keys.push(k)
   }
   self.shown.v = Rows::{ list, at }
+  // The document just opened, in the middle of the drawer's list once its folders are listed.
+  let bring = self.bring_next.v
+  if bring != "" && at.contains(bring) {
+    self.bring_next.v = ""
+    self.tree_place.centre(bring)
+  }
   signals::batch(fn() {
     self.keys_shown.set(keys)
     let gone : Array[String] = []
@@ -1144,8 +1157,9 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.meta.set(Some(m))
         self.sync()
       }
-      // Its line in the drawer: its folders opened, marked, titled as it is titled.
+      // Its line in the drawer: its folders opened, marked, titled as it is titled, and brought into sight.
       self.tree.active = m.path
+      self.bring_next.v = "d:" + m.path
       ignore(self.tree.set_title(m.path, m.title))
       self.reveal_path(m.path)
       match self.doc.font() {
@@ -1322,6 +1336,12 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         return
       }
       if op == "doc.write" || op == "doc.create" {
+        // Only the failure of the save in flight is ours to take: a write's answer arriving after that write was
+        // given up (its document gone, a new one being made for the words) is not the create's.
+        match self.pending.v {
+          Some(p) => if p.create != (op == "doc.create") { return }
+          None => ()
+        }
         // Not saved: said so, the words kept here (what waited for the save does not happen), written again with
         // the next change, ⌘S, or the next try to leave.
         self.pending.v = None
@@ -1371,8 +1391,9 @@ fn App::follow_move(self : App, from : String, to : String) -> Unit {
   }
 }
 
-///| A folder moved (ours or anyone's): the drawer follows it, and the open document, its share and a write in flight
-///| with it, where they are below it.
+///| A folder moved (ours or anyone's): the drawer follows it, and the open document and its share where they are below
+///| it. A write in flight keeps the path it was sent to: its answer names that path (as after a document's move); the
+///| next write goes to where the document is now.
 fn App::follow_folder(self : App, from : String, to : String) -> Unit {
   self.tree.move_folder(from, to)
   self.bump()
@@ -1384,15 +1405,6 @@ fn App::follow_folder(self : App, from : String, to : String) -> Unit {
         if self.opening.v == cur.path {
           self.opening.v = at
         }
-      }
-    }
-    None => ()
-  }
-  match self.pending.v {
-    Some(p) => {
-      let at = kozo_core::rebase_path(p.path, from, to)
-      if at != p.path {
-        self.pending.v = Some(InFlight::{ ws: p.ws, path: at, create: p.create, version: p.version, sources: p.sources })
       }
     }
     None => ()

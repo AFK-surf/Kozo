@@ -1024,6 +1024,17 @@ pub fn move_folder(
                 copy_file(ws, f, rebase(f, from, dest))
               })
           })
+          // Every copy is there: shares follow now, before any original
+          // goes, so a removal failing halfway never leaves a link on a
+          // path that is gone.
+          let moved =
+            list.filter_map(files, fn(f) {
+              case path.is_doc(f) {
+                True -> Ok(#(f, rebase(f, from, dest)))
+                False -> Error(Nil)
+              }
+            })
+          ws.moved(moved)
           use _ <- result.try(
             list.try_each(files, fn(f) {
               case ws.storage.delete(f) {
@@ -1033,14 +1044,6 @@ pub fn move_folder(
             }),
           )
           remove_dirs(ws, [from, ..dirs])
-          let moved =
-            list.filter_map(files, fn(f) {
-              case path.is_doc(f) {
-                True -> Ok(#(f, rebase(f, from, dest)))
-                False -> Error(Nil)
-              }
-            })
-          ws.moved(moved)
           ws.notify(event.FolderMoved(from, dest, actor, ws.now_ms()))
           announce(ws, "folder.moved", actor)
           Ok(FolderMoved(from, dest, list.length(moved)))
@@ -1061,13 +1064,14 @@ fn is_litter(at: String) -> Bool {
 /// but its marker; else `NotEmpty`).  With it, every document in it goes to
 /// `.trash/` first, as `delete` puts one there (`doc.trash.restore` brings
 /// it back to its folder); a folder that holds other files is `NotEmpty`,
-/// never silently lost.  Answers how many documents went to the trash.
+/// never silently lost.  Answers the folder's path as checked and how many
+/// documents went to the trash.
 pub fn delete_folder(
   ws: Workspace,
   at raw: String,
   recursive recursive: Bool,
   actor actor: String,
-) -> Result(Int, DocError) {
+) -> Result(#(String, Int), DocError) {
   use <- exclusive(ws)
   use at <- result.try(existing_folder(ws, raw))
   use #(dirs, files) <- result.try(tree_below(ws.storage, at, 0))
@@ -1085,7 +1089,7 @@ pub fn delete_folder(
       clear()
       ws.notify(event.FolderDeleted(at, actor, ws.now_ms()))
       announce(ws, "folder.deleted", actor)
-      Ok(0)
+      Ok(#(at, 0))
     }
     False, _, _, _ ->
       Error(NotEmpty(
@@ -1098,7 +1102,7 @@ pub fn delete_folder(
       clear()
       ws.notify(event.FolderDeleted(at, actor, ws.now_ms()))
       announce(ws, "folder.deleted", actor)
-      Ok(list.length(docs))
+      Ok(#(at, list.length(docs)))
     }
   }
 }
