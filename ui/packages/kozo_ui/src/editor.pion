@@ -82,7 +82,7 @@ fn theme_key(t : kozo_core::PaperTheme) -> Int {
   match t {
     kozo_core::PaperTheme::Light => 0
     kozo_core::PaperTheme::Dark => 1
-    _ => 2
+    kozo_core::PaperTheme::Sepia => 2
   }
 }
 
@@ -90,7 +90,7 @@ fn font_key(f : kozo_core::FontPreset) -> Int {
   match f {
     kozo_core::FontPreset::Sans => 0
     kozo_core::FontPreset::Serif => 1
-    _ => 2
+    kozo_core::FontPreset::Mono => 2
   }
 }
 
@@ -222,6 +222,13 @@ pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
           match app.block_of.get(id) {
             Some(b) => {
               app.rows_made.set(id, column)
+              // (let go with its line: no View of a line no longer made kept; one made again since stays)
+              column.on_leaving(fn() {
+                match app.rows_made.get(id) {
+                  Some(v) if v.id() == column.id() => app.rows_made.remove(id)
+                  _ => ()
+                }
+              })
               block_view(column, app, b)
             }
             None => ()
@@ -247,7 +254,7 @@ fn measure_key(m : Measure) -> Int {
   match m {
     Measure::Narrow => 0
     Measure::Medium => 1
-    _ => 2
+    Measure::Wide => 2
   }
 }
 
@@ -353,24 +360,7 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       }
       (ink, p.faint, p.accent)
     },
-    edited=fn(words : String) -> Unit {
-      let i = app.index_of(id)
-      if i < 0 {
-        return
-      }
-      let (_, caret_u) = field.selection()
-      let caret = kozo_core::byte_of_utf16(words, caret_u)
-      let now = ui::clock_now()
-      let before = app.doc.blocks[i].block
-      app.doc.type_text(i, words, caret, now~)
-      app.typed(now)
-      let after = app.doc.blocks[i]
-      if after.edit_text() != words || app.doc.blocks.length() != app.ids.untracked().length() || block_shape(after.block) != block_shape(before) {
-        app.settle()
-      } else {
-        app.refresh()
-      }
-    },
+    edited=fn(words : String) -> Unit { field_edited(app, field, id, words) },
     submitted=fn(words : String) -> Unit {
       let i = app.index_of(id)
       if i < 0 {
@@ -388,9 +378,43 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
     },
     label="Block",
   )
+  // Its line let go with the focus in it (scrolled out of the page's windowed list): the focus kept asked for, what is
+  // typed meanwhile kept in the field (App::caret_away); made again, what it holds by then is the document's.
+  f.on_leaving(fn() {
+    if field.focused() {
+      app.away.v = id
+    }
+  })
+  if app.away.v == id {
+    app.away.v = -1
+    let i = app.index_of(id)
+    if i >= 0 && field.text() != app.doc.blocks[i].edit_text() {
+      field_edited(app, field, id, field.text())
+    }
+  }
   app.take_focus(id, field)
   f.fills_across(true)
   f.on_focused_key_first(fn(k : view::Key) -> Bool { block_key(app, field, id, k) })
+}
+
+///| Words of block `id`'s field put in the document.
+fn field_edited(app : App, field : ui::Field, id : Int, words : String) -> Unit {
+  let i = app.index_of(id)
+  if i < 0 {
+    return
+  }
+  let (_, caret_u) = field.selection()
+  let caret = kozo_core::byte_of_utf16(words, caret_u)
+  let now = ui::clock_now()
+  let before = app.doc.blocks[i].block
+  app.doc.type_text(i, words, caret, now~)
+  app.typed(now)
+  let after = app.doc.blocks[i]
+  if after.edit_text() != words || app.doc.blocks.length() != app.ids.untracked().length() || block_shape(after.block) != block_shape(before) {
+    app.settle()
+  } else {
+    app.refresh()
+  }
 }
 
 ///| Keys a block's field leaves to the document.

@@ -14,8 +14,8 @@
 //   tell kozo.store      { id, op, … }                the device's store (kozo_core's local.pion): IndexedDB
 //   tell kozo.unsaved    "1" | ""                     words neither on the server nor on the device: the page asks
 //                                                     before it is left
-//   tell kozo.font       "1" | "8" | "3"              the face of the preset in use (a font slice of another face
-//                                                     arriving measures no words again)
+//   tell kozo.font       "1,3,8"                      the faces the page in sight draws with (App::faces_in_use: a
+//                                                     font slice of another face arriving measures no words again)
 //   said kozo.answers    [{ id, status, body } | { sse, event } | { upload, status, body } | { import, status, body }
 //                         | { store: id, ok, … } | { stored | unstored: what another page of the browser wrote }
 //                         | { unauthenticated } | { host: "flush" (the page is hidden or going: save now), "online",
@@ -47,18 +47,14 @@ fn main() -> Unit {
   // the page asks before it is left while any words are only in memory (`kozo.unsaved`).
   transport.host_said = Some(fn(name : String, value : String) { app.host_said(name, value~) })
   let told_unsaved = [false]
-  // The face of the preset in use, told to the page: a font slice of another face arriving measures nothing again.
-  let told_face = [1]
+  // The faces the page in sight draws with, told to the page: a font slice of another face arriving measures nothing again.
+  let told_faces = [""]
   ignore(ui::on_before_frame(fn() {
     transport.poll()
-    let face = match app.font.untracked() {
-      kozo_core::FontPreset::Serif => kozo_ui::serif_face
-      kozo_core::FontPreset::Mono => 3
-      kozo_core::FontPreset::Sans => 1
-    }
-    if face != told_face[0] {
-      told_face[0] = face
-      hostapi::app_tell("kozo.font", "\{face}")
+    let faces = app.faces_in_use()
+    if faces != told_faces[0] {
+      told_faces[0] = faces
+      hostapi::app_tell("kozo.font", faces)
     }
     let unsaved = app.at_risk()
     if unsaved != told_unsaved[0] {

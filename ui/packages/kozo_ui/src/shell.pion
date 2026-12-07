@@ -17,7 +17,7 @@ let header : Double = 44.0
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
-  root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && app_key(app, k) })
+  root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && (app.caret_away(k) || app_key(app, k)) })
   // While there is no server in reach, or words wait for their moment, it is tried again now and then.
   root.reacts(fn() { app.restless.get() }, fn(on : Bool) -> Unit { if on { try_later(root, app) } })
   // Off the screen (another tab, the app behind another, the page going): what is typed is kept and sent at once, in the
