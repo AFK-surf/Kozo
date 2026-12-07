@@ -44,7 +44,8 @@ public final class MediaProxy {
         StringBuilder b = new StringBuilder();
         for (byte x : r) b.append(String.format("%02x", x & 0xFF));
         this.secret = b.toString();
-        this.socket = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        // 127.0.0.1 itself: Android's getLoopbackAddress() is ::1, which root()'s URL does not name
+        this.socket = new ServerSocket(0, 50, InetAddress.getByAddress(new byte[] {127, 0, 0, 1}));
         Thread t = new Thread(this::accept, "kozo-media-accept");
         t.setDaemon(true);
         t.start();
