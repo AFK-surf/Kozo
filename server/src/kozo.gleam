@@ -31,7 +31,7 @@ pub fn main() -> Nil {
         Error(reason) -> fail(reason)
       }
     ["version"] -> {
-      io.println("kozo " <> version.current)
+      io.println("kozo " <> version.current())
       halt(0)
     }
     other -> fail("unknown arguments: " <> string.join(other, " "))

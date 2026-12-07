@@ -7,6 +7,8 @@
 # (/proc/self/exe) must be that copy: stock `erl` can never stand in for a beamc failure.
 #
 #   scripts/smoke-beamc.sh [EXECUTABLE]     # default server/build/native/kozo
+#
+# KOZO_VERSION: the version it was built with (default: gleam.toml's).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -41,6 +43,19 @@ case "$(uname -s)" in
 esac
 echo "dynamic libraries: $deps"
 case "$deps" in *crypto* | *ssl*) fail "libcrypto is not linked in: $deps" ;; esac
+
+# What a command prints is exactly its output: 100 starts in a row, each with only the version
+# on stdout and nothing on stderr (a process that loses a race while OTP boots reports there).
+version="${KOZO_VERSION:-v$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/server/gleam.toml")}"
+echo "kozo $version" > "$WORK/version.want"
+for run in $(seq 1 100); do
+  (cd "$ISOLATED" && "${native[@]}" ./kozo version) > "$WORK/version.out" 2> "$WORK/version.err" \
+    || fail "kozo version, run $run: exit $?: $(cat "$WORK/version.out" "$WORK/version.err")"
+  if ! cmp -s "$WORK/version.want" "$WORK/version.out" || [ -s "$WORK/version.err" ]; then
+    fail "kozo version, run $run: want only 'kozo $version', got stdout: $(cat "$WORK/version.out") stderr: $(cat "$WORK/version.err")"
+  fi
+done
+echo "PASS kozo $version, 100 of 100 starts with nothing else on stdout or stderr"
 
 # crypto, ssh_sftp, ssl, the stateless control plane and documents over OtpSsh
 # perl's alarm is the portable `timeout` (macOS has none).

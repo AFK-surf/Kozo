@@ -15,6 +15,7 @@
 #   KOZO_SYSROOT          its sysroot, KOZO_LINKER, CC + KOZO_NIF_CFLAGS for the NIFs, and
 #   KOZO_LIBCRYPTO        the target's libcrypto (default: the C compiler's libcrypto.a)
 #   KOZO_OPENSSL_INCLUDE  the target's OpenSSL/LibreSSL headers
+#   KOZO_VERSION          what `kozo version` prints, vYYYY.M.N (default: gleam.toml's version)
 #   KOZO_OUT              output file (default server/build/native/kozo)
 set -euo pipefail
 # Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.

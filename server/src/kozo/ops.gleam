@@ -158,7 +158,7 @@ pub fn all() -> List(Op) {
         Ok(
           json.object([
             #("status", json.string("ok")),
-            #("version", json.string(version.current)),
+            #("version", json.string(version.current())),
           ]),
         )
       },
