@@ -57,7 +57,26 @@ pub enum SheetKind {
 ///| The drawer's rows as shown now, and where each is by its key.
 pub struct Rows {
   pub list : Array[kozo_core::TreeRow]
+  ///| Their keys, in order (what the drawer's list follows).
+  keys : Array[String]
+  ///| Where each is by its key: made as first asked (a fold or an unfold changes the rows without it).
   at : Map[String, Int]
+  mut at_made : Bool
+}
+
+fn Rows::new(list : Array[kozo_core::TreeRow], keys : Array[String]) -> Rows {
+  Rows::{ list, keys, at: Map::new(), at_made: false }
+}
+
+///| Where the row of `key` is (None: not shown).
+fn Rows::index(self : Rows, key : String) -> Option[Int] {
+  if !self.at_made {
+    for i in 0..<self.keys.length() {
+      self.at.set(self.keys[i], i)
+    }
+    self.at_made = true
+  }
+  self.at.get(key)
 }
 
 ///| Whether anyone is signed in: not yet known (the first `auth.me` is out), no (the sign-in page), yes.
@@ -300,7 +319,7 @@ pub fn App::new(
     workspace: signals::signal(""),
     tree,
     tree_rev,
-    shown: signals::ref_new(Rows::{ list: [], at: Map::new() }),
+    shown: signals::ref_new(Rows::new([], [])),
     keys_shown: signals::signal([]),
     row_said: Map::new(),
     open_first: signals::ref_new(""),
@@ -1432,17 +1451,15 @@ pub fn App::refresh_rows(self : App) -> Unit {
     }
     found
   }
-  let at : Map[String, Int] = Map::new()
   let keys : Array[String] = []
-  for i in 0..<list.length() {
-    let k = list[i].key()
-    at.set(k, i)
-    keys.push(k)
+  for r in list {
+    keys.push(r.key())
   }
-  self.shown.v = Rows::{ list, at }
+  let rows = Rows::new(list, keys)
+  self.shown.v = rows
   // The document just opened, in the middle of the drawer's list once its folders are listed.
   let bring = self.bring_next.v
-  if bring != "" && at.contains(bring) {
+  if bring != "" && rows.index(bring) is Some(_) {
     self.bring_next.v = ""
     self.tree_place.centre(bring)
   }
@@ -1453,7 +1470,7 @@ pub fn App::refresh_rows(self : App) -> Unit {
       match self.row_said.get(k) {
         Some(s) =>
         if s.watched() {
-          s.set(match at.get(k) {
+          s.set(match rows.index(k) {
             Some(i) => Some(list[i])
             None => None
           })
@@ -1538,8 +1555,84 @@ pub fn App::toggle_folder(self : App, folder : String) -> Unit {
   }
   if self.tree.toggle(folder) {
     self.load_folder(folder)
+    self.bump()
+    return
   }
-  self.bump()
+  self.tree_rev.set(self.tree_rev.untracked() + 1)
+  if !self.fold_rows(folder) {
+    self.refresh_rows()
+  }
+}
+
+///| The drawer's rows after `folder` was folded or unfolded, its listed contents in hand: its line changed, the
+///| lines under it taken out or put in, every other line as it was (no line of the 10,000 made again, no key looked up
+///| but those). False where the rows are not the tree's (a query) or it is not among them: then `refresh_rows`.
+fn App::fold_rows(self : App, folder : String) -> Bool {
+  if kozo_core::trim(signals::untracked(fn() { self.query.text() })) != "" {
+    return false
+  }
+  let was = self.shown.v
+  let key = "f:" + folder
+  let mut i = -1
+  for x in 0..<was.keys.length() {
+    if was.keys[x] == key {
+      i = x
+      break
+    }
+  }
+  if i < 0 {
+    return false
+  }
+  let (name, depth) = match was.list[i] {
+    kozo_core::TreeRow::FolderRow(_, name, depth, _, _) => (name, depth)
+    _ => return false
+  }
+  let (open, loading) = match self.tree.find(folder) {
+    Some(n) => (n.expanded, n.expanded && n.loading && !n.loaded)
+    None => (false, false)
+  }
+  // (what was under it: the lines after it deeper than it)
+  let mut end = i + 1
+  while end < was.list.length() && was.list[end].depth() > depth {
+    end += 1
+  }
+  let row = kozo_core::TreeRow::FolderRow(folder, name, depth, open, loading)
+  let under = self.tree.rows_under(folder, depth + 1)
+  let list : Array[kozo_core::TreeRow] = []
+  let keys : Array[String] = []
+  for x in 0..<i {
+    list.push(was.list[x])
+    keys.push(was.keys[x])
+  }
+  list.push(row)
+  keys.push(key)
+  for r in under {
+    list.push(r)
+    keys.push(r.key())
+  }
+  for x in end..<was.list.length() {
+    list.push(was.list[x])
+    keys.push(was.keys[x])
+  }
+  self.shown.v = Rows::new(list, keys)
+  signals::batch(fn() {
+    self.keys_shown.set(keys)
+    // Only the lines whose rows changed are told: the folder's, those gone, those come.
+    let tell = fn(k : String, r : Option[kozo_core::TreeRow]) {
+      match self.row_said.get(k) {
+        Some(s) => s.set(r)
+        None => ()
+      }
+    }
+    tell(key, Some(row))
+    for x in (i + 1)..<end {
+      tell(was.keys[x], None)
+    }
+    for r in under {
+      tell(r.key(), Some(r))
+    }
+  })
+  true
 }
 
 ///| Opens the folders above `path` in the drawer, listing those not listed yet.
@@ -1556,7 +1649,7 @@ pub fn App::row_of(self : App, key : String) -> Option[kozo_core::TreeRow] {
     Some(s) => s
     None => {
       let r = self.shown.v
-      let s = signals::signal(match r.at.get(key) {
+      let s = signals::signal(match r.index(key) {
         Some(i) => Some(r.list[i])
         None => None
       })

@@ -3,7 +3,8 @@
 #
 #   server: gleam format, build, test; the single-file executable (beamc, static crypto NIFs,
 #           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
-#   ui:     pionc fmt, check, test; the folder tree's 10,000-document bench (< 20 ms); golden corpus; kozo.js's own test (node); wasm32 web build with fonts; zero `Glass::liquid`; the Android
+#   ui:     pionc fmt, check, test; the folder tree's 10,000-document bench (< 20 ms); the editor's and the
+#           drawer's frame budgets (scripts/check-frame-bench.py); golden corpus; kozo.js's own test (node); wasm32 web build with fonts; zero `Glass::liquid`; the Android
 #           entry checked for android_arm64 and the Android bridge's pure-Java tests (android/bridge-test.sh)
 #
 # Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
@@ -74,6 +75,10 @@ ui_lane() {
   "$PIONC" bench --json --iters 1 --samples 1 --filter tree ui/packages/kozo_core > "$LANE_DIR/tree-bench.json"
   step python3 scripts/check-tree-bench.py "$LANE_DIR/tree-bench.json" 20
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
+  # The editor at 200 blocks and the drawer at 10,000 documents: one sample of each frame bench, under its budget.
+  echo "[${SECONDS}s] pionc bench --filter frame ui/packages/kozo_ui"
+  "$PIONC" bench --json --iters 1 --samples 1 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json"
+  step python3 scripts/check-frame-bench.py "$LANE_DIR/frame-bench.json"
   step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
   step node ui/packages/kozo_web/test/kozo_js_test.mjs
   wait "$web"
