@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One sheet of paper with its corner turned and three lines of ink: nothing else. Inside the adaptive icon's 66 dp
+     safe circle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- the sheet -->
+    <path
+        android:fillColor="#FFFDF8"
+        android:strokeColor="#221F1A"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="round"
+        android:pathData="M38,31 L62,31 L72,41 L72,77 L38,77 Z" />
+    <!-- its turned corner -->
+    <path
+        android:fillColor="#E9E1D0"
+        android:strokeColor="#221F1A"
+        android:strokeWidth="2.2"
+        android:strokeLineJoin="round"
+        android:pathData="M62,31 L62,41 L72,41 Z" />
+    <!-- three lines of ink, the last one short -->
+    <path
+        android:strokeColor="#221F1A"
+        android:strokeWidth="2.4"
+        android:strokeLineCap="round"
+        android:pathData="M45,52 L65,52 M45,59 L65,59 M45,66 L57,66" />
+</vector>

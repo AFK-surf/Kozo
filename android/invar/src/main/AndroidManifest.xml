@@ -1,0 +1,3 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Invar's host as a library: the app (app/src/main/AndroidManifest.xml) declares the components it uses. -->
+<manifest />

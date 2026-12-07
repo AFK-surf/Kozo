@@ -5,6 +5,11 @@ name: release
 # with dry_run unticked and version naming an existing tag. The tag or that version is what
 # `kozo version` prints (KOZO_VERSION).
 #
+# Beside them, kozo-android.apk (scripts/build-android-apk.sh): the same program natively for arm64-v8a and x86_64,
+# signed with the release keystore when its secrets are set (KOZO_ANDROID_KEYSTORE_BASE64, …_PASSWORD, …_KEY_ALIAS,
+# …_KEY_PASSWORD), else with the public self-hosted one, checked (apksigner, aapt2, its libraries' NDK-only needs)
+# before it is published.
+#
 # Each binary is checked before it is published: the native three run alone in an empty
 # directory (scripts/smoke-beamc.sh: smoke + end-to-end walk over local:// and ssh://), the
 # two OpenBSD cross builds are inspected with llvm-readelf (scripts/build-release.sh).
@@ -170,8 +175,63 @@ jobs:
             echo "::warning title=CI duration > 60s::release ${{ matrix.asset }} took ${ELAPSED}s (a release job, gated on a tag or a manual run)"
           fi
 
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 25 || 3 }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore pionc and invar
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/kozo/pion-*
+            ~/.cache/kozo/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      - name: Android bridge tests
+        timeout-minutes: 3
+        run: android/bridge-test.sh
+
+      - name: Android SDK (platform 36, build-tools 36, NDK r27)
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;27.2.12479018" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Build and check kozo-android.apk
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          KOZO_ANDROID_KEYSTORE_BASE64: ${{ secrets.KOZO_ANDROID_KEYSTORE_BASE64 }}
+          KOZO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.KOZO_ANDROID_KEYSTORE_PASSWORD }}
+          KOZO_ANDROID_KEY_ALIAS: ${{ secrets.KOZO_ANDROID_KEY_ALIAS }}
+          KOZO_ANDROID_KEY_PASSWORD: ${{ secrets.KOZO_ANDROID_KEY_PASSWORD }}
+        run: scripts/build-android-apk.sh dist/kozo-android.apk
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kozo-android.apk
+          path: dist/kozo-android.apk
+          retention-days: 7
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job android duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::release android took ${ELAPSED}s (a release job, gated on a tag or a manual run)"
+          fi
+
   publish:
-    needs: build
+    needs: [build, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -191,8 +251,8 @@ jobs:
         run: |
           cd dist
           ls -l
-          test "$(ls | wc -l)" = 5
-          chmod +x kozo-*
+          test "$(ls | wc -l)" = 6
+          chmod +x kozo-*-*
           sha256sum kozo-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -213,7 +273,7 @@ jobs:
           fi
           gh release create "$KOZO_VERSION" dist/kozo-* dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Kozo $KOZO_VERSION" \
-            --notes "Single-file kozo for Linux (amd64, arm64), macOS (arm64) and OpenBSD (amd64, arm64). Check with: sha256sum -c SHA256SUMS.txt --ignore-missing"
+            --notes "Single-file kozo for Linux (amd64, arm64), macOS (arm64) and OpenBSD (amd64, arm64), and kozo-android.apk (Android 8+, arm64 and x86_64) to connect to any Kozo server. Check with: sha256sum -c SHA256SUMS.txt --ignore-missing"
 
       - name: Check 60s duration target
         if: always()

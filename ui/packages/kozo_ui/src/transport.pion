@@ -12,6 +12,9 @@ pub struct Transport {
   mut next : Int
   mut emit : Option[(kozo_core::ApiEvent) -> Unit]
   mut workspace : String
+  ///| What the host itself says among the answers (`{ host, value }`: a native app signed in in its login page, an
+  ///| invite link it was opened with). The web page says none.
+  pub mut host_said : Option[(String, String) -> Unit]
 }
 
 fn quote(s : String) -> String {
@@ -65,9 +68,10 @@ pub fn Transport::poll(self : Transport) -> Unit {
   if said == "" || said == "[]" {
     return
   }
+  // (answers before any command, which has its emit, are only the host's own)
   let emit = match self.emit {
     Some(e) => e
-    None => return
+    None => fn(_ev : kozo_core::ApiEvent) { () }
   }
   let list = match json::parse(said) {
     Ok(v) =>
@@ -78,6 +82,14 @@ pub fn Transport::poll(self : Transport) -> Unit {
     Err(_) => return
   }
   for a in list {
+    match (a.get_str("host"), self.host_said) {
+      (Some(name), Some(told)) => {
+        told(name, a.get_str("value").unwrap_or(""))
+        continue
+      }
+      (Some(_), None) => continue
+      _ => ()
+    }
     let status = match a.get_i64("status") {
       Some(s) => s.to_int()
       None => 0
@@ -132,5 +144,5 @@ pub fn Transport::poll(self : Transport) -> Unit {
 
 ///| A transport with nothing sent yet.
 pub fn Transport::new() -> Transport {
-  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "" }
+  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "", host_said: None }
 }

@@ -21,3 +21,8 @@ data/
 .DS_Store
 *.swp
 *~
+
+# Android (Gradle)
+.gradle/
+local.properties
+.kotlin/

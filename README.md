@@ -1,7 +1,7 @@
 # Kozo
 
 Kozo（楮纸）是一款极简、沉浸式、Agent-First 的多租户写作应用：
-- **前端**：Pion + Invar（Web `wasm32` + WebGL2，实色纸面 + 悬浮液态玻璃岛，中英文顶级排版）
+- **前端**：Pion + Invar（Web `wasm32` + WebGL2，Android 原生 GLES3 同一套程序；实色纸面 + 悬浮液态玻璃岛，中英文顶级排版）
 - **后端**：Gleam + `beamc`（单原生可执行文件，零外部数据库/缓存，无状态进程）
 - **存储**：本地文件系统、OTP 原生 `ssh_sftp`（兼容普通 Linux/macOS 与 `rsync.net`）或 S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO；纯 Gleam SigV4，无 SDK），开放 Markdown + 内容寻址媒体目录即真相源
 - **认证与多租户**：零配置实例密码登录 / GitHub OAuth + 多 Workspace（`owner` / `admin` / `member`）
@@ -96,6 +96,18 @@ Any number of `kozo serve` replicas may share one storage. `kozo smoke` checks t
 
 Every operation is an MCP tool (`doc_list`, `doc_get`, `doc_write`, `doc_edit`, `share_create`, …) and the same REST call under `/api/v1` (`GET /api/v1/openapi.json`).
 
+## Android
+
+`kozo-android.apk` (Android 8.0+, arm64 phones and x86_64 emulators) is on the same [releases](https://github.com/AFK-surf/Kozo/releases) page, in `SHA256SUMS.txt` too. It is the web app's program drawn natively (Invar's GLES3 host, no web view) and connects to any Kozo server:
+
+1. Install it: open the downloaded file on the phone (allow installing from your browser or file manager), or `adb install kozo-android.apk`.
+2. Type your server's address (`kozo.example.com`, `https://kozo.example.com`, or `http://192.168.1.20:8080` on your network), or paste an invite link to it: the invite is accepted once you are signed in.
+3. Sign in with the server's ways: its password, GitHub (in a sign-in screen whose session the app keeps), or **Sign in with an API token** — a `kozo_pat_…` token made under *Tokens* in the web app works with any server, nothing to configure there.
+
+The session and the token are kept encrypted with a key of the device's Keystore; *Change server* under the sign-in buttons switches servers (and forgets the previous one's session). Invite links open the app as `kozo://invite?server=<origin>&invite=<secret>`, or share a server's `https://…/?invite=…` link to Kozo.
+
+Releases are signed with the project's key when the repository has its secrets (`KOZO_ANDROID_KEYSTORE_BASE64`, `KOZO_ANDROID_KEYSTORE_PASSWORD`, `KOZO_ANDROID_KEY_ALIAS`, `KOZO_ANDROID_KEY_PASSWORD`); otherwise, and for your own builds, with `android/kozo-selfhosted.jks`, a key that is public on purpose (password `kozo-selfhosted`): such builds install over one another, and none claims to be anyone's.
+
 ## Development
 
 Needs Gleam 1.19.2, Erlang/OTP 29.1.2, rebar3, a C compiler and OpenSSL's static `libcrypto.a` (`libssl-dev`; Homebrew `openssl@3`) on the host. The scripts install the pinned `beamc`, `pionc`, `invar` and OTP source under `~/.cache/kozo`.
@@ -108,5 +120,7 @@ scripts/build-release.sh openbsd-x86_64 dist/kozo-openbsd-amd64   # a release bi
 scripts/fetch-pion.sh && source scripts/pion-env.sh
 $PIONC test --only-pkg ui/packages/kozo_ui       # UI tests
 KOZO_SHOTS_OUT=/tmp $PIONC run ui/packages/kozo_shots   # offscreen PNGs (needs the GTK4 development packages on Linux)
+android/bridge-test.sh                           # the Android bridge's pure-Java tests (JDK 17+)
+scripts/build-android-apk.sh dist/kozo-android.apk  # the APK (Android SDK + NDK r27, JDK 17+)
 bash scripts/ci-lanes.sh                         # everything CI runs
 ```

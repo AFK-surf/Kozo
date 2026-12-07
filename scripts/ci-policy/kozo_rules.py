@@ -12,8 +12,9 @@ BUILD = "scripts/build-server-beamc.sh"
 PION = "scripts/pion-env.sh"
 UI = "ui/pion.toml"
 WEB = "ui/packages/kozo_web/pion.toml"
+ANDROID = "ui/packages/kozo_android/pion.toml"
 AGENTS = "AGENTS.md"
-FILES = [CI, RELEASE, LANES, BEAMC, BUILD, PION, UI, WEB, AGENTS]
+FILES = [CI, RELEASE, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, AGENTS]
 
 LANE_COMMANDS = [
     "gleam format --check src test",
@@ -29,6 +30,8 @@ LANE_COMMANDS = [
     "kozo_golden -- spec/markdown-golden",
     "scripts/build-web.sh",
     "scripts/fetch-fonts.sh",
+    '"$PIONC" check --locked --target android_arm64 ui/packages/kozo_android',
+    "android/bridge-test.sh",
 ]
 
 
@@ -74,7 +77,7 @@ def check(files):
     pinned(BUILD, r"/beamc-(v[\d.]+\d)", "beamc")
     pinned(PION, r"PION_REV=(\w+)", "pion")
     pinned(PION, r"INVAR_REV=(\w+)", "invar")
-    for manifest in (UI, WEB):
+    for manifest in (UI, WEB, ANDROID):
         pinned(manifest, r'invar\.git", rev = "(\w+)"', "invar")
     return errors
 
