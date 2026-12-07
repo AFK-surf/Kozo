@@ -1,0 +1,317 @@
+///| The typed protocol between the UI and the server: every command the UI can send (one per `ops.gleam` operation it
+///| uses, plus the SSE subscription) and every event it can receive. The UI only ever talks in these: a worker turns a
+///| command into a request to `/api/v1/…` (`ApiCmd::route`) on the web, and `MockServer` answers them in memory for
+///| tests, offscreen shots and working without a server.
+
+#derive(Eq)
+pub enum WorkspaceKind {
+  Personal
+  Team
+}
+
+#derive(Eq)
+pub struct SshTarget {
+  pub host : String
+  pub port : Int
+  pub user : String
+  pub base_path : String
+}
+
+#derive(Eq)
+pub enum Storage {
+  Local
+  Ssh(SshTarget)
+}
+
+#derive(Eq)
+pub struct Workspace {
+  pub id : String
+  pub name : String
+  pub kind : WorkspaceKind
+  pub storage : Storage
+  ///| `owner`, `editor` or `viewer`.
+  pub role : String
+}
+
+///| A workspace's deploy key: the server made it; only the public half is ever shown.
+#derive(Eq)
+pub struct DeployKey {
+  pub public_key : String
+  pub fingerprint : String
+  pub created : String
+}
+
+///| The SSH server's host key as first seen, to be checked by the person before it is pinned (TOFU).
+#derive(Eq)
+pub struct HostKey {
+  pub algorithm : String
+  pub fingerprint : String
+  pub pinned : Bool
+}
+
+#derive(Eq)
+pub struct DocMeta {
+  pub id : String
+  pub path : String
+  pub title : String
+  pub folder : String
+  ///| ISO 8601.
+  pub updated : String
+  pub rev : String
+}
+
+#derive(Eq)
+pub struct SearchHit {
+  pub doc : DocMeta
+  pub snippet : String
+}
+
+#derive(Eq)
+pub struct Share {
+  pub doc_id : String
+  pub enabled : Bool
+  pub token : String
+}
+
+pub fn Share::url(self : Share, origin : String) -> String {
+  "\{origin}/s/\{self.token}"
+}
+
+pub fn Share::markdown_url(self : Share, origin : String) -> String {
+  "\{origin}/s/\{self.token}.md"
+}
+
+#derive(Eq)
+pub struct Asset {
+  pub src : String
+  pub width : Int
+  pub height : Int
+}
+
+#derive(Eq)
+pub struct User {
+  pub login : String
+  pub name : String
+}
+
+#derive(Eq)
+pub enum ExportFormat {
+  Markdown
+  Zip
+}
+
+pub enum ApiCmd {
+  Me
+  SignOut
+  ListWorkspaces
+  ///| Name, kind, storage.
+  CreateWorkspace(String, WorkspaceKind, Storage)
+  ///| Workspace.
+  DeployKeyOf(String)
+  RotateDeployKey(String)
+  ///| Workspace, target: connect, report the host key.
+  TestSsh(String, SshTarget)
+  ///| Workspace, fingerprint the person checked.
+  TrustHost(String, String)
+  ///| Workspace.
+  ListDocs(String)
+  ListTrash(String)
+  ///| Workspace, doc.
+  OpenDoc(String, String)
+  ///| Workspace, doc, Markdown, the rev it was based on.
+  WriteDoc(String, String, String, String)
+  ///| Workspace, folder, title.
+  CreateDoc(String, String, String)
+  TrashDoc(String, String)
+  RestoreDoc(String, String)
+  ///| Workspace, query.
+  Search(String, String)
+  ///| Workspace, file name, bytes.
+  UploadAsset(String, String, Bytes)
+  ///| Workspace, file name, Markdown or ZIP bytes.
+  Import(String, String, Bytes)
+  ///| Workspace, doc, format.
+  Export(String, String, ExportFormat)
+  ///| Workspace, doc.
+  ShareOf(String, String)
+  ///| Workspace, doc, on.
+  SetShare(String, String, Bool)
+  ///| Workspace: follow its `doc.changed` events.
+  Subscribe(String)
+}
+
+pub enum ApiEvent {
+  SignedIn(User)
+  SignedOut
+  Workspaces(Array[Workspace])
+  ///| The new workspace, and its deploy key when it stores over SSH.
+  WorkspaceCreated(Workspace, Option[DeployKey])
+  DeployKeyIs(String, DeployKey)
+  ///| Workspace, the host key it saw.
+  SshReached(String, HostKey)
+  ///| Workspace, why not.
+  SshFailed(String, String)
+  HostTrusted(String, HostKey)
+  ///| Workspace, docs.
+  Docs(String, Array[DocMeta])
+  Trash(String, Array[DocMeta])
+  ///| Doc, Markdown, the sizes of the media it shows (read from the files' headers: no layout jump as they load).
+  DocOpened(DocMeta, String, Array[Asset])
+  DocSaved(DocMeta)
+  ///| Our write was based on an old rev: the doc as it is now.
+  DocConflict(DocMeta, String)
+  DocCreated(DocMeta)
+  DocTrashed(String)
+  ///| Query, hits.
+  Found(String, Array[SearchHit])
+  ///| File name, the asset.
+  AssetUploaded(String, Asset)
+  Imported(Array[DocMeta])
+  ///| File name, where to download it.
+  Exported(String, String)
+  ShareIs(Share)
+  ///| SSE: workspace, doc, its new rev.
+  DocChanged(String, String, String)
+  ///| What failed, why.
+  Failed(String, String)
+}
+
+///| An HTTP request for a command (`method`, `path` under the origin, JSON `body` or "").
+pub struct Route {
+  pub method : String
+  pub path : String
+  pub body : String
+}
+
+fn q(s : String) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("\"")
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    if c == 34 {
+      sb.write_string("\\\"")
+    } else if c == 92 {
+      sb.write_string("\\\\")
+    } else if c == 10 {
+      sb.write_string("\\n")
+    } else if c == 13 {
+      sb.write_string("\\r")
+    } else if c == 9 {
+      sb.write_string("\\t")
+    } else if c < 32 {
+      sb.write_string("\\u00")
+      sb.write_string(hex2(c))
+    } else {
+      sb.write_byte(c.to_byte())
+    }
+  }
+  sb.write_string("\"")
+  sb.to_string()
+}
+
+fn hex2(c : Int) -> String {
+  let digits = "0123456789abcdef"
+  digits.slice(c / 16, c / 16 + 1) + digits.slice(c % 16, c % 16 + 1)
+}
+
+///| Percent-encodes a path segment or query value.
+pub fn url_encode(s : String) -> String {
+  let sb = StringBuilder::new()
+  let digits = "0123456789ABCDEF"
+  for i in 0..<s.length() {
+    let c = s.code_unit_at(i)
+    let safe = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95 ||
+      c == 126
+    if safe {
+      sb.write_byte(c.to_byte())
+    } else {
+      sb.write_string("%")
+      sb.write_string(digits.slice(c / 16, c / 16 + 1))
+      sb.write_string(digits.slice(c % 16, c % 16 + 1))
+    }
+  }
+  sb.to_string()
+}
+
+fn storage_json(s : Storage) -> String {
+  match s {
+    Storage::Local => "{\"kind\":\"local\"}"
+    Storage::Ssh(t) =>
+      "{\"kind\":\"ssh\",\"host\":\{q(t.host)},\"port\":\{t.port},\"user\":\{q(t.user)},\"base_path\":\{q(t.base_path)}}"
+  }
+}
+
+///| The `/api/v1` request for a command, by its `ops.gleam` operation. (Upload and import send their bytes as the
+///| body itself, `body` empty.)
+pub fn ApiCmd::route(self : ApiCmd) -> Route {
+  let ws = fn(id : String) -> String { "/api/v1/workspaces/\{url_encode(id)}" }
+  match self {
+    ApiCmd::Me => Route::{ method: "GET", path: "/api/v1/me", body: "" }
+    ApiCmd::SignOut => Route::{ method: "POST", path: "/api/v1/auth/sign_out", body: "" }
+    ApiCmd::ListWorkspaces => Route::{ method: "GET", path: "/api/v1/workspaces", body: "" }
+    ApiCmd::CreateWorkspace(name, kind, storage) => {
+      let k = if kind == WorkspaceKind::Team { "team" } else { "personal" }
+      Route::{
+        method: "POST",
+        path: "/api/v1/workspaces",
+        body: "{\"name\":\{q(name)},\"kind\":\"\{k}\",\"storage\":\{storage_json(storage)}}",
+      }
+    }
+    ApiCmd::DeployKeyOf(w) => Route::{ method: "GET", path: ws(w) + "/ssh/key", body: "" }
+    ApiCmd::RotateDeployKey(w) => Route::{ method: "POST", path: ws(w) + "/ssh/key/rotate", body: "" }
+    ApiCmd::TestSsh(w, t) => Route::{ method: "POST", path: ws(w) + "/ssh/test", body: storage_json(Storage::Ssh(t)) }
+    ApiCmd::TrustHost(w, fp) => Route::{ method: "POST", path: ws(w) + "/ssh/trust", body: "{\"fingerprint\":\{q(fp)}}" }
+    ApiCmd::ListDocs(w) => Route::{ method: "GET", path: ws(w) + "/docs", body: "" }
+    ApiCmd::ListTrash(w) => Route::{ method: "GET", path: ws(w) + "/trash", body: "" }
+    ApiCmd::OpenDoc(w, d) => Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}", body: "" }
+    ApiCmd::WriteDoc(w, d, md, rev) =>
+      Route::{
+        method: "PUT",
+        path: ws(w) + "/docs/\{url_encode(d)}",
+        body: "{\"markdown\":\{q(md)},\"base_rev\":\{q(rev)}}",
+      }
+    ApiCmd::CreateDoc(w, folder, title) =>
+      Route::{ method: "POST", path: ws(w) + "/docs", body: "{\"folder\":\{q(folder)},\"title\":\{q(title)}}" }
+    ApiCmd::TrashDoc(w, d) => Route::{ method: "DELETE", path: ws(w) + "/docs/\{url_encode(d)}", body: "" }
+    ApiCmd::RestoreDoc(w, d) => Route::{ method: "POST", path: ws(w) + "/trash/\{url_encode(d)}/restore", body: "" }
+    ApiCmd::Search(w, query) => Route::{ method: "GET", path: ws(w) + "/search?q=\{url_encode(query)}", body: "" }
+    ApiCmd::UploadAsset(w, name, _) => Route::{ method: "PUT", path: ws(w) + "/assets?name=\{url_encode(name)}", body: "" }
+    ApiCmd::Import(w, name, _) => Route::{ method: "POST", path: ws(w) + "/import?name=\{url_encode(name)}", body: "" }
+    ApiCmd::Export(w, d, f) => {
+      let ext = if f == ExportFormat::Zip { "zip" } else { "md" }
+      Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}/export.\{ext}", body: "" }
+    }
+    ApiCmd::ShareOf(w, d) => Route::{ method: "GET", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "" }
+    ApiCmd::SetShare(w, d, on) =>
+      Route::{ method: "PUT", path: ws(w) + "/docs/\{url_encode(d)}/share", body: "{\"enabled\":\{on}}" }
+    ApiCmd::Subscribe(w) => Route::{ method: "GET", path: ws(w) + "/events", body: "" }
+  }
+}
+
+///| The operation's name, for messages.
+pub fn ApiCmd::name(self : ApiCmd) -> String {
+  match self {
+    ApiCmd::Me => "auth.me"
+    ApiCmd::SignOut => "auth.sign_out"
+    ApiCmd::ListWorkspaces => "workspace.list"
+    ApiCmd::CreateWorkspace(_, _, _) => "workspace.create"
+    ApiCmd::DeployKeyOf(_) => "workspace.ssh_key"
+    ApiCmd::RotateDeployKey(_) => "workspace.rotate_ssh_key"
+    ApiCmd::TestSsh(_, _) => "workspace.test_ssh"
+    ApiCmd::TrustHost(_, _) => "workspace.trust_host"
+    ApiCmd::ListDocs(_) => "doc.list"
+    ApiCmd::ListTrash(_) => "doc.trash_list"
+    ApiCmd::OpenDoc(_, _) => "doc.read"
+    ApiCmd::WriteDoc(_, _, _, _) => "doc.write"
+    ApiCmd::CreateDoc(_, _, _) => "doc.create"
+    ApiCmd::TrashDoc(_, _) => "doc.trash"
+    ApiCmd::RestoreDoc(_, _) => "doc.restore"
+    ApiCmd::Search(_, _) => "doc.search"
+    ApiCmd::UploadAsset(_, _, _) => "asset.upload"
+    ApiCmd::Import(_, _, _) => "doc.import"
+    ApiCmd::Export(_, _, _) => "doc.export"
+    ApiCmd::ShareOf(_, _) => "share.get"
+    ApiCmd::SetShare(_, _, _) => "share.set"
+    ApiCmd::Subscribe(_) => "events.subscribe"
+  }
+}

@@ -1,0 +1,77 @@
+fn first(events : Array[ApiEvent]) -> ApiEvent {
+  events[0]
+}
+
+test "commands map onto their /api/v1 routes" {
+  let r = ApiCmd::WriteDoc("ws 1", "d/1", "a\"b\n", "r0").route()
+  debug_assert(r.method == "PUT" && r.path == "/api/v1/workspaces/ws%201/docs/d%2F1", r.path)
+  debug_assert(r.body == "{\"markdown\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}", r.body)
+  let s = ApiCmd::Search("w", "纸 字").route()
+  debug_assert(s.path == "/api/v1/workspaces/w/search?q=%E7%BA%B8%20%E5%AD%97", s.path)
+  let c = ApiCmd::CreateWorkspace("Team", WorkspaceKind::Team, Storage::Ssh(SshTarget::{ host: "h", port: 2222, user: "u", base_path: "/p" })).route()
+  debug_assert(
+    c.body == "{\"name\":\"Team\",\"kind\":\"team\",\"storage\":{\"kind\":\"ssh\",\"host\":\"h\",\"port\":2222,\"user\":\"u\",\"base_path\":\"/p\"}}",
+    c.body,
+  )
+}
+
+test "the mock server lists, opens, writes and refuses stale writes" {
+  let m = MockServer::new()
+  match first(m.handle(ApiCmd::ListDocs("ws_personal"))) {
+    ApiEvent::Docs(_, docs) => debug_assert(docs.length() == 4 && docs[0].title == "纸与字 · Paper and Ink", "docs")
+    _ => debug_assert(false, "docs")
+  }
+  let (meta, body) = match first(m.handle(ApiCmd::OpenDoc("ws_personal", "doc_paper"))) {
+    ApiEvent::DocOpened(meta, body, assets) => {
+      debug_assert(assets.length() == 2, "asset sizes")
+      (meta, body)
+    }
+    _ => return debug_assert(false, "open")
+  }
+  debug_assert(parse(body).serialize() == body, "showcase reads back")
+  match first(m.handle(ApiCmd::WriteDoc("ws_personal", "doc_paper", body + "more\n", meta.rev))) {
+    ApiEvent::DocSaved(saved) => debug_assert(saved.rev == content_rev(body + "more\n"), "saved")
+    _ => debug_assert(false, "write")
+  }
+  match first(m.handle(ApiCmd::WriteDoc("ws_personal", "doc_paper", "stale\n", meta.rev))) {
+    ApiEvent::DocConflict(_, now) => debug_assert(now == body + "more\n", "conflict carries the current body")
+    _ => debug_assert(false, "stale write refused")
+  }
+}
+
+test "the showcase document uses every block type" {
+  let seen : Map[String, Bool] = Map::new()
+  for b in parse(showcase_doc).blocks {
+    seen.set(b.block.type_name(), true)
+  }
+  debug_assert(seen.length() == 11, "\{seen.length()} block types")
+}
+
+test "search, share, trash and ssh in the mock" {
+  let m = MockServer::new()
+  match first(m.handle(ApiCmd::Search("ws_personal", "京都"))) {
+    ApiEvent::Found(_, hits) => debug_assert(hits.length() == 1 && hits[0].doc.id == "doc_trip", "found")
+    _ => debug_assert(false, "search")
+  }
+  match first(m.handle(ApiCmd::SetShare("ws_personal", "doc_paper", true))) {
+    ApiEvent::ShareIs(s) => {
+      debug_assert(s.enabled && s.token != "", "shared")
+      debug_assert(s.url("https://kozo.example") == "https://kozo.example/s/\{s.token}", "url")
+      debug_assert(s.markdown_url("https://kozo.example").ends_with(".md"), "md url")
+    }
+    _ => debug_assert(false, "share")
+  }
+  ignore(m.handle(ApiCmd::TrashDoc("ws_personal", "doc_ideas")))
+  match first(m.handle(ApiCmd::ListTrash("ws_personal"))) {
+    ApiEvent::Trash(_, docs) => debug_assert(docs.length() == 2, "trash")
+    _ => debug_assert(false, "trash")
+  }
+  match first(m.handle(ApiCmd::TestSsh("ws_team", SshTarget::{ host: "nope.invalid", port: 22, user: "u", base_path: "/" }))) {
+    ApiEvent::SshFailed(_, why) => debug_assert(why.contains("resolve"), why)
+    _ => debug_assert(false, "ssh fail")
+  }
+  match first(m.handle(ApiCmd::CreateWorkspace("Remote", WorkspaceKind::Team, Storage::Ssh(SshTarget::{ host: "h", port: 22, user: "u", base_path: "/n" })))) {
+    ApiEvent::WorkspaceCreated(w, Some(k)) => debug_assert(w.role == "owner" && k.public_key.starts_with("ssh-ed25519 "), "key")
+    _ => debug_assert(false, "create ssh workspace")
+  }
+}
