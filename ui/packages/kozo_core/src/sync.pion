@@ -33,6 +33,8 @@ pub enum SyncOut {
 }
 
 struct Flight {
+  ///| The write's number: only the answer that carries it is this one's.
+  n : Int
   entry : Entry
   path : String
   body : String
@@ -67,8 +69,11 @@ pub struct Sync {
   ///| The last `seq` known of each key: what another page says of an earlier one is past.
   seen : Map[String, Int]
   mut flight : Option[Flight]
+  ///| Writes given up (no answer in time, the connection gone) that may be answered yet, by number.
+  strays : Map[Int, Entry]
   mut ids : Int
-  mut commits : Int
+  ///| The last number given: to a write, a question or a commit, each its own.
+  mut numbers : Int
   marks : Map[Int, Array[Mark]]
   dropped : Map[Int, Array[LocalDel]]
   mut touched : Array[Entry]
@@ -99,8 +104,9 @@ pub fn Sync::new(owner : String) -> Sync {
     folders: Map::new(),
     seen: Map::new(),
     flight: None,
+    strays: Map::new(),
     ids: 0,
-    commits: 0,
+    numbers: 0,
     marks: Map::new(),
     dropped: Map::new(),
     touched: [],
@@ -115,6 +121,19 @@ pub fn Sync::take_out(self : Sync) -> Array[SyncOut] {
   let out = self.out
   self.out = []
   out
+}
+
+///| A number of its own for a question.
+pub fn Sync::number(self : Sync) -> Int {
+  self.numbers += 1
+  self.numbers
+}
+
+///| Numbers go on from `other`'s too: no answer to it is ever taken for one to this.
+pub fn Sync::after(self : Sync, other : Sync) -> Unit {
+  if other.numbers > self.numbers {
+    self.numbers = other.numbers
+  }
 }
 
 fn Sync::entry(self : Sync, ws : String, path : String) -> Entry {
@@ -321,7 +340,7 @@ pub fn Sync::opened(self : Sync, ws : String, m : DocMeta, body : String) -> Ent
         // A document made here has that path: it gets another (or it was ours all along).
         self.resolve(e, m.rev, body, e.sent)
       } else {
-        self.reread(e, m, body)
+        self.ask(e)
       }
       match self.find(ws, m.path) {
         Some(x) => return x
@@ -405,10 +424,11 @@ pub fn Sync::push(self : Sync, e : Entry) -> Unit {
   }
   e.hold = 0L
   e.due = false
-  self.flight = Some(Flight::{ entry: e, path: e.path, body: e.local_body, birth: e.birth, before })
+  let n = self.number()
+  self.flight = Some(Flight::{ n, entry: e, path: e.path, body: e.local_body, birth: e.birth, before })
   // On the device first (handed over before the request is).
   self.commit()
-  self.out.push(SyncOut::Send(ApiCmd::WriteDoc(e.ws, e.path, e.local_body, e.base_rev)))
+  self.out.push(SyncOut::Send(ApiCmd::WriteDoc(e.ws, e.path, e.local_body, e.base_rev, n)))
 }
 
 ///| Sends the next document with unsent words, unless one is out. The one in the editor waits for its moment (a pause
@@ -446,22 +466,38 @@ fn Sync::committing(self : Sync, e : Entry) -> Bool {
   false
 }
 
-fn Sync::landed(self : Sync, path : String) -> Option[Flight] {
+///| The write out, when the answer numbered `n` is its own. Any other answer is of a write given up before: what it says
+///| of the file may be past by now, so nothing is taken from it, but that there is something to find out.
+fn Sync::landed(self : Sync, n : Int) -> Option[Flight] {
   match self.flight {
     Some(f) =>
-    if f.path == path {
+    if f.n == n {
       self.flight = None
-      Some(f)
-    } else {
-      None
+      return Some(f)
     }
-    None => None
+    None => ()
   }
+  match self.strays.get(n) {
+    Some(e) => {
+      self.strays.remove(n)
+      if self.lives(e) {
+        if e.dirty {
+          // Its words are sent (again): the write says what the file is now, and that text is known as ours (`sent`).
+          e.due = true
+        } else if e.open {
+          self.ask(e)
+        }
+      }
+      self.pump()
+    }
+    None => ()
+  }
+  None
 }
 
 ///| `DocSaved`: the write out is on the server as `m`. Words typed since are still unsent, and go next.
-pub fn Sync::saved(self : Sync, m : DocMeta) -> Unit {
-  let f = match self.landed(m.path) {
+pub fn Sync::saved(self : Sync, m : DocMeta, n : Int) -> Unit {
+  let f = match self.landed(n) {
     Some(f) => f
     None => return
   }
@@ -500,8 +536,8 @@ fn Sync::based(self : Sync, e : Entry, rev : String, body : String) -> Unit {
 
 ///| `DocConflict`: the write out was made from an old revision (or meant to make a document where one is); the file is
 ///| `remote` at `rev`.
-pub fn Sync::conflicted(self : Sync, path : String, rev : String, remote : String) -> Unit {
-  let f = match self.landed(path) {
+pub fn Sync::conflicted(self : Sync, rev : String, remote : String, n : Int) -> Unit {
+  let f = match self.landed(n) {
     Some(f) => f
     None => return
   }
@@ -627,8 +663,8 @@ fn Sync::recover(self : Sync, e : Entry) -> Unit {
 }
 
 ///| `WriteRefused`.
-pub fn Sync::refused(self : Sync, path : String, status : Int, why : String) -> Unit {
-  let f = match self.landed(path) {
+pub fn Sync::refused(self : Sync, status : Int, why : String, n : Int) -> Unit {
+  let f = match self.landed(n) {
     Some(f) => f
     None => return
   }
@@ -656,6 +692,10 @@ pub fn Sync::refused(self : Sync, path : String, status : Int, why : String) -> 
 ///| The server cannot be reached. The write out may have landed: its text stays in `sent`.
 pub fn Sync::lost(self : Sync) -> Unit {
   self.online = false
+  match self.flight {
+    Some(f) => self.strays.set(f.n, f.entry)
+    None => ()
+  }
   self.flight = None
   for e in self.all() {
     e.asking = false
@@ -742,13 +782,17 @@ pub fn Sync::ask(self : Sync, e : Entry) -> Unit {
   e.asking = true
   e.ask_again = false
   e.asked = e.base_rev
-  self.out.push(SyncOut::Send(ApiCmd::OpenDoc(e.ws, e.path)))
+  e.question = self.number()
+  self.out.push(SyncOut::Send(ApiCmd::OpenDoc(e.ws, e.path, e.question)))
 }
 
 ///| The file of `e` as read again: `body` at `m.rev`. Only an answer asked for since the last of our writes landed says
 ///| anything: an older one would take it back.
-pub fn Sync::reread(self : Sync, e : Entry, m : DocMeta, body : String) -> Unit {
-  let fresh = e.asking && !e.ask_again && e.asked == e.base_rev
+pub fn Sync::reread(self : Sync, e : Entry, m : DocMeta, body : String, n : Int) -> Unit {
+  if !e.asking || n != e.question {
+    return
+  }
+  let fresh = !e.ask_again && e.asked == e.base_rev
   e.asking = false
   e.ask_again = false
   // While a write is out the answer to it tells.
@@ -966,7 +1010,7 @@ fn Sync::commit(self : Sync) -> Unit {
   if (self.touched.length() == 0 && self.dels.length() == 0) || !self.ready || self.owner == "" {
     return
   }
-  self.commits += 1
+  let k = self.number()
   let puts : Array[StoredDoc] = []
   let marks : Array[Mark] = []
   for e in self.touched {
@@ -984,11 +1028,16 @@ fn Sync::commit(self : Sync) -> Unit {
       dels.push(d)
     }
   }
-  self.marks.set(self.commits, marks)
-  self.dropped.set(self.commits, dels)
+  self.marks.set(k, marks)
+  self.dropped.set(k, dels)
   self.touched = []
   self.dels = []
-  self.out.push(SyncOut::Send(ApiCmd::Local(LocalCmd::Commit(self.commits, puts, dels))))
+  self.out.push(SyncOut::Send(ApiCmd::Local(LocalCmd::Commit(k, puts, dels))))
+}
+
+///| Whether the answer to commit `k` is this one's.
+pub fn Sync::awaits(self : Sync, k : Int) -> Bool {
+  self.marks.contains(k)
 }
 
 ///| What the device's store said.

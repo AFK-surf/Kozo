@@ -39,6 +39,7 @@ public class LocalStore {
     /** The documents written since the app started: no one else writes here. */
     private final Set<String> mine = new HashSet<>();
 
+    /** {@code root} null: nothing is kept, and every question is answered so. */
     public LocalStore(File root) {
         this.root = root;
     }
@@ -79,6 +80,7 @@ public class LocalStore {
         try {
             Object c = Json.parse(arg);
             id = Json.num(c, "id", 0);
+            if (root == null) return Json.object("store", id, "ok", false, "error", "no store");
             return run(id, c);
         } catch (IOException | RuntimeException e) {
             return Json.object("store", id, "ok", false, "error", String.valueOf(e));

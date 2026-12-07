@@ -1085,6 +1085,39 @@ fn build_folder_sheets(root : view::View, app : App) -> Unit {
   </lg::Sheet>
 }
 
+///| Signing out with words only this device has: what becomes of them, and the person's say.
+fn build_leave_sheet(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::LeaveUnsent}
+    on_close=>{app.sheet.set(SheetKind::NoSheet)}
+    title="Sign out?"
+    width={440.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat label="Stay" on_press=>{ app.sheet.set(SheetKind::NoSheet) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Sign out" on_press=>{ app.leave() } />
+    }}
+  >
+    <LeaveBody app={app} />
+  </lg::Sheet>
+}
+
+fn LeaveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(10.0)
+    // (said once, as the sheet opens)
+    let n = app.sync.v.unsent()
+    let what = if n == 1 { "1 document has" } else { "\{n} documents have" }
+    let words = if app.sync.v.unkept() {
+      "\{what} changes that are neither on the server nor on this device, which is not keeping any. They are lost when this page closes."
+    } else {
+      "\{what} changes that are not on the server yet. They stay on this device, for your account only, and are sent when you sign in here again."
+    }
+    caption(body, fn() { words }, size=13.0, weight=450, alpha=0.75)
+  })
+}
+
 fn FolderActionsBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(body : view::View) -> Unit {
     ignore(lg::liquid_list_node(

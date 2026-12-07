@@ -6,7 +6,7 @@
 // opened offline never runs half of one build and half of another.
 const SETS = 'kozo-app-';
 const CURRENT = 'kozo-current';
-const FONTS = 'kozo-fonts-v1';
+const FONTS = 'kozo-fonts';
 const PATIENCE_MS = 5000;
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -62,14 +62,26 @@ const file = async (e, url) => {
     throw err;
   }
 };
-// A font file never changes under its name.
-const font = async (e) => {
-  const fonts = await caches.open(FONTS);
-  const had = await fonts.match(e.request.url);
-  if (had) return had;
-  const r = await fetch(e.request);
-  if (r.ok && r.status === 200) fonts.put(e.request.url, r.clone()).catch(() => {});
+// A font as kept, at once; and asked about behind it, once while this worker runs (`no-cache`: past the browser's own
+// copy, which is kept for a year), so one a new build changed under its name is there for the next page.
+const checked = new Set();
+const fontNow = async (url) => {
+  const r = await fetch(url, { cache: 'no-cache', credentials: 'same-origin' });
+  if (r.status === 200) await (await caches.open(FONTS)).put(url, r.clone());
   return r;
+};
+const font = async (e) => {
+  const url = e.request.url;
+  const had = await (await caches.open(FONTS)).match(url);
+  if (!had) {
+    checked.add(url);
+    return fontNow(url);
+  }
+  if (!checked.has(url)) {
+    checked.add(url);
+    e.waitUntil(fontNow(url).catch(() => { checked.delete(url); }));
+  }
+  return had;
 };
 
 self.addEventListener('fetch', (e) => {
@@ -92,7 +104,7 @@ const keep = async (files) => {
   const set = await caches.open(name);
   await Promise.all(got.map((r, i) => set.put(urls[i], r)));
   await (await caches.open(CURRENT)).put('set', new Response(name));
-  for (const old of await caches.keys()) if (old.startsWith(SETS) && old !== name) await caches.delete(old);
+  for (const old of await caches.keys()) if ((old.startsWith(SETS) && old !== name) || old === 'kozo-fonts-v1') await caches.delete(old);
 };
 self.addEventListener('message', (e) => {
   if (e.data && Array.isArray(e.data.keep)) e.waitUntil(keep(e.data.keep).catch(() => {}));

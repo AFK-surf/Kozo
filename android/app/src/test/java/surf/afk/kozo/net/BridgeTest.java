@@ -391,7 +391,14 @@ public final class BridgeTest {
                 java.nio.file.Files.write(file.toPath(), new byte[] {1});
                 LocalStore s = new LocalStore(file);
                 check(!Json.bool(commit(s, doc(key, 0, true, "x"), ""), "ok") && docsOf(s, LIN).isEmpty(), "not kept");
-                check(s.answer("{").contains("\"ok\":false") && new LocalStore(null).answer("{\"id\":1,\"op\":\"commit\",\"put\":[]}").contains("store"), "answered");
+                check(s.answer("{").contains("\"ok\":false"), "answered");
+                LocalStore none = new LocalStore(null);
+                for (String op : new String[] {"session", "keep_session", "keep_folder", "open", "get", "forget"}) {
+                    Object r = ask(none, op, "key", key, "owner", LIN, "value", "v");
+                    check(!Json.bool(r, "ok") && Json.num(r, "store", 0) == 7, op + ": " + r);
+                }
+                check(!Json.bool(commit(none, doc(key, 0, true, "x"), ""), "ok"), "commit");
+                check(!new java.io.File(LocalStore.name(LIN)).exists() && !new java.io.File("session").exists(), "nothing written where the app runs");
             });
 
             test("core: the store on its own thread, in order, with no server at all; the network said", () -> {

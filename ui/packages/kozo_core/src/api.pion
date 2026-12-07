@@ -284,10 +284,11 @@ pub enum ApiCmd {
   ///| Workspace, path, its documents to the trash with it (else only an empty folder).
   DeleteFolder(String, String, Bool)
   ListTrash(String)
-  ///| Workspace, path.
-  OpenDoc(String, String)
-  ///| Workspace, path, Markdown, the rev it was based on ("": only create).
-  WriteDoc(String, String, String, String)
+  ///| Workspace, path, the question's number (its answer carries it).
+  OpenDoc(String, String, Int)
+  ///| Workspace, path, Markdown, the rev it was based on ("": only create), the write's number (its answer
+  ///| carries it: one that comes late, after the write was given up and another sent, is told from the other's).
+  WriteDoc(String, String, String, String, Int)
   ///| Workspace, path, replacements, the rev it was based on ("": none).
   EditDoc(String, String, Array[Edit], String)
   ///| Workspace, folder, title.
@@ -372,11 +373,12 @@ pub enum ApiEvent {
   ///| A folder deleted (ours, or SSE `folder.deleted`): workspace, path.
   FolderDeleted(String, String)
   Trash(String, Array[Trashed])
-  ///| Doc, Markdown, the media it uses (sizes 0 until `AssetSized`).
-  DocOpened(DocMeta, String, Array[Asset])
-  DocSaved(DocMeta)
-  ///| Our write was based on an old rev: path, the current rev and content.
-  DocConflict(String, String, String)
+  ///| Doc, Markdown, the media it uses (sizes 0 until `AssetSized`), the question's number.
+  DocOpened(DocMeta, String, Array[Asset], Int)
+  ///| The document, the write's number (0: an edit's).
+  DocSaved(DocMeta, Int)
+  ///| Our write was based on an old rev: path, the current rev and content, the write's number.
+  DocConflict(String, String, String, Int)
   ///| `doc.edit`: an `old_text` was not there once (`edit_no_match`, `edit_ambiguous`, `edit_empty`): code, message.
   EditRefused(String, String)
   DocCreated(DocMeta)
@@ -413,8 +415,8 @@ pub enum ApiEvent {
   PathMoved(String, String, String)
   ///| SSE `workspace.changed`: workspace (list again).
   WorkspaceChanged(String)
-  ///| A write was refused (not for an old rev: `DocConflict`): path, HTTP status, why.
-  WriteRefused(String, Int, String)
+  ///| A write was refused (not for an old rev: `DocConflict`): path, HTTP status, why, the write's number.
+  WriteRefused(String, Int, String, Int)
   ///| The server could not be reached: what was asked. A write may have landed all the same.
   Offline(ApiCmd)
   ///| The device's own store said something.
@@ -548,8 +550,8 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::MoveFolder(w, from, to) => post(ws(w) + "/folders/move", "{\"from\":\{q(from)},\"to\":\{q(to)}}")
     ApiCmd::DeleteFolder(w, p, recursive) => del(ws(w) + "/folders?path=\{url_encode(p)}&recursive=\{recursive}")
     ApiCmd::ListTrash(w) => get(ws(w) + "/trash")
-    ApiCmd::OpenDoc(w, p) => get(ws(w) + "/doc?path=\{url_encode(p)}")
-    ApiCmd::WriteDoc(w, p, md, rev) =>
+    ApiCmd::OpenDoc(w, p, _) => get(ws(w) + "/doc?path=\{url_encode(p)}")
+    ApiCmd::WriteDoc(w, p, md, rev, _) =>
     Route::{ method: "PUT", path: ws(w) + "/doc", body: "{\"path\":\{q(p)},\"content\":\{q(md)}\{base_rev_field(rev)}}" }
     ApiCmd::EditDoc(w, p, edits, rev) =>
     post(ws(w) + "/doc/edit", "{\"path\":\{q(p)},\"edits\":\{edits_array(edits)}\{base_rev_field(rev)}}")
@@ -607,8 +609,8 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::MoveFolder(_, _, _) => "folder.move"
     ApiCmd::DeleteFolder(_, _, _) => "folder.delete"
     ApiCmd::ListTrash(_) => "doc.trash.list"
-    ApiCmd::OpenDoc(_, _) => "doc.get"
-    ApiCmd::WriteDoc(_, _, _, _) => "doc.write"
+    ApiCmd::OpenDoc(_, _, _) => "doc.get"
+    ApiCmd::WriteDoc(_, _, _, _, _) => "doc.write"
     ApiCmd::EditDoc(_, _, _, _) => "doc.edit"
     ApiCmd::CreateDoc(_, _, _) => "doc.create"
     ApiCmd::MoveDoc(_, _, _) => "doc.move"

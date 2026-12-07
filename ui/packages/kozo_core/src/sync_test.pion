@@ -12,6 +12,12 @@ struct Desk {
   hold : Ref1
   said : Array[String]
   renamed : Array[(String, String)]
+  ///| Requests and answers on their way though given up: what the server still has to take, what the page still hears.
+  late_asks : Array[ApiCmd]
+  late_said : Array[ApiEvent]
+  ///| 1: a request lands and its answer is late; 2: the request itself is late. Either way the page gives it up.
+  slow : Ref1
+  slower : Ref1
   ///| The entry in the editor where another took its place.
   shown : Array[Entry]
   ///| Writes sent, in order.
@@ -37,7 +43,7 @@ fn desk(server : MockServer, page~ : String = "page", user~ : String = "u_1001")
   let sync = Sync::new(owner_of("https://kozo.example", user))
   sync.now = t0
   sync.online = server.net
-  let d = Desk::{ server, sync, page, held: [], hold: Ref1::{ on: false }, said: [], renamed: [], shown: [], writes: [] }
+  let d = Desk::{ server, sync, page, held: [], hold: Ref1::{ on: false }, said: [], renamed: [], late_asks: [], late_said: [], slow: Ref1::{ on: false }, slower: Ref1::{ on: false }, shown: [], writes: [] }
   for ev in server.handle(ApiCmd::Local(LocalCmd::OpenBook(sync.owner)), page~) {
     d.event(ev)
   }
@@ -47,14 +53,14 @@ fn desk(server : MockServer, page~ : String = "page", user~ : String = "u_1001")
 
 fn Desk::event(self : Desk, ev : ApiEvent) -> Unit {
   match ev {
-    ApiEvent::DocSaved(m) => self.sync.saved(m)
-    ApiEvent::DocConflict(p, rev, body) => self.sync.conflicted(p, rev, body)
-    ApiEvent::WriteRefused(p, status, why) => self.sync.refused(p, status, why)
+    ApiEvent::DocSaved(m, n) => self.sync.saved(m, n)
+    ApiEvent::DocConflict(_, rev, body, n) => self.sync.conflicted(rev, body, n)
+    ApiEvent::WriteRefused(_, status, why, n) => self.sync.refused(status, why, n)
     ApiEvent::Offline(_) => self.sync.lost()
     ApiEvent::Unauthenticated => self.sync.unsigned()
-    ApiEvent::DocOpened(m, body, _) =>
+    ApiEvent::DocOpened(m, body, _, n) =>
     match self.sync.find(ws1, m.path) {
-      Some(e) => self.sync.reread(e, m, body)
+      Some(e) => self.sync.reread(e, m, body, n)
       None => ()
     }
     ApiEvent::Local(LocalEvent::Book(_, ok, docs, folders)) => self.sync.book(ok, docs, folders)
@@ -75,11 +81,17 @@ fn Desk::run(self : Desk) -> Unit {
       match o {
         SyncOut::Send(cmd) => {
           match cmd {
-            ApiCmd::WriteDoc(_, p, _, _) => self.writes.push(p)
+            ApiCmd::WriteDoc(_, p, _, _, _) => self.writes.push(p)
             _ => ()
           }
           if self.hold.on && !(cmd is ApiCmd::Local(_)) {
             self.held.push(cmd)
+          } else if self.slower.on && !(cmd is ApiCmd::Local(_)) {
+            self.late_asks.push(cmd)
+            self.event(ApiEvent::Offline(cmd))
+          } else if self.slow.on && !(cmd is ApiCmd::Local(_)) {
+            self.late_said.extend(self.server.handle(cmd, page=self.page))
+            self.event(ApiEvent::Offline(cmd))
           } else {
             for ev in self.server.handle(cmd, page=self.page) {
               self.event(ev)
@@ -107,14 +119,37 @@ fn Desk::release(self : Desk) -> Unit {
   }
 }
 
+///| One of what was late comes after all, `k` picking which.
+fn Desk::straggler(self : Desk, k : Int) -> Unit {
+  if self.late_asks.length() > 0 {
+    let i = k % self.late_asks.length()
+    let cmd = self.late_asks[i]
+    arr_remove(self.late_asks, i)
+    for ev in self.server.handle(cmd, page=self.page) {
+      self.late_said.push(ev)
+    }
+  }
+  if self.late_said.length() > 0 {
+    let i = k % self.late_said.length()
+    let ev = self.late_said[i]
+    arr_remove(self.late_said, i)
+    match ev {
+      // (given up already)
+      ApiEvent::Offline(_) => ()
+      _ => self.event(ev)
+    }
+    self.run()
+  }
+}
+
 ///| Opens a document as the app does: from its entry, the server, or the device.
 fn Desk::open(self : Desk, path : String) -> Entry {
   let e = match self.sync.find(ws1, path) {
     Some(e) => e
     None =>
     if self.server.net {
-      match self.server.handle(ApiCmd::OpenDoc(ws1, path))[0] {
-        ApiEvent::DocOpened(m, body, _) => self.sync.opened(ws1, m, body)
+      match self.server.handle(ApiCmd::OpenDoc(ws1, path, 0))[0] {
+        ApiEvent::DocOpened(m, body, _, _) => self.sync.opened(ws1, m, body)
         _ => {
           debug_assert(false, "no \{path} on the server")
           self.sync.make(ws1, "", "", "")
@@ -166,8 +201,8 @@ fn Desk::later(self : Desk, ms : Int64) -> Unit {
 fn on_server(server : MockServer, path : String) -> String {
   let net = server.net
   server.net = true
-  let out = match server.handle(ApiCmd::OpenDoc(ws1, path))[0] {
-    ApiEvent::DocOpened(_, body, _) => body
+  let out = match server.handle(ApiCmd::OpenDoc(ws1, path, 0))[0] {
+    ApiEvent::DocOpened(_, body, _, _) => body
     _ => "(none)"
   }
   server.net = net
@@ -266,7 +301,7 @@ test "case 3: the connection goes as the copy is sent, and the page with it: the
   d.hold.on = true
   d.push(e)
   d.release()
-  debug_assert(d.held.length() == 1 && d.held[0] is ApiCmd::WriteDoc(_, _, _, _), "the copy is on its way")
+  debug_assert(d.held.length() == 1 && d.held[0] is ApiCmd::WriteDoc(_, _, _, _, _), "the copy is on its way")
   // Nothing more from this page.
   server.net = false
   let d2 = desk(server, page="page2")
@@ -427,6 +462,64 @@ test "a write that landed unanswered is ours, not a conflict, though the same li
   d.online()
   is_body("undone there too", on_server(server, "a.md"), "第一段，一二\n")
   debug_assert(!e.dirty, "clean")
+}
+
+test "a late answer to a write given up is never the next one's: the server keeps every word, and nothing is called saved that is not" {
+  // A (X, from r0) is given up; B (Y, from r0) is out; A's 200 comes before B's 409.
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "X\n")
+  d.slow.on = true
+  d.push(e)
+  debug_assert(!d.sync.online && d.late_said.length() == 1 && e.dirty, "A landed, its answer on the way")
+  d.slow.on = false
+  d.typed(e, "X\n\nY\n")
+  d.sync.back()
+  d.hold.on = true
+  d.run()
+  debug_assert(d.held.length() == 1 && d.sync.sending(e), "B is out")
+  d.straggler(0)
+  debug_assert(e.dirty && d.sync.sending(e) && e.base_body != e.local_body, "A's answer is not B's")
+  d.release()
+  d.release()
+  is_body("the server", on_server(server, "a.md"), "X\n\nY\n")
+  debug_assert(!e.dirty && e.base_rev == content_rev("X\n\nY\n") && paths(server).length() == 5, "saved, truly, and no copy")
+}
+
+test "a write that reaches the server only after the next one: refused there, its answer takes nothing back" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.typed(e, "X\n")
+  d.slower.on = true
+  d.push(e)
+  d.slower.on = false
+  d.typed(e, "X\n\nY\n")
+  d.online()
+  debug_assert(!e.dirty, "B landed")
+  d.straggler(0)
+  is_body("the server", on_server(server, "a.md"), "X\n\nY\n")
+  is_body("here", e.local_body, "X\n\nY\n")
+  debug_assert(!e.dirty && e.base_rev == content_rev("X\n\nY\n"), "as it was")
+}
+
+test "a late answer to a question asked before our last write never brings the old words back" {
+  let server = five()
+  let d = desk(server)
+  let e = d.open("a.md")
+  d.slow.on = true
+  d.sync.ask(e)
+  d.run()
+  d.slow.on = false
+  d.typed(e, "new\n")
+  d.online()
+  d.hold.on = true
+  d.sync.ask(e)
+  d.run()
+  d.straggler(0)
+  is_body("here", e.local_body, "new\n")
+  debug_assert(!e.dirty && e.base_rev == content_rev("new\n"), "not gone back")
 }
 
 test "case 7: the session ends with words unsent: kept through the sign-in, for this person alone" {
@@ -672,7 +765,7 @@ test "a change heard of while typing is merged; an older answer never goes back 
   is_body("merged here", e.local_body, "第一段，我\n\n第二段\n\n第三段\n\n第四段\n\n第五段，他\n")
   debug_assert(e.dirty, "still to be sent")
   // Asked for again; before the answer comes our write lands.
-  let old = server.handle(ApiCmd::OpenDoc(ws1, "a.md"))
+  let old = server.handle(ApiCmd::OpenDoc(ws1, "a.md", 0))
   d.push(e)
   let mine = e.local_body
   for ev in old {
@@ -690,16 +783,18 @@ test "a server in trouble: tried again after a while; a refusal waits for a chan
   d.typed(e, "x\n")
   d.hold.on = true
   d.push(e)
+  let first = number_of(d.held[0])
   d.held.clear()
-  d.sync.refused("a.md", 500, "storage failed")
+  d.sync.refused(500, "storage failed", first)
   d.run()
   debug_assert(e.dirty && d.said.length() == 1, "said once")
   d.later(4000L)
   debug_assert(d.held.length() == 0, "not yet")
   d.later(1000L)
   debug_assert(d.held.length() == 1, "again")
+  let second = number_of(d.held[0])
   d.held.clear()
-  d.sync.refused("a.md", 413, "too large")
+  d.sync.refused(413, "too large", second)
   d.run()
   d.later(600000L)
   debug_assert(d.held.length() == 0 && e.dirty && e.local_body == "x\n", "kept, not asked over and over")
@@ -710,7 +805,7 @@ test "a server in trouble: tried again after a while; a refusal waits for a chan
 }
 
 test "an answer without the document's words is no answer, never an empty document" {
-  let write = ApiCmd::WriteDoc("w", "a.md", "x", "r")
+  let write = ApiCmd::WriteDoc("w", "a.md", "x", "r", 1)
   let none = fn(cmd : ApiCmd, status : Int, body : String) -> Unit {
     match decode_answer(cmd, status, body)[0] {
       ApiEvent::Offline(_) => ()
@@ -725,12 +820,12 @@ test "an answer without the document's words is no answer, never an empty docume
   none(write, 404, "<html>not found</html>")
   none(write, 0, "{\"code\":\"offline\",\"message\":\"Offline: x\"}")
   none(write, 502, "{}")
-  none(ApiCmd::OpenDoc("w", "a.md"), 200, "{\"doc\":{\"path\":\"a.md\",\"rev\":\"r\"}}")
-  none(ApiCmd::OpenDoc("w", "a.md"), 200, "")
+  none(ApiCmd::OpenDoc("w", "a.md", 0), 200, "{\"doc\":{\"path\":\"a.md\",\"rev\":\"r\"}}")
+  none(ApiCmd::OpenDoc("w", "a.md", 0), 200, "")
   none(ApiCmd::ListFolder("w", "", "", 10), 200, "{}")
   none(ApiCmd::Me, 500, "{\"code\":\"internal\",\"message\":\"x\"}")
   match decode_answer(write, 404, "{\"code\":\"not_found\",\"message\":\"no such document\"}")[0] {
-    ApiEvent::WriteRefused(p, 404, _) => debug_assert(p == "a.md", p)
+    ApiEvent::WriteRefused(p, 404, _, _) => debug_assert(p == "a.md", p)
     _ => debug_assert(false, "Kozo's own 404")
   }
 }
@@ -847,7 +942,7 @@ test "400 random days: offline, lost answers, restarts, two pages, others writin
       let d = desks[i]
       let e = open[i]
       d.sync.now += 700L
-      match next(16) {
+      match next(22) {
         0 | 1 | 2 | 3 => {
           let line = "#\{day}.\{step}"
           typed.push(line)
@@ -957,6 +1052,31 @@ test "400 random days: offline, lost answers, restarts, two pages, others writin
           d2.sync.show(open[i], true)
           d2.run()
         }
+        15 => {
+          log.write_string(" slow\{i}")
+          d.slow.on = next(2) == 0
+          d.slower.on = next(3) == 0
+        }
+        18 | 19 => {
+          // A write given up, more typed, the next one out: whose answer comes first?
+          let line = "#\{day}.\{step}"
+          typed.push(line)
+          log.write_string(" given-up\{i}:\{line}")
+          let (slow, slower) = if next(2) == 0 { (true, false) } else { (false, true) }
+          d.slow.on = slow
+          d.slower.on = slower
+          d.push(e)
+          d.slow.on = false
+          d.slower.on = false
+          d.typed(e, into(e.local_body, line))
+          d.hold.on = true
+          d.sync.back()
+          d.run()
+        }
+        16 | 17 => {
+          log.write_string(" late\{i}")
+          d.straggler(next(100))
+        }
         _ => {
           // The pages hear of each other, or some of it is lost.
           log.write_string(" tell")
@@ -989,7 +1109,11 @@ test "400 random days: offline, lost answers, restarts, two pages, others writin
     for _ in 0..<8 {
       for d in desks {
         d.hold.on = false
+        d.slow.on = false
+        d.slower.on = false
         d.release()
+        // Some of what was late comes only now, between the last writes.
+        d.straggler(next(100))
         d.sync.now += 60000L
         d.online()
         d.later(60000L)

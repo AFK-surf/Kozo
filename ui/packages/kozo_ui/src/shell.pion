@@ -107,6 +107,7 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_invite_sheet(root, app)
   build_move_sheet(root, app)
   build_folder_sheets(root, app)
+  build_leave_sheet(root, app)
   build_notice(root, app)
 }
 
@@ -132,17 +133,27 @@ fn build_notice(root : view::View, app : App) -> Unit {
       app.lasting.v = false
     }
   })
-  root.box(fn(foot : view::View) -> Unit {
-    // Above the corner where the save state is, on a phone; beside it where there is room.
-    foot
-    .over(true, edges=(Some(16.0), None, Some(16.0), Some(44.0)))
-    .row(true)
-    .justify(view::Lies::Middle)
-    foot.box(fn(slot : view::View) -> Unit {
+  // At the foot, above the corner where the save state is. A sheet comes up from there: while one is, what it is about (a
+  // name that is taken) is said at the top, and what can wait waits.
+  let sheet = fn() -> Bool { app.sheet.get() != SheetKind::NoSheet }
+  notice_at(root, app, said, (Some(16.0), None, Some(16.0), Some(44.0)), fn() { !sheet() })
+  notice_at(root, app, said, (Some(16.0), Some(14.0), Some(16.0), None), fn() { sheet() && !app.lasting.v })
+}
+
+fn notice_at(
+  root : view::View,
+  app : App,
+  said : signals::Signal[String],
+  edges : (Option[Double], Option[Double], Option[Double], Option[Double]),
+  here : () -> Bool,
+) -> Unit {
+  root.box(fn(line : view::View) -> Unit {
+    line.over(true, edges~).row(true).justify(view::Lies::Middle)
+    line.box(fn(slot : view::View) -> Unit {
       slot.grow(1.0).basis(0.0).min_width(0.0).max_width(460.0)
       <lg::Toast
         in={slot}
-        visible_by=>{app.notice.get() != ""}
+        visible_by=>{app.notice.get() != "" && here()}
         title_by=>{said.get()}
         on_dismiss=>{app.notice.set("")}
       />
@@ -243,38 +254,54 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
   })
 }
 
-///| Bottom right: how many words, and whether they are saved. Tabular figures, nothing else.
+///| Bottom right: how many words, and whether they are saved. Tabular figures, nothing else. Only where there is room
+///| beside the column: a phone has no margin for it, and no hover.
 fn status_corner(root : view::View, app : App) -> Unit {
-  root.box(fn(c : view::View) -> Unit {
+  root.show(fn() { root.window_w() >= 760.0 }, fn(c : view::View) -> Unit {
     c.over(true, edges=(None, None, Some(18.0), Some(14.0)))
     let a = chrome_alpha(c, app)
-    // Only where there is room beside the column (a phone has no margin for it, and no hover), but for what a person
-    // should know wherever they are: no server in reach, or words that did not get there.
-    let narrow = fn() -> Bool { c.window_w() < 760.0 }
     c
-    .alpha(fn() {
-      let s = app.save.get()
-      // (words at risk, or just made a copy: said while the rest is out of the way too)
-      let shown = if s == SaveState::OfflineOnly || s == SaveState::Failed || s == SaveState::Conflict { 1.0 } else { a() }
-      // (over a phone's lines: nothing of them through it)
-      if !narrow() { shown * 0.92 } else if notable(s) { shown } else { 0.0 }
-    })
+    .alpha(fn() { status_shown(app, a) * 0.92 })
     .points(false)
     .row(true)
     .gap(14.0)
     .padding((10.0, 5.0, 10.0, 5.0))
     .radius(10.0)
     .ground(fn() { paper_of(app.theme.get()).canvas })
-    c.show(fn() { !narrow() }, fn(w : view::View) -> Unit {
+    c.box(fn(w : view::View) -> Unit {
       w
       .words_runs(fn() { [text::span(word_label(app.words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
       .ink(fn() { paper_of(app.theme.get()).faint })
-    }, at_once=true)
-    c.box(fn(w : view::View) -> Unit {
-      w
-      .words(fn() { save_label(app.save.get()) }, look=view::WordsLook::of(12.0, weight=450))
-      .ink(fn() { paper_of(app.theme.get()).faint })
     })
+    save_words(c, app)
+  }, at_once=true)
+  // On a phone only what a person should know wherever they are (no server in reach, words that did not get there), on a
+  // foot of its own: the lines end above it, along its whole width, and come clear of it as the page is scrolled.
+  root.show(fn() { root.window_w() < 760.0 && notable(app.save.get()) }, fn(foot : view::View) -> Unit {
+    foot.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0)))
+    let a = chrome_alpha(foot, app)
+    foot
+    .alpha(fn() { status_shown(app, a) })
+    .points(false)
+    .row(true)
+    .justify(view::Lies::Middle)
+    .padding((22.0, 12.0, 22.0, 14.0))
+    .ground(fn() { paper_of(app.theme.get()).canvas })
+    save_words(foot, app)
+  }, at_once=true)
+}
+
+///| The save state goes with the chrome, but for words at risk, or just made a copy.
+fn status_shown(app : App, chrome : () -> Double) -> Double {
+  let s = app.save.get()
+  if s == SaveState::OfflineOnly || s == SaveState::Failed || s == SaveState::Conflict { 1.0 } else { chrome() }
+}
+
+fn save_words(c : view::View, app : App) -> Unit {
+  c.box(fn(w : view::View) -> Unit {
+    w
+    .words(fn() { save_label(app.save.get()) }, look=view::WordsLook::of(12.0, weight=450))
+    .ink(fn() { paper_of(app.theme.get()).faint })
   })
 }
 

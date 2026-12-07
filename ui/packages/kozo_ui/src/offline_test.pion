@@ -115,6 +115,14 @@ test "back in reach, someone changed the same line: theirs at its path, ours on 
   debug_assert(r.body_on_server("ws_personal", essay) == essay_body("他写的。"), "theirs, whole")
   debug_assert(save_label(r.app.save.untracked()) == "Conflict copy saved" && r.app.notice.untracked().contains("conflict copy"), r.app.notice.untracked())
   lg::assert_apple_ui(r.t, label="kozo_conflict_copy")
+  // What it says waits while a sheet is up (never over its buttons), and is there again after.
+  r.app.open_sheet(SheetKind::Move)
+  r.t.frames(60)
+  lg::assert_apple_ui(r.t, label="kozo_conflict_copy_sheet")
+  debug_assert(lg::count_liquid_glass(r.t) == 1, "the sheet alone (the chrome is away: they were typing), no notice: \{lg::count_liquid_glass(r.t)}")
+  r.app.sheet.set(SheetKind::NoSheet)
+  r.t.frames(60)
+  debug_assert(lg::count_liquid_glass(r.t) == 1, "the notice: \{lg::count_liquid_glass(r.t)}")
   r.app.open_doc(essay)
   r.t.frames(20)
   debug_assert(r.words() == essay_body("他写的。"), "the original opens as theirs")
@@ -197,5 +205,146 @@ test "words on the device within a blink of being typed, however long the typing
     Some(d) => debug_assert(d.dirty && d.body.contains("xxxxxxxx"), d.body)
     None => debug_assert(false, "no record")
   }
+  r.t.dispose()
+}
+
+///| Signs out as a person does: the menu, then yes.
+fn Rig::sign_out_anyway(self : Rig) -> Unit {
+  self.app.sign_out()
+  self.t.frames(60)
+  debug_assert(self.app.sheet.untracked() == SheetKind::LeaveUnsent && self.app.auth.untracked() == AuthState::SignedIn, "asked first")
+  lg::assert_apple_ui(self.t, label="kozo_leave_unsent")
+  self.app.leave()
+  self.t.frames(30)
+  debug_assert(self.app.auth.untracked() == AuthState::SignedOut && self.words() == "" && self.app.sync.v.owner == "", "signed out, nothing shown")
+}
+
+///| Someone else on this page, and out again: nothing of Lin's is theirs.
+fn Rig::mira_comes_and_goes(self : Rig) -> Unit {
+  self.server.set_signed_in(true)
+  self.app.on_event(kozo_core::ApiEvent::SignedIn(other_person(), ["read", "write"]))
+  self.t.frames(30)
+  debug_assert(self.app.sync.v.unsent() == 0 && !self.words().contains("我写的"), "nothing of it: \{self.words()}")
+  debug_assert(!self.body_on_server("ws_personal", essay).contains("我写的"), "not sent as hers")
+  self.app.sign_out()
+  self.t.frames(30)
+  debug_assert(self.app.auth.untracked() == AuthState::SignedOut, "with nothing unsent she is out at once")
+}
+
+test "signed out with no server in reach: out at once, the server told when it can be, the words sent when they are back" {
+  let r = essay_rig()
+  r.server.net = false
+  r.type_in(1, "我写的。")
+  r.autosave()
+  r.sign_out_anyway()
+  let kept = r.server.store.keys()
+  debug_assert(kept.length() == 1 && kept[0].contains("on-quiet-tools"), "only the unsent document is left here: \{kept.join(" ")}")
+  // Started again, offline or not, nobody is let in by what is here: the server is told first.
+  let b = r.again("page2")
+  debug_assert(b.app.auth.untracked() == AuthState::SignedOut && b.app.leaving.v, "still out")
+  b.server.net = true
+  b.t.frames(700, ms=16.0)
+  debug_assert(!b.app.leaving.v && b.app.auth.untracked() == AuthState::SignedOut, "told, and out")
+  debug_assert(b.server.handle(kozo_core::ApiCmd::Me)[0] is kozo_core::ApiEvent::Unauthenticated, "the server's session is over")
+  b.mira_comes_and_goes()
+  b.server.set_signed_in(true)
+  let c = b.again("page3")
+  debug_assert(c.body_on_server("ws_personal", essay) == essay_body("我写的。") && c.app.sync.v.unsent() == 0, "Lin is back: sent by itself")
+  c.t.dispose()
+}
+
+test "a document the server refuses never keeps anyone signed in; the words wait for them" {
+  let r = essay_rig()
+  r.hold.v = true
+  r.type_in(1, "我写的。")
+  r.autosave()
+  let n = match r.queue[r.queue.length() - 1].0 {
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    _ => 0
+  }
+  r.queue.clear()
+  r.app.on_event(kozo_core::ApiEvent::WriteRefused(essay, 403, "members cannot write here", n))
+  r.t.frames(5)
+  debug_assert(r.app.save.untracked() == SaveState::Failed, "refused")
+  // Signing out tries once more; refused again, it asks.
+  r.app.sign_out()
+  r.t.frames(5)
+  let again = match r.queue[r.queue.length() - 1].0 {
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    _ => 0
+  }
+  r.queue.clear()
+  r.hold.v = false
+  r.app.on_event(kozo_core::ApiEvent::WriteRefused(essay, 403, "members cannot write here", again))
+  r.t.frames(60)
+  debug_assert(r.app.sheet.untracked() == SheetKind::LeaveUnsent, "asked")
+  r.app.leave()
+  r.t.frames(30)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut && !r.app.leaving.v, "out, the server told")
+  r.mira_comes_and_goes()
+  // Lin again, on the same page; the workspace takes writes now.
+  r.server.set_signed_in(true)
+  r.app.start()
+  r.t.frames(40)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn && r.body_on_server("ws_personal", essay) == essay_body("我写的。"), "sent by itself")
+  r.t.dispose()
+}
+
+test "signing in after signing out offline: the old session is ended first, then the new one begins" {
+  let r = essay_rig()
+  r.server.net = false
+  r.app.sign_out()
+  r.t.frames(20)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut && r.app.leaving.v, "nothing unsent: out at once")
+  let order : Array[String] = []
+  r.app.sign_in.v = fn(_url : String) { order.push(if r.app.leaving.v { "in before out" } else { "in" }) }
+  r.app.sign_in_at("/auth/github")
+  r.t.frames(5)
+  debug_assert(order.length() == 0 && r.app.sign_in_error.untracked() != "", "no server: said")
+  r.server.net = true
+  r.app.sign_in_at("/auth/github")
+  r.t.frames(5)
+  debug_assert(order.length() == 1 && order[0] == "in", "out, then in")
+  r.t.dispose()
+}
+
+test "signed out in another tab: this one too, its last words kept for them" {
+  let r = essay_rig()
+  r.server.net = false
+  r.type_in(1, "我写的。")
+  r.app.host_said("signed_out", value="leaving")
+  r.t.frames(20)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut && r.app.leaving.v && r.words() == "", "out")
+  match r.server.store.doc(kozo_core::owner_of("https://kozo.example", "u_1001") + "/" + kozo_core::inner_key("ws_personal", essay)) {
+    Some(d) => debug_assert(d.dirty && d.body.contains("我写的。"), d.body)
+    None => debug_assert(false, "no record")
+  }
+  r.app.host_said("signed_out")
+  debug_assert(!r.app.leaving.v, "the other tab told the server")
+  r.t.dispose()
+}
+
+test "signed out with a device that keeps nothing: the words wait in memory, for them alone" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", essay, essay_body(""))
+  server.store.broken = true
+  let r = rig(server~, first=essay)
+  server.net = false
+  r.type_in(1, "我写的。")
+  r.autosave()
+  r.sign_out_anyway()
+  debug_assert(r.app.at_risk(), "the page still asks before it is left")
+  server.net = true
+  r.app.probe()
+  r.t.frames(10)
+  r.mira_comes_and_goes()
+  // The device keeps again: what waits is put on it, without anyone signing in.
+  server.store.broken = false
+  r.t.frames(400, ms=16.0)
+  debug_assert(!r.app.at_risk() && server.store.keys().length() == 1, "on the device now")
+  server.set_signed_in(true)
+  r.app.start()
+  r.t.frames(40)
+  debug_assert(r.body_on_server("ws_personal", essay) == essay_body("我写的。"), "and sent")
   r.t.dispose()
 }
