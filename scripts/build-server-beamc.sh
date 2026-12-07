@@ -82,7 +82,7 @@ if [ -n "${KOZO_TARGET:-}" ]; then target_args+=(--target "$KOZO_TARGET"); fi
 if [ -n "${KOZO_SYSROOT:-}" ]; then target_args+=(--sysroot "$KOZO_SYSROOT"); fi
 if [ -n "${KOZO_LINKER:-}" ]; then target_args+=(--linker "$KOZO_LINKER"); fi
 inputs=()
-while IFS= read -r input; do inputs+=("$input"); done < "$WORK/release/inputs.txt"
+while IFS= read -r input || [ -n "$input" ]; do inputs+=("$input"); done < "$WORK/release/inputs.txt"
 "$BEAMC_HOME/bin/beamc" --emit exe --entry kozo_boot:main/1 ${target_args[@]+"${target_args[@]}"} \
   --tree-shake --keep-module "$(cat "$WORK/release/keep.txt")" \
   --link-extra "$WORK/nifs/link/kozo_static_nifs.o" \

@@ -42,12 +42,14 @@ main([Shipment, OverrideDir, Out]) ->
     Preloaded = filelib:wildcard(filename:join(code:lib_dir(erts), "ebin/*.beam")),
     Inputs = [filename:join(Out, "kozo_boot.beam"), filename:join(Out, "kozo_release.beam")]
         ++ Preloaded ++ Beams,
-    ok = file:write_file(filename:join(Out, "inputs.txt"), lists:join("\n", Inputs)),
+    ok = file:write_file(filename:join(Out, "inputs.txt"), [[Input, $\n] || Input <- Inputs]),
     Keep = [kozo_boot, kozo_release | Modules],
     ok = file:write_file(filename:join(Out, "keep.txt"),
                          lists:join(",", [atom_to_list(M) || M <- Keep])),
-    [io:format(standard_error, "release: ~ts not overridden: no such module~n", [M])
-     || M <- maps:keys(Overrides), not lists:member(M, Modules)],
+    case [M || M <- maps:keys(Overrides), not lists:member(M, Modules)] of
+        [] -> ok;
+        Missing -> error({overrides_without_module, Missing})
+    end,
     io:format("release: ~b applications, ~b modules, overrides ~p~n",
               [length(Apps), length(Modules), lists:sort(maps:keys(Overrides))]).
 
