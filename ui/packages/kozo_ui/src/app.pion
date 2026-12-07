@@ -822,8 +822,11 @@ pub fn App::row_made(self : App, id : Int) -> Bool {
 ///| paragraph become code) takes the focus as its field is built (`focus_next`, read by `words_field`). With `focus` false
 ///| the words changed by themselves, with no one writing here: nothing is focused.
 pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
-  // (the caret put where this change leaves it: a block scrolled away with the focus is no longer where it is)
-  self.away.v = -1
+  // (the caret put where this change leaves it: a block scrolled away with the focus is no longer where it is; a
+  // change from elsewhere that moves no focus leaves it)
+  if focus {
+    self.away.v = -1
+  }
   for b in self.doc.blocks {
     match self.fields.get(b.id) {
       Some(f) => if f.text() != b.edit_text() { f.set(b.edit_text()) }
@@ -878,17 +881,22 @@ fn App::in_sight(self : App, id : Int) -> Bool {
   }
 }
 
-///| The focus asked for block `id` by `settle`, given as its field is built.
-///| A key with the focus's block scrolled out of sight (its line let go: `away`): the block brought back into sight,
-///| its field asked for the focus again so that what is typed next goes to it; ⌘Z and ⇧⌘Z done on the document.
-///| Whether it took the key.
+///| A key with the focus's block scrolled out of sight (its line let go: `away`) and no other block's field taking the
+///| focus since: a key that writes (or moves the caret) brings the block back into sight and asks its field for the
+///| focus again, so that what is typed next goes to it; ⌘Z and ⇧⌘Z are done on the document. Other shortcuts (⌘K,
+///| Esc, …) leave the page where it is read. Whether it took the key.
 pub fn App::caret_away(self : App, k : view::Key) -> Bool {
   let id = self.away.v
   if id < 0 || self.any_overlay() {
     return false
   }
-  if self.index_of(id) < 0 {
+  if self.index_of(id) < 0 || self.row_made(id) || self.other_field_focused(id) {
     self.away.v = -1
+    return false
+  }
+  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
+  let undo = cmd && k.code == ui::key_of_char('z')
+  if (cmd && !undo) || k.code == ui::key_escape {
     return false
   }
   match self.fields.get(id) {
@@ -896,8 +904,7 @@ pub fn App::caret_away(self : App, k : view::Key) -> Bool {
     None => ()
   }
   self.page_place.bring(id, offset=page_bring_offset)
-  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
-  if cmd && k.code == ui::key_of_char('z') {
+  if undo {
     let done = if (k.mods & ui::mod_shift_key) != 0 { self.doc.redo() } else { self.doc.undo() }
     if done {
       self.away.v = -1
@@ -908,6 +915,20 @@ pub fn App::caret_away(self : App, k : view::Key) -> Bool {
   false
 }
 
+///| Whether the field of a block other than `id`, its line made, has the focus.
+fn App::other_field_focused(self : App, id : Int) -> Bool {
+  for other in self.fields.keys() {
+    if other != id && self.row_made(other) {
+      match self.fields.get(other) {
+        Some(f) => if f.focused() { return true }
+        None => ()
+      }
+    }
+  }
+  false
+}
+
+///| The focus asked for block `id` by `settle`, given as its field is built.
 pub fn App::take_focus(self : App, id : Int, field : ui::Field) -> Unit {
   let (want, offset) = self.focus_next.v
   if want != id {
