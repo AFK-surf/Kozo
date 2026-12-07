@@ -2,7 +2,7 @@
 %% Collect what beamc compiles into the single-file `kozo` executable, from
 %% `gleam export erlang-shipment`:
 %%
-%%   release.escript SHIPMENT_DIR OUT_DIR
+%%   release.escript SHIPMENT_DIR OVERRIDE_DIR OUT_DIR
 %%
 %%   OUT_DIR/kozo_release.beam   every application's spec, in load and start order
 %%   OUT_DIR/kozo_boot.beam      the entry (server/native/kozo_boot.erl)
@@ -10,14 +10,15 @@
 %%                               on_load must run before every other one)
 %%   OUT_DIR/keep.txt            the modules beamc keeps when it tree-shakes
 %%
-%% Every module is OTP's or the shipment's own, unchanged. Nothing is read from this
-%% release at run time: no .boot, .app or .beam file.
+%% A module in OVERRIDE_DIR/*.beam replaces the application's own (only OTP's
+%% standard_error, registered before it returns: scripts/build-static-nifs.sh).
+%% Nothing is read from this release at run time: no .boot, .app or .beam file.
 %%
 %% KOZO_VERSION (vYYYY.M.N, optionally -suffix) is the version the executable reports;
 %% without it, gleam.toml's.
 -mode(compile).
 
-main([Shipment, Out]) ->
+main([Shipment, OverrideDir, Out]) ->
     code:add_pathsz(filelib:wildcard(filename:join(Shipment, "*/ebin"))),
     Apps = closure([kernel, stdlib, kozo], []),
     Specs = [spec(App) || App <- Apps],
@@ -37,7 +38,11 @@ main([Shipment, Out]) ->
     %% stdlib's zstd needs a NIF beamrt does not have; nothing in kozo may use it.
     Modules = [M || {application, _, Keys} <- Specs, M <- proplists:get_value(modules, Keys),
                     M =/= zstd],
-    Beams = [beam(M) || M <- Modules],
+    Overrides = maps:from_list(
+        [{list_to_atom(filename:basename(F, ".beam")), F}
+         || F <- filelib:wildcard(filename:join(OverrideDir, "*.beam"))]),
+    [] = [M || M <- maps:keys(Overrides), not lists:member(M, Modules)],
+    Beams = [maps:get(M, Overrides, beam(M)) || M <- Modules],
     Preloaded = filelib:wildcard(filename:join(code:lib_dir(erts), "ebin/*.beam")),
     Inputs = [filename:join(Out, "kozo_boot.beam"), filename:join(Out, "kozo_release.beam")]
         ++ Preloaded ++ Beams,

@@ -39,7 +39,7 @@ spec/
 scripts/
   fetch-beamc.sh        # Downloads & SHA256-verifies AFK-surf/beamc v2026.12.8 release binary + runtimes
   build-server-beamc.sh # Gleam + OTP + static crypto/asn1 NIFs + web app (kozo/priv) -> ONE file server/build/native/kozo
-  build-static-nifs.sh  # OTP's crypto/asn1rt_nif C sources -> one static NIF archive beamc links in (fetch-otp-src.sh pins the source)
+  build-static-nifs.sh  # OTP's crypto/asn1rt_nif C sources -> one static NIF archive beamc links in, and the synchronous standard_error (fetch-otp-src.sh pins the source)
   smoke-beamc.sh        # copies that file alone into an empty dir: smoke, HTTP, then e2e-single-file.py
   e2e-single-file.py    # zero-config password sign-in; web app + fonts, sign-in, docs, Range media, share, PAT + MCP over local://, ssh:// and s3://
   build-release.sh      # one release binary per target (OpenBSD cross: openbsd-sysroot.sh + openbsd-cc.sh)
