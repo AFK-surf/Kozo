@@ -731,10 +731,13 @@ pub fn page(doc: Document, page: Page) -> String {
     Some(href) -> "<link rel=\"stylesheet\" href=\"" <> escape(href) <> "\">\n"
     None -> ""
   }
-  // A document that does not open with its own title gets it as a heading.
-  let heading = case doc.blocks {
-    [markdown.Sourced(block: markdown.Heading(1, _), ..), ..] -> ""
-    _ -> "<h1>" <> title <> "</h1>\n"
+  // A document that does not open with its own title gets it as a heading;
+  // one named by its own words (`name_of`: a heading, its first line) shows
+  // them already.
+  let heading = case doc.blocks, markdown.title_of(doc), markdown.name_of(doc) {
+    [markdown.Sourced(block: markdown.Heading(1, _), ..), ..], _, _ -> ""
+    _, None, Some(_) -> ""
+    _, _, _ -> "<h1>" <> title <> "</h1>\n"
   }
   "<!doctype html>\n<html lang=\"und\">\n<head>\n<meta charset=\"utf-8\">\n"
   <> "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"

@@ -843,15 +843,80 @@ pub fn title_of(doc: Document) -> Option(String) {
     Some(Frontmatter(title: Some(title), ..)) if title != "" -> Some(title)
     _ -> None
   }
-  option.lazy_or(from_frontmatter, fn() {
+  option.lazy_or(from_frontmatter, fn() { first_heading(doc, fn(l) { l == 1 }) })
+}
+
+/// What a document is called where documents are listed: its title
+/// (`title_of`), else its first heading of any level, else its first line of
+/// words; `None` only when it says nothing (then its file names it).
+pub fn name_of(doc: Document) -> Option(String) {
+  title_of(doc)
+  |> option.lazy_or(fn() { first_heading(doc, fn(_) { True }) })
+  |> option.lazy_or(fn() {
     list.find_map(doc.blocks, fn(b) {
       case b.block {
-        Heading(1, text) if text != "" -> Ok(text)
+        Paragraph(text) ->
+          case first_line_words(text) {
+            "" -> Error(Nil)
+            words -> Ok(words)
+          }
         _ -> Error(Nil)
       }
     })
     |> option.from_result
   })
+}
+
+fn first_heading(doc: Document, want: fn(Int) -> Bool) -> Option(String) {
+  list.find_map(doc.blocks, fn(b) {
+    case b.block {
+      Heading(level, text) ->
+        case want(level), text {
+          True, t if t != "" -> Ok(t)
+          _, _ -> Error(Nil)
+        }
+      _ -> Error(Nil)
+    }
+  })
+  |> option.from_result
+}
+
+/// The longest a title taken from a document's first words is.
+const title_words_max = 60
+
+/// A paragraph's first line as a reader sees it: inline marks taken out, a
+/// link its words, cut at `title_words_max` graphemes.
+fn first_line_words(text: String) -> String {
+  let line = case string.split_once(string.trim(text), "\n") {
+    Ok(#(first, _)) -> first
+    Error(_) -> string.trim(text)
+  }
+  let words = plain_words(string.to_graphemes(line), []) |> string.trim
+  case string.length(words) > title_words_max {
+    True -> string.trim_end(string.slice(words, 0, title_words_max)) <> "…"
+    False -> words
+  }
+}
+
+fn plain_words(rest: List(String), out: List(String)) -> String {
+  case rest {
+    [] -> list.reverse(out) |> string.concat
+    // A link or image: its words, not where it goes.
+    ["!", "[", ..tail] -> plain_words(["[", ..tail], out)
+    ["]", "(", ..tail] -> plain_words(skip_target(tail), out)
+    [c, ..tail]
+      if c == "*" || c == "_" || c == "~" || c == "`" || c == "[" || c == "]"
+    -> plain_words(tail, out)
+    [c, ..tail] -> plain_words(tail, [c, ..out])
+  }
+}
+
+fn skip_target(rest: List(String)) -> List(String) {
+  case rest {
+    [] -> []
+    [")", ..tail] -> tail
+    [_, ..tail] -> skip_target(tail)
+  }
 }
 
 /// Every `assets/<h0..2>/<sha256>.<ext>` the source mentions, as

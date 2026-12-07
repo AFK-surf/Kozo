@@ -145,6 +145,8 @@ fn shots() -> Array[Shot] {
   // Consecutive paragraphs, a heading's faint marks, a list and code: the rhythm of the page as one writes it.
   out.push(shot("paragraphs-Light-Serif", 1440.0, 900.0, light, serif, set=writing_rhythm))
   out.push(shot("paragraphs-Dark-Sans", 1440.0, 900.0, dark, sans, set=writing_rhythm))
+  out.push(shot("document-menu", 1440.0, 900.0, light, serif, set=fn(app) { app.doc_menu.set(true) }))
+  out.push(shot("phone-document-menu", 390.0, 844.0, dark, sans, set=fn(app) { app.doc_menu.set(true) }))
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
   out.push(shot("drawer", 1440.0, 900.0, light, serif, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("drawer-dark", 1440.0, 900.0, dark, serif, set=fn(app) { app.drawer.set(true) }))

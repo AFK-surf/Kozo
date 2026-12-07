@@ -235,7 +235,7 @@ pub fn summarize(ws: Workspace, entry: Entry) -> Summary {
       let doc = markdown.parse(utf8_prefix(head))
       Summary(
         ..plain,
-        title: option.unwrap(markdown.title_of(doc), plain.title),
+        title: option.unwrap(markdown.name_of(doc), plain.title),
         font: option.then(doc.frontmatter, fn(f) { f.font }),
         tags: option.map(doc.frontmatter, fn(f) { f.tags }) |> option.unwrap([]),
       )
@@ -271,7 +271,7 @@ fn doc_of(at: String, bytes: BitArray, mtime_ms: Int) -> Result(Doc, DocError) {
     rev: rev_of(bytes),
     size: bit_array.byte_size(bytes),
     mtime_ms:,
-    title: option.unwrap(markdown.title_of(parsed), path.stem(at)),
+    title: option.unwrap(markdown.name_of(parsed), path.stem(at)),
     font: option.then(parsed.frontmatter, fn(f) { f.font }),
     tags: option.map(parsed.frontmatter, fn(f) { f.tags }) |> option.unwrap([]),
     assets: markdown.asset_refs(content),

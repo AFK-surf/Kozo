@@ -96,6 +96,8 @@ pub struct App {
   pub drawer : signals::Signal[Bool]
   pub typography : signals::Signal[Bool]
   pub sharing : signals::Signal[Bool]
+  ///| The open document's menu (rename or move, trash).
+  pub doc_menu : signals::Signal[Bool]
   pub sheet : signals::Signal[SheetKind]
   // the server's
   pub auth : signals::Signal[AuthState]
@@ -193,6 +195,7 @@ pub fn App::new(
     drawer: signals::signal(false),
     typography: signals::signal(false),
     sharing: signals::signal(false),
+    doc_menu: signals::signal(false),
     sheet: signals::signal(SheetKind::NoSheet),
     auth: signals::signal(AuthState::Checking),
     providers: signals::signal([]),
@@ -363,6 +366,7 @@ pub fn App::close_overlays(self : App) -> Unit {
   self.drawer.set(false)
   self.typography.set(false)
   self.sharing.set(false)
+  self.doc_menu.set(false)
   self.sheet.set(SheetKind::NoSheet)
 }
 
@@ -511,6 +515,7 @@ pub fn App::any_overlay(self : App) -> Bool {
   self.drawer.get() ||
   self.typography.get() ||
   self.sharing.get() ||
+  self.doc_menu.get() ||
   self.sheet.get() != SheetKind::NoSheet
 }
 
