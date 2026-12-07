@@ -1,4 +1,4 @@
-//// Multi-tenant workspaces (Monoid style): `.kozo/workspaces/<id>.json`
+//// Multi-tenant workspaces: `.kozo/workspaces/<id>.json`
 //// holds the name, members with roles, and pending invites; the files live
 //// in `workspaces/<id>/` of the instance storage.  Each user's record
 //// indexes their workspaces, so listing reads only the caller's own.

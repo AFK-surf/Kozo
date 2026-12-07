@@ -1,7 +1,7 @@
 [package]
 name = "kozo_core"
 version = "0.1.0"
-license = "UNLICENSED"
+license = "MIT"
 
 [dependencies]
 diff = { workspace = true }

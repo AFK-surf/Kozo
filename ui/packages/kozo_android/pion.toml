@@ -3,7 +3,7 @@
 [package]
 name = "kozo_android"
 version = "0.1.0"
-license = "UNLICENSED"
+license = "MIT"
 
 [dependencies]
 kozo_core = { path = "../kozo_core" }

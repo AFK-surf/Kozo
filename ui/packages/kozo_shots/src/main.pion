@@ -171,6 +171,13 @@ fn shots() -> Array[Shot] {
   out.push(shot("phone-tokens-issued-Dark", 390.0, 844.0, dark, sans, set=issue_token))
   out.push(shot("phone-members", 390.0, 844.0, dark, sans, set=open_members, later=show_members))
   out.push(shot("phone-share", 390.0, 844.0, dark, serif, set=open_share))
+  // Sources of docs/screenshots (scripts/readme-screenshots.py composes them).
+  out.push(shot("readme-hero", 1440.0, 1060.0, light, serif))
+  out.push(shot("readme-drawer", 1440.0, 1060.0, light, serif, set=fn(app) { app.drawer.set(true) }))
+  out.push(shot("readme-tokens", 1440.0, 1060.0, light, serif, set=issue_token))
+  out.push(shot("readme-Sepia-Sans", 1440.0, 1060.0, sepia, sans))
+  out.push(shot("readme-Dark-Mono", 1440.0, 1060.0, dark, kozo_core::FontPreset::Mono))
+  out.push(shot("readme-phone-password", 390.0, 844.0, light, serif, signed_out=true, native=true, origin="https://kozo.example.com", password=true))
   out
 }
 

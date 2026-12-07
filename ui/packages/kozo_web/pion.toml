@@ -2,7 +2,7 @@
 [package]
 name = "kozo_web"
 version = "0.1.0"
-license = "UNLICENSED"
+license = "MIT"
 
 [dependencies]
 kozo_ui = { path = "../kozo_ui" }

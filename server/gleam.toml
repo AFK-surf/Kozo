@@ -1,7 +1,7 @@
 name = "kozo"
 version = "2026.12.1"
 description = "Kozo: minimalist, multi-tenant, agent-first writing backend"
-licences = []
+licences = ["MIT"]
 
 [dependencies]
 gleam_stdlib = ">= 1.0.0 and < 2.0.0"

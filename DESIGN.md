@@ -5,7 +5,7 @@ Kozo is a minimalist, distraction-free, multi-tenant, agent-first writing app:
 - **Web frontend**: Pion + Invar (`wasm32` + WebGL2); the same program natively on Android (Invar's EGL/GLES3 host, `kozo-android.apk`)
 - **Backend**: Gleam + `beamc` (`v2026.12.7` AOT native binary), **zero external services**, **stateless process** (all state in the instance storage)
 - **Storage**: one instance storage per deployment: local filesystem, OTP native `ssh_sftp` (Linux, macOS, `rsync.net`) or an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) over OTP `httpc` + `ssl` with pure-Gleam SigV4
-- **Auth & Tenancy**: pluggable sign-in providers (GitHub today) + one instance password (on by default when no provider is configured) + Monoid-style multi-tenant Workspaces
+- **Auth & Tenancy**: pluggable sign-in providers (GitHub today) + one instance password (on by default when no provider is configured) + multi-tenant Workspaces
 - **Media, Interop & Publishing**: Image/Video upload + Range streaming, Markdown/ZIP import & export, single-document public sharing
 - **Agent-First**: 100% human/agent capability parity via `ops.gleam` (REST + OpenAPI + MCP)
 

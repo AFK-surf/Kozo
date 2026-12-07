@@ -1,126 +1,182 @@
 # Kozo
 
-Kozo（楮纸）是一款极简、沉浸式、Agent-First 的多租户写作应用：
-- **前端**：Pion + Invar（Web `wasm32` + WebGL2，Android 原生 GLES3 同一套程序；实色纸面 + 悬浮液态玻璃岛，中英文顶级排版）
-- **后端**：Gleam + `beamc`（单原生可执行文件，零外部数据库/缓存，无状态进程）
-- **存储**：本地文件系统、OTP 原生 `ssh_sftp`（兼容普通 Linux/macOS 与 `rsync.net`）或 S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO；纯 Gleam SigV4，无 SDK），开放 Markdown + 内容寻址媒体目录即真相源
-- **认证与多租户**：零配置实例密码登录 / GitHub OAuth + 多 Workspace（`owner` / `admin` / `member`）
-- **Agent-First**：`ops.gleam` 单一操作注册表自动投影 REST / OpenAPI / MCP，人类与 Agent 100% 能力对等
+*A quiet sheet of paper, shared with your agents.*
 
-详见 [`DESIGN.md`](DESIGN.md) 与 [`AGENTS.md`](AGENTS.md)。
+[Releases](https://github.com/AFK-surf/Kozo/releases) · [License: MIT](LICENSE) · [Architecture](DESIGN.md)
 
-## Self-host: one file
+![Kozo: a Chinese and English document on Light paper in the Serif preset, with only two small glass capsules of chrome](docs/screenshots/hero.png)
 
-A release is one executable per platform — the server, OTP, OpenSSL, the web app and its fonts are all inside it. Nothing sits beside it and nothing is written beside it: all state lives in the storage `KOZO_STORAGE` names.
+Kozo (楮, the mulberry fibre of Japanese paper) is a self-hosted, multi-tenant writing app. Documents are plain Markdown files in a storage you choose; people write in a calm editor on the web or Android, and agents read and write the same files through MCP or REST. The server is one executable with no database.
 
-Download `kozo-linux-amd64`, `kozo-linux-arm64`, `kozo-macos-arm64`, `kozo-openbsd-amd64` or `kozo-openbsd-arm64` and `SHA256SUMS.txt` from the [releases](https://github.com/AFK-surf/Kozo/releases):
+## Why Kozo
+
+- **Quiet paper, vanishing glass.** The page is solid paper (Light, Sepia, Dark) set in self-hosted Sans, Serif or Mono with careful Chinese/English mixed typesetting. The only chrome is a few Liquid Glass capsules that step back while you type and return when the pointer reaches the top edge.
+- **Files you own.** A document is `<folder>/<slug>.md`; media is content-addressed under `assets/<sha256[0..2]>/<sha256>.<ext>`. Any editor, `git` or sync tool can work on the same directory. Unknown Markdown is kept verbatim, and untouched blocks are written back byte for byte.
+- **Agents are first-class.** Every capability is declared once in [`server/src/kozo/ops.gleam`](server/src/kozo/ops.gleam) and projected to REST (`/api/v1`), OpenAPI 3.1 and MCP tools. Whatever the app can do, an agent can do with a scoped token, and CI fails if a route bypasses the registry.
+- **One file, no database.** `kozo` is a single native executable (Gleam on BEAM, compiled by [`beamc`](https://github.com/AFK-surf/beamc)) with OTP, OpenSSL, the web app and its fonts inside. It keeps nothing on local disk: all state lives in one storage (local disk, SSH/SFTP or S3), so any number of replicas can share it.
+
+## Screenshots
+
+![Light, Sepia and Dark paper with the Serif, Sans and Mono presets](docs/screenshots/papers.png)
+
+![The workspace drawer with its document tree, and the API token sheet with a ready-to-paste MCP configuration](docs/screenshots/overlays.png)
+
+![Android: server and password sign-in, writing, and the API token sheet](docs/screenshots/mobile.png)
+
+## Quick start
+
+Download the file for your platform from [Releases](https://github.com/AFK-surf/Kozo/releases) — `kozo-linux-amd64`, `kozo-linux-arm64`, `kozo-macos-arm64`, `kozo-openbsd-amd64` or `kozo-openbsd-arm64` — together with `SHA256SUMS.txt`:
 
 ```sh
 sha256sum -c SHA256SUMS.txt --ignore-missing
-chmod +x kozo-linux-amd64 && mv kozo-linux-amd64 /usr/local/bin/kozo
+chmod +x kozo-linux-amd64 && mv kozo-linux-amd64 kozo
+./kozo serve
 ```
 
-**Zero configuration**
+Open <http://127.0.0.1:8080> and sign in with the password Kozo generated on its first start. It is stored in plain text in the storage, at `~/.kozo/.kozo/password` by default (the log on stderr says where); edit the file to change it, no restart needed. To choose the password yourself:
 
 ```sh
-kozo serve        # storage local://$HOME/.kozo; sign in at http://127.0.0.1:8080 with the password in
-cat ~/.kozo/.kozo/password     # generated on the first start (stderr says where)
+KOZO_PASSWORD='a long passphrase' ./kozo serve
 ```
 
-With no other sign-in provider configured, Kozo signs in with one instance password: `KOZO_PASSWORD` if set, else the plain-text file `.kozo/password` of the storage (created with a random password on the first start; edit it to change the password, no restart needed). It signs in one account, the instance owner.
+`./kozo version` prints the version and `./kozo smoke` checks the executable on this machine (crypto, SSH/SFTP, TLS, S3 SigV4, documents). SIGTERM stops it with status 0. Put TLS in front with any reverse proxy and set `KOZO_PUBLIC_URL` to the address browsers use.
+
+## Storage backends
+
+The storage is chosen once per deployment by `KOZO_STORAGE`. The layout is the same on all three: `.kozo/` holds the control plane (users, workspaces, tokens, sessions, shares as JSON files) and `workspaces/<id>/` holds each workspace's Markdown and media.
 
 **Local disk**
 
 ```sh
 KOZO_STORAGE=local:///var/lib/kozo \
 KOZO_PUBLIC_URL=https://kozo.example.com \
-KOZO_PASSWORD='a long passphrase' \
-kozo serve        # or KOZO_GITHUB_CLIENT_ID=... KOZO_GITHUB_CLIENT_SECRET=... for GitHub sign-in
+./kozo serve
 ```
 
-**SSH / SFTP** (any OpenSSH server or `rsync.net`; only SFTP is used, never a shell)
+**Cloudflare R2** (or MinIO, or any S3-compatible API: a custom endpoint implies region `auto` and path-style requests)
 
 ```sh
-export KOZO_STORAGE=ssh://kozo@files.example.com/~/kozo   # /~/ = in the login directory
-export KOZO_SSH_KEY_FILE=/etc/kozo/id_ed25519
-kozo ssh-fingerprint                                       # trust on first use: prints SHA256:...
-export KOZO_SSH_HOST_KEY_FP=SHA256:...                     # pin it; a different host key refuses to start
-kozo serve
-```
-
-**Cloudflare R2** (any S3-compatible store: a custom endpoint means region `auto` and path-style requests)
-
-```sh
-export KOZO_STORAGE=s3://kozo-data/prod                    # bucket, then an optional key prefix
+export KOZO_STORAGE=s3://kozo-data/prod                         # bucket, then an optional key prefix
 export KOZO_S3_ENDPOINT=https://<account_id>.r2.cloudflarestorage.com
-export KOZO_S3_ACCESS_KEY_ID=... KOZO_S3_SECRET_ACCESS_KEY=...   # an R2 API token's S3 credentials
-kozo serve                                                 # a wrong key or bucket refuses to start
+export KOZO_S3_ACCESS_KEY_ID=... KOZO_S3_SECRET_ACCESS_KEY=...  # the S3 credentials of an R2 API token
+./kozo serve                                                    # a wrong key or bucket refuses to start
 ```
 
 **AWS S3** (the standard `AWS_*` variables work too)
 
 ```sh
 export KOZO_STORAGE=s3://kozo-data
-export AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # AWS_SESSION_TOKEN for STS credentials
-kozo serve
+export AWS_REGION=eu-west-1 AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...   # AWS_SESSION_TOKEN for STS
+./kozo serve
 ```
 
-The bucket holds objects only (`<prefix>/.kozo/…`, `<prefix>/workspaces/<id>/…`); folders are the key prefixes. Uploads above `KOZO_S3_PART_SIZE` go up as multipart uploads in constant memory; abandoned ones are aborted, but a lifecycle rule that aborts incomplete multipart uploads after a day is still a good idea. The IAM policy needs `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the bucket.
+Folders are key prefixes; there are no marker objects. Uploads larger than `KOZO_S3_PART_SIZE` stream as multipart uploads in constant memory, and abandoned ones are aborted (a lifecycle rule that aborts incomplete multipart uploads after a day is still a good idea). The IAM policy needs `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject` and `s3:AbortMultipartUpload` on the bucket. SigV4 is implemented in Gleam on OTP `httpc`; there is no AWS SDK.
 
-Any number of `kozo serve` replicas may share one storage. `kozo smoke` checks the executable on this machine (crypto, SSH/SFTP, TLS, S3 SigV4, documents); `kozo version` prints its version. SIGTERM stops it with status 0.
+**SSH / SFTP** (any OpenSSH server, or [rsync.net](https://www.rsync.net): only SFTP is used, never a shell)
 
-| Variable | Default | |
-|---|---|---|
-| `KOZO_STORAGE` | `local://$HOME/.kozo` | `local:///path`, `ssh://user@host[:port]/path` or `s3://bucket[/prefix]` |
-| `KOZO_BIND` / `KOZO_PORT` | `127.0.0.1` / `8080` | where it listens (put TLS in front: a reverse proxy) |
-| `KOZO_PUBLIC_URL` | `http://<bind>:<port>` | the URL browsers use; OAuth callbacks and share links are built from it |
-| `KOZO_PASSWORD` | — | the instance password, used as it is; without it, password sign-in is on only when no other provider is configured, with `.kozo/password` of the storage |
-| `KOZO_GITHUB_CLIENT_ID` / `KOZO_GITHUB_CLIENT_SECRET` | — | GitHub sign-in; off without them |
-| `KOZO_SSH_KEY_FILE` or `KOZO_SSH_KEY` | — | the operator's key for `ssh://` (file, or the key text) |
-| `KOZO_SSH_HOST_KEY_FP` | — | required for `ssh://`: the server's `SHA256:` fingerprint |
-| `KOZO_S3_ACCESS_KEY_ID` / `KOZO_S3_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | required for `s3://` |
-| `KOZO_S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | temporary (STS) credentials: sent as `x-amz-security-token` |
-| `KOZO_S3_ENDPOINT` | `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, else `https://s3.<region>.amazonaws.com` | `http(s)://host[:port]` of R2, MinIO or another S3-compatible API |
-| `KOZO_S3_REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION`, else `auto` with an endpoint, `us-east-1` without | the SigV4 signing region |
-| `KOZO_S3_PATH_STYLE` | `true` with an endpoint or a bucket with a `.`, else `false` | `https://endpoint/bucket/key` instead of `https://bucket.endpoint/key` |
-| `KOZO_S3_PART_SIZE` | `8388608` (8 MiB) | uploads up to this size are one `PUT`, larger ones multipart in parts of this size (at least 5 MiB) |
+```sh
+export KOZO_STORAGE=ssh://kozo@files.example.com/~/kozo   # /~/ is relative to the login directory
+export KOZO_SSH_KEY_FILE=/etc/kozo/id_ed25519
+./kozo ssh-fingerprint                                     # trust on first use: prints SHA256:...
+export KOZO_SSH_HOST_KEY_FP=SHA256:...                     # pinned: a different host key refuses to start
+./kozo serve
+```
 
-**GitHub sign-in**: create an OAuth app (GitHub → Settings → Developer settings → OAuth Apps) with *Homepage URL* = `KOZO_PUBLIC_URL` and *Authorization callback URL* = `KOZO_PUBLIC_URL/auth/github/callback`, then set its client id and secret. The first sign-in of an account creates its user and a personal workspace.
+Writes are atomic on every backend (`posix-rename@openssh.com` over SFTP where the server offers it).
 
-**Agents (MCP)**: create a personal access token in the web app (or `POST /api/v1/tokens` with `{"name": "agent", "scopes": ["read", "write"]}` from a signed-in session) and point an MCP client at the Streamable HTTP endpoint:
+## Authentication and workspaces
+
+- **Password.** With no other sign-in provider configured, Kozo signs in with one instance password (`KOZO_PASSWORD`, else the generated `.kozo/password`). It signs in a single account, the instance owner. Setting `KOZO_PASSWORD` keeps password sign-in on beside other providers.
+- **GitHub.** Create an OAuth app (GitHub → Settings → Developer settings → OAuth Apps) with *Homepage URL* `KOZO_PUBLIC_URL` and *Authorization callback URL* `KOZO_PUBLIC_URL/auth/github/callback`, then set `KOZO_GITHUB_CLIENT_ID` and `KOZO_GITHUB_CLIENT_SECRET`. The first sign-in of an account creates its user and a personal workspace. Each way to sign in is one `AuthProvider` ([`server/src/kozo/auth/provider.gleam`](server/src/kozo/auth/provider.gleam)); nothing else in the server knows which providers exist.
+- **Workspaces.** A user can own or join any number of workspaces, each with members in the roles `owner`, `admin` and `member`. Owners and admins invite people with single-use links that expire; the link works for anyone who signs in to the server, on the web or in the Android app.
+- **Sessions and tokens.** The web app uses a 15-minute signed access token and a rotating 30-day refresh token (reusing a rotated one revokes its whole family). Agents use personal access tokens (`kozo_pat_…`) with the scopes `read`, `write`, `share` and `admin`; only their SHA-256 is stored.
+- **Sharing.** A single document can be published at `/s/<token>` as a static page (or raw Markdown) and revoked at any time.
+
+## Agents: MCP and REST
+
+Create a token in the app (*API tokens* in the drawer; the sheet shows the configuration below, ready to copy) or with `POST /api/v1/tokens` from a signed-in session. Then point any MCP client at the Streamable HTTP endpoint:
 
 ```json
-{ "mcpServers": { "kozo": { "type": "http", "url": "https://kozo.example.com/mcp",
-  "headers": { "Authorization": "Bearer kozo_pat_..." } } } }
+{
+  "mcpServers": {
+    "kozo": {
+      "type": "http",
+      "url": "https://kozo.example.com/mcp",
+      "headers": { "Authorization": "Bearer kozo_pat_..." }
+    }
+  }
+}
 ```
 
-Every operation is an MCP tool (`doc_list`, `doc_get`, `doc_write`, `doc_edit`, `share_create`, …) and the same REST call under `/api/v1` (`GET /api/v1/openapi.json`).
+Every operation is an MCP tool (`doc_list`, `doc_get`, `doc_create`, `doc_write`, `doc_edit`, `doc_search`, `doc_move`, `share_create`, `workspace_list`, …) and the same REST call under `/api/v1`, with the same scopes and workspace roles. The full contract is served at `GET /api/v1/openapi.json`:
+
+```sh
+curl -H "Authorization: Bearer kozo_pat_..." https://kozo.example.com/api/v1/workspaces
+```
 
 ## Android
 
-`kozo-android.apk` (Android 8.0+, arm64 phones and x86_64 emulators) is on the same [releases](https://github.com/AFK-surf/Kozo/releases) page, in `SHA256SUMS.txt` too. It is the web app's program drawn natively (Invar's GLES3 host, no web view) and connects to any Kozo server:
+`kozo-android.apk` (Android 8.0+, arm64 phones and x86_64 emulators) is on the same [Releases](https://github.com/AFK-surf/Kozo/releases) page and in `SHA256SUMS.txt`. It is the web app's own program drawn natively with Pion + Invar on GLES3 — no web view — and connects to any Kozo server:
 
-1. Install it: open the downloaded file on the phone (allow installing from your browser or file manager), or `adb install kozo-android.apk`.
-2. Type your server's address (`kozo.example.com`, `https://kozo.example.com`, or `http://192.168.1.20:8080` on your network), or paste an invite link to it: the invite is accepted once you are signed in.
-3. Sign in with the server's ways: its password, GitHub (in a sign-in screen whose session the app keeps), or **Sign in with an API token** — a `kozo_pat_…` token made under *Tokens* in the web app works with any server, nothing to configure there.
+1. Install it: open the downloaded file on the phone, or `adb install kozo-android.apk`.
+2. Type the server's address (`kozo.example.com`, `https://kozo.example.com`, or `http://192.168.1.20:8080` on your network), or open an invite link: it is accepted once you are signed in.
+3. Sign in the ways the server offers — its password or GitHub — or with an API token (`kozo_pat_…`), which works with any server.
 
-The session and the token are kept encrypted with a key of the device's Keystore; *Change server* under the sign-in buttons switches servers (and forgets the previous one's session). Invite links open the app as `kozo://invite?server=<origin>&invite=<secret>`, or share a server's `https://…/?invite=…` link to Kozo.
+Sessions and tokens are encrypted with a key from the Android Keystore. *Change server* under the sign-in buttons switches servers. Invite links open the app as `kozo://invite?server=<origin>&invite=<secret>`, or share a server's `https://…/?invite=…` link to Kozo.
 
-Releases are signed with the project's key when the repository has its secrets (`KOZO_ANDROID_KEYSTORE_BASE64`, `KOZO_ANDROID_KEYSTORE_PASSWORD`, `KOZO_ANDROID_KEY_ALIAS`, `KOZO_ANDROID_KEY_PASSWORD`); otherwise, and for your own builds, with `android/kozo-selfhosted.jks`, a key that is public on purpose (password `kozo-selfhosted`): such builds install over one another, and none claims to be anyone's.
+Releases are signed with the project's key. Your own builds are signed with `android/kozo-selfhosted.jks`, a key that is public on purpose (password `kozo-selfhosted`): such builds install over one another, and none claims to be anyone's.
 
-## Development
+## Configuration
 
-Needs Gleam 1.19.2, Erlang/OTP 29.1.2, rebar3, a C compiler and OpenSSL's static `libcrypto.a` (`libssl-dev`; Homebrew `openssl@3`) on the host. The scripts install the pinned `beamc`, `pionc`, `invar` and OTP source under `~/.cache/kozo`.
+All configuration is environment variables, read once at start.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `KOZO_STORAGE` | `local://$HOME/.kozo` | `local:///path`, `ssh://user@host[:port]/path` or `s3://bucket[/prefix]` |
+| `KOZO_BIND` | `127.0.0.1` | address to listen on |
+| `KOZO_PORT` | `8080` | port to listen on |
+| `KOZO_PUBLIC_URL` | `http://<bind>:<port>` | the URL browsers use; OAuth callbacks and share links are built from it |
+| `KOZO_PASSWORD` | — | the instance password, used as it is; without it, password sign-in is on only when no other provider is configured, with `.kozo/password` of the storage |
+| `KOZO_GITHUB_CLIENT_ID` / `KOZO_GITHUB_CLIENT_SECRET` | — | GitHub sign-in; off without them |
+| `KOZO_GITHUB_AUTHORIZE_URL` / `KOZO_GITHUB_TOKEN_URL` / `KOZO_GITHUB_API_URL` | GitHub's | only to point GitHub sign-in at a mock (tests, offline) |
+| `KOZO_SSH_KEY_FILE` or `KOZO_SSH_KEY` | — | the operator's private key for `ssh://` (a file, or the key text) |
+| `KOZO_SSH_HOST_KEY_FP` | — | required for `ssh://`: the server's `SHA256:` host key fingerprint |
+| `KOZO_S3_ACCESS_KEY_ID` / `KOZO_S3_SECRET_ACCESS_KEY` | `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` | required for `s3://` |
+| `KOZO_S3_SESSION_TOKEN` | `AWS_SESSION_TOKEN` | temporary (STS) credentials, sent as `x-amz-security-token` |
+| `KOZO_S3_ENDPOINT` | `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, else `https://s3.<region>.amazonaws.com` | `http(s)://host[:port]` of R2, MinIO or another S3-compatible API |
+| `KOZO_S3_REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION`, else `auto` with an endpoint, `us-east-1` without | the SigV4 signing region |
+| `KOZO_S3_PATH_STYLE` | `true` with an endpoint or a bucket name with a `.`, else `false` | `https://endpoint/bucket/key` instead of `https://bucket.endpoint/key` |
+| `KOZO_S3_PART_SIZE` | `8388608` (8 MiB) | uploads up to this size are one `PUT`; larger ones are multipart in parts of this size (at least 5 MiB) |
+
+There are no signing-key or encryption-key variables: the instance signing key is created in `.kozo/signing_key.json` of the storage on first start.
+
+## Architecture and development
+
+| Part | Built with |
+|---|---|
+| Server | Gleam on OTP 29 (mist, wisp), compiled to one native executable by `beamc`; storage over OTP `ssh_sftp` and `httpc` |
+| Web app | [Pion](https://github.com/AFK-surf/pion) + [Invar](https://github.com/AFK-surf/invar) compiled to `wasm32`, drawn with WebGL2 |
+| Android | the same Pion program on Invar's native GLES3 host, with a small Java bridge for HTTP and the Keystore |
+| Markdown | one closed set of 11 block types, parsed identically in Gleam and Pion against the shared corpus in [`spec/markdown-golden/`](spec/markdown-golden) |
+
+[`DESIGN.md`](DESIGN.md) describes the architecture and its decisions; [`AGENTS.md`](AGENTS.md) holds the rules every change follows.
+
+Building needs Gleam 1.19.2, Erlang/OTP 29.1.2, rebar3, a C compiler and OpenSSL's static `libcrypto.a` (`libssl-dev`, or Homebrew `openssl@3`). The scripts install the pinned `beamc`, `pionc`, `invar` and OTP source under `~/.cache/kozo`.
 
 ```sh
-cd server && gleam test                          # server tests
-scripts/build-server-beamc.sh                    # the single file -> server/build/native/kozo
-scripts/smoke-beamc.sh                           # copy it alone into an empty dir: smoke + end-to-end walk
-scripts/build-release.sh openbsd-x86_64 dist/kozo-openbsd-amd64   # a release binary (cross for OpenBSD)
+cd server && gleam test                                  # server tests
+scripts/build-server-beamc.sh                            # the single file -> server/build/native/kozo
+scripts/smoke-beamc.sh                                   # run it alone in an empty directory: smoke + end-to-end walk
+scripts/build-release.sh openbsd-x86_64 dist/kozo-openbsd-amd64   # a release binary (OpenBSD is cross-built)
 scripts/fetch-pion.sh && source scripts/pion-env.sh
-$PIONC test --only-pkg ui/packages/kozo_ui       # UI tests
-KOZO_SHOTS_OUT=/tmp $PIONC run ui/packages/kozo_shots   # offscreen PNGs (needs the GTK4 development packages on Linux)
-android/bridge-test.sh                           # the Android bridge's pure-Java tests (JDK 17+)
-scripts/build-android-apk.sh dist/kozo-android.apk  # the APK (Android SDK + NDK r27, JDK 17+)
-bash scripts/ci-lanes.sh                         # everything CI runs
+$PIONC test --only-pkg ui/packages/kozo_ui               # UI tests
+KOZO_SHOTS_OUT=/tmp/shots $PIONC run ui/packages/kozo_shots   # offscreen PNGs (Metal on macOS, GLES3 on Linux)
+python3 scripts/readme-screenshots.py /tmp/shots docs/screenshots   # the images in this README (Pillow)
+android/bridge-test.sh                                   # the Android bridge's Java tests (JDK 17+)
+scripts/build-android-apk.sh dist/kozo-android.apk       # the APK (Android SDK + NDK r27, JDK 17+)
+bash scripts/ci-lanes.sh                                 # everything CI runs
 ```
+
+## License
+
+Kozo is released under the [MIT License](LICENSE). The bundled fonts keep their own licenses (SIL Open Font License 1.1).
