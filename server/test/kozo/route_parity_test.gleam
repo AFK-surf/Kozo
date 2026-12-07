@@ -7,10 +7,12 @@ import gleam/json
 import gleam/list
 import gleam/option.{Some}
 import gleam/string
+import kozo/auth/context
 import kozo/http/router.{InfraRoute, MethodNotAllowed, NotFound, OpRoute}
 import kozo/mcp
 import kozo/openapi
 import kozo/ops
+import kozo/support
 import simplifile
 import wisp/simulate
 
@@ -20,8 +22,9 @@ const allowed_infra = [
   "GET /healthz", "GET /api/v1/openapi.json", "POST /mcp",
   // static assets
   "GET /", "GET /assets/{file}",
-  // GitHub OAuth
-  "GET /auth/github/login", "GET /auth/github/callback",
+  // GitHub OAuth web flow and signing out of the web session
+  "GET /auth/github", "GET /auth/github/callback", "POST /auth/refresh",
+  "POST /auth/logout",
   // public share and media bytes
   "GET /s/{token}", "GET /s/{token}/assets/{hash}",
   "GET /media/{workspace}/{hash}",
@@ -118,6 +121,7 @@ pub fn mcp_initialize_and_call_test() {
   let assert #(200, Some(answer)) =
     mcp.handle(
       "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+      anon(),
     )
   assert json.parse(
       json.to_string(answer),
@@ -126,21 +130,24 @@ pub fn mcp_initialize_and_call_test() {
     == Ok("2025-06-18")
   assert mcp.handle(
       "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+      anon(),
     ).0
     == 202
-  assert mcp.handle("{").0 == 400
+  assert mcp.handle("{", anon()).0 == 400
 }
 
 /// The same operation through REST and through MCP gives the same answer.
 pub fn rest_and_mcp_agree_test() {
-  let rest = router.handle(simulate.request(Get, "/api/v1/system/health"))
+  let services = support.services()
+  let rest =
+    router.handle(simulate.request(Get, "/api/v1/system/health"), services)
   assert rest.status == 200
   let call =
     simulate.request(Post, "/mcp")
     |> simulate.string_body(
       "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"system_health\"}}",
     )
-  let response = router.handle(call)
+  let response = router.handle(call, services)
   assert response.status == 200
   let health = decode.dict(decode.string, decode.string)
   let assert Ok(from_rest) = json.parse(simulate.read_body(rest), health)
@@ -149,4 +156,9 @@ pub fn rest_and_mcp_agree_test() {
       decode.at(["result", "structuredContent"], health),
     )
     == Ok(from_rest)
+}
+
+fn anon() -> context.AuthContext {
+  let services = support.services()
+  context.anonymous(services)
 }

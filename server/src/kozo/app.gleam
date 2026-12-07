@@ -1,27 +1,112 @@
-//// The supervision tree: in Phase 0, the HTTP listener only.
+//// Start-up.  The process is stateless: it opens the instance storage
+//// (`KOZO_STORAGE`), loads or creates the signing key there, and serves
+//// HTTP.  Any number of replicas may share one storage.
 
+import gleam/bit_array
+import gleam/crypto
 import gleam/int
+import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
 import gleam/string
+import kozo/auth/context.{type Services, GitHub, Services}
+import kozo/auth/signing
 import kozo/config.{type Config}
 import kozo/http/router
+import kozo/storage/instance
+import kozo/storage/otp_ssh
+import kozo/storage/port.{type Storage}
+import kozo/store/control
 import logging
 import mist
 import wisp
 import wisp/wisp_mist
 
+pub const access_ttl_ms = 900_000
+
+pub const refresh_ttl_ms = 2_592_000_000
+
+/// The services of a storage: loads (or, the first time, creates) the
+/// signing key in it.
+pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
+  let c = control.new(storage)
+  use keys <- result.try(
+    signing.load_or_create(c)
+    |> result.map_error(fn(e) {
+      "cannot load the signing key: " <> string.inspect(e)
+    }),
+  )
+  let defaults =
+    context.github_defaults(
+      cfg.github_client_id,
+      cfg.github_client_secret,
+      cfg.public_url,
+    )
+  Ok(Services(
+    storage:,
+    control: c,
+    keys:,
+    github: GitHub(
+      ..defaults,
+      authorize_url: option.unwrap(
+        cfg.github_authorize_url,
+        defaults.authorize_url,
+      ),
+      token_url: option.unwrap(cfg.github_token_url, defaults.token_url),
+      api_url: option.unwrap(cfg.github_api_url, defaults.api_url),
+    ),
+    access_ttl_ms:,
+    refresh_ttl_ms:,
+  ))
+}
+
+/// The instance storage of a configuration.
+pub fn open_storage(cfg: Config) -> Result(Storage, String) {
+  use spec <- result.try(instance.parse(cfg.storage))
+  use key <- result.try(ssh_key(cfg))
+  instance.open(spec, key, cfg.ssh_host_key_fp)
+}
+
+/// The `SHA256:` host key fingerprint the `ssh://` storage server presents
+/// now, without checking it (trust on first use).
+pub fn ssh_fingerprint(cfg: Config) -> Result(String, String) {
+  use spec <- result.try(instance.parse(cfg.storage))
+  use key <- result.try(ssh_key(cfg))
+  use ssh <- result.try(instance.ssh_config(spec, key, None))
+  otp_ssh.probe(ssh) |> result.map_error(string.inspect)
+}
+
+pub fn ssh_key(cfg: Config) -> Result(option.Option(String), String) {
+  case cfg.ssh_key, cfg.ssh_key_file {
+    Some(text), _ -> Ok(Some(text))
+    None, Some(file) ->
+      read_file(file)
+      |> result.map(Some)
+      |> result.replace_error("cannot read KOZO_SSH_KEY_FILE " <> file)
+    None, None -> Ok(None)
+  }
+}
+
+@external(erlang, "kozo_control_ffi", "read_text_file")
+fn read_file(path: String) -> Result(String, Nil)
+
 pub fn start(
   cfg: Config,
 ) -> Result(actor.Started(supervisor.Supervisor), String) {
   wisp.configure_logger()
-  // Nothing is signed with this yet; sessions are hashed server-side tokens.
-  let secret_key_base = wisp.random_string(64)
+  use _ <- result.try(
+    otp_ssh.start_supervisor() |> result.map_error(string.inspect),
+  )
+  use storage <- result.try(open_storage(cfg))
+  use services <- result.try(services(storage, cfg))
+  // Wisp's own signing key is unused: Kozo's tokens use the instance key.
+  let secret_key_base =
+    crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
   use started <- result.map(
     supervisor.new(supervisor.OneForOne)
     |> supervisor.add(
-      wisp_mist.handler(router.handle, secret_key_base)
+      wisp_mist.handler(router.handle(_, services), secret_key_base)
       |> mist.new
       |> mist.bind(cfg.bind)
       |> mist.port(cfg.port)
@@ -32,7 +117,16 @@ pub fn start(
   )
   logging.log(
     logging.Info,
-    "kozo listening on " <> cfg.bind <> ":" <> int.to_string(cfg.port),
+    "kozo listening on "
+      <> cfg.bind
+      <> ":"
+      <> int.to_string(cfg.port)
+      <> ", storage "
+      <> cfg.storage
+      <> case services.github.client_id {
+      "" -> " (GitHub sign-in not configured)"
+      _ -> ""
+    },
   )
   started
 }
