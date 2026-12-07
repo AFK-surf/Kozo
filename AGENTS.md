@@ -50,7 +50,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
    - **Releases**: `.github/workflows/release.yml` (tags `vYYYY.M.N` and manual runs only, never branches or PRs) builds the five platforms with `scripts/build-release.sh`; the tag is the version the binary reports (`KOZO_VERSION`, default `server/gleam.toml`); PR CI stays `ci.yml` alone.
    - **Deploy**: `.github/workflows/deploy.yml` (push to `main` and manual runs, `AFK-surf/Kozo` only, never PRs) builds `kozo` as `ci.yml` does, gates it with `version` + `smoke` alone in an empty directory, and `railway up`s only it with `deploy/railway/{Dockerfile,railway.toml}` to https://kozo.afk.surf; a deployment, not CI: `kozo_rules.py` checks it instead of the Pion linter.
    - **CI `< 3 minutes` hard cap**: Single job in `.github/workflows/ci.yml` (`timeout-minutes: 3`, warn if `> 60s`). NEVER split jobs or add matrix shards to bypass the timeout; parallelize orthogonal lanes inside the single job and cache toolchains (`beamc v2026.12.9`, `pion`, `gleam`, `otp`, `apt`).
-   - **Pinned baseline**: `invar` `64c1bf8374885f44085637b64f2ac591cc48ef5e`, `pion` `44682905529e3cb0a5714c6fc6c6de79368dcf49`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.9`.
+   - **Pinned baseline**: `invar` `a4e66d4823b42f67ca488ca91380134df4f5e2c4`, `pion` `44682905529e3cb0a5714c6fc6c6de79368dcf49`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.9`.
 
 ## 2. PR & Git Hygiene
 - Branch off `origin/main` (`feat/<track>-<topic>`), open a PR, and wait for Architect review + green CI before merge. Never push directly to `main`.

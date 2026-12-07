@@ -34,6 +34,8 @@ struct Shot {
   ///| What happens to the network and the server's files, and what is written meanwhile (offline, a conflict): one step
   ///| after another, each once the one before is answered.
   story : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit]
+  ///| Device pixels per point.
+  scale : Double
 }
 
 let essay : String = "notes/essays/on-quiet-tools.md"
@@ -134,6 +136,31 @@ fn open_10k(app : kozo_ui::App) -> Unit {
   app.open_doc("library-03/level-01/level-02/level-03/level-04/level-05/note-07.md")
 }
 
+///| A new account's workspace, as its owner first sees it: one workspace, one document, nothing in the trash.
+fn seed_first_doc(server : kozo_core::MockServer) -> Unit {
+  let ws = "ws_personal"
+  ignore(server.handle(kozo_core::ApiCmd::RenameWorkspace(ws, "3720")))
+  for p in ["notes/paper-and-ink.md", "notes/reading-list.md", "journal/kyoto.md", "ideas.md"] {
+    ignore(server.handle(kozo_core::ApiCmd::TrashDoc(ws, p)))
+  }
+  server.seed(ws, "啊.md", "# 啊\n")
+}
+
+///| The drawer over that workspace, its one document open.
+fn first_doc_drawer(app : kozo_ui::App) -> Unit {
+  let mine : Array[kozo_core::Workspace] = []
+  for w in app.workspaces.get() {
+    if w.id == "ws_personal" {
+      mine.push(w)
+    }
+  }
+  app.workspaces.set(mine)
+  app.user.set(Some(kozo_core::User::{ id: "u_1001", name: "3720", email: "lin@example.com", avatar_url: "", identities: [] }))
+  app.trash.set([])
+  app.open_doc("啊.md")
+  app.drawer.set(true)
+}
+
 fn plain(_app : kozo_ui::App) -> Unit {
   ()
 }
@@ -160,8 +187,9 @@ fn shot(
   password~ : Bool = false,
   seed~ : (kozo_core::MockServer) -> Unit = no_seed,
   story~ : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit] = [],
+  scale~ : Double = 2.0,
 ) -> Shot {
-  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed, story }
+  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed, story, scale }
 }
 
 ///| A 200-block document of mixed CJK and English (headings, lists, quotes, numbered items), the editor's
@@ -340,6 +368,9 @@ fn shots() -> Array[Shot] {
   out.push(shot("phone-Light", 390.0, 844.0, light, serif))
   out.push(shot("phone-Dark-lower", 390.0, 844.0, dark, sans, script="wait 400\nwheel 1500\nwait 900"))
   out.push(shot("phone-palette", 390.0, 844.0, sepia, serif, script="wait 300\nkey cmd+k\nwait 900"))
+  // The drawer alone at 3x, light and dark: its columns and corners (one workspace, one document).
+  out.push(shot("drawer-sidebar-light", 380.0, 760.0, light, sans, seed=seed_first_doc, later=first_doc_drawer, scale=3.0))
+  out.push(shot("drawer-sidebar-dark", 380.0, 760.0, dark, sans, seed=seed_first_doc, later=first_doc_drawer, scale=3.0))
   out.push(shot("phone-drawer", 390.0, 844.0, light, sans, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("phone-new-workspace", 390.0, 844.0, light, sans, set=new_workspace))
   out.push(shot("phone-tokens", 390.0, 844.0, light, serif, set=open_tokens))
@@ -385,7 +416,7 @@ fn take(dir : String, media : String, s : Shot) -> Bool {
     path="\{dir}/\{s.name}.png",
     w=s.w,
     h=s.h,
-    scale=2.0,
+    scale=s.scale,
     dark=s.theme == kozo_core::PaperTheme::Dark,
     at=if s.script == "" { 900.0 } else { 0.0 },
     script=s.script,
