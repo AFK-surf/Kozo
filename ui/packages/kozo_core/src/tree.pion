@@ -233,10 +233,11 @@ pub fn compare_paths(a : String, b : String) -> Int {
 }
 
 ///| A document's title as learned from the document itself (opened or saved): its line shows it from now on.
-pub fn FolderTree::set_title(self : FolderTree, path : String, title : String) -> Bool {
-  if title == "" {
+pub fn FolderTree::set_title(self : FolderTree, path : String, said : String) -> Bool {
+  if said == "" {
     return false
   }
+  let title = shown_title(path, said)
   let was = self.titles.get(path)
   self.titles.set(path, title)
   match self.nodes.get(folder_of(path)) {
@@ -261,7 +262,7 @@ pub fn FolderTree::set_title(self : FolderTree, path : String, title : String) -
 ///| loaded and the document is not past what is loaded of it (it comes with a later page then).
 pub fn FolderTree::add_doc(self : FolderTree, d : DocMeta) -> Unit {
   if d.title != "" && d.title != stem_of(d.path) {
-    self.titles.set(d.path, d.title)
+    self.titles.set(d.path, shown_title(d.path, d.title))
   }
   match self.nodes.get(folder_of(d.path)) {
     Some(n) =>

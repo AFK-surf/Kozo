@@ -18,6 +18,11 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
   root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && app_key(app, k) })
+  // While there is no server in reach, or words wait for their moment, it is tried again now and then.
+  root.reacts(fn() { app.restless.get() }, fn(on : Bool) -> Unit { if on { try_later(root, app) } })
+  // Off the screen (another tab, the app behind another, the page going): what is typed is kept and sent at once, in the
+  // very event that says so, as no frame may follow.
+  root.reacts(fn() { ui::app_visible() }, fn(shown : Bool) -> Unit { if shown { app.probe() } else { app.flush() } }, at_start=false)
   // Signed in: the writing app. Signed out: the sign-in page. Not yet known: the bare paper (no flash of either).
   root.pick(fn() { app.auth.get() }, fn(v : view::View, auth : AuthState) -> Unit {
     v.fill()
@@ -27,6 +32,18 @@ pub fn build_app(root : view::View, app : App) -> Unit {
       AuthState::Checking => ()
     }
   }, at_once=true)
+}
+
+fn try_later(root : view::View, app : App) -> Unit {
+  let wait = if app.offline.untracked() { app.probe_ms.v } else { probe_first_ms }
+  ignore(ui::after(root, wait, fn() {
+    if app.restless.untracked() {
+      app.tick()
+      if app.restless.untracked() {
+        try_later(root, app)
+      }
+    }
+  }))
 }
 
 ///| `host`: the window's root, where popovers are placed.
@@ -46,7 +63,9 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
       }
     }, at_start=false)
   })
-  // Typing hides the chrome after a moment; any change is saved a moment after the last one.
+  // Typing hides the chrome after a moment; any change is on the device a blink later, however long the typing goes on,
+  // and on the server a moment after the last one.
+  let keeping = signals::ref_new(false)
   root.reacts(fn() { app.rev.get() }, fn(rev : Int) -> Unit {
     if app.chrome.get() && app.typed_at.v > 0.0 {
       let typed = app.typed_at.v
@@ -54,6 +73,13 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
         if app.typed_at.v >= typed && !app.any_overlay() {
           app.chrome.set(false)
         }
+      }))
+    }
+    if !keeping.v {
+      keeping.v = true
+      ignore(ui::after(root, keep_ms(app), fn() {
+        keeping.v = false
+        app.keep()
       }))
     }
     ignore(ui::after(root, autosave_ms, fn() {
@@ -81,15 +107,50 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_invite_sheet(root, app)
   build_move_sheet(root, app)
   build_folder_sheets(root, app)
-  <lg::Toast
-    in={root}
-    visible_by=>{app.notice.get() != ""}
-    title_by=>{app.notice.get()}
-    on_dismiss=>{app.notice.set("")}
-  />
+  build_notice(root, app)
+}
+
+///| How long a notice stays.
+let notice_ms : Double = 8000.0
+
+///| What the app has to say: a toast over the foot of the page (which it never moves), gone by itself after a while.
+fn build_notice(root : view::View, app : App) -> Unit {
+  // (the words stay while it goes)
+  let said = signals::signal("")
+  root.reacts(fn() { app.notice.get() }, fn(words : String) -> Unit {
+    if words != "" {
+      said.set(words)
+      ignore(ui::after(root, notice_ms, fn() {
+        if app.notice.untracked() == words {
+          app.notice.set("")
+        }
+      }))
+    }
+  })
+  root.box(fn(foot : view::View) -> Unit {
+    // Above the corner where the save state is, on a phone; beside it where there is room.
+    foot
+    .over(true, edges=(Some(16.0), None, Some(16.0), Some(44.0)))
+    .row(true)
+    .justify(view::Lies::Middle)
+    foot.box(fn(slot : view::View) -> Unit {
+      slot.grow(1.0).basis(0.0).min_width(0.0).max_width(460.0)
+      <lg::Toast
+        in={slot}
+        visible_by=>{app.notice.get() != ""}
+        title_by=>{said.get()}
+        on_dismiss=>{app.notice.set("")}
+      />
+    })
+  })
 }
 
 pub let autosave_ms : Double = 1200.0
+
+///| How long words typed are only in memory at the longest (a long document's less often: each time is all of it).
+fn keep_ms(app : App) -> Double {
+  if app.words.untracked() > 10000 { 1000.0 } else { 300.0 }
+}
 
 fn Page(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(v : view::View) -> Unit {
@@ -182,20 +243,22 @@ fn status_corner(root : view::View, app : App) -> Unit {
   root.box(fn(c : view::View) -> Unit {
     c.over(true, edges=(None, None, Some(18.0), Some(14.0)))
     let a = chrome_alpha(c, app)
-    // Only where there is room beside the column (a phone has no margin for it, and no hover).
+    // Only where there is room beside the column (a phone has no margin for it, and no hover), but for what a person
+    // should know wherever they are: no server in reach, or words that did not get there.
+    let narrow = fn() -> Bool { c.window_w() < 760.0 }
     c
-    .alpha(fn() { if c.window_w() < 760.0 { 0.0 } else { a() * 0.92 } })
+    .alpha(fn() { if narrow() && !notable(app.save.get()) { 0.0 } else { a() * 0.92 } })
     .points(false)
     .row(true)
     .gap(14.0)
     .padding((10.0, 5.0, 10.0, 5.0))
     .radius(10.0)
     .ground(fn() { paper_of(app.theme.get()).canvas })
-    c.box(fn(w : view::View) -> Unit {
+    c.show(fn() { !narrow() }, fn(w : view::View) -> Unit {
       w
       .words_runs(fn() { [text::span(word_label(app.words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
       .ink(fn() { paper_of(app.theme.get()).faint })
-    })
+    }, at_once=true)
     c.box(fn(w : view::View) -> Unit {
       w
       .words(fn() { save_label(app.save.get()) }, look=view::WordsLook::of(12.0, weight=450))
@@ -220,8 +283,20 @@ fn save_label(s : SaveState) -> String {
   match s {
     SaveState::Saved => "Saved"
     SaveState::Unsaved => "Edited"
-    SaveState::Saving => "Saving"
-    SaveState::Failed => "Not saved"
+    SaveState::Local => "Saved locally"
+    SaveState::Saving => "Syncing…"
+    SaveState::Failed => "Saved locally · Not synced"
+    SaveState::OfflineLocal => "Offline · Saved locally"
+    SaveState::OfflineOnly => "Offline · Not saved"
+    SaveState::Conflict => "Conflict copy saved"
+  }
+}
+
+///| Worth a phone's margin.
+fn notable(s : SaveState) -> Bool {
+  match s {
+    SaveState::Failed | SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Conflict => true
+    _ => false
   }
 }
 

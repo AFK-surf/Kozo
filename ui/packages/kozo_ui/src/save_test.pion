@@ -8,44 +8,37 @@ import "signals"
 import "ui"
 import "view"
 
-///| An app over the mock server whose answers can be held back (`hold`) and whose saves can fail (`fail`).
+///| An app over the mock server whose answers can be held back (`hold`), and whose network can go (`server.net`).
 struct Rig {
   t : ui::Tester
   app : App
   server : kozo_core::MockServer
   queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)]
   hold : signals::Ref[Bool]
-  fail : signals::Ref[Bool]
 }
 
-fn rig() -> Rig {
-  let server = kozo_core::MockServer::new()
+fn rig(server~ : kozo_core::MockServer = kozo_core::MockServer::new(), page~ : String = "page", first~ : String = "notes/paper-and-ink.md") -> Rig {
   let queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
   let hold = signals::ref_new(false)
-  let fail = signals::ref_new(false)
   let answer = fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    let name = cmd.name()
-    if fail.v && (name == "doc.write" || name == "doc.create") {
-      emit(kozo_core::ApiEvent::Failed(name, "Offline: the network is down"))
-      return
-    }
-    for ev in server.handle(cmd) {
+    for ev in server.handle(cmd, page~) {
       emit(ev)
     }
   }
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    if hold.v {
+    // (the device answers whatever the network does)
+    if hold.v && !(cmd is kozo_core::ApiCmd::Local(_)) {
       queue.push((cmd, emit))
     } else {
       answer(cmd, emit)
     }
   })
   let app = App::new(worker, origin="https://kozo.example")
-  app.open_first.v = "notes/paper-and-ink.md"
+  app.open_first.v = first
   app.start()
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
   t.frames(20)
-  Rig::{ t, app, server, queue, hold, fail }
+  Rig::{ t, app, server, queue, hold }
 }
 
 ///| Answers what is held now, in order (what those answers send meanwhile is held again while `hold` is on).
@@ -54,12 +47,8 @@ fn Rig::release(self : Rig) -> Unit {
   for _ in 0..<n {
     let (cmd, emit) = self.queue[0]
     kozo_core::arr_remove(self.queue, 0)
-    if self.fail.v && (cmd.name() == "doc.write" || cmd.name() == "doc.create") {
-      emit(kozo_core::ApiEvent::Failed(cmd.name(), "Offline: the network is down"))
-    } else {
-      for ev in self.server.handle(cmd) {
-        emit(ev)
-      }
+    for ev in self.server.handle(cmd) {
+      emit(ev)
     }
     self.t.frames(2)
   }
@@ -137,7 +126,7 @@ test "words typed while the document is being made, or written, are kept and wri
   r.type_in(0, "First")
   r.app.flush()
   r.app.flush()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.create", "one create in flight, never two")
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "one write that makes it in flight, never two")
   debug_assert(r.app.save.untracked() == SaveState::Saving, "saving")
   r.type_in(0, " second")
   r.release()
@@ -207,25 +196,28 @@ test "a document list arriving never replaces words typed on an empty page" {
   r.t.dispose()
 }
 
-test "a failed save keeps the words, says so, keeps the person here, and is tried again" {
+test "no server in reach: the words are on the device, other documents open, signing out waits, and they go by themselves" {
   let r = rig()
   let open = "notes/paper-and-ink.md"
-  r.fail.v = true
-  r.type_in(1, " OFFLINE")
-  r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Failed, "not saved, said so")
-  debug_assert(r.app.notice.untracked().starts_with("Not saved"), r.app.notice.untracked())
   r.app.open_doc("ideas.md")
   r.t.frames(20)
-  debug_assert(r.app.open_path() == open && r.app.doc.to_markdown().contains("OFFLINE"), "still here, words kept")
+  r.app.open_doc(open)
+  r.t.frames(20)
+  r.server.net = false
+  r.type_in(1, " OFFLINE")
+  r.autosave()
+  debug_assert(r.app.save.untracked() == SaveState::OfflineLocal && !r.app.at_risk(), "on the device")
   r.app.sign_out()
   r.t.frames(20)
-  debug_assert(r.app.auth.untracked() == AuthState::SignedIn, "not signed out over unsaved words")
-  r.fail.v = false
-  r.t.key(ui::key_of_char('s'), mods=ui::mod_cmd)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn, "not signed out over words only here")
+  debug_assert(r.app.notice.untracked().starts_with("Not signed out"), r.app.notice.untracked())
+  r.app.open_doc("ideas.md")
   r.t.frames(20)
-  debug_assert(r.app.save.untracked() == SaveState::Saved, "⌘S in the words saves again")
-  debug_assert(r.body_on_server("ws_personal", open).contains("OFFLINE"), "and on the server")
+  debug_assert(r.app.open_path() == "ideas.md", "another one opens all the same")
+  r.server.net = true
+  r.t.frames(700, ms=16.0)
+  debug_assert(!r.app.offline.untracked() && r.app.save.untracked() == SaveState::Saved, "found again by itself")
+  debug_assert(r.body_on_server("ws_personal", open).contains("OFFLINE"), "sent, though another is open")
   r.t.dispose()
 }
 
@@ -288,9 +280,10 @@ test "a folder moved elsewhere while a save of its document is in flight: never 
   r.autosave()
   debug_assert(r.app.save.untracked() == SaveState::Saving, "a write in flight")
   r.move_notes_elsewhere()
-  // The write went to the old path: refused there, the words kept.
+  // The write went to the old path: refused there, and made again at the new one.
   r.release()
   r.hold.v = false
+  r.release()
   r.t.frames(5)
   debug_assert(r.app.save.untracked() != SaveState::Saving, "not stuck saving")
   r.type_in(1, " SECOND")
@@ -298,25 +291,5 @@ test "a folder moved elsewhere while a save of its document is in flight: never 
   debug_assert(r.app.save.untracked() == SaveState::Saved, "saved at the new path")
   let body = r.body_on_server("ws_personal", "essays/paper-and-ink.md")
   debug_assert(body.contains("FIRST") && body.contains("SECOND"), body)
-  r.t.dispose()
-}
-
-test "a write's failure arriving while the words are being made a new document never drops that create" {
-  // (as after a document's folder went elsewhere with a write of it in flight: the words make a new document, and the
-  // old write's 404 comes after)
-  let r = rig()
-  let ws = r.empty_workspace()
-  r.hold.v = true
-  r.type_in(0, "Words of their own")
-  r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saving, "the create in flight")
-  r.app.on_event(kozo_core::ApiEvent::Failed("doc.write", "no such document"))
-  debug_assert(r.app.save.untracked() == SaveState::Saving, "a write's failure is not the create's")
-  r.hold.v = false
-  r.release()
-  r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saved, "made and written")
-  let docs = r.docs_on_server(ws)
-  debug_assert(docs.length() == 1 && r.body_on_server(ws, docs[0].path).contains("Words of their own"), "one document, the words in it")
   r.t.dispose()
 }

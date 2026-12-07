@@ -160,6 +160,13 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
   // Its own row, followed by its key alone: a change elsewhere in the list reaches only the lines it changes.
   let row = fn() -> Option[kozo_core::TreeRow] { app.row_of(key()) }
   let kind = signals::untracked(key).slice(0, 1)
+  // A document that cannot be opened now (no server in reach, and not on this device): its line fainter.
+  let away = fn() -> Bool {
+    match row() {
+      Some(kozo_core::TreeRow::DocRow(d, _, _)) => !app.available(d.path)
+      _ => false
+    }
+  }
   slot.box(fn(line : view::View) -> Unit {
     line.row(true).align_items(view::Along::Middle).height(tree_row_h).gap(2.0)
     let main = headless::button(
@@ -167,7 +174,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
       fn() {
         match row() {
           Some(kozo_core::TreeRow::FolderRow(_, name, _, open, _)) => if open { "Close folder \{name}" } else { "Open folder \{name}" }
-          Some(kozo_core::TreeRow::DocRow(d, _, _)) => d.title
+          Some(kozo_core::TreeRow::DocRow(d, _, _)) => if app.available(d.path) { d.title } else { "\{d.title}, available when online" }
           Some(kozo_core::TreeRow::MoreRow(_, _, _)) => "Show more"
           None => ""
         }
@@ -186,7 +193,10 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
             app.toggle_folder(path)
           }
           Some(kozo_core::TreeRow::DocRow(d, _, _)) => {
-            app.drawer.set(false)
+            // (one the device does not have, with no server in reach: said, the drawer left as it is)
+            if app.available(d.path) {
+              app.drawer.set(false)
+            }
             app.open_doc(d.path)
           }
           Some(kozo_core::TreeRow::MoreRow(folder, _, _)) => app.load_folder(folder, more=true)
@@ -237,7 +247,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
             "d" => "file-text"
             _ => "more-horizontal"
           }
-          ignore(icons::icon_node(ic, name, size=15.0, ink=fn() { lg::alpha(lg::colors_in(ic).content, if kind == "d" { 0.62 } else { 0.72 }) }))
+          ignore(icons::icon_node(ic, name, size=15.0, ink=fn() { lg::alpha(lg::colors_in(ic).content, if away() { 0.3 } else if kind == "d" { 0.62 } else { 0.72 }) }))
         })
         r.box(fn(w : view::View) -> Unit {
           w.grow(1.0).min_width(0.0)
@@ -254,7 +264,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
             look=lg::words_at(13.5, weight=if kind == "f" { 560 } else { 430 }),
           )
           .allow_ellipsis(true)
-          .ink(fn() { lg::alpha(lg::colors_in(w).content, if kind == "m" { 0.6 } else { 0.92 }) })
+          .ink(fn() { lg::alpha(lg::colors_in(w).content, if away() { 0.42 } else if kind == "m" { 0.6 } else { 0.92 }) })
         })
       },
     )

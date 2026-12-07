@@ -268,7 +268,7 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       if after.edit_text() != words || app.doc.blocks.length() != app.blocks.get().length() || block_shape(after.block) != block_shape(before) {
         app.settle()
       } else {
-        app.sync()
+        app.refresh()
       }
     },
     submitted=fn(words : String) -> Unit {
@@ -357,7 +357,7 @@ fn block_key(app : App, field : ui::Field, id : Int, k : view::Key) -> Bool {
       app.doc.break_undo()
       field.set(f.text)
       field.pick(kozo_core::utf16_of_byte(f.text, f.from), kozo_core::utf16_of_byte(f.text, f.to))
-      app.sync()
+      app.refresh()
       return true
     }
   }
@@ -445,7 +445,7 @@ fn check_box(m : view::View, app : App, id : Int, checked : Bool) -> Unit {
       let i = app.index_of(id)
       if i >= 0 {
         app.doc.toggle_check(i, now=ui::clock_now())
-        app.sync()
+        app.refresh()
       }
     })
     if checked {

@@ -11,9 +11,13 @@
 //                                                     (imported: `import.markdown` / `import.zip`, base64)
 //   tell kozo.sign_in    login_url                    go to a provider's sign-in (auth.providers), and back here
 //   tell kozo.invite_taken                            the invite in the address was used: take it out
-//   tell kozo.unsaved    "1" | ""                     words not yet saved: the page asks before it is left
+//   tell kozo.store      { id, op, … }                the device's store (kozo_core's local.pion): IndexedDB
+//   tell kozo.unsaved    "1" | ""                     words neither on the server nor on the device: the page asks
+//                                                     before it is left
 //   said kozo.answers    [{ id, status, body } | { sse, event } | { upload, status, body } | { import, status, body }
-//                         | { unauthenticated } | { host: "flush" } (the page is hidden or going: save now)]
+//                         | { store: id, ok, … } | { stored | unstored: what another page of the browser wrote }
+//                         | { unauthenticated } | { host: "flush" (the page is hidden or going: save now), "online",
+//                         "offline" (the network), "resumed" (the events followed again after a gap) }]
 //   said kozo.origin     the page's origin
 //   said kozo.invite     the invite secret the page was opened with (`/?invite=…`), or ""
 //
@@ -37,12 +41,12 @@ fn main() -> Unit {
   })
   let app = kozo_ui::App::new(worker, origin=hostapi::app_said("kozo.origin"))
   // The page going away (hidden, closed, navigated from): what is unsaved is written now (`{ host: "flush" }`), and
-  // the page asks before it is left while anything is (`kozo.unsaved`).
-  transport.host_said = Some(fn(name : String, _value : String) { if name == "flush" { app.flush() } })
+  // the page asks before it is left while any words are only in memory (`kozo.unsaved`).
+  transport.host_said = Some(fn(name : String, _value : String) { app.host_said(name) })
   let told_unsaved = [false]
   ignore(ui::on_before_frame(fn() {
     transport.poll()
-    let unsaved = app.doc.dirty() || app.save.untracked() != kozo_ui::SaveState::Saved
+    let unsaved = app.at_risk()
     if unsaved != told_unsaved[0] {
       told_unsaved[0] = unsaved
       hostapi::app_tell("kozo.unsaved", if unsaved { "1" } else { "" })

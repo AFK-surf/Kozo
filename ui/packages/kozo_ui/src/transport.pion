@@ -49,6 +49,11 @@ pub fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo
       self.workspace = ws
       hostapi::app_tell("kozo.subscribe", ws)
     }
+    kozo_core::ApiCmd::Local(l) => {
+      self.next += 1
+      self.pending.set(self.next, cmd)
+      hostapi::app_tell("kozo.store", l.encode(self.next))
+    }
     _ => {
       self.next += 1
       let id = self.next
@@ -115,6 +120,30 @@ pub fn Transport::poll(self : Transport) -> Unit {
           Some(ev) => emit(ev)
           None => ()
         }
+        continue
+      }
+      None => ()
+    }
+    // The device's own store: an answer, or what another page did to it.
+    match a.get_i64("store") {
+      Some(id) => {
+        let asked = self.pending.get(id.to_int())
+        self.pending.remove(id.to_int())
+        match asked {
+          Some(kozo_core::ApiCmd::Local(l)) =>
+          match kozo_core::decode_store(l, a) {
+            Some(ev) => emit(kozo_core::ApiEvent::Local(ev))
+            None => ()
+          }
+          _ => ()
+        }
+        continue
+      }
+      None => ()
+    }
+    match kozo_core::decode_stored(a) {
+      Some(ev) => {
+        emit(kozo_core::ApiEvent::Local(ev))
         continue
       }
       None => ()
