@@ -9,24 +9,27 @@ import java.util.function.BiConsumer;
 
 /**
  * A workspace's event stream ({@code GET /api/v1/workspaces/:ws/events}), followed on a thread of its own, one
- * workspace at a time, as kozo.js's EventSource: each of the four events the program reads handed on by name, the
+ * workspace at a time, as kozo.js's EventSource: each of the events the program reads handed on by name, the
  * stream opened again after it drops (a second, then longer, up to half a minute), and after the session is renewed
  * where it was refused (401).
  */
 public final class Events {
     /** The events the program decodes (server/src/kozo/events/event.gleam). */
-    static final String[] NAMES = {"doc.changed", "doc.moved", "doc.deleted", "workspace.changed"};
+    static final String[] NAMES = {"doc.changed", "doc.moved", "doc.deleted", "folder.moved", "folder.deleted", "workspace.changed"};
 
     private final KozoClient client;
     private final BiConsumer<String, String> said;
+    /** The stream is followed again after a gap: what happened in it went unheard. */
+    private final Runnable resumed;
     private Thread thread;
     private volatile KozoClient.Stream open;
     private String following = "";
 
     /** {@code said(event, data)} for each event, on the stream's thread. */
-    public Events(KozoClient client, BiConsumer<String, String> said) {
+    public Events(KozoClient client, BiConsumer<String, String> said, Runnable resumed) {
         this.client = client;
         this.said = said;
+        this.resumed = resumed;
     }
 
     /** Follows {@code ws} ("" none), letting go of the one followed before. */
@@ -58,6 +61,7 @@ public final class Events {
 
     private void run(String ws) {
         long backoff = 1000;
+        boolean before = false;
         String path = "/api/v1/workspaces/" + Paths.encode(ws) + "/events";
         while (current(ws)) {
             boolean heard = false;
@@ -66,6 +70,8 @@ public final class Events {
                 // refused even after the client renewed the session (it said so): nothing to follow
                 if (s.status == 401 || s.status == 403 || s.status == 404) return;
                 if (s.status == 200 && s.in != null) {
+                    if (before) resumed.run();
+                    before = true;
                     BufferedReader r = new BufferedReader(new InputStreamReader(s.in, StandardCharsets.UTF_8));
                     Sse sse = new Sse();
                     for (String line; current(ws) && (line = r.readLine()) != null; ) {

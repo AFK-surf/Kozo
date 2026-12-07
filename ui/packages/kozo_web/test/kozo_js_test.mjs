@@ -1,35 +1,221 @@
-// kozo.js's keepalive rule, run in node against the file itself:
+// kozo.js and sw.js, run in node against the files themselves:
 //   node ui/packages/kozo_web/test/kozo_js_test.mjs
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { FakeCaches, FakeIndexedDB, IDBKeyRange, channels } from './fake_browser.mjs';
 
 const src = readFileSync(new URL('../web/kozo.js', import.meta.url), 'utf8');
-const H = {};
-const listeners = {};
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
-const ctx = {
-  window: { __mbhost: H, addEventListener: (n, f) => { listeners[n] = f; } },
-  document: {
-    addEventListener: (n, f) => { listeners[n] = f; },
-    createElement: el, head: el(), body: el(), fonts: { addEventListener() {} }, visibilityState: 'visible',
-  },
-  location: { origin: 'https://kozo.example', search: '', pathname: '/', href: 'https://kozo.example/' },
-  history: { replaceState() {} },
-  URLSearchParams, TextEncoder, setTimeout, clearTimeout, console, fetch: () => new Promise(() => {}),
+
+// A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
+const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSource } = {}) => {
+  const H = {};
+  const listeners = {};
+  const on = (n, f) => { (listeners[n] = listeners[n] || []).push(f); };
+  const ctx = {
+    window: { __mbhost: H, addEventListener: on },
+    document: {
+      addEventListener: on,
+      createElement: el, head: el(), body: el(), fonts: { addEventListener() {} }, visibilityState: 'visible',
+    },
+    location: { origin: 'https://kozo.example', search: '', pathname: '/', href: 'https://kozo.example/' },
+    history: { replaceState() {} },
+    URLSearchParams, TextEncoder, AbortController, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, EventSource,
+  };
+  if (idb) ctx.indexedDB = idb;
+  if (Channel) ctx.BroadcastChannel = Channel;
+  ctx.window.document = ctx.document;
+  vm.createContext(ctx);
+  vm.runInContext(src, ctx);
+  const heard = [];
+  const read = () => { const a = H.appCalls.said('kozo.answers'); if (a) heard.push(...JSON.parse(a)); return heard; };
+  const until = async (want) => {
+    for (let i = 0; i < 400; i++) {
+      const found = read().find(want);
+      if (found) { heard.splice(heard.indexOf(found), 1); return found; }
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    throw new Error(`nothing came: ${JSON.stringify(heard)}`);
+  };
+  let id = 0;
+  return {
+    H,
+    heard: read,
+    until,
+    fire: (n) => (listeners[n] || []).forEach((f) => f({})),
+    tell: (n, a) => H.appCalls.tell(n, a),
+    ask: (op, rest = {}) => {
+      const mine = ++id;
+      H.appCalls.tell('kozo.store', JSON.stringify({ id: mine, op, ...rest }));
+      return until((a) => a.store === mine);
+    },
+  };
 };
-ctx.window.document = ctx.document;
-vm.createContext(ctx);
-vm.runInContext(src, ctx);
 
 let failed = 0;
-const check = (label, got, want) => {
-  if (got === want) console.log(`ok   ${label}`);
-  else { console.log(`FAIL ${label}: ${got} (want ${want})`); failed += 1; }
+const check = (label, got, want = true) => {
+  const [g, w] = [JSON.stringify(got), JSON.stringify(want)];
+  if (g === w) console.log(`ok   ${label}`);
+  else { console.log(`FAIL ${label}: ${g} (want ${w})`); failed += 1; }
 };
-const chinese = '字'.repeat(30000); // 30 000 UTF-16 units, 90 000 UTF-8 bytes
-check('an ordinary write never carries keepalive', H.kozoKeepalive('PUT', 'short', false), false);
-check('a small write as the page goes does', H.kozoKeepalive('PUT', 'short', true), true);
-check('a long Chinese body as the page goes does not (UTF-8 bytes over 64 KiB)', H.kozoKeepalive('PUT', chinese, true), false);
-check('a GET never does', H.kozoKeepalive('GET', '', true), false);
+const doc = (key, words, more = {}) => ({ key, seq: 0, dirty: true, updated: 1, head: '{}', body: words, ...more });
+const lin = 'https%3A%2F%2Fkozo.example/usr_1';
+const mira = 'https%3A%2F%2Fkozo.example/usr_10';
+
+// --- keepalive ---
+{
+  const { H } = pageOf();
+  const chinese = '字'.repeat(30000); // 30 000 UTF-16 units, 90 000 UTF-8 bytes
+  check('an ordinary write never carries keepalive', H.kozoKeepalive('PUT', 'short', false), false);
+  check('a small write as the page goes does', H.kozoKeepalive('PUT', 'short', true), true);
+  check('a long Chinese body as the page goes does not (UTF-8 bytes over 64 KiB)', H.kozoKeepalive('PUT', chinese, true), false);
+  check('a GET never does', H.kozoKeepalive('GET', '', true), false);
+}
+
+// --- the store ---
+{
+  const idb = new FakeIndexedDB();
+  const a = pageOf({ idb });
+  const key = `${lin}/ws_1/notes%2F%E7%BA%B8.md`;
+  const r = await a.ask('commit', { put: [doc(key, '纸 "与" 字\r\n'), doc(`${lin}/ws_1/clean.md`, 'x', { dirty: false })], del: [] });
+  check('a commit is kept, each record numbered', [r.ok, r.seqs], [true, [1, 2]]);
+  await a.ask('keep_folder', { key: `${lin}/ws_1/`, value: '{"docs":[]}' });
+  await a.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{}}' });
+  // Another page, later: the same device.
+  const b = pageOf({ idb });
+  const open = await b.ask('open', { owner: lin });
+  check('read again whole where it is unsent, its head only where it is not', open.docs.map((d) => [d.key, d.dirty, d.body]), [[`${lin}/ws_1/clean.md`, false, ''], [key, true, '纸 "与" 字\r\n']]);
+  check('folders too', open.folders.length, 1);
+  check('one document', (await b.ask('get', { key: `${lin}/ws_1/clean.md` })).doc.body, 'x');
+  check('none', (await b.ask('get', { key: 'nothing' })).doc, null);
+  check('who was signed in', (await b.ask('session', { key: 'https%3A%2F%2Fkozo.example' })).value, '{"user":{}}');
+  // Another person on the same device, whose id starts as hers does.
+  const m = await b.ask('open', { owner: mira });
+  check('nothing of it is another person\'s', [m.docs, m.folders], [[], []]);
+  await b.ask('commit', { put: [doc(`${mira}/ws_1/a.md`, 'mira', { dirty: false })], del: [] });
+  await b.ask('forget', { owner: lin });
+  const left = await b.ask('open', { owner: lin });
+  check('signing out forgets what the server has, keeps what it does not', [left.docs.map((d) => d.key), left.folders], [[key], []]);
+  check('and nothing of anyone else\'s', (await b.ask('open', { owner: mira })).docs.length, 1);
+  check('signed out: no session', [(await b.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '' })).ok, (await b.ask('session', { key: 'https%3A%2F%2Fkozo.example' })).value], [true, '']);
+}
+
+// --- two pages ---
+{
+  const idb = new FakeIndexedDB();
+  const Channel = channels();
+  const [a, b] = [pageOf({ idb, Channel }), pageOf({ idb, Channel })];
+  const key = `${lin}/ws_1/a.md`;
+  await a.ask('commit', { put: [doc(key, 'from a')], del: [] });
+  const told = await b.until((x) => x.stored);
+  check('the other page is told what was written', [told.stored.key, told.stored.body, told.stored.seq], [key, 'from a', 1]);
+  const other = `${lin}/ws_1/b.md`;
+  const refused = await b.ask('commit', { put: [doc(other, 'b too'), doc(key, 'from b')], del: [] });
+  check('unsent words of one page are not written over by the other', [refused.ok, refused.clash.map((d) => d.body)], [false, ['from a']]);
+  check('and nothing of that commit is there', (await b.ask('get', { key: other })).doc, null);
+  const merged = await b.ask('commit', { put: [doc(key, 'from a and b', { seq: 1 })], del: [] });
+  check('made on what is there it is kept', merged.ok);
+  const again = await a.ask('commit', { put: [doc(key, 'a on', { seq: 1 })], del: [] });
+  check('and the first page is refused in its turn', again.clash && again.clash[0].seq, 2);
+  // Both at once: one of them, whole.
+  const k2 = `${lin}/ws_1/race.md`;
+  const both = await Promise.all([a.ask('commit', { put: [doc(k2, 'A')], del: [] }), b.ask('commit', { put: [doc(k2, 'B')], del: [] })]);
+  check('two commits at the same moment: one is kept, the other refused', both.map((x) => !!x.ok).sort(), [false, true]);
+  // Let go of: told, with where it went; not where the other page has written since.
+  await b.ask('commit', { put: [doc(`${lin}/ws_1/c.md`, 'from a and b')], del: [{ key, to: `${lin}/ws_1/c.md`, seq: 2 }] });
+  const gone = await a.until((x) => x.unstored);
+  check('a renamed one is told', [gone.unstored, gone.to], [key, `${lin}/ws_1/c.md`]);
+  await a.ask('commit', { put: [], del: [{ key: `${lin}/ws_1/c.md`, to: '', seq: 0 }] });
+  check('unsent words another page has there are not deleted', (await a.ask('get', { key: `${lin}/ws_1/c.md` })).doc.body, 'from a and b');
+}
+
+// --- best effort ---
+{
+  const a = pageOf();
+  const r = await a.ask('commit', { put: [doc('k', 'x')], del: [] });
+  check('no IndexedDB: answered, not thrown', [r.ok, typeof r.error], [false, 'string']);
+  check('opened all the same', (await a.ask('open', { owner: lin })).ok, false);
+  const idb = new FakeIndexedDB();
+  idb.broken = 'a private window';
+  check('one that does not open', (await pageOf({ idb }).ask('commit', { put: [doc('k', 'x')], del: [] })).ok, false);
+  const full = new FakeIndexedDB();
+  const p = pageOf({ idb: full });
+  await p.ask('commit', { put: [doc(`${lin}/w/old.md`, 'o'.repeat(500), { dirty: false }), doc(`${lin}/w/mine.md`, 'unsent')], del: [] });
+  full.room = 700;
+  const made = await p.ask('commit', { put: [doc(`${lin}/w/new.md`, 'n'.repeat(300))], del: [] });
+  check('full: room is made of what the server has', [made.ok, (await p.ask('get', { key: `${lin}/w/old.md` })).doc, (await p.ask('get', { key: `${lin}/w/mine.md` })).doc.body], [true, null, 'unsent']);
+  const no = await p.ask('commit', { put: [doc(`${lin}/w/huge.md`, 'h'.repeat(5000))], del: [] });
+  check('no room at all: said, and what is there stays', [no.ok, no.error, (await p.ask('get', { key: `${lin}/w/new.md` })).doc.body.length], [false, 'QuotaExceededError', 300]);
+  full.room = Infinity;
+  check('room again: kept again', (await p.ask('commit', { put: [doc(`${lin}/w/huge.md`, 'h')], del: [] })).ok);
+}
+
+// --- the network ---
+{
+  const a = pageOf();
+  a.fire('offline');
+  a.fire('online');
+  check('the browser\'s offline and online are said', a.heard().map((x) => x.host), ['offline', 'online']);
+  const reply = (status, body = '{}') => ({ status, ok: status >= 200 && status < 300, text: async () => body });
+  const ask = (p) => { p.tell('kozo.request', JSON.stringify({ id: 1, method: 'PUT', path: '/api/v1/x', body: '{}' })); return p.until((x) => x.id === 1); };
+  const down = pageOf({ fetched: async () => { throw new TypeError('Failed to fetch'); } });
+  const r = await ask(down);
+  check('no network: status 0, offline', [r.status, JSON.parse(r.body).code], [0, 'offline']);
+  // The 15 minutes are over, and the renewal finds no server: offline, never signed out.
+  for (const [what, renew] of [['finds no network', async () => { throw new TypeError('x'); }], ['finds a server in trouble', async () => reply(502)]]) {
+    const p = pageOf({ fetched: (path) => (path === '/auth/refresh' ? renew() : Promise.resolve(reply(401))) });
+    const got = await ask(p);
+    check(`a session renewal that ${what}: offline, not signed out`, [got.status, p.heard().some((x) => x.unauthenticated)], [0, false]);
+  }
+  const over = pageOf({ fetched: async () => reply(401) });
+  const last = await ask(over);
+  check('one that is refused ends the session', [last.status, over.heard().some((x) => x.unauthenticated)], [401, true]);
+  let source;
+  const p = pageOf({ EventSource: class { constructor() { source = this; this.on = {}; } addEventListener(n, f) { this.on[n] = f; } close() {} } });
+  p.tell('kozo.subscribe', 'ws_1');
+  check('every event the program reads is followed', Object.keys(source.on), ['doc.changed', 'doc.moved', 'doc.deleted', 'folder.moved', 'folder.deleted', 'workspace.changed']);
+  source.onopen();
+  const before = p.heard().length;
+  source.onopen();
+  check('followed again after a gap: said', [before, p.heard().map((x) => x.host)], [0, ['resumed']]);
+}
+
+// --- sw.js ---
+{
+  const on = {};
+  let net = (path) => new Response(`server:${path}`);
+  const origin = 'https://kozo.example';
+  const waits = [];
+  const ctx = {
+    self: { addEventListener: (n, f) => { on[n] = f; }, location: { href: `${origin}/sw.js`, origin }, skipWaiting() {}, clients: { claim() {} } },
+    caches: new FakeCaches(), Response, URL, setTimeout, console,
+    fetch: async (r) => { const u = new URL(typeof r === 'string' ? r : r.url); return net(u.pathname); },
+  };
+  vm.createContext(ctx);
+  vm.runInContext(readFileSync(new URL('../web/sw.js', import.meta.url), 'utf8'), ctx);
+  const get = async (path, { mode = 'cors', clientId = 'c1', resultingClientId = '', method = 'GET' } = {}) => {
+    let answer = null;
+    on.fetch({ request: { url: origin + path, method, mode }, clientId, resultingClientId, respondWith: (p) => { answer = p; } });
+    if (!answer) return 'the browser\'s own';
+    try { return await (await answer).text(); } catch (_) { return 'no answer'; }
+  };
+  const keep = (files) => { on.message({ data: { keep: files }, waitUntil: (p) => waits.push(p) }); return waits.pop(); };
+  check('the API, sign-in, shares and writes are left alone', [await get('/api/v1/auth/me'), await get('/auth/github', { mode: 'navigate' }), await get('/s/tok', { mode: 'navigate' }), await get('/x', { method: 'PUT' })], Array(4).fill('the browser\'s own'));
+  await keep([`${origin}/host.js`, `${origin}/kozo_web.wasm`, `${origin}/api/v1/auth/me`, 'https://elsewhere.example/x.js', `${origin}/fonts/a.woff2`]);
+  check('online: the server\'s', [await get('/', { mode: 'navigate' }), await get('/host.js')], ['server:/', 'server:/host.js']);
+  net = () => { throw new TypeError('offline'); };
+  check('offline: the page and its files as kept, an invite link\'s too', [await get('/?invite=x', { mode: 'navigate', resultingClientId: 'c2' }), await get('/kozo_web.wasm', { clientId: 'c2' }), await get('/other.js')], ['server:/', 'server:/kozo_web.wasm', 'no answer']);
+  net = (path) => new Response(`new:${path}`);
+  check('a page opened offline stays one build as the server comes back', await get('/host.js', { clientId: 'c2' }), 'server:/host.js');
+  check('the next page is the new one', await get('/host.js', { clientId: 'c3' }), 'new:/host.js');
+  net = (path) => (path === '/host.js' ? new Response('', { status: 500 }) : new Response(`half:${path}`));
+  await keep([`${origin}/host.js`]);
+  net = () => { throw new TypeError('offline'); };
+  check('a set not got whole replaces nothing', await get('/', { mode: 'navigate' }), 'server:/');
+  net = () => new Response('', { status: 502 });
+  check('a proxy with no server behind it: as offline', await get('/', { mode: 'navigate' }), 'server:/');
+}
+
 if (failed) process.exit(1);
-console.log('kozo.js: all passed');
+console.log('kozo.js, sw.js: all passed');
+process.exit(0);

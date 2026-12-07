@@ -72,6 +72,13 @@ public final class KozoCore {
     private volatile String invite = "";
     private volatile String mediaRoot = "";
     private volatile String fontsDir = "";
+    /** The device's store (null: none, everything is answered as not kept), and its one thread: in order. */
+    private volatile LocalStore store;
+    private final ExecutorService storing = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "kozo-store");
+        t.setDaemon(true);
+        return t;
+    });
 
     public KozoCore(Platform platform, String origin, String token, String cookies) {
         this.platform = platform;
@@ -93,7 +100,8 @@ public final class KozoCore {
             }
         });
         client.setOrigin(origin);
-        events = new Events(client, (name, data) -> answer(Json.object("sse", data, "event", name)));
+        events = new Events(client, (name, data) -> answer(Json.object("sse", data, "event", name)),
+                () -> host("resumed"));
     }
 
     public KozoClient client() {
@@ -110,6 +118,15 @@ public final class KozoCore {
 
     public void setFontsDir(String dir) {
         fontsDir = dir;
+    }
+
+    public void setStore(LocalStore s) {
+        store = s;
+    }
+
+    /** Something of the host's the program should know: the network is there ({@code online}) or gone. */
+    public void host(String what) {
+        answer(Json.object("host", what, "value", ""));
     }
 
     /** The program asks for something it reads (on its own thread: answered from memory, at once). */
@@ -135,6 +152,7 @@ public final class KozoCore {
     public void tell(String name, String arg) {
         switch (name) {
             case "kozo.request": request(arg); break;
+            case "kozo.store": keep(arg); break;
             case "kozo.subscribe":
                 workspace = arg;
                 events.follow(arg);
@@ -159,6 +177,14 @@ public final class KozoCore {
         platform.wake();
     }
 
+    private void keep(String arg) {
+        LocalStore s = store;
+        storing.execute(() -> {
+            String a = (s == null ? new LocalStore(null) : s).answer(arg);
+            answer(a);
+        });
+    }
+
     private void request(String arg) {
         Object r;
         try {
@@ -179,8 +205,9 @@ public final class KozoCore {
                 keptToken = token;
                 platform.keepToken(token);
             }
-            if (path.equals("/auth/logout")) {
-                // signed out here whatever the server said: nothing of the session stays on the device
+            if (path.equals("/auth/logout") && res.status != 0) {
+                // signed out here whatever the server said (unreached it is still signed in, and says so): nothing of
+                // the session stays on the device
                 jar.clear();
                 useToken("");
             }
@@ -321,5 +348,6 @@ public final class KozoCore {
     public void close() {
         events.stop();
         pool.shutdownNow();
+        storing.shutdown();
     }
 }

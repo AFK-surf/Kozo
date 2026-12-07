@@ -5,6 +5,7 @@
 //   tell kozo.request    { id, method, path, body, save }   as on the web (HTTP on a background pool, the session's
 //                                                       cookies or the API token; an export is saved with the
 //                                                       system's file picker, answering `{ name }` only)
+//   tell kozo.store      { id, op, … }                the device's store, as on the web: files of the app's own
 //   tell kozo.subscribe  workspace id                 its SSE stream, on a thread of its own
 //   tell kozo.pick       workspace id                 the system's document picker: media streamed to `PUT …/assets`,
 //                                                     .md / .zip imported
@@ -68,7 +69,7 @@ pub fn main() -> Unit {
       } else {
         app.pending_invite.v = value
       }
-      _ => ()
+      _ => app.host_said(name)
     }
   })
   ui::run(
