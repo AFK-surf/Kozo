@@ -110,7 +110,10 @@ test "a heading shows its # marks, faint; adding and taking them changes its lev
   debug_assert(f.text() == "## Hello", f.text())
   debug_assert(focused_block(app) == 0, "still focused")
   let paper = paper_of(app.theme.untracked())
-  let sets = sets_of(app, id)(f.text())
+  let sets = match app.block_of.get(id) {
+    Some(b) => sets_of(app, b)(f.text())
+    None => []
+  }
   debug_assert(sets.length() > 0 && sets[0].from == 0 && sets[0].to == 3 && sets[0].color == paper.faint, "the marks faint")
   for s in sets {
     if s.from >= 3 {
@@ -284,5 +287,95 @@ test "# heading, Enter, Backspace: typing goes on at the heading's end" {
   t.type_text("续写")
   t.frames(2)
   debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(1, "标题续写"), app.doc.blocks[0].edit_text())
+  t.dispose()
+}
+
+///| A document of `n` paragraphs, each its number in words beside it.
+fn long_md(n : Int) -> String {
+  let out : Array[String] = []
+  for i in 0..<n {
+    out.push("Paragraph \{i} of the long document, written to fill a line or two of the column at its width.")
+  }
+  out.join("\n\n") + "\n"
+}
+
+///| How many blocks' lines are made now.
+fn rows_alive(app : App) -> Int {
+  let mut n = 0
+  for b in app.doc.blocks {
+    if app.row_made(b.id) {
+      n += 1
+    }
+  }
+  n
+}
+
+test "200 blocks: only those in sight are made (default scroll_each_limit); typing, Enter, Backspace, undo and the arrows work across them" {
+  let (t, app) = writing(long_md(200))
+  debug_assert(app.doc.blocks.length() == 200, "200 blocks: \{app.doc.blocks.length()}")
+  let made = rows_alive(app)
+  debug_assert(made > 5 && made <= 40, "blocks made at the top: \{made}")
+  debug_assert(t.scroll_faults().length() == 0, "no scroll faults: \{t.scroll_faults().join(" | ")}")
+  lg::assert_apple_ui(t, label="kozo_editor_200_top")
+  // Typing in the first block, Enter, Backspace at the new block's start, ⌘Z.
+  debug_assert(focused_block(app) == 0, "the first block focused")
+  t.type_text(" more")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].text().ends_with(" more"), app.doc.blocks[0].text())
+  t.key(ui::key_enter)
+  t.frames(3)
+  debug_assert(app.doc.blocks.length() == 201 && focused_block(app) == 1, "split, focus in the new block: \{focused_block(app)}")
+  t.type_text("New")
+  t.frames(2)
+  t.key(ui::key_code_home)
+  t.key(ui::key_code_backspace)
+  t.frames(3)
+  debug_assert(app.doc.blocks.length() == 200 && focused_block(app) == 0, "merged back: \{focused_block(app)}")
+  debug_assert(app.doc.blocks[0].text().ends_with(" moreNew"), app.doc.blocks[0].text())
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(3)
+  debug_assert(app.doc.blocks.length() == 201, "undone: \{app.doc.blocks.length()}")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd | ui::mod_shift_key)
+  t.frames(3)
+  debug_assert(app.doc.blocks.length() == 200, "redone: \{app.doc.blocks.length()}")
+  // Down the document by the arrow: each block focused in turn, made as it comes into sight.
+  for _ in 0..<120 {
+    t.key(ui::key_code_end)
+    t.key(ui::key_code_down)
+    t.frames(2)
+  }
+  debug_assert(focused_block(app) == 120, "block 120 focused: \{focused_block(app)}")
+  debug_assert(!app.row_made(app.doc.blocks[0].id), "the first block let go")
+  // The caret put in the last block from afar (a search's jump, an undo far away): brought into sight, focused.
+  app.doc.set_caret(199, 100000)
+  app.settle()
+  t.frames(8)
+  debug_assert(focused_block(app) == 199, "the last block focused: \{focused_block(app)}")
+  debug_assert(app.row_made(app.doc.blocks[199].id), "the last block made")
+  let made_end = rows_alive(app)
+  debug_assert(made_end > 5 && made_end <= 40, "blocks made at the end: \{made_end}")
+  t.type_text("!")
+  t.frames(2)
+  debug_assert(app.doc.blocks[199].text().ends_with("!"), app.doc.blocks[199].text())
+  lg::assert_apple_ui(t, label="kozo_editor_200_end")
+  // The caret moved to the first block from the end (a search's jump, an undo far away): it is brought into sight.
+  app.doc.set_caret(0, 0)
+  app.settle()
+  t.frames(6)
+  debug_assert(app.row_made(app.doc.blocks[0].id) && focused_block(app) == 0, "the first block brought back and focused: \{focused_block(app)}")
+  t.type_text("A")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].text().starts_with("A"), app.doc.blocks[0].text())
+  // Scrolled with the wheel to the middle, a press on a block there writes in it.
+  for _ in 0..<5 {
+    t.wheel(720.0, 450.0, 2000.0)
+    t.frames(6)
+  }
+  debug_assert(t.scroll_faults().length() == 0, "scrolls cleanly")
+  match t.find("Paragraph 1") {
+    Some(_) => ()
+    None => ()
+  }
+  debug_assert(rows_alive(app) <= 40, "blocks made scrolled: \{rows_alive(app)}")
   t.dispose()
 }

@@ -11,36 +11,36 @@ subdir = "packages/diff"
 [[package]]
 name = "film"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/film"
 
 [[package]]
 name = "headless"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/headless"
 
 [[package]]
 name = "host"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/host"
 
 [[package]]
 name = "hostapi"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/hostapi"
 
 [[package]]
 name = "icons"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/icons"
 
 [[package]]
@@ -53,55 +53,55 @@ subdir = "packages/json"
 [[package]]
 name = "lg"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/lg"
 
 [[package]]
 name = "motion"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/motion"
 
 [[package]]
 name = "player"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/player"
 
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/signals"
 
 [[package]]
 name = "text"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/text"
 
 [[package]]
 name = "ui"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/ui"
 
 [[package]]
 name = "utf16"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/utf16"
 
 [[package]]
 name = "view"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:3a136dd02da40b5ad553e6822600102f596da18d"
-rev = "3a136dd02da40b5ad553e6822600102f596da18d"
+ref = "rev:29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
+rev = "29e8a0989b62a2fc130de3f995cd25f7fb91f62b"
 subdir = "packages/view"
