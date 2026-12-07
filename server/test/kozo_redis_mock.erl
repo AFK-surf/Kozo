@@ -30,7 +30,9 @@ start(Mode, Password) ->
 
 port({Port, _, _}) -> Port.
 
-%% none | down | failing | stalled
+%% none | down | failing | stalled | garbage | refuse:<text> (HSET of a key
+%% holding <text> answers an error)
+set_fault({_, Db, _}, <<"refuse:", Text/binary>>) -> call(Db, {fault, {refuse, Text}}), nil;
 set_fault({_, Db, _}, Fault) -> call(Db, {fault, binary_to_atom(Fault)}), nil.
 
 flush({_, Db, _}) -> call(Db, flush), nil.
@@ -76,7 +78,10 @@ conn(S, Db, Buf, Authed) ->
                         {{redis_error, <<"NOAUTH Authentication required.">>}, false};
                     _ -> {call(Db, {cmd, [Upper | tl(Args)]}), Authed}
                 end,
-            gen_tcp:send(S, reply(Reply)),
+            case call(Db, fault) of
+                garbage -> gen_tcp:send(S, <<"$x\r\n">>);
+                _ -> gen_tcp:send(S, reply(Reply))
+            end,
             conn(S, Db, Rest, Authed1);
         {more, _} ->
             case gen_tcp:recv(S, 0) of
@@ -132,12 +137,20 @@ handle({cmd, [Name | _] = Cmd}, Db0) ->
     Db = Db0#db{log = [Name | Db0#db.log]},
     case Db#db.fault of
         failing -> {{redis_error, <<"ERR injected failure">>}, Db};
-        _ ->
-            try command(Cmd, Db)
-            catch _:Why:St ->
-                    io:format(standard_error, "mock: ~p ~p~n", [Why, St]),
-                    {{redis_error, <<"ERR syntax error">>}, Db}
-            end
+        {refuse, Text} when Name =:= <<"HSET">> ->
+            [_, Key | _] = Cmd,
+            case binary:match(Key, Text) of
+                nomatch -> run(Cmd, Db);
+                _ -> {{redis_error, <<"ERR value too large">>}, Db}
+            end;
+        _ -> run(Cmd, Db)
+    end.
+
+run(Cmd, Db) ->
+    try command(Cmd, Db)
+    catch _:Why:St ->
+            io:format(standard_error, "mock: ~p ~p~n", [Why, St]),
+            {{redis_error, <<"ERR syntax error">>}, Db}
     end.
 
 flushed(Db) ->
@@ -165,6 +178,16 @@ command([<<"HSET">>, K | FVs], Db) ->
     H0 = maps:get(K, Db#db.hashes, #{}),
     {H, New} = hset(FVs, H0, 0),
     {{integer, New}, Db#db{hashes = (Db#db.hashes)#{K => H}}};
+command([<<"HDEL">>, K | Fs], Db) ->
+    H0 = maps:get(K, Db#db.hashes, #{}),
+    H = maps:without(Fs, H0),
+    Hs = case map_size(H) of 0 -> maps:remove(K, Db#db.hashes); _ -> (Db#db.hashes)#{K => H} end,
+    {{integer, map_size(H0) - map_size(H)}, Db#db{hashes = Hs}};
+command([<<"SCARD">>, K], Db) -> {{integer, length(maps:get(K, Db#db.sets, []))}, Db};
+command([<<"EVAL">>, Script, NumKeys | Rest], Db) ->
+    {Keys, Args} = lists:split(binary_to_integer(NumKeys), Rest),
+    [Name | _] = binary:split(Script, <<"\n">>),
+    script(Name, Keys, Args, Db);
 command([<<"HMGET">>, K | Fs], Db) ->
     H = maps:get(K, Db#db.hashes, #{}),
     {{array, [case maps:find(F, H) of {ok, V} -> {bulk, V}; error -> null end || F <- Fs]}, Db};
@@ -197,7 +220,9 @@ command([<<"SADD">>, K | Ms], Db) ->
     {{integer, length(S) - length(S0)}, Db#db{sets = (Db#db.sets)#{K => S}}};
 command([<<"SREM">>, K | Ms], Db) ->
     S0 = maps:get(K, Db#db.sets, []),
-    {{integer, length(S0) - length(S0 -- Ms)}, Db#db{sets = (Db#db.sets)#{K => S0 -- Ms}}};
+    S = S0 -- Ms,
+    Ss = case S of [] -> maps:remove(K, Db#db.sets); _ -> (Db#db.sets)#{K => S} end,
+    {{integer, length(S0) - length(S)}, Db#db{sets = Ss}};
 command([<<"SMEMBERS">>, K], Db) ->
     {{array, [{bulk, M} || M <- maps:get(K, Db#db.sets, [])]}, Db};
 command([<<"SEARCH.CREATE">> | Args], Db = #db{mode = upstash}) -> create(upstash, Args, Db);
@@ -226,6 +251,33 @@ command([<<"FT.SEARCH">>, Name, Query | Opts], Db = #db{mode = redisearch}) ->
     end;
 command([Name | _], Db) ->
     {{redis_error, <<"ERR unknown command '", Name/binary, "', with args beginning with: ">>}, Db}.
+
+%% The scripts Kozo sends, known by their first line, done as Lua would.
+script(<<"-- kozo:assets v1">>, [DocKey, AllKey], [Prefix, Path, New], Db0) ->
+    H = maps:get(DocKey, Db0#db.hashes, #{}),
+    Old = words(maps:get(<<"assets">>, H, <<>>)),
+    Db1 = lists:foldl(fun(Hash, D) -> element(2, command([<<"SREM">>, <<Prefix/binary, Hash/binary>>, Path], D)) end, Db0, Old),
+    Db2 = lists:foldl(fun(Hash, D) ->
+                              {_, D1} = command([<<"SADD">>, <<Prefix/binary, Hash/binary>>, Path], D),
+                              element(2, command([<<"SADD">>, AllKey, Hash], D1))
+                      end, Db1, words(New)),
+    {_, Db3} = case New of
+                   <<>> -> command([<<"HDEL">>, DocKey, <<"assets">>], Db2);
+                   _ -> command([<<"HSET">>, DocKey, <<"assets">>, New], Db2)
+               end,
+    {{integer, 1}, Db3};
+script(<<"-- kozo:unlock v1">>, [Lock], [Token], Db) ->
+    case maps:find(Lock, Db#db.strings) of
+        {ok, Token} -> command([<<"DEL">>, Lock], Db);
+        _ -> {{integer, 0}, Db}
+    end;
+script(<<"-- kozo:renew v1">>, [Lock], [Token, _Secs], Db) ->
+    case maps:find(Lock, Db#db.strings) of
+        {ok, Token} -> {{integer, 1}, Db};
+        _ -> {{integer, 0}, Db}
+    end;
+script(Name, _, _, Db) ->
+    {{redis_error, <<"ERR unknown script: ", Name/binary>>}, Db}.
 
 bool(true) -> 1;
 bool(false) -> 0.
@@ -272,7 +324,7 @@ create(Dialect, [Name, <<"ON">>, <<"HASH">>, <<"PREFIX">>, <<"1">>, Prefix | Res
     end.
 
 schema([F, T | Rest], Acc) when T =:= <<"TEXT">>; T =:= <<"KEYWORD">>; T =:= <<"TAG">> ->
-    {Mods, Rest1} = lists:splitwith(fun(A) -> lists:member(A, [<<"NOSTEM">>, <<"WEIGHT">>, <<"5">>, <<"NOTOKENIZE">>]) end, Rest),
+    {Mods, Rest1} = lists:splitwith(fun(A) -> lists:member(A, [<<"NOSTEM">>, <<"WEIGHT">>, <<"5">>, <<"NOTOKENIZE">>, <<"CASESENSITIVE">>]) end, Rest),
     _ = Mods,
     schema(Rest1, Acc#{F => T});
 schema([], Acc) -> Acc.

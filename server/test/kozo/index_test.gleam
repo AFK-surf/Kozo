@@ -18,8 +18,10 @@ import kozo/app
 import kozo/auth/context
 import kozo/auth/session
 import kozo/config
+import kozo/doc/service
 import kozo/http/router
 import kozo/index/index.{type Index}
+import kozo/index/reconcile
 import kozo/index/redis
 import kozo/index/tokenize
 import kozo/redis_mock.{type Mock}
@@ -125,6 +127,8 @@ type Api {
     reads: Subject(String),
     index: Option(Index),
     mock: Option(Mock),
+    /// The owner's web access token.
+    access: String,
   )
 }
 
@@ -251,6 +255,7 @@ fn setup(mode: Option(String)) -> Api {
     reads:,
     index: idx,
     mock:,
+    access: lin.access,
   )
 }
 
@@ -625,10 +630,260 @@ pub fn assets_in_use_come_from_the_index_test() {
   let #(status, answer) = api.rest(Delete, "/assets/" <> hash, None)
   assert status == 409
   assert string.contains(answer, "\"paths\":[\"pic.md\"]")
-  let #(status, _) = api.rest(Delete, "/assets/" <> hash <> "?force=true", None)
+  // The set follows the document: moved, then no longer mentioning it.
+  let #(status, _) =
+    api.rest(
+      Post,
+      "/doc/move",
+      Some(
+        json.object([
+          #("from", json.string("pic.md")),
+          #("to", json.string("pics/")),
+        ]),
+      ),
+    )
+  assert status == 200
+  let #(status, answer) = api.rest(Delete, "/assets/" <> hash, None)
+  assert status == 409
+  assert string.contains(answer, "\"paths\":[\"pics/pic.md\"]")
+  let #(status, _) =
+    api.rest(
+      Post,
+      "/doc/edit",
+      Some(
+        json.object([
+          #("path", json.string("pics/pic.md")),
+          #(
+            "edits",
+            json.preprocessed_array([
+              json.object([
+                #("old_text", json.string("![](assets/ab/" <> hash <> ".png)")),
+                #("new_text", json.string("no picture")),
+              ]),
+            ]),
+          ),
+        ]),
+      ),
+    )
+  assert status == 200
+  let #(status, _) = api.rest(Delete, "/assets/" <> hash, None)
   assert status == 200
   redis_mock.stop(mock)
 }
+
+pub fn index_words_are_capped_test() {
+  assert tokenize.cap_words("ab cd ef", 5) == "ab cd"
+  assert tokenize.cap_words("ab cd ef", 4) == "ab"
+  assert tokenize.cap_words("abcdef", 3) == ""
+  // 200 KiB of Chinese becomes at most 128 KiB of words, asset hashes kept.
+  let hash = "cd" <> string.repeat("1", 62)
+  let content =
+    "![](assets/cd/" <> hash <> ".png)\n" <> string.repeat("纸与字的故事", 12_000)
+  let commands =
+    index.put_commands(
+      "ws_A",
+      service.Doc(
+        path: "big.md",
+        content:,
+        rev: "r",
+        size: 1,
+        mtime_ms: 1,
+        title: "Big",
+        font: None,
+        tags: [],
+        assets: [#(hash, "png")],
+      ),
+    )
+  let assert [_, ["HSET", _, ..fields], ..] = commands
+  let assert Ok(body) = field_of(fields, "search_body")
+  assert bit_array.byte_size(<<body:utf8>>) <= index.body_words_bytes
+  assert string.starts_with(body, hash <> " ")
+}
+
+fn field_of(fields: List(String), name: String) -> Result(String, Nil) {
+  case fields {
+    [n, v, ..] if n == name -> Ok(v)
+    [_, _, ..rest] -> field_of(rest, name)
+    _ -> Error(Nil)
+  }
+}
+
+/// A document created while the storage is being listed is not a ghost; one
+/// deleted between the listing and its read is dropped, never indexed empty.
+pub fn reconcile_races_with_writes_test() {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  seed(api)
+  wait_ready(api, api.ws_id)
+  let files = context.workspace_storage(api.root, api.ws_id)
+  let plain = service.workspace(api.ws_id, files, fn(_) { Nil }, fn(_) { Nil })
+  // Not indexed yet: the rebuild will read it, and it vanishes right then.
+  let assert Ok(_) = files.write_atomic("vanish.md", <<"# Vanish\n":utf8>>)
+  let once = process.new_subject()
+  process.send(once, Nil)
+  let racing =
+    service.Workspace(
+      ..plain,
+      storage: port.Storage(
+        ..files,
+        list: fn(dir) {
+          let listed = files.list(dir)
+          case dir, process.receive(once, 0) {
+            "", Ok(_) -> {
+              // A request creates a document right after the root was listed.
+              let assert Ok(_) =
+                files.write_atomic("late.md", <<"# Late\n\nlatecomer\n":utf8>>)
+              let assert Ok(doc) = service.get(plain, "late.md")
+              index.indexer(idx, api.ws_id).put(doc)
+              process.sleep(50)
+              Nil
+            }
+            _, _ -> Nil
+          }
+          listed
+        },
+        read_all: fn(at) {
+          case at {
+            "vanish.md" -> {
+              let _ = files.delete(at)
+              Error(port.NotFound)
+            }
+            _ -> files.read_all(at)
+          }
+        },
+      ),
+    )
+  let assert Ok(outcome) = reconcile.run(idx, racing)
+  assert outcome.removed == 0
+  wait_hits(api, "latecomer", ["late.md"], 50)
+  let assert Ok(redis.Array([])) =
+    redis.command(idx.client, ["HGETALL", index.doc_key(api.ws_id, "vanish.md")])
+  let #(_, answer) = api.rest(Get, "/docs?recursive=false", None)
+  assert !string.contains(answer, "vanish.md")
+  assert string.contains(answer, "late.md")
+  redis_mock.stop(mock)
+}
+
+pub fn one_refused_document_does_not_stop_the_rest_test() {
+  let api = setup(Some("upstash"))
+  let assert Some(mock) = api.mock
+  seed(api)
+  wait_ready(api, api.ws_id)
+  let files = context.workspace_storage(api.root, api.ws_id)
+  let assert Ok(_) = files.write_atomic("bad.md", <<"# Bad\n\nunlucky\n":utf8>>)
+  let assert Ok(_) = files.write_atomic("good.md", <<"# Good\n\nlucky\n":utf8>>)
+  redis_mock.set_fault(mock, "refuse:bad.md")
+  let #(status, answer) = api.rest(Post, "/index/rebuild", None)
+  assert status == 200
+  assert string.contains(answer, "\"skipped\":1")
+  redis_mock.set_fault(mock, "none")
+  let #(_, answer) = api.rest(Get, "/search?q=lucky", None)
+  assert paths(answer, "hits") == ["good.md"]
+  redis_mock.stop(mock)
+}
+
+/// A build that cannot run is not started again by every request.
+pub fn failed_builds_cool_down_test() {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  seed(api)
+  let lock = index.lock_key(api.ws_id)
+  let assert Ok(_) = redis.command(idx.client, ["SET", lock, "someone"])
+  let #(status, _) = api.rest(Get, "/search?q=quick", None)
+  assert status == 503
+  process.sleep(100)
+  let assert Ok(redis.Bulk("1")) =
+    redis.command(idx.client, ["GET", index.cooldown_key(api.ws_id)])
+  let assert Ok(_) = redis.command(idx.client, ["DEL", lock])
+  // Still cooling down: no build, however many requests.
+  let #(status, _) = api.rest(Get, "/search?q=quick", None)
+  assert status == 503
+  process.sleep(100)
+  let assert Ok(False) = index.ready(idx, api.ws_id)
+  let assert Ok(_) =
+    redis.command(idx.client, ["DEL", index.cooldown_key(api.ws_id)])
+  wait_ready(api, api.ws_id)
+  // A replica that finds the workspace freshly reconciled leaves it.
+  let ws =
+    service.workspace(
+      api.ws_id,
+      context.workspace_storage(api.root, api.ws_id),
+      fn(_) { Nil },
+      fn(_) { Nil },
+    )
+  let slow = index.Index(..idx, reconcile_ms: 3_600_000)
+  let assert Ok(None) = reconcile.run_periodic(slow, ws)
+  redis_mock.stop(mock)
+}
+
+/// A deleted workspace's text does not stay in Redis.
+pub fn deleted_workspaces_leave_redis_test() {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  seed(api)
+  let hash = "ef" <> string.repeat("2", 62)
+  let _ =
+    create(api, api.ws_id, "", "Pic", "![](assets/ef/" <> hash <> ".png)\n")
+  wait_ready(api, api.ws_id)
+  wait_ready(api, api.other_ws)
+  let mine = fn() {
+    redis_mock.keys(mock) |> list.filter(string.contains(_, api.ws_id))
+  }
+  assert mine() != []
+  let req =
+    simulate.request(Delete, "/api/v1/workspaces/" <> api.ws_id)
+    |> request.set_header("cookie", session.access_cookie <> "=" <> api.access)
+  assert router.handle(req, api.services).status == 200
+  assert mine() == []
+  let assert Ok(redis.Array(left)) =
+    redis.command(idx.client, ["SMEMBERS", index.workspaces_key])
+  assert !list.contains(left, redis.Bulk(api.ws_id))
+  // The periodic pass removes a workspace that is gone however it went.
+  let theirs = fn() {
+    redis_mock.keys(mock) |> list.filter(string.contains(_, api.other_ws))
+  }
+  assert theirs() != []
+  reconcile.sweep(idx, fn(_) { Error(Nil) })
+  assert theirs() == []
+  redis_mock.stop(mock)
+}
+
+/// The client never shows its password, survives garbage and comes back
+/// after a crash, rebuilding what it may have lost.
+pub fn the_client_keeps_secrets_and_recovers_test() {
+  let api = setup(Some("upstash"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  seed(api)
+  wait_ready(api, api.ws_id)
+  assert !string.contains(status_text(idx.client), "s3cret")
+  // A reply that is not RESP: the connection is dropped, not the process.
+  let before = worker(idx.client)
+  redis_mock.set_fault(mock, "garbage")
+  let assert Error(_) = redis.command(idx.client, ["PING"])
+  redis_mock.set_fault(mock, "none")
+  wait_connected(api)
+  assert worker(idx.client) == before
+  // A crash: restarted, and every indexed workspace is rebuilt.
+  kill_worker(idx.client)
+  wait_connected(api)
+  assert worker(idx.client) != before
+  wait_until(fn() { index.ready(idx, api.ws_id) == Ok(False) }, 300)
+  wait_hits(api, "quick", ["quick-brown-fox.md", "notes/daily/monday.md"], 300)
+  redis_mock.stop(mock)
+}
+
+@external(erlang, "kozo_index_test_ffi", "status_text")
+fn status_text(client: redis.Client) -> String
+
+@external(erlang, "kozo_index_test_ffi", "kill_worker")
+fn kill_worker(client: redis.Client) -> Nil
+
+@external(erlang, "kozo_index_test_ffi", "worker")
+fn worker(client: redis.Client) -> process.Pid
 
 fn wait_connected(api: Api) -> Nil {
   let assert Some(idx) = api.index

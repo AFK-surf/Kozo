@@ -7,7 +7,7 @@
 %% split on or give a meaning to, so it is one term on Upstash (Tantivy) and on
 %% RediSearch alike.
 -export([index_words/2, query_words/1, sha1_hex/1, utf8_prefix/2,
-         ws_id_ok/1]).
+         ws_id_ok/1, cap_words/2, warn/1]).
 
 -define(MAX_WORD, 128).
 
@@ -130,3 +130,17 @@ ws_id_ok(Id) ->
                   (C >= $a andalso C =< $z) orelse (C >= $A andalso C =< $Z)
                       orelse (C >= $0 andalso C =< $9) orelse C =:= $_ orelse C =:= $-
               end, binary_to_list(Id)).
+
+%% At most MaxBytes bytes of space-separated words, cut after a whole word.
+cap_words(Words, MaxBytes) when byte_size(Words) =< MaxBytes -> Words;
+cap_words(Words, MaxBytes) ->
+    Cut = binary:part(Words, 0, MaxBytes + 1),
+    case binary:matches(Cut, <<" ">>) of
+        [] -> <<>>;
+        Spaces ->
+            {At, _} = lists:last(Spaces),
+            binary:part(Cut, 0, At)
+    end.
+
+%% A line on stderr (never stdout: that is the audit log).
+warn(Message) -> io:format(standard_error, "~ts~n", [Message]), nil.
