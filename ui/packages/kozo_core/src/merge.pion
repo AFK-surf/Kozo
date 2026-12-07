@@ -1,11 +1,83 @@
-///| What happens when the file changes elsewhere while it is open (SSE `doc.changed`): with nothing unsaved it is read
-///| again, the caret kept by the words it was in; with unsaved changes the two versions are merged block by block
-///| against the version both started from. Where both changed the same blocks differently the local blocks are kept
-///| and the other version is handed back whole, to be saved as a conflict copy: nothing written by either is lost.
+///| Two versions of a document that both started from a third, made one: `merge3`, line by line. Used wherever the file
+///| can have changed behind the words being written: a write refused because the file moved on (409), a change heard of
+///| while typing, a document edited offline, two pages of one browser. Where both changed the same lines differently
+///| nothing is picked: both versions are handed back whole, to be kept side by side (`Sync` makes the local one a
+///| conflict copy). Pure and deterministic.
 
 import "diff"
 
-///| A three-way merge of documents given as their blocks' sources.
+///| What became of two versions.
+#derive(Eq)
+pub enum Merge3 {
+  ///| One text holding every change of both.
+  Clean(String)
+  ///| Both changed the same lines differently: the remote text and the local text, each byte for byte as it was.
+  Conflict(String, String)
+}
+
+///| `s` with every `\r\n` as `\n`.
+fn unix_lines(s : String) -> String {
+  if s.contains("\r\n") { s.split("\r\n").join("\n") } else { s }
+}
+
+///| Whether `s` ends its lines with `\r\n` (more often than not).
+fn dos_lines(s : String) -> Bool {
+  let mut crlf = 0
+  let mut all = 0
+  for i in 0..<s.length() {
+    if s.code_unit_at(i) == 10 {
+      all += 1
+      if i > 0 && s.code_unit_at(i - 1) == 13 {
+        crlf += 1
+      }
+    }
+  }
+  crlf * 2 > all
+}
+
+///| The lines of `s` (`\n` between them): none for an empty text, and a `\n` at the end opens no line after it.
+fn lines_of(s : String) -> Array[String] {
+  if s == "" {
+    return []
+  }
+  let out = s.split("\n")
+  if s.ends_with("\n") {
+    ignore(out.pop())
+  }
+  out
+}
+
+///| Of a yes or no three versions have: what either side changed it to.
+fn changed_to(base : Bool, local : Bool, remote : Bool) -> Bool {
+  if local == base { remote } else { local }
+}
+
+///| `local` and `remote`, both made from `base`, as one text. Line ends (`\r\n` or `\n`) are no change of a line: the
+///| merged text has those of the side that changed them, as it has a newline at its end or not. A side that changed
+///| nothing gives the other back byte for byte.
+pub fn merge3(base : String, local : String, remote : String) -> Merge3 {
+  if local == remote || local == base {
+    return Merge3::Clean(remote)
+  }
+  if remote == base {
+    return Merge3::Clean(local)
+  }
+  let (b, l, r) = (unix_lines(base), unix_lines(local), unix_lines(remote))
+  if l == r || l == b {
+    return Merge3::Clean(remote)
+  }
+  let m = merge_blocks(lines_of(b), lines_of(l), lines_of(r))
+  if m.conflicts > 0 {
+    return Merge3::Conflict(remote, local)
+  }
+  let dos = changed_to(dos_lines(base), dos_lines(local), dos_lines(remote))
+  let ended = changed_to(b == "" || b.ends_with("\n"), l == "" || l.ends_with("\n"), r == "" || r.ends_with("\n"))
+  let eol = if dos { "\r\n" } else { "\n" }
+  let text = m.blocks.join(eol)
+  Merge3::Clean(if m.blocks.length() > 0 && ended { text + eol } else { text })
+}
+
+///| A three-way merge of sequences (lines, or blocks' sources).
 pub struct BlockMerge {
   pub blocks : Array[String]
   ///| Stretches both sides changed differently (local kept).
@@ -42,6 +114,29 @@ fn same(a : Array[String], b : Array[String]) -> Bool {
     }
   }
   true
+}
+
+///| Whether `more` is `less` and then some: both changed the start (or the end) of `was` to the same words, where `less`
+///| stopped and `more` changed the rest of it too.
+fn goes_further(was : Array[String], less : Array[String], more : Array[String]) -> Bool {
+  let mut p = 0
+  let mut words = false
+  while p < less.length() && p < more.length() && less[p] == more[p] {
+    words = words || less[p] != ""
+    p += 1
+  }
+  let rest = less.length() - p
+  if words && rest > 0 && rest < was.length() && same(slice_of(less, p, less.length()), slice_of(was, was.length() - rest, was.length())) {
+    return true
+  }
+  let mut e = 0
+  words = false
+  while e < less.length() && e < more.length() && less[less.length() - 1 - e] == more[more.length() - 1 - e] {
+    words = words || less[less.length() - 1 - e] != ""
+    e += 1
+  }
+  let head = less.length() - e
+  words && head > 0 && head < was.length() && same(slice_of(less, 0, head), slice_of(was, 0, head))
 }
 
 pub fn merge_blocks(base : Array[String], ours : Array[String], theirs : Array[String]) -> BlockMerge {
@@ -102,10 +197,15 @@ pub fn merge_blocks(base : Array[String], ours : Array[String], theirs : Array[S
     shift_ours += d_ours
     shift_theirs += d_theirs
     let chosen = if has_ours && has_theirs {
-      if !same(o, t) {
+      let was = slice_of(base, start, end)
+      if same(o, t) || goes_further(was, t, o) {
+        o
+      } else if goes_further(was, o, t) {
+        t
+      } else {
         conflicts += 1
+        o
       }
-      o
     } else if has_ours {
       o
     } else {
@@ -123,56 +223,17 @@ pub fn merge_blocks(base : Array[String], ours : Array[String], theirs : Array[S
   BlockMerge::{ blocks: out, conflicts }
 }
 
-///| What a remote change did to the open document.
-pub enum RemoteOutcome {
-  ///| Nothing was unsaved: the document is the remote one now.
-  Reloaded
-  ///| Unsaved changes were merged in cleanly; the document is still unsaved.
-  Merged
-  ///| Unsaved changes collided with the remote ones: local blocks were kept where they collided, and `String` (the
-  ///| remote text) should be saved as a conflict copy.
-  Conflicted(String)
-}
-
-///| The file was changed elsewhere and now reads `remote`.
-pub fn EditDoc::remote_changed(self : EditDoc, remote : String) -> RemoteOutcome {
-  let anchor_index = self.caret.block
-  let anchor_text = if anchor_index < self.blocks.length() { self.blocks[anchor_index].edit_text() } else { "" }
-  let anchor_offset = self.caret.offset
-  if !self.dirty() {
-    self.load(remote)
-    self.restore_caret(anchor_index, anchor_text, anchor_offset)
-    return RemoteOutcome::Reloaded
+///| The document's text is `text` now, changed elsewhere (and merged with what was typed): the caret stays by the words
+///| it was in. Undo starts anew: a step back over the change would take the other side's words out again.
+pub fn EditDoc::take(self : EditDoc, text : String) -> Unit {
+  if text == self.to_markdown() {
+    return
   }
-  let remote_doc = parse(remote)
-  let theirs = block_raws(remote_doc)
-  let ours = self.block_sources()
-  let merged = merge_blocks(self.base, ours, theirs)
-  let sb = StringBuilder::new()
-  // The frontmatter: ours when we changed it, else theirs.
-  let fm = match (self.frontmatter, remote_doc.frontmatter) {
-    (Some(f), _) => f.raw
-    (None, Some(f)) => f.raw
-    (None, None) => ""
-  }
-  sb.write_string(fm)
-  for s in merged.blocks {
-    sb.write_string(s)
-  }
-  let undo = self.undo_steps.copy()
-  self.load(sb.to_string())
-  // Still unsaved (it differs from the file), and the remote version is what the next merge starts from.
-  for s in undo {
-    self.undo_steps.push(s)
-  }
-  self.base = theirs
-  self.saved_version = self.version - 1
-  self.restore_caret(anchor_index, anchor_text, anchor_offset)
-  if merged.conflicts > 0 {
-    RemoteOutcome::Conflicted(remote)
-  } else {
-    RemoteOutcome::Merged
-  }
+  let index = self.caret.block
+  let words = if index < self.blocks.length() { self.blocks[index].edit_text() } else { "" }
+  let offset = self.caret.offset
+  self.load(text)
+  self.restore_caret(index, words, offset)
 }
 
 ///| Puts the caret back in the block holding `text` nearest `index` (else at `index`), at `offset`.
@@ -189,5 +250,12 @@ fn EditDoc::restore_caret(self : EditDoc, index : Int, text : String, offset : I
     self.set_caret(best, offset)
   } else {
     self.set_caret(index, offset)
+    // (other words now: never inside one of their characters)
+    let words = self.blocks[self.caret.block].edit_text()
+    let mut at = self.caret.offset
+    while at < words.length() && (words.code_unit_at(at) & 0xC0) == 0x80 {
+      at += 1
+    }
+    self.set_caret(self.caret.block, at)
   }
 }

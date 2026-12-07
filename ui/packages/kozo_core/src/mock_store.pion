@@ -1,0 +1,132 @@
+///| The device's store in memory, as kozo.js (IndexedDB) and the Android app (files) keep it: what tests and shots run
+///| over. Its records outlive the app over it, so a test starts the app again on them; `page` tells the pages of one
+///| browser apart.
+
+struct MockRecord {
+  doc : StoredDoc
+  ///| The page that wrote it.
+  by : String
+}
+
+pub struct MockStore {
+  docs : Map[String, MockRecord]
+  folders : Map[String, String]
+  sessions : Map[String, String]
+  ///| The last `seq` given: one count for the whole store, so a key let go of and made again never counts back.
+  mut seq : Int
+  ///| Nothing can be kept (a private window, a full disk).
+  pub mut broken : Bool
+  ///| What the other pages are told of commits (kozo.js's BroadcastChannel): the page that wrote, and what. A test
+  ///| hands them on.
+  pub told : Array[(String, LocalEvent)]
+}
+
+pub fn MockStore::new() -> MockStore {
+  MockStore::{ docs: Map::new(), folders: Map::new(), sessions: Map::new(), seq: 0, broken: false, told: [] }
+}
+
+///| A record as kept, by key.
+pub fn MockStore::doc(self : MockStore, key : String) -> Option[StoredDoc] {
+  match self.docs.get(key) {
+    Some(r) => Some(r.doc)
+    None => None
+  }
+}
+
+pub fn MockStore::keys(self : MockStore) -> Array[String] {
+  let keys = self.docs.keys()
+  keys.sort()
+  keys
+}
+
+pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Array[LocalEvent] {
+  if self.broken {
+    return match cmd {
+      LocalCmd::LoadSession(k) => [LocalEvent::Session(k, "")]
+      LocalCmd::OpenBook(owner) => [LocalEvent::Book(owner, false, [], [])]
+      LocalCmd::GetDoc(k) => [LocalEvent::Doc(k, None)]
+      LocalCmd::Commit(k, _, _) => [LocalEvent::NotKept(k, "QuotaExceededError")]
+      _ => []
+    }
+  }
+  match cmd {
+    LocalCmd::LoadSession(k) => [LocalEvent::Session(k, self.sessions.get(k).unwrap_or(""))]
+    LocalCmd::KeepSession(k, v) => {
+      self.sessions.set(k, v)
+      []
+    }
+    LocalCmd::KeepFolder(k, v) => {
+      self.folders.set(k, v)
+      []
+    }
+    LocalCmd::OpenBook(owner) => {
+      let docs : Array[StoredDoc] = []
+      for k in self.keys() {
+        match self.docs.get(k) {
+          Some(r) =>
+          if k.starts_with(owner + "/") {
+            let d = r.doc
+            docs.push(if d.dirty { d } else { StoredDoc::{ key: d.key, seq: d.seq, dirty: false, updated: d.updated, head: d.head, body: "" } })
+          }
+          None => ()
+        }
+      }
+      let folders : Array[(String, String)] = []
+      for k in self.folders.keys() {
+        if k.starts_with(owner + "/") {
+          folders.push((k, self.folders.get(k).unwrap_or("")))
+        }
+      }
+      [LocalEvent::Book(owner, true, docs, folders)]
+    }
+    LocalCmd::GetDoc(k) => [LocalEvent::Doc(k, self.doc(k))]
+    LocalCmd::ForgetClean(owner) => {
+      for k in self.keys() {
+        match self.docs.get(k) {
+          Some(r) => if k.starts_with(owner + "/") && !r.doc.dirty { self.docs.remove(k) }
+          None => ()
+        }
+      }
+      for k in self.folders.keys() {
+        if k.starts_with(owner + "/") {
+          self.folders.remove(k)
+        }
+      }
+      []
+    }
+    LocalCmd::Commit(n, puts, dels) => {
+      // Unsent words another page wrote since are never written over.
+      let clash : Array[StoredDoc] = []
+      for p in puts {
+        match self.docs.get(p.key) {
+          Some(r) => if r.doc.dirty && r.by != page && r.doc.seq != p.seq { clash.push(r.doc) }
+          None => ()
+        }
+      }
+      if clash.length() > 0 {
+        return [LocalEvent::Clash(n, clash)]
+      }
+      let seqs : Array[Int] = []
+      for p in puts {
+        self.seq += 1
+        let seq = self.seq
+        let d = StoredDoc::{ key: p.key, seq, dirty: p.dirty, updated: p.updated, head: p.head, body: p.body }
+        seqs.push(seq)
+        self.docs.set(p.key, MockRecord::{ doc: d, by: page })
+        self.told.push((page, LocalEvent::Changed(d)))
+      }
+      for x in dels {
+        match self.docs.get(x.key) {
+          Some(r) =>
+          if !r.doc.dirty || r.by == page || r.doc.seq == x.seq {
+            self.docs.remove(x.key)
+            self.seq += 1
+            self.told.push((page, LocalEvent::Gone(x.key, x.to, self.seq)))
+          }
+          None => ()
+        }
+      }
+      [LocalEvent::Kept(n, seqs)]
+    }
+  }
+}

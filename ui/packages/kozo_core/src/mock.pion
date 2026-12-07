@@ -16,6 +16,12 @@ pub struct MockServer {
   shares : Array[Share]
   assets : Array[Asset]
   mut next : Int
+  ///| The network: false, and every command answers `Offline`.
+  pub mut net : Bool
+  ///| Writes land and their answers do not come (`Offline`).
+  pub mut deaf : Bool
+  ///| The device's store of the app over it (and of other pages of the same browser).
+  pub store : MockStore
 }
 
 struct MockDoc {
@@ -128,6 +134,9 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
       Asset::{ src: "assets/c1/c1d2e3.mp4", width: 1920, height: 1080 },
     ],
     next: 1,
+    net: true,
+    deaf: false,
+    store: MockStore::new(),
   }
 }
 
@@ -158,12 +167,18 @@ fn MockServer::find(self : MockServer, ws : String, path : String) -> Int {
 }
 
 fn MockServer::find_live(self : MockServer, ws : String, path : String) -> Bool {
-  for d in self.docs_of(ws) {
-    if !d.trashed && d.meta.path == path {
-      return true
+  self.live_at(ws, path) >= 0
+}
+
+///| The document at `path` that is not in the trash.
+fn MockServer::live_at(self : MockServer, ws : String, path : String) -> Int {
+  let list = self.docs_of(ws)
+  for i in 0..<list.length() {
+    if !list[i].trashed && list[i].meta.path == path {
+      return i
     }
   }
-  false
+  -1
 }
 
 fn MockServer::fresh_id(self : MockServer, prefix : String) -> String {
@@ -344,7 +359,25 @@ pub fn MockServer::set_providers(self : MockServer, list : Array[Provider]) -> U
 pub let mock_password : String = "paper and ink"
 
 ///| The events that answer `cmd`.
-pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
+pub fn MockServer::handle(self : MockServer, cmd : ApiCmd, page~ : String = "page") -> Array[ApiEvent] {
+  match cmd {
+    ApiCmd::Local(c) => {
+      let out : Array[ApiEvent] = []
+      for ev in self.store.handle(page, c) {
+        out.push(ApiEvent::Local(ev))
+      }
+      return out
+    }
+    _ => ()
+  }
+  if !self.net {
+    return [ApiEvent::Offline(cmd)]
+  }
+  let evs = self.answer(cmd)
+  if self.deaf { [ApiEvent::Offline(cmd)] } else { evs }
+}
+
+fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::Providers => return [ApiEvent::Providers(self.providers.copy())]
     // The instance's password here is `mock_password`.
@@ -611,8 +644,8 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::Trash(ws, out)]
     }
     ApiCmd::OpenDoc(ws, path) => {
-      let i = self.find(ws, path)
-      if i < 0 || self.docs_of(ws)[i].trashed {
+      let i = self.live_at(ws, path)
+      if i < 0 {
         return [ApiEvent::Failed(cmd.name(), "no such document")]
       }
       let d = self.docs_of(ws)[i]
@@ -625,9 +658,15 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::DocOpened(d.meta, d.body, used)]
     }
     ApiCmd::WriteDoc(ws, path, md, base) => {
-      let i = self.find(ws, path)
+      let i = self.live_at(ws, path)
       if i < 0 {
-        return [ApiEvent::Failed(cmd.name(), "no such document")]
+        if base != "" || self.role_in(ws) == "" {
+          return [ApiEvent::WriteRefused(path, 404, "no such document")]
+        }
+        // Made where there is none.
+        let m = meta(path, md, mock_now)
+        self.docs_of(ws).push(MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" })
+        return [ApiEvent::DocSaved(m)]
       }
       let list = self.docs_of(ws)
       let d = list[i]
@@ -675,7 +714,7 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::DocCreated(m)]
     }
     ApiCmd::MoveDoc(ws, from, to) => {
-      let i = self.find(ws, from)
+      let i = self.live_at(ws, from)
       let mut target = trim(to)
       if target == "" || target.ends_with("/") {
         target = target + base_of(from)
@@ -695,7 +734,7 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::DocMoved(from, target)]
     }
     ApiCmd::TrashDoc(ws, path) => {
-      let i = self.find(ws, path)
+      let i = self.live_at(ws, path)
       if i >= 0 {
         let list = self.docs_of(ws)
         list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: true, trash_name: self.fresh_id("trash") + ".md" }
@@ -822,13 +861,13 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       [ApiEvent::ShareRevoked(ws, token)]
     }
-    ApiCmd::Subscribe(_) => []
+    ApiCmd::Subscribe(_) | ApiCmd::Local(_) => []
   }
 }
 
 ///| Someone else wrote `path` (a test's or a shot's stand-in for an SSE `doc.changed`).
 pub fn MockServer::write_elsewhere(self : MockServer, ws : String, path : String, md : String) -> Array[ApiEvent] {
-  let i = self.find(ws, path)
+  let i = self.live_at(ws, path)
   if i < 0 {
     return []
   }

@@ -142,8 +142,6 @@ pub struct EditDoc {
   pub mut version : Int
   ///| The version last saved (or loaded): `dirty` compares with it.
   pub mut saved_version : Int
-  ///| The raw blocks as last loaded or saved: the base of a three-way merge.
-  pub mut base : Array[String]
 }
 
 pub fn EditDoc::open(source : String) -> EditDoc {
@@ -156,7 +154,6 @@ pub fn EditDoc::open(source : String) -> EditDoc {
     redo_steps: [],
     version: 0,
     saved_version: 0,
-    base: [],
   }
   doc.load(source)
   doc
@@ -174,20 +171,11 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
   if self.blocks.length() == 0 {
     self.blocks.push(self.fresh(Block::Paragraph("")))
   }
-  self.base = block_raws(parsed)
   self.undo_steps.clear()
   self.redo_steps.clear()
   self.caret = Caret::{ block: 0, offset: 0 }
   self.version += 1
   self.saved_version = self.version
-}
-
-fn block_raws(doc : Document) -> Array[String] {
-  let out : Array[String] = []
-  for b in doc.blocks {
-    out.push(b.raw)
-  }
-  out
 }
 
 fn EditDoc::sourced(self : EditDoc, b : SourcedBlock) -> EditBlock {
@@ -213,7 +201,6 @@ pub fn EditDoc::dirty(self : EditDoc) -> Bool {
 
 pub fn EditDoc::mark_saved(self : EditDoc) -> Unit {
   self.saved_version = self.version
-  self.base = self.block_sources()
 }
 
 pub fn EditDoc::can_undo(self : EditDoc) -> Bool {

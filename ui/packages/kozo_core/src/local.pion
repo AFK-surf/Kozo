@@ -1,0 +1,543 @@
+///| What the device keeps of a person's documents, so they can be read and written with no server in reach, and nothing
+///| typed is lost whatever happens to the page, the app or the network. The host keeps it (the web page in IndexedDB,
+///| the Android app in its private files) as records it does not read; here is what is in them.
+///|
+///| Everything is kept apart by where it belongs: a record's key is
+///| `<server's origin>/<user id>/<workspace id>/<path>`, each part percent-encoded. One person's documents are never
+///| asked for, shown, sent or cleared for another on the same device.
+///|
+///| A document's record (`head` the small part, `body` the texts):
+///|
+///|   head  { path, folder, title, base_rev, dirty, pending_create, local_updated_at, auto_named, wanted, number, conflict }
+///|   body  { base_body, local_body, sent: [text] }
+///|
+///|   base_rev, base_body   the file as it last was on the server as far as this device knows: what both sides' changes
+///|                         are counted from (`merge3`)
+///|   local_body            the words as they are here
+///|   dirty                 `local_body` is not on the server (or not known to be)
+///|   pending_create        made here, not yet on the server (`base_rev` "")
+///|   sent                  texts sent and never answered: the server may have taken one. When it turns out to hold one
+///|                         of them, that was our write, not someone else's
+///|   auto_named            its path was made from its words: made again from them as it is first sent
+///|   wanted, number        the path it asked for, and which of `<wanted>`, `<wanted>-2`, … it has
+///|
+///| The host keeps two more things by the same keys: each listed folder's lines (`FolderSnap`), and by origin who was
+///| last signed in (`SessionSnap`), so the app can start with no server in reach.
+
+import "json"
+
+///| A document as the host keeps it. `seq` is given by the store, one greater with every write
+///| of it: a write from another page of the same browser is told by it (the host refuses a write made on an older one, see `LocalEvent::Clash`).
+#derive(Eq)
+pub struct StoredDoc {
+  pub key : String
+  pub seq : Int
+  pub dirty : Bool
+  ///| Unix milliseconds: which clean ones go first when there are too many.
+  pub updated : Int64
+  pub head : String
+  ///| "" in a listing of a clean one (`OpenBook`).
+  pub body : String
+}
+
+///| A key let go of: what it became ("" nothing), and the `seq` it was known by (one another page has since written
+///| unsent words to stays).
+pub struct LocalDel {
+  pub key : String
+  pub to : String
+  pub seq : Int
+}
+
+///| What the program asks the host's store. Every command is answered, also where nothing can be kept.
+pub enum LocalCmd {
+  ///| Key: who was last signed in.
+  LoadSession(String)
+  ///| Key, value ("" none).
+  KeepSession(String, String)
+  ///| Owner (`owner_of`): everything kept for one person, the clean documents' heads only.
+  OpenBook(String)
+  ///| Key: one document, whole.
+  GetDoc(String)
+  ///| A number of the program's own, the records to write (each with the `seq` it was made on), the keys to let go
+  ///| of: all or none, the records written first.
+  Commit(Int, Array[StoredDoc], Array[LocalDel])
+  ///| Key, value.
+  KeepFolder(String, String)
+  ///| Owner: everything of it that is on the server anyway (signed out). Unsent words stay.
+  ForgetClean(String)
+}
+
+pub enum LocalEvent {
+  ///| Key, value ("" none).
+  Session(String, String)
+  ///| Owner, whether the store works, documents, folders.
+  Book(String, Bool, Array[StoredDoc], Array[(String, String)])
+  ///| Key, the record.
+  Doc(String, Option[StoredDoc])
+  ///| The commit is on the device: the `seq` each of its records has now, in their order.
+  Kept(Int, Array[Int])
+  ///| It is not (no store, or no room): the words are in memory only. Why.
+  NotKept(Int, String)
+  ///| None of it was written: another page wrote these since, here they are.
+  Clash(Int, Array[StoredDoc])
+  ///| Another page wrote this.
+  Changed(StoredDoc)
+  ///| Another page let go of this key; what it became; the `seq` of that.
+  Gone(String, String, Int)
+}
+
+pub fn owner_of(origin : String, user : String) -> String {
+  "\{url_encode(origin)}/\{url_encode(user)}"
+}
+
+///| A document's (or folder's) key within its owner.
+pub fn inner_key(ws : String, path : String) -> String {
+  "\{url_encode(ws)}/\{url_encode(path)}"
+}
+
+///| `%XX` back to bytes.
+pub fn url_decode(s : String) -> String {
+  let sb = StringBuilder::new()
+  let hex = fn(c : Int) -> Int { if c >= 48 && c <= 57 { c - 48 } else if c >= 65 && c <= 70 { c - 55 } else if c >= 97 && c <= 102 { c - 87 } else { 0 } }
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    if c == 37 && i + 2 < s.length() {
+      sb.write_byte((hex(s.code_unit_at(i + 1)) * 16 + hex(s.code_unit_at(i + 2))).to_byte())
+      i += 3
+    } else {
+      sb.write_byte(c.to_byte())
+      i += 1
+    }
+  }
+  sb.to_string()
+}
+
+///| The workspace and path of an inner key.
+pub fn split_inner(key : String) -> (String, String) {
+  let at = key.index_of("/")
+  if at < 0 { (url_decode(key), "") } else { (url_decode(key.slice(0, at)), url_decode(key.slice(at + 1, key.length()))) }
+}
+
+///| A document as it is here, beside what the server last said of it. `Sync` has one for each document that is open or
+///| has words the server does not have.
+pub struct Entry {
+  pub id : Int
+  pub ws : String
+  pub mut path : String
+  pub mut title : String
+  pub mut base_rev : String
+  pub mut base_body : String
+  pub mut local_body : String
+  pub mut dirty : Bool
+  pub mut pending_create : Bool
+  pub mut updated_at : Int64
+  pub mut sent : Array[String]
+  pub mut auto_named : Bool
+  pub mut wanted : String
+  pub mut number : Int
+  ///| A conflict copy, as yet untouched since it was made.
+  pub mut conflict : Bool
+  // --- of this page alone, never kept ---
+  ///| Shown in the editor.
+  pub mut open : Bool
+  ///| The `seq` of the record as last known.
+  pub mut seq : Int
+  ///| Counts its changes; `kept_n` is the last one on the device.
+  pub mut n : Int
+  pub mut kept_n : Int
+  ///| The words (and revision) the device has, as last known: what another page's changes are counted from.
+  pub mut kept_body : String
+  pub mut kept_rev : String
+  ///| `kept_body` is of the record at its key: what another page writes there is made from it. Not of one just moved to
+  ///| a key where another page may have its own.
+  pub mut kin : Bool
+  ///| Counts the times it became another document (a conflict copy, a recovered one): an answer to a write of the one
+  ///| it was is not its own.
+  pub mut birth : Int
+  ///| Answers 409 in a row.
+  pub mut tries : Int
+  ///| Not sent before this moment (another page's words, or a server in trouble).
+  pub mut hold : Int64
+  ///| The server's refusal ("" none): not sent again until it changes or the connection comes back.
+  pub mut stuck : String
+  ///| The revision last heard of (SSE).
+  pub mut heard : String
+  ///| To be sent as soon as it can be, also while it is in the editor.
+  pub mut due : Bool
+  ///| The file is asked for again (one such question at a time: an answer is of the moment it was asked).
+  pub mut asking : Bool
+  ///| `base_rev` as it was asked for, and whether it should be asked for once more after.
+  pub mut asked : String
+  pub mut ask_again : Bool
+}
+
+///| Titles say which is which: a conflict copy has its original's words.
+pub fn shown_title(path : String, title : String) -> String {
+  if base_of(path).contains("-conflict-") && title != "" && !title.ends_with(" (conflict copy)") { "\{title} (conflict copy)" } else { title }
+}
+
+pub fn Entry::key(self : Entry) -> String {
+  inner_key(self.ws, self.path)
+}
+
+pub fn Entry::meta(self : Entry) -> DocMeta {
+  DocMeta::{
+    path: self.path,
+    title: if self.title == "" { stem_of(self.path) } else { self.title },
+    rev: self.base_rev,
+    updated_at: self.updated_at,
+  }
+}
+
+///| Whether the device has it as it is now.
+pub fn Entry::kept(self : Entry) -> Bool {
+  self.kept_n >= self.n
+}
+
+fn new_entry(id : Int, ws : String, path : String) -> Entry {
+  Entry::{
+    id,
+    ws,
+    path,
+    title: "",
+    base_rev: "",
+    base_body: "",
+    local_body: "",
+    dirty: false,
+    pending_create: false,
+    updated_at: 0L,
+    sent: [],
+    auto_named: false,
+    wanted: path,
+    number: 1,
+    conflict: false,
+    open: false,
+    seq: 0,
+    n: 0,
+    kept_n: -1,
+    kept_body: "",
+    kept_rev: "",
+    kin: false,
+    birth: 0,
+    tries: 0,
+    hold: 0L,
+    stuck: "",
+    heard: "",
+    due: false,
+    asking: false,
+    asked: "",
+    ask_again: false,
+  }
+}
+
+///| The record the host keeps for it.
+pub fn Entry::stored(self : Entry, owner : String) -> StoredDoc {
+  let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_rev\":\{q(self.base_rev)}," +
+  "\"dirty\":\{self.dirty},\"pending_create\":\{self.pending_create},\"local_updated_at\":\{self.updated_at}," +
+  "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}}"
+  let body = "{\"base_body\":\{q(self.base_body)},\"local_body\":\{q(self.local_body)},\"sent\":\{str_array(self.sent)}}"
+  StoredDoc::{ key: "\{owner}/\{self.key()}", seq: self.seq, dirty: self.dirty, updated: self.updated_at, head, body }
+}
+
+///| The document a record of `owner` is, or `None` where it is not one (another owner's, or unreadable).
+fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
+  if !r.key.starts_with(owner + "/") || r.body == "" {
+    return None
+  }
+  let (ws, path) = split_inner(r.key.slice(owner.length() + 1, r.key.length()))
+  let h = match json::parse(r.head) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let b = match json::parse(r.body) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  if path == "" || b.get_str("local_body") is None || b.get_str("base_body") is None {
+    return None
+  }
+  let e = new_entry(id, ws, path)
+  e.title = s(h, "title")
+  e.base_rev = s(h, "base_rev")
+  e.base_body = s(b, "base_body")
+  e.local_body = s(b, "local_body")
+  e.pending_create = h.get_bool("pending_create") == Some(true)
+  e.sent = strs(b, "sent")
+  // (what is not on the server is never taken for clean, whatever the record says of itself)
+  e.dirty = r.dirty || e.pending_create || e.local_body != e.base_body
+  e.updated_at = n64(h, "local_updated_at")
+  e.auto_named = h.get_bool("auto_named") == Some(true)
+  let wanted = s(h, "wanted")
+  e.wanted = if wanted == "" { path } else { wanted }
+  let number = n(h, "number")
+  e.number = if number < 1 { 1 } else { number }
+  e.conflict = h.get_bool("conflict") == Some(true)
+  e.seq = r.seq
+  e.kept_n = 0
+  e.kept_body = e.local_body
+  e.kept_rev = e.base_rev
+  e.kin = true
+  Some(e)
+}
+
+// --- paths ---------------------------------------------------------------------
+
+///| A file name made from words, as the server's `path.slugify` makes one (letters of every script stay).
+pub fn slugify(name : String) -> String {
+  let sb = StringBuilder::new()
+  let t = trim(name)
+  let mut i = 0
+  let mut chars = 0
+  let mut dash = true
+  while i < t.length() && chars < 80 {
+    let c = t.code_unit_at(i)
+    let wide = if c < 0x80 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    let end = if i + wide > t.length() { t.length() } else { i + wide }
+    let g = t.slice(i, end)
+    i = end
+    let space = c == 32 || c == 9 || c == 10 || c == 13 || c == 45 || g == "\u{3000}" || g == "\u{00a0}"
+    if space {
+      if !dash {
+        sb.write_string("-")
+        chars += 1
+        dash = true
+      }
+    } else if c >= 32 && c != 127 && !"/\\:*?\"<>|#%&{}$!'@+`=^~[]();,".contains(g) && !(chars == 0 && c == 46) {
+      if c >= 65 && c <= 90 {
+        sb.write_byte((c + 32).to_byte())
+      } else {
+        sb.write_string(g)
+      }
+      chars += 1
+      dash = false
+    }
+  }
+  let mut out = sb.to_string()
+  while out.ends_with("-") || out.ends_with(".") {
+    out = out.slice(0, out.length() - 1)
+  }
+  if out == "" { "untitled" } else { out }
+}
+
+fn in_folder(folder : String, name : String) -> String {
+  if folder == "" { name } else { "\{folder}/\{name}" }
+}
+
+///| `path` without its `.md`.
+fn stem_path(path : String) -> String {
+  if ascii_lower(path).ends_with(".md") { path.slice(0, path.length() - 3) } else { path }
+}
+
+///| The `k`th name for `wanted`: itself, then `-2`, `-3`, ….
+pub fn numbered(wanted : String, k : Int) -> String {
+  if k <= 1 { wanted } else { "\{stem_path(wanted)}-\{k}.md" }
+}
+
+///| `<stem>-conflict-<when>.md`, beside the document it is a copy of (a copy's own copy is named as the first's).
+pub fn conflict_path(path : String, now : Int64) -> String {
+  let mut stem = stem_path(base_of(path))
+  let at = stem.index_of("-conflict-")
+  if at > 0 {
+    stem = stem.slice(0, at)
+  }
+  in_folder(folder_of(path), "\{stem}-conflict-\{stamp_of(now)}.md")
+}
+
+///| `<stem>-recovered.md`, for words whose document is gone.
+pub fn recovered_path(path : String) -> String {
+  let stem = stem_path(base_of(path))
+  in_folder(folder_of(path), if stem.ends_with("-recovered") { "\{stem}.md" } else { "\{stem}-recovered.md" })
+}
+
+///| `YYYYMMDD-HHMMSS` (UTC).
+fn stamp_of(ms : Int64) -> String {
+  let secs = ((ms / 1000L) % 86400L).to_int()
+  let two = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { n.to_string() } }
+  "\{day_of_ms(ms).split("-").join("")}-\{two(secs / 3600)}\{two(secs / 60 % 60)}\{two(secs % 60)}"
+}
+
+// --- folders and the session -----------------------------------------------------
+
+///| A folder's lines as last listed.
+pub struct FolderSnap {
+  pub folders : Array[FolderMeta]
+  pub docs : Array[DocMeta]
+  pub more : Bool
+}
+
+pub fn FolderSnap::encode(self : FolderSnap) -> String {
+  let sb = StringBuilder::new()
+  sb.write_string("{\"folders\":[")
+  for i in 0..<self.folders.length() {
+    let f = self.folders[i]
+    sb.write_string("\{if i > 0 { "," } else { "" }}{\"path\":\{q(f.path)},\"name\":\{q(f.name)}}")
+  }
+  sb.write_string("],\"docs\":[")
+  for i in 0..<self.docs.length() {
+    let d = self.docs[i]
+    sb.write_string("\{if i > 0 { "," } else { "" }}{\"path\":\{q(d.path)},\"title\":\{q(d.title)},\"updated_at\":\{d.updated_at}}")
+  }
+  sb.write_string("],\"more\":\{self.more}}")
+  sb.to_string()
+}
+
+pub fn folder_snap_of(text : String) -> Option[FolderSnap] {
+  match json::parse(text) {
+    Ok(v) => {
+      let folders : Array[FolderMeta] = []
+      for f in items(v, "folders") {
+        folders.push(FolderMeta::{ path: s(f, "path"), name: s(f, "name") })
+      }
+      Some(FolderSnap::{ folders, docs: metas(v), more: b(v, "more") })
+    }
+    Err(_) => None
+  }
+}
+
+///| Who was last signed in here, their workspaces, and where they were: what the app starts from with no server in
+///| reach. `ended`: the server has since said the session is over, so it opens nothing by itself.
+pub struct SessionSnap {
+  pub user : User
+  pub scopes : Array[String]
+  pub workspaces : Array[Workspace]
+  pub workspace : String
+  pub path : String
+  pub ended : Bool
+}
+
+pub fn SessionSnap::encode(self : SessionSnap) -> String {
+  let u = self.user
+  let ws = StringBuilder::new()
+  for i in 0..<self.workspaces.length() {
+    let w = self.workspaces[i]
+    ws.write_string(
+      "\{if i > 0 { "," } else { "" }}{\"id\":\{q(w.id)},\"name\":\{q(w.name)},\"role\":\{q(w.role)},\"created_at\":\{w.created_at}}",
+    )
+  }
+  "{\"user\":{\"id\":\{q(u.id)},\"name\":\{q(u.name)},\"email\":\{q(u.email)},\"avatar_url\":\{q(u.avatar_url)}}," +
+  "\"scopes\":\{str_array(self.scopes)},\"workspaces\":[\{ws.to_string()}],\"workspace\":\{q(self.workspace)}," +
+  "\"path\":\{q(self.path)},\"ended\":\{self.ended}}"
+}
+
+pub fn session_snap_of(text : String) -> Option[SessionSnap] {
+  let v = match json::parse(text) {
+    Ok(v) => v
+    Err(_) => return None
+  }
+  let user = match obj(v, "user") {
+    Some(u) => user_of(u)
+    None => return None
+  }
+  if user.id == "" {
+    return None
+  }
+  let list : Array[Workspace] = []
+  for w in items(v, "workspaces") {
+    list.push(workspace_of(w))
+  }
+  Some(SessionSnap::{
+    user,
+    scopes: strs(v, "scopes"),
+    workspaces: list,
+    workspace: s(v, "workspace"),
+    path: s(v, "path"),
+    ended: b(v, "ended"),
+  })
+}
+
+// --- the host's protocol -----------------------------------------------------------
+
+fn stored_json(d : StoredDoc) -> String {
+  "{\"key\":\{q(d.key)},\"seq\":\{d.seq},\"dirty\":\{d.dirty},\"updated\":\{d.updated},\"head\":\{q(d.head)},\"body\":\{q(d.body)}}"
+}
+
+///| The command as the host is told it (`kozo.store`), `id` naming its answer.
+pub fn LocalCmd::encode(self : LocalCmd, id : Int) -> String {
+  match self {
+    LocalCmd::LoadSession(key) => "{\"id\":\{id},\"op\":\"session\",\"key\":\{q(key)}}"
+    LocalCmd::KeepSession(key, value) => "{\"id\":\{id},\"op\":\"keep_session\",\"key\":\{q(key)},\"value\":\{q(value)}}"
+    LocalCmd::OpenBook(owner) => "{\"id\":\{id},\"op\":\"open\",\"owner\":\{q(owner)}}"
+    LocalCmd::GetDoc(key) => "{\"id\":\{id},\"op\":\"get\",\"key\":\{q(key)}}"
+    LocalCmd::KeepFolder(key, value) => "{\"id\":\{id},\"op\":\"keep_folder\",\"key\":\{q(key)},\"value\":\{q(value)}}"
+    LocalCmd::ForgetClean(owner) => "{\"id\":\{id},\"op\":\"forget\",\"owner\":\{q(owner)}}"
+    LocalCmd::Commit(_, puts, dels) => {
+      let sb = StringBuilder::new()
+      sb.write_string("{\"id\":\{id},\"op\":\"commit\",\"put\":[")
+      for i in 0..<puts.length() {
+        if i > 0 {
+          sb.write_string(",")
+        }
+        sb.write_string(stored_json(puts[i]))
+      }
+      sb.write_string("],\"del\":[")
+      for i in 0..<dels.length() {
+        sb.write_string("\{if i > 0 { "," } else { "" }}{\"key\":\{q(dels[i].key)},\"to\":\{q(dels[i].to)},\"seq\":\{dels[i].seq}}")
+      }
+      sb.write_string("]}")
+      sb.to_string()
+    }
+  }
+}
+
+fn stored_of(v : json::Json) -> StoredDoc {
+  StoredDoc::{ key: s(v, "key"), seq: n(v, "seq"), dirty: b(v, "dirty"), updated: n64(v, "updated"), head: s(v, "head"), body: s(v, "body") }
+}
+
+fn ints(v : json::Json, key : String) -> Array[Int] {
+  let out : Array[Int] = []
+  for x in items(v, key) {
+    out.push(match x.as_i64() {
+      Some(i) => i.to_int()
+      None => 0
+    })
+  }
+  out
+}
+
+fn stored_list(v : json::Json, key : String) -> Array[StoredDoc] {
+  let out : Array[StoredDoc] = []
+  for d in items(v, key) {
+    out.push(stored_of(d))
+  }
+  out
+}
+
+///| What the host's answer to `cmd` means (`{ store: id, ok, … }`).
+pub fn decode_store(cmd : LocalCmd, v : json::Json) -> Option[LocalEvent] {
+  match cmd {
+    LocalCmd::LoadSession(key) => Some(LocalEvent::Session(key, s(v, "value")))
+    LocalCmd::OpenBook(owner) => {
+      let folders : Array[(String, String)] = []
+      for f in items(v, "folders") {
+        folders.push((s(f, "key"), s(f, "value")))
+      }
+      Some(LocalEvent::Book(owner, b(v, "ok"), stored_list(v, "docs"), folders))
+    }
+    LocalCmd::GetDoc(key) =>
+    Some(LocalEvent::Doc(key, match obj(v, "doc") {
+      Some(d) => Some(stored_of(d))
+      None => None
+    }))
+    LocalCmd::Commit(k, _, _) =>
+    Some(
+      if b(v, "ok") {
+        LocalEvent::Kept(k, ints(v, "seqs"))
+      } else if items(v, "clash").length() > 0 {
+        LocalEvent::Clash(k, stored_list(v, "clash"))
+      } else {
+        LocalEvent::NotKept(k, s(v, "error"))
+      },
+    )
+    LocalCmd::KeepSession(_, _) | LocalCmd::KeepFolder(_, _) | LocalCmd::ForgetClean(_) => None
+  }
+}
+
+///| What another page of the browser did to the store (`{ stored: record }`, `{ unstored: key, to, seq }`).
+pub fn decode_stored(v : json::Json) -> Option[LocalEvent] {
+  match (obj(v, "stored"), v.get_str("unstored")) {
+    (Some(d), _) => Some(LocalEvent::Changed(stored_of(d)))
+    (_, Some(key)) => Some(LocalEvent::Gone(key, s(v, "to"), n(v, "seq")))
+    _ => None
+  }
+}

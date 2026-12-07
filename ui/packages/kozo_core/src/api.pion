@@ -325,6 +325,8 @@ pub enum ApiCmd {
   RevokeShare(String, String)
   ///| Workspace: follow its events.
   Subscribe(String)
+  ///| The device's own store (local.pion): never a request.
+  Local(LocalCmd)
 }
 
 pub enum ApiEvent {
@@ -411,6 +413,12 @@ pub enum ApiEvent {
   PathMoved(String, String, String)
   ///| SSE `workspace.changed`: workspace (list again).
   WorkspaceChanged(String)
+  ///| A write was refused (not for an old rev: `DocConflict`): path, HTTP status, why.
+  WriteRefused(String, Int, String)
+  ///| The server could not be reached: what was asked. A write may have landed all the same.
+  Offline(ApiCmd)
+  ///| The device's own store said something.
+  Local(LocalEvent)
   ///| What failed (the operation's name), why.
   Failed(String, String)
 }
@@ -569,6 +577,7 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::CreateShare(w, p) => post(ws(w) + "/shares", "{\"path\":\{q(p)}}")
     ApiCmd::RevokeShare(w, token) => del(ws(w) + "/shares/\{url_encode(token)}")
     ApiCmd::Subscribe(w) => get(ws(w) + "/events")
+    ApiCmd::Local(_) => Route::{ method: "", path: "", body: "" }
   }
 }
 
@@ -617,6 +626,7 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::CreateShare(_, _) => "share.create"
     ApiCmd::RevokeShare(_, _) => "share.revoke"
     ApiCmd::Subscribe(_) => "events"
+    ApiCmd::Local(_) => "store"
   }
 }
 
