@@ -95,7 +95,15 @@ delete(T, Path) ->
             ets:update_counter(T, '$writes', 1),
             ets:delete(T, Path),
             {ok, nil};
-        {ok, [{_, dir, _, _}]} -> {error, {io_error, <<"is a directory">>}};
+        %% A directory only when empty, as on disk.
+        {ok, [{_, dir, _, _}]} ->
+            case [P || {P, _, _, _} <- ets:tab2list(T), is_binary(P), P =/= <<>>, parent(P) =:= Path] of
+                [] ->
+                    ets:update_counter(T, '$writes', 1),
+                    ets:delete(T, Path),
+                    {ok, nil};
+                _ -> {error, {io_error, <<"directory not empty">>}}
+            end;
         {ok, []} -> {error, not_found}
     end.
 

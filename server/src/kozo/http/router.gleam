@@ -217,7 +217,7 @@ fn streaming(
   }
   case allowed {
     Ok(storage) ->
-      next(service.workspace(ws_id, storage, fn(_) { Nil }, fn(_, _) { Nil }))
+      next(service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Nil }))
     Error(Refusal(status:, code:, message:, headers:)) ->
       list.fold(
         headers,
@@ -250,7 +250,7 @@ fn shared(
         ws_id,
         context.workspace_storage(services.storage, ws_id),
         fn(_) { Nil },
-        fn(_, _) { Nil },
+        fn(_) { Nil },
       )
     },
     // The share page uses the same self-hosted fonts as the app.

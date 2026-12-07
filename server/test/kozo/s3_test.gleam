@@ -347,7 +347,7 @@ pub fn control_plane_and_documents_test() {
       key: "s3-" <> ws_record.id,
       storage: context.workspace_storage(root, ws_record.id),
       notify: fn(_) { Nil },
-      moved: fn(_, _) { Nil },
+      moved: fn(_) { Nil },
       now_ms: fn() { 1_796_627_045_123 },
     )
   let assert Ok(doc) =
@@ -409,3 +409,76 @@ pub fn control_plane_and_documents_test() {
   assert s3_loopback.stats(lb.server).bad_signatures == 0
   s3_loopback.stop(lb.server)
 }
+
+/// Folders on S3, where a directory is only a key prefix: an empty folder is
+/// its marker, a page of one folder is one `delimiter=/` listing whatever
+/// lies below it, and a folder moves and goes as on disk.
+pub fn folders_test() {
+  let #(lb, root) = fresh("kozo")
+  let ws =
+    Workspace(
+      key: "s3-folders-" <> int.to_string(unique_int()),
+      storage: port.scoped(root, "workspaces/ws_folders"),
+      notify: fn(_) { Nil },
+      moved: fn(_) { Nil },
+      now_ms: fn() { 1_796_627_045_123 },
+    )
+  let assert Ok(_) = ws.storage.mkdir_p("")
+  let assert Ok(service.Folder("inbox", "inbox")) =
+    service.create_folder(ws, at: "Inbox", actor: "t")
+  // 3 folders of 10 documents each, 2 documents at the top.
+  list.each(support.seq(1, 3), fn(f) {
+    list.each(support.seq(1, 10), fn(d) {
+      let assert Ok(_) =
+        ws.storage.write_atomic(
+          "f" <> int.to_string(f) <> "/d" <> int.to_string(d) <> ".md",
+          <<"# d\n">>,
+        )
+    })
+  })
+  let assert Ok(_) = ws.storage.write_atomic("a.md", <<"# a\n">>)
+  let assert Ok(_) = ws.storage.write_atomic("b.md", <<"# b\n">>)
+  let before = s3_loopback.stats(lb.server).requests
+  let assert Ok(page) =
+    service.list_page(
+      ws,
+      folder: "",
+      recursive: False,
+      limit: Some(500),
+      cursor: None,
+    )
+  // 6 entries at 2 keys a listing page: 3 requests, not one per document.
+  assert s3_loopback.stats(lb.server).requests - before == 3
+  assert list.map(page.folders, fn(f) { f.path }) == ["f1", "f2", "f3", "inbox"]
+  assert list.map(page.docs, fn(e) { e.path }) == ["a.md", "b.md"]
+  let assert Ok(service.FolderMoved("f1", "archive/f1", 10)) =
+    service.move_folder(ws, from: "f1", to: "archive/f1", actor: "t")
+  let assert Ok(service.Page([], moved, None, False)) =
+    service.list_page(
+      ws,
+      folder: "archive/f1",
+      recursive: False,
+      limit: None,
+      cursor: None,
+    )
+  assert list.length(moved) == 10
+  let assert Error(port.NotFound) = ws.storage.stat("f1")
+  let assert Ok(0) =
+    service.delete_folder(ws, at: "inbox", recursive: False, actor: "t")
+  let assert Ok(10) =
+    service.delete_folder(ws, at: "archive", recursive: True, actor: "t")
+  let assert Ok(after) =
+    service.list_page(
+      ws,
+      folder: "",
+      recursive: False,
+      limit: None,
+      cursor: None,
+    )
+  assert list.map(after.folders, fn(f) { f.path }) == ["f2", "f3"]
+  assert s3_loopback.stats(lb.server).bad_signatures == 0
+  s3_loopback.stop(lb.server)
+}
+
+@external(erlang, "erlang", "unique_integer")
+fn unique_int() -> Int

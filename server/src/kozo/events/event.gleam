@@ -10,6 +10,11 @@ pub type Event {
   DocMoved(from: String, to: String, rev: String, actor: String, ts: Int)
   /// A document went to `.trash/`.
   DocDeleted(path: String, actor: String, ts: Int)
+  /// A folder moved with everything in it: whoever has a path below `from`
+  /// open now has the same path below `to`.
+  FolderMoved(from: String, to: String, actor: String, ts: Int)
+  /// A folder was deleted (its documents went to `.trash/`).
+  FolderDeleted(path: String, actor: String, ts: Int)
   /// The document tree or the workspace itself changed (`reason` says what:
   /// `doc.created`, `doc.moved`, `import`, `resync`, ...): list again.
   WorkspaceChanged(reason: String, actor: String, ts: Int)
@@ -21,6 +26,8 @@ pub fn name(event: Event) -> String {
     DocChanged(..) -> "doc.changed"
     DocMoved(..) -> "doc.moved"
     DocDeleted(..) -> "doc.deleted"
+    FolderMoved(..) -> "folder.moved"
+    FolderDeleted(..) -> "folder.deleted"
     WorkspaceChanged(..) -> "workspace.changed"
   }
 }
@@ -43,6 +50,15 @@ pub fn to_json(event: Event) -> Json {
       ..common(actor, ts)
     ]
     DocDeleted(path:, actor:, ts:) -> [
+      #("path", json.string(path)),
+      ..common(actor, ts)
+    ]
+    FolderMoved(from:, to:, actor:, ts:) -> [
+      #("from", json.string(from)),
+      #("to", json.string(to)),
+      ..common(actor, ts)
+    ]
+    FolderDeleted(path:, actor:, ts:) -> [
       #("path", json.string(path)),
       ..common(actor, ts)
     ]

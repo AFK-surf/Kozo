@@ -35,7 +35,7 @@ fn world() -> World {
       key: "test-" <> int.to_string(unique()),
       storage:,
       notify: process.send(events, _),
-      moved: fn(from, to) { process.send(moves, #(from, to)) },
+      moved: list.each(_, process.send(moves, _)),
       now_ms: fn() { now },
     )
   World(tree:, ws:, events:, moves:)
