@@ -83,6 +83,8 @@ pub struct App {
   pub new_ws_name : ui::Field
   pub new_ws_team : signals::Signal[Bool]
   pub new_ws_ssh : signals::Signal[Bool]
+  ///| Opens the host's picker for images and videos to upload (the web page's; elsewhere: a hint to drop files).
+  pub pick_media : signals::Ref[() -> Unit]
   pub palette_query : ui::Field
   pub palette_at : signals::Signal[Int]
 }
@@ -138,9 +140,11 @@ pub fn App::new(
     new_ws_name: ui::Field::new(),
     new_ws_team: signals::signal(false),
     new_ws_ssh: signals::signal(false),
+    pick_media: signals::ref_new(fn() { () }),
     palette_query: ui::Field::new(),
     palette_at: signals::signal(0),
   }
+  app.pick_media.v = fn() { app.notice.set("Drop an image or a video on the page to add it.") }
   app.sync()
   worker.bind(fn(ev : kozo_core::ApiEvent) -> Unit { app.on_event(ev) })
   app
@@ -222,11 +226,6 @@ pub let chrome_fade_ms : Double = 800.0
 ///| A keystroke in the document: the chrome goes once typing has gone on for `chrome_fade_ms`.
 pub fn App::typed(self : App, now : Double) -> Unit {
   self.typed_at.v = now
-}
-
-///| Whether the chrome should be gone at `now` (typing within the last `chrome_fade_ms`, no overlay up).
-pub fn App::typing_hides(self : App, now : Double) -> Bool {
-  now - self.typed_at.v < chrome_fade_ms * 4.0 && !self.any_overlay()
 }
 
 pub fn App::any_overlay(self : App) -> Bool {

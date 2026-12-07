@@ -2,11 +2,39 @@
 version = 1
 
 [[package]]
+name = "diff"
+git = "https://github.com/AFK-surf/pion-packages.git"
+ref = "tag:diff-v0.2.0"
+rev = "21d4220c2f352624c6698d1abf515d1df6e5787d"
+subdir = "packages/diff"
+
+[[package]]
+name = "headless"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/headless"
+
+[[package]]
 name = "host_web"
 git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
 rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
 subdir = "packages/host_web"
+
+[[package]]
+name = "hostapi"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/hostapi"
+
+[[package]]
+name = "icons"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/icons"
 
 [[package]]
 name = "json"
@@ -21,6 +49,20 @@ git = "https://github.com/AFK-surf/invar.git"
 ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
 rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
 subdir = "packages/lg"
+
+[[package]]
+name = "motion"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/motion"
+
+[[package]]
+name = "player"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:7ede783448ad7564eece8f5752a4d32d3aad6011"
+rev = "7ede783448ad7564eece8f5752a4d32d3aad6011"
+subdir = "packages/player"
 
 [[package]]
 name = "signals"

@@ -75,3 +75,31 @@ test "search, share, trash and ssh in the mock" {
     _ => debug_assert(false, "create ssh workspace")
   }
 }
+
+test "server answers decode into events" {
+  let open = decode_answer(
+    ApiCmd::OpenDoc("w", "d1"),
+    200,
+    "{\"doc\":{\"id\":\"d1\",\"path\":\"a.md\",\"title\":\"A\",\"folder\":\"\",\"updated\":\"t\",\"rev\":\"r1\"},\"markdown\":\"# A\\n\",\"assets\":[{\"src\":\"assets/x.png\",\"width\":4,\"height\":3}]}",
+  )
+  match open[0] {
+    ApiEvent::DocOpened(m, md, assets) => debug_assert(m.rev == "r1" && md == "# A\n" && assets[0].width == 4, "open")
+    _ => debug_assert(false, "open")
+  }
+  match decode_answer(ApiCmd::WriteDoc("w", "d1", "x", "r0"), 409, "{\"doc\":{\"id\":\"d1\",\"rev\":\"r2\"},\"markdown\":\"y\"}")[0] {
+    ApiEvent::DocConflict(m, md) => debug_assert(m.rev == "r2" && md == "y", "conflict")
+    _ => debug_assert(false, "conflict")
+  }
+  match decode_answer(ApiCmd::ListDocs("w"), 500, "{\"error\":{\"message\":\"disk full\"}}")[0] {
+    ApiEvent::Failed(op, why) => debug_assert(op == "doc.list" && why == "disk full", why)
+    _ => debug_assert(false, "failure")
+  }
+  match decode_answer(ApiCmd::ListWorkspaces, 200, "{\"workspaces\":[{\"id\":\"w\",\"name\":\"N\",\"kind\":\"team\",\"storage\":{\"kind\":\"ssh\",\"host\":\"h\",\"port\":22,\"user\":\"u\",\"base_path\":\"/p\"},\"role\":\"owner\"}]}")[0] {
+    ApiEvent::Workspaces(ws) => debug_assert(ws[0].kind == WorkspaceKind::Team && ws[0].storage != Storage::Local, "ws")
+    _ => debug_assert(false, "ws")
+  }
+  match decode_sse("{\"type\":\"doc.changed\",\"workspace\":\"w\",\"doc_id\":\"d\",\"rev\":\"r\"}") {
+    Some(ApiEvent::DocChanged(w, d, r)) => debug_assert(w == "w" && d == "d" && r == "r", "sse")
+    _ => debug_assert(false, "sse")
+  }
+}

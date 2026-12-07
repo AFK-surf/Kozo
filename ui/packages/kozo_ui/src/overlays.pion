@@ -245,6 +245,7 @@ fn commands(app : App) -> Array[Command] {
     let id = w.id
     out.push(Command::{ title: "Switch to \{w.name}", detail: "Workspace", icon: "layers", run: fn() { app.switch_workspace(id) } })
   }
+  out.push(Command::{ title: "Insert image or video", detail: "Upload", icon: "image", run: fn() { (app.pick_media.v)() } })
   out.push(Command::{ title: "Share…", detail: "Public link", icon: "share", run: fn() { app.sharing.set(true) } })
   out.push(Command::{
     title: "Export as Markdown",

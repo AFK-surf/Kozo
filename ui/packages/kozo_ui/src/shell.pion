@@ -18,11 +18,14 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
   root.on_key(fn(k : view::Key) -> Bool { app_key(app, k) })
-  root.on_pointer_moved(fn() {
-    match root.pointer_here() {
-      Some((_, y)) => if y < header + 24.0 && !app.chrome.get() { app.reveal() }
-      None => ()
-    }
+  // A strip along the top edge, taking no presses: the pointer coming into it brings the chrome back.
+  root.box(fn(strip : view::View) -> Unit {
+    strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 24.0).points(false)
+    strip.reacts(fn() { strip.pointer_within() }, fn(within : Bool) -> Unit {
+      if within && !app.chrome.get() {
+        app.reveal()
+      }
+    }, at_start=false)
   })
   // Typing hides the chrome after a moment; any change is saved a moment after the last one.
   root.reacts(fn() { app.rev.get() }, fn(rev : Int) -> Unit {

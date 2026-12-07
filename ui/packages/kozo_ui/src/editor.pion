@@ -13,6 +13,9 @@ import "view"
 
 let big : Int = 100000
 
+///| The face slot the serif preset's files are given in (kozo_web's kozo.js registers it).
+pub let serif_face : Int = 8
+
 ///| How a block's words are set: size, line height, weight, and whether a face is the code one.
 struct Setting {
   size : Double
@@ -55,7 +58,8 @@ fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
     let base_style = if s.mono {
       hostapi::style_mono
     } else if t.serif {
-      hostapi::style_serif
+      // Face 8 is the self-hosted serif where the page gives it (kozo_web); elsewhere the system's serif.
+      hostapi::style_serif | hostapi::style_face(serif_face)
     } else {
       0
     }
@@ -87,7 +91,8 @@ fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
         style = style | hostapi::style_italic
       }
       if sp.code {
-        style = (style & (hostapi::style_mono ^ -1)) | hostapi::style_mono
+        // Code is the code face whatever the preset (no serif bit, no named face).
+        style = hostapi::style_mono | (style & hostapi::style_italic)
       }
       let color = if sp.mark {
         paper.faint
