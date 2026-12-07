@@ -1,0 +1,673 @@
+//// The optional Redis index (`kozo/index`): the tokenizer, the RESP client,
+//// both full-text dialects end to end through REST and MCP against the
+//// loopback RESP2 server (`redis_mock`), with the storage counted so that
+//// no request scans it, and the storage staying the source of truth when
+//// Redis is down, failing, stalled or flushed.
+
+import gleam/bit_array
+import gleam/dynamic/decode
+import gleam/erlang/process.{type Subject}
+import gleam/http.{type Method, Delete, Get, Post, Put}
+import gleam/http/request
+import gleam/int
+import gleam/json
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/string
+import kozo/app
+import kozo/auth/context
+import kozo/auth/session
+import kozo/config
+import kozo/http/router
+import kozo/index/index.{type Index}
+import kozo/index/redis
+import kozo/index/tokenize
+import kozo/redis_mock.{type Mock}
+import kozo/storage/local_fs
+import kozo/storage/port.{type Storage}
+import kozo/support
+import kozo/workspace/workspace
+import wisp/simulate
+
+// --- words -------------------------------------------------------------------
+
+pub fn cjk_words_are_pairs_and_characters_test() {
+  assert tokenize.index_words("纸与字", 1000) == "纸与 与字 纸 与 字"
+  assert tokenize.query_words("纸与字") == ["纸与", "与字"]
+  assert tokenize.query_words("纸") == ["纸"]
+  // Mixed scripts, case, punctuation and full-width letters.
+  assert tokenize.index_words("Hello, 世界! ＡＢＣ-42 Ünïcode", 1000)
+    == "hello 世界 世 界 abc 42 ünïcode"
+  assert tokenize.query_words("QUICK brown, quick") == ["quick", "brown"]
+  assert tokenize.query_words("「写作」：晨间") == ["写作", "晨间"]
+  assert tokenize.query_words("ひらがな カタカナ 한국어")
+    == ["ひら", "らが", "がな", "カタ", "タカ", "カナ", "한국", "국어"]
+  // Nothing a search engine reads as syntax survives.
+  assert tokenize.query_words("\"} @ws:{*} | -x (y) \\ $eq")
+    == ["ws", "x", "y", "eq"]
+  assert tokenize.query_words("  ...  ") == []
+  // Cut at a byte budget, never inside a character.
+  assert tokenize.index_words("纸与字", 4) == "纸"
+  assert tokenize.utf8_prefix("纸与字", 7) == "纸与"
+}
+
+pub fn redis_urls_test() {
+  let assert Ok(redis.Settings("127.0.0.1", 6379, False, None, None, 0)) =
+    redis.parse_url("redis://127.0.0.1")
+  let assert Ok(redis.Settings(
+    "eu1-example.upstash.io",
+    6379,
+    True,
+    Some("default"),
+    Some("p@ss:word"),
+    0,
+  )) =
+    redis.parse_url(
+      "rediss://default:p%40ss%3Aword@eu1-example.upstash.io:6379",
+    )
+  let assert Ok(redis.Settings("h", 6380, False, None, Some("pw"), 3)) =
+    redis.parse_url("redis://:pw@h:6380/3")
+  let assert Error(_) = redis.parse_url("http://h")
+  let assert Error(_) = redis.parse_url("redis://h/x")
+  let assert Error(_) = redis.parse_url("redis://")
+  let assert Ok(index.Auto) = index.parse_dialect(None)
+  let assert Ok(index.Fixed(index.Upstash)) =
+    index.parse_dialect(Some("Upstash"))
+  let assert Ok(index.Fixed(index.RediSearch)) =
+    index.parse_dialect(Some("redisearch"))
+  let assert Error(_) = index.parse_dialect(Some("elastic"))
+}
+
+pub fn queries_cannot_be_injected_test() {
+  assert index.escape_term("ws_01J-x") == "ws\\_01J\\-x"
+  assert index.escape_term("a}|@b") == "a\\}\\|\\@b"
+  assert index.escape_term("纸与") == "纸与"
+  assert !index.ws_id_ok("ws_1} @ws:{*")
+  assert !index.ws_id_ok("")
+  assert index.ws_id_ok("ws_06H52ADWN2ERWMDSCDC840VGEM")
+  // Upstash's filter is JSON: a value is always a string in it.
+  let assert [_, _, filter, ..] =
+    index.query_command(index.Upstash, "ws_A", Some("a\"b"), ["x\"}"], 5)
+  assert string.contains(filter, "\"$eq\":\"x\\\"}\"")
+  let assert [_, _, q, ..] =
+    index.query_command(index.RediSearch, "ws_A", None, ["纸与", "a"], 5)
+  assert q
+    == "@ws:{ws\\_A} @search_title|search_body:纸与 @search_title|search_body:a"
+}
+
+pub fn resp_parser_test() {
+  let assert #(
+    Ok(redis.Array([redis.Bulk("a"), redis.Null, redis.Integer(-3)])),
+    "",
+  ) = parse(<<"*3\r\n$1\r\na\r\n$-1\r\n:-3\r\n">>)
+  // A reply cut anywhere asks for more, with a lower bound of what it needs.
+  let assert #(Error(15), _) = parse(<<"*2\r\n$5\r\nhel">>)
+  let assert #(Ok(redis.RedisError("ERR x")), "+OK\r\n") =
+    parse(<<"-ERR x\r\n+OK\r\n">>)
+}
+
+@external(erlang, "kozo_index_test_ffi", "parse")
+fn parse(bytes: BitArray) -> #(Result(redis.Reply, Int), String)
+
+// --- end to end --------------------------------------------------------------
+
+type Api {
+  Api(
+    services: context.Services,
+    ws_id: String,
+    other_ws: String,
+    rest: fn(Method, String, Option(json.Json)) -> #(Int, String),
+    rest_in: fn(String, Method, String, Option(json.Json)) -> #(Int, String),
+    mcp: fn(String, List(#(String, json.Json))) -> String,
+    root: Storage,
+    /// Every directory listed and every `.md` read under a workspace.
+    lists: Subject(String),
+    reads: Subject(String),
+    index: Option(Index),
+    mock: Option(Mock),
+  )
+}
+
+/// `base` telling `lists` and `reads` of every listing and every read.
+fn counted(
+  base: Storage,
+  lists: Subject(String),
+  reads: Subject(String),
+) -> Storage {
+  port.Storage(
+    ..base,
+    list: fn(dir) {
+      process.send(lists, dir)
+      base.list(dir)
+    },
+    read_range: fn(at, offset, length) {
+      process.send(reads, at)
+      base.read_range(at, offset, length)
+    },
+    read_all: fn(at) {
+      process.send(reads, at)
+      base.read_all(at)
+    },
+  )
+}
+
+fn drain(inbox: Subject(a)) -> List(a) {
+  case process.receive(inbox, 0) {
+    Ok(e) -> [e, ..drain(inbox)]
+    Error(_) -> []
+  }
+}
+
+/// Listings and document reads of workspace files since the last call.
+fn scans(api: Api) -> #(List(String), List(String)) {
+  let lists =
+    drain(api.lists) |> list.filter(string.starts_with(_, "workspaces/"))
+  let reads =
+    drain(api.reads)
+    |> list.filter(fn(p) {
+      string.starts_with(p, "workspaces/") && string.ends_with(p, ".md")
+    })
+  #(lists, reads)
+}
+
+fn setup(mode: Option(String)) -> Api {
+  let lists = process.new_subject()
+  let reads = process.new_subject()
+  let assert Ok(base) = local_fs.open(support.tmp_dir())
+  let root = counted(base, lists, reads)
+  let services = support.services_on(root, "http://127.0.0.1:9")
+  let #(mock, idx) = case mode {
+    None -> #(None, None)
+    Some(m) -> {
+      let mock = redis_mock.start(m, Some("s3cret"))
+      let cfg =
+        config.Config(
+          ..config.load(),
+          redis_url: Some(
+            "redis://default:s3cret@127.0.0.1:"
+            <> int.to_string(redis_mock.port(mock))
+            <> "/2",
+          ),
+          redis_fts_dialect: None,
+          redis_reconcile_seconds: 0,
+        )
+      let assert Ok(Some(idx)) = app.start_index(cfg, root, services.control)
+      #(Some(mock), Some(idx))
+    }
+  }
+  let services = context.Services(..services, index: idx)
+  let lin = support.sign_in(services, 1, "lin")
+  let assert Ok(ws) = workspace.create(support.ctx(services, lin), "Index")
+  let assert Ok(other) = workspace.create(support.ctx(services, lin), "Other")
+  let as_lin = fn(req) {
+    request.set_header(
+      req,
+      "cookie",
+      session.access_cookie <> "=" <> lin.access,
+    )
+  }
+  let rest_in = fn(ws_id, method, at, body) {
+    let req =
+      simulate.request(method, "/api/v1/workspaces/" <> ws_id <> at) |> as_lin
+    let req = case body {
+      Some(b) -> simulate.json_body(req, b)
+      None -> req
+    }
+    let resp = router.handle(req, services)
+    #(resp.status, simulate.read_body(resp))
+  }
+  let mcp = fn(tool, args: List(#(String, json.Json))) {
+    simulate.request(Post, "/mcp")
+    |> as_lin
+    |> simulate.json_body(
+      json.object([
+        #("jsonrpc", json.string("2.0")),
+        #("id", json.int(1)),
+        #("method", json.string("tools/call")),
+        #(
+          "params",
+          json.object([
+            #("name", json.string(tool)),
+            #(
+              "arguments",
+              json.object([#("workspace_id", json.string(ws.id)), ..args]),
+            ),
+          ]),
+        ),
+      ]),
+    )
+    |> router.handle(services)
+    |> simulate.read_body
+  }
+  Api(
+    services:,
+    ws_id: ws.id,
+    other_ws: other.id,
+    rest: fn(method, at, body) { rest_in(ws.id, method, at, body) },
+    rest_in:,
+    mcp:,
+    root: base,
+    lists:,
+    reads:,
+    index: idx,
+    mock:,
+  )
+}
+
+fn create(api: Api, ws: String, folder: String, title: String, body: String) {
+  let #(status, answer) =
+    api.rest_in(
+      ws,
+      Post,
+      "/docs",
+      Some(
+        json.object([
+          #("folder", json.string(folder)),
+          #("title", json.string(title)),
+          #("content", json.string(body)),
+        ]),
+      ),
+    )
+  assert status == 200 || status == 201
+  answer
+}
+
+/// Until the workspace's index is built (a build starts on first use).
+fn wait_ready(api: Api, ws: String) -> Nil {
+  let assert Some(idx) = api.index
+  wait_ready_for(idx, api, ws, 300)
+}
+
+fn wait_ready_for(idx: Index, api: Api, ws: String, tries: Int) -> Nil {
+  // Asking starts the build.
+  let _ = api.rest_in(ws, Get, "/search?q=x", None)
+  case index.ready(idx, ws), tries {
+    Ok(True), _ -> Nil
+    _, 0 -> panic as "the index never became ready"
+    _, _ -> {
+      process.sleep(20)
+      wait_ready_for(idx, api, ws, tries - 1)
+    }
+  }
+}
+
+fn paths(answer: String, field: String) -> List(String) {
+  let assert Ok(found) =
+    json.parse(
+      answer,
+      decode.at([field], decode.list(decode.at(["path"], decode.string))),
+    )
+  found
+}
+
+fn code(answer: String) -> String {
+  let assert Ok(c) = json.parse(answer, decode.at(["code"], decode.string))
+  c
+}
+
+fn seed(api: Api) -> Nil {
+  let _ = create(api, api.ws_id, "notes", "纸与墨", "# 纸与墨\n\n晨间写作。纸与字的故事，写在纸上。\n")
+  let _ =
+    create(
+      api,
+      api.ws_id,
+      "",
+      "Quick Brown Fox",
+      "The QUICK brown fox jumps.\n",
+    )
+  let _ =
+    create(
+      api,
+      api.ws_id,
+      "notes/daily",
+      "Monday",
+      "---\ntitle: Real Monday\ntags: [day, 周一]\n---\nnothing quick here\n",
+    )
+  // The same words in another workspace never show in this one.
+  let _ = create(api, api.other_ws, "", "纸与字 elsewhere", "纸与字 quick brown\n")
+  Nil
+}
+
+pub fn without_redis_search_is_503_and_scans_nothing_test() {
+  let api = setup(None)
+  seed(api)
+  let _ = scans(api)
+  let #(status, answer) = api.rest(Get, "/search?q=quick", None)
+  assert status == 503
+  assert code(answer) == "search_unavailable"
+  assert string.contains(answer, "Full-text search requires KOZO_REDIS_URL")
+  // The whole tree is not walked either.
+  let #(status, answer) = api.rest(Get, "/docs", None)
+  assert status == 503 && code(answer) == "search_unavailable"
+  let #(status, _) = api.rest(Get, "/docs?recursive=true&limit=10", None)
+  assert status == 503
+  assert scans(api) == #([], [])
+  // One folder at a time still works, from one listing.
+  let #(status, answer) =
+    api.rest(Get, "/docs?folder=notes&recursive=false", None)
+  assert status == 200
+  assert paths(answer, "docs") == ["notes/纸与墨.md"]
+  let #(lists, reads) = scans(api)
+  assert lists == ["workspaces/" <> api.ws_id <> "/notes"] && reads == []
+  // An asset's users come from the index: only `force` deletes without it.
+  let #(status, _) = api.rest(Post, "/index/rebuild", None)
+  assert status == 503
+  let mcp = api.mcp("doc_search", [#("q", json.string("quick"))])
+  assert string.contains(mcp, "search_unavailable")
+}
+
+pub fn upstash_search_and_listing_test() {
+  search_and_listing("upstash", "SEARCH.QUERY")
+}
+
+pub fn redisearch_search_and_listing_test() {
+  search_and_listing("redisearch", "FT.SEARCH")
+}
+
+fn search_and_listing(mode: String, query_command: String) {
+  let api = setup(Some(mode))
+  let assert Some(mock) = api.mock
+  seed(api)
+  // The first use builds the index in the background: 503 meanwhile.
+  let #(status, answer) = api.rest(Get, "/search?q=quick", None)
+  assert status == 503 || status == 200
+  assert status == 200 || code(answer) == "index_building"
+  wait_ready(api, api.ws_id)
+  wait_ready(api, api.other_ws)
+  let _ = scans(api)
+  // CJK by pairs: the offsets are byte offsets into the file.
+  let #(status, answer) = api.rest(Get, "/search?q=纸与字", None)
+  assert status == 200
+  assert paths(answer, "hits") == ["notes/纸与墨.md"]
+  assert string.contains(answer, "\"folder\":\"notes\"")
+  assert string.contains(answer, "\"count\":1")
+  let at = bit_array.byte_size(<<"# 纸与墨\n\n晨间写作。":utf8>>)
+  assert string.contains(answer, "\"offsets\":[" <> int.to_string(at) <> "]")
+  assert string.contains(answer, "\"snippet_offset\":")
+  // Titles first; case does not matter; every word must be there.
+  let #(_, answer) = api.rest(Get, "/search?q=QUICK", None)
+  assert paths(answer, "hits")
+    == ["quick-brown-fox.md", "notes/daily/monday.md"]
+  assert string.contains(answer, "\"title_match\":true")
+  let #(_, answer) = api.rest(Get, "/search?q=quick%20brown", None)
+  assert paths(answer, "hits") == ["quick-brown-fox.md"]
+  let #(_, answer) = api.rest(Get, "/search?q=elsewhere", None)
+  assert paths(answer, "hits") == []
+  // Only one folder (and below).
+  let #(_, answer) = api.rest(Get, "/search?q=quick&folder=notes", None)
+  assert paths(answer, "hits") == ["notes/daily/monday.md"]
+  // Nothing a query holds is syntax, and nothing leaks across workspaces.
+  let #(status, answer) =
+    api.rest(Get, "/search?q=%22%7D%20%40ws%3A%7B*%7D%20%7C%20-x", None)
+  assert status == 200 && paths(answer, "hits") == []
+  let #(status, _) = api.rest(Get, "/search?q=%20", None)
+  assert status == 400
+  // MCP answers what REST does.
+  let mcp = api.mcp("doc_search", [#("q", json.string("纸与字"))])
+  assert string.contains(mcp, "notes/纸与墨.md")
+  assert !string.contains(mcp, "elsewhere")
+  // A page of a folder from Redis: real titles, nothing listed or read.
+  let #(status, answer) =
+    api.rest(Get, "/docs?folder=notes&recursive=false&limit=1", None)
+  assert status == 200
+  assert string.contains(
+    answer,
+    "\"folders\":[{\"path\":\"notes/daily\",\"name\":\"daily\"}]",
+  )
+  assert paths(answer, "docs") == []
+  assert string.contains(answer, "\"has_more\":true")
+  let #(_, answer) =
+    api.rest(
+      Get,
+      "/docs?folder=notes&recursive=false&limit=1&cursor=f%3Anotes%2Fdaily",
+      None,
+    )
+  assert paths(answer, "docs") == ["notes/纸与墨.md"]
+  assert string.contains(answer, "\"has_more\":false")
+  let #(_, answer) =
+    api.rest(Get, "/docs?folder=notes/daily&recursive=false", None)
+  assert string.contains(answer, "\"title\":\"Real Monday\"")
+  assert string.contains(answer, "\"tags\":[\"day\",\"周一\"]")
+  // The whole tree, a page at a time.
+  let #(_, answer) = api.rest(Get, "/docs?limit=2", None)
+  assert paths(answer, "docs") == []
+  let #(_, answer) = api.rest(Get, "/docs?recursive=true", None)
+  assert paths(answer, "docs")
+    == ["notes/daily/monday.md", "notes/纸与墨.md", "quick-brown-fox.md"]
+  let #(_, answer) =
+    api.rest(Get, "/docs?folder=notes&recursive=true&limit=10", None)
+  assert paths(answer, "docs") == ["notes/daily/monday.md", "notes/纸与墨.md"]
+  assert scans(api) == #([], [])
+  // Changes reach the index: write, move, delete, folders.
+  let #(status, _) =
+    api.rest(
+      Put,
+      "/doc",
+      Some(
+        json.object([
+          #("path", json.string("notes/fresh.md")),
+          #("content", json.string("# Fresh\n\nzebra crossing\n")),
+        ]),
+      ),
+    )
+  assert status == 200 || status == 201
+  let #(_, answer) = api.rest(Get, "/search?q=zebra", None)
+  assert paths(answer, "hits") == ["notes/fresh.md"]
+  let #(status, _) =
+    api.rest(
+      Post,
+      "/folders/move",
+      Some(
+        json.object([
+          #("from", json.string("notes")),
+          #("to", json.string("archive")),
+        ]),
+      ),
+    )
+  assert status == 200
+  let #(_, answer) = api.rest(Get, "/search?q=zebra", None)
+  assert paths(answer, "hits") == ["archive/fresh.md"]
+  let #(_, answer) = api.rest(Get, "/docs?recursive=false", None)
+  assert string.contains(
+    answer,
+    "\"folders\":[{\"path\":\"archive\",\"name\":\"archive\"}]",
+  )
+  let #(status, _) = api.rest(Delete, "/doc?path=archive/fresh.md", None)
+  assert status == 200
+  let #(_, answer) = api.rest(Get, "/search?q=zebra", None)
+  assert paths(answer, "hits") == []
+  let #(status, _) =
+    api.rest(Delete, "/folders?path=archive&recursive=true", None)
+  assert status == 200
+  let #(_, answer) = api.rest(Get, "/docs?recursive=true", None)
+  assert paths(answer, "docs") == ["quick-brown-fox.md"]
+  // The dialect was found by asking.
+  let sent = redis_mock.commands(mock)
+  assert list.contains(sent, query_command)
+  // Signed in (the server refuses anything else before AUTH), database 2.
+  assert list.contains(sent, "SELECT")
+  redis_mock.stop(mock)
+}
+
+pub fn redis_without_search_still_lists_test() {
+  let api = setup(Some("plain"))
+  let assert Some(mock) = api.mock
+  seed(api)
+  wait_ready(api, api.ws_id)
+  let _ = scans(api)
+  let #(status, answer) = api.rest(Get, "/docs?recursive=true", None)
+  assert status == 200 && list.length(paths(answer, "docs")) == 3
+  let #(status, answer) = api.rest(Get, "/search?q=quick", None)
+  assert status == 503 && code(answer) == "search_unavailable"
+  assert scans(api) == #([], [])
+  redis_mock.stop(mock)
+}
+
+pub fn writes_never_depend_on_redis_test() {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  seed(api)
+  wait_ready(api, api.ws_id)
+  // Down: every change still lands in the storage.
+  redis_mock.set_fault(mock, "down")
+  process.sleep(50)
+  let _ = create(api, api.ws_id, "", "While Down", "walrus\n")
+  let #(status, _) =
+    api.rest(
+      Post,
+      "/folders",
+      Some(json.object([#("path", json.string("offline"))])),
+    )
+  assert status == 200 || status == 201
+  let #(status, _) =
+    api.rest(
+      Post,
+      "/folders/move",
+      Some(
+        json.object([
+          #("from", json.string("offline")),
+          #("to", json.string("gone")),
+        ]),
+      ),
+    )
+  assert status == 200
+  let #(status, _) = api.rest(Delete, "/folders?path=gone", None)
+  assert status == 200
+  let assert Ok(_) =
+    api.root.stat("workspaces/" <> api.ws_id <> "/while-down.md")
+  // Search says so; one folder falls back to its listing.
+  let #(status, answer) = api.rest(Get, "/search?q=walrus", None)
+  assert status == 503 && code(answer) == "search_unavailable"
+  let #(status, answer) = api.rest(Get, "/docs?recursive=false", None)
+  assert status == 200
+  assert list.contains(paths(answer, "docs"), "while-down.md")
+  // Failing and stalled: still written, and at once.
+  redis_mock.set_fault(mock, "none")
+  wait_connected(api)
+  redis_mock.set_fault(mock, "failing")
+  let _ = create(api, api.ws_id, "", "While Failing", "narwhal\n")
+  redis_mock.set_fault(mock, "stalled")
+  let started = now_ms()
+  let _ = create(api, api.ws_id, "", "While Stalled", "okapi\n")
+  assert now_ms() - started < 1000
+  let assert Ok(_) =
+    api.root.stat("workspaces/" <> api.ws_id <> "/while-stalled.md")
+  // Back: what was lost is rebuilt from the storage.
+  redis_mock.set_fault(mock, "none")
+  wait_hits(api, "walrus", ["while-down.md"], 300)
+  wait_hits(api, "narwhal", ["while-failing.md"], 300)
+  wait_hits(api, "okapi", ["while-stalled.md"], 300)
+  redis_mock.stop(mock)
+}
+
+pub fn flushdb_rebuild_and_orphans_test() {
+  let api = setup(Some("upstash"))
+  let assert Some(mock) = api.mock
+  seed(api)
+  wait_ready(api, api.ws_id)
+  // FLUSHDB: rebuilt on next use, full-text index included.
+  redis_mock.flush(mock)
+  let #(status, answer) = api.rest(Get, "/search?q=quick", None)
+  assert status == 503 && code(answer) == "index_building"
+  wait_hits(api, "quick", ["quick-brown-fox.md", "notes/daily/monday.md"], 300)
+  // A file removed behind Kozo's back is a ghost until reconciled.
+  let assert Ok(_) =
+    api.root.delete("workspaces/" <> api.ws_id <> "/quick-brown-fox.md")
+  let assert Ok(_) =
+    api.root.write_atomic("workspaces/" <> api.ws_id <> "/rsynced.md", <<
+      "# Rsynced\n\nquick arrival\n",
+    >>)
+  let #(_, answer) = api.rest(Get, "/search?q=quick", None)
+  assert list.contains(paths(answer, "hits"), "quick-brown-fox.md")
+  let #(status, answer) = api.rest(Post, "/index/rebuild", None)
+  assert status == 200
+  assert string.contains(answer, "\"removed\":1")
+  assert string.contains(answer, "\"reindexed\":1")
+  assert string.contains(answer, "\"docs\":3")
+  let #(_, answer) = api.rest(Get, "/search?q=quick", None)
+  assert paths(answer, "hits") == ["notes/daily/monday.md", "rsynced.md"]
+  let #(_, answer) = api.rest(Get, "/docs?recursive=false", None)
+  assert paths(answer, "docs") == ["rsynced.md"]
+  // Reconciling again reads nothing that did not change.
+  let _ = scans(api)
+  let #(_, answer) = api.rest(Post, "/index/rebuild", None)
+  assert string.contains(answer, "\"reindexed\":0")
+  assert string.contains(answer, "\"removed\":0")
+  assert scans(api).1 == []
+  // Over MCP too.
+  let mcp = api.mcp("index_rebuild", [])
+  assert string.contains(mcp, "reindexed")
+  // One rebuild at a time per workspace.
+  let assert Some(idx) = api.index
+  let lock = index.lock_key(api.ws_id)
+  let assert Ok(_) =
+    redis.command(idx.client, ["SET", lock, "someone", "NX", "EX", "60"])
+  let #(status, _) = api.rest(Post, "/index/rebuild", None)
+  assert status == 409
+  let assert Ok(_) = redis.command(idx.client, ["DEL", lock])
+  redis_mock.stop(mock)
+}
+
+pub fn assets_in_use_come_from_the_index_test() {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let hash = "ab" <> string.repeat("0", 62)
+  let assert Ok(_) =
+    api.root.mkdir_p("workspaces/" <> api.ws_id <> "/assets/ab")
+  let assert Ok(_) =
+    api.root.write_atomic(
+      "workspaces/" <> api.ws_id <> "/assets/ab/" <> hash <> ".png",
+      <<"png">>,
+    )
+  let _ =
+    create(api, api.ws_id, "", "Pic", "![](assets/ab/" <> hash <> ".png)\n")
+  wait_ready(api, api.ws_id)
+  let #(status, answer) = api.rest(Delete, "/assets/" <> hash, None)
+  assert status == 409
+  assert string.contains(answer, "\"paths\":[\"pic.md\"]")
+  let #(status, _) = api.rest(Delete, "/assets/" <> hash <> "?force=true", None)
+  assert status == 200
+  redis_mock.stop(mock)
+}
+
+fn wait_connected(api: Api) -> Nil {
+  let assert Some(idx) = api.index
+  wait_until(
+    fn() { redis.command(idx.client, ["PING"]) == Ok(redis.Simple("PONG")) },
+    300,
+  )
+}
+
+fn wait_hits(api: Api, q: String, want: List(String), tries: Int) -> Nil {
+  let #(status, answer) = api.rest(Get, "/search?q=" <> q, None)
+  case status == 200 && paths(answer, "hits") == want, tries {
+    True, _ -> Nil
+    False, 0 ->
+      panic as {
+        "search for "
+        <> q
+        <> " never found "
+        <> string.inspect(want)
+        <> ": "
+        <> answer
+      }
+    False, _ -> {
+      process.sleep(20)
+      wait_hits(api, q, want, tries - 1)
+    }
+  }
+}
+
+fn wait_until(ok: fn() -> Bool, tries: Int) -> Nil {
+  case ok(), tries {
+    True, _ -> Nil
+    False, 0 -> panic as "timed out"
+    False, _ -> {
+      process.sleep(20)
+      wait_until(ok, tries - 1)
+    }
+  }
+}
+
+@external(erlang, "kozo_doc_ffi", "now_ms")
+fn now_ms() -> Int

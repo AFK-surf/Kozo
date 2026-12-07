@@ -37,6 +37,7 @@ fn world() -> World {
       notify: process.send(events, _),
       moved: list.each(_, process.send(moves, _)),
       now_ms: fn() { now },
+      index: service.no_index,
     )
   World(tree:, ws:, events:, moves:)
 }
@@ -136,16 +137,20 @@ pub fn external_files_are_documents_and_reading_never_writes_test() {
   mem_storage.plant(w.tree, "Inbox/data.txt", "not a document\n")
   let before = mem_storage.writes(w.tree)
 
-  let assert Ok(listed) = service.list(w.ws, "")
+  let assert Ok(#(folders, listed)) = service.scan_all(w.ws)
+  assert list.map(folders, fn(f) { f.path }) == ["Inbox"]
   assert list.map(listed, fn(e) { e.path })
     == ["Inbox/My Note.md", "plain.md", "tagged.md"]
   let assert [Entry(path: "Inbox/My Note.md", size: 22, ..), ..] = listed
-  let assert Ok([only]) = service.list(w.ws, "Inbox")
+  let assert Ok(service.Page(docs: [only], ..)) =
+    service.list_page(w.ws, folder: "Inbox", limit: None, cursor: None)
   assert only.path == "Inbox/My Note.md"
-  let assert Ok([]) = service.list(w.ws, "nowhere")
-  let assert Error(service.Invalid(_)) = service.list(w.ws, ".git")
+  let assert Ok(service.Page(docs: [], folders: [], ..)) =
+    service.list_page(w.ws, folder: "nowhere", limit: None, cursor: None)
+  let assert Error(service.Invalid(_)) =
+    service.list_page(w.ws, folder: ".git", limit: None, cursor: None)
 
-  let assert Ok(detailed) = service.list_detailed(w.ws, "")
+  let detailed = list.map(listed, service.summarize(w.ws, _))
   assert list.map(detailed, fn(s) { #(s.path, s.title, s.font, s.tags) })
     == [
       #("Inbox/My Note.md", "From outside", None, []),
@@ -157,7 +162,7 @@ pub fn external_files_are_documents_and_reading_never_writes_test() {
   assert doc.content == "# From outside\n\nhello\n"
   assert doc.title == "From outside"
   assert doc.rev == service.rev_of(<<"# From outside\n\nhello\n":utf8>>)
-  let assert Ok([_]) = service.search(w.ws, "hello", 10)
+  let assert Ok(_) = service.match(doc, "hello")
   let assert Error(service.NotFound) = service.get(w.ws, "missing.md")
   let assert Error(service.NotFound) = service.get(w.ws, "Inbox.md")
   let assert Error(service.Invalid(_)) = service.get(w.ws, ".trash/old.md")
@@ -178,17 +183,21 @@ pub fn a_long_file_is_summarised_from_its_start_test() {
   // A multi-byte character sits across the 4 KiB cut.
   let body = string.repeat("字", 3000)
   mem_storage.plant(w.tree, "long.md", "# 长文\n\n" <> body <> "\n")
-  let assert Ok([summary]) = service.list_detailed(w.ws, "")
+  let detailed = fn() {
+    let assert Ok(#(_, entries)) = service.scan_all(w.ws)
+    list.map(entries, service.summarize(w.ws, _))
+  }
+  let assert [summary] = detailed()
   assert summary.title == "长文" && summary.size > 9000
   // A file that is not text is listed by its name.
   let assert Ok(_) = w.ws.storage.write_atomic("bin.md", <<255, 254, 0>>)
-  let assert Ok([bin, _]) = service.list_detailed(w.ws, "")
+  let assert [bin, _] = detailed()
   assert bin.title == "bin"
   let assert Error(service.NotText("bin.md")) = service.get(w.ws, "bin.md")
   let assert Error(service.NotText(_)) =
     service.edit(w.ws, "bin.md", [Edit("a", "b")], None, "u1")
-  // And search passes over it.
-  let assert Ok([hit]) = service.search(w.ws, "字字", 10)
+  let assert Ok(long) = service.get(w.ws, "long.md")
+  let assert Ok(hit) = service.match(long, "字字")
   assert hit.path == "long.md"
 }
 
@@ -379,9 +388,8 @@ pub fn delete_moves_to_trash_and_restore_brings_it_back_test() {
       event.DocDeleted("notes/gone.md", "u", now),
       event.WorkspaceChanged("doc.deleted", "u", now),
     ]
-  let assert Ok([]) = service.list(w.ws, "")
+  let assert Ok(#(_, [])) = service.scan_all(w.ws)
   let assert Error(service.NotFound) = service.get(w.ws, doc.path)
-  let assert Ok([]) = service.search(w.ws, "bye", 10)
   let assert Error(service.NotFound) = service.delete(w.ws, doc.path, "u")
 
   // A second document of the same name deleted in the same millisecond.
@@ -433,13 +441,19 @@ pub fn a_hand_trashed_file_restores_to_the_root_test() {
   assert doc.path == "my-note.md"
 }
 
-pub fn search_matches_substrings_in_any_script_test() {
+/// Where a query occurs in a document the index found (the index itself is
+/// `index_test`): byte offsets, snippets, title matches.
+pub fn match_finds_substrings_in_any_script_test() {
   let w = world()
   mem_storage.plant(w.tree, "zh.md", "# 晨间笔记\n\n今天天气很好，适合写作。\n第二行也提到写作。\n")
   mem_storage.plant(w.tree, "en.md", "# Writing\n\nThe Quick brown fox.\n")
   mem_storage.plant(w.tree, "other.md", "nothing relevant\n")
   let before = mem_storage.writes(w.tree)
-  let assert Ok([hit]) = service.search(w.ws, "写作", 10)
+  let matched = fn(at, q) {
+    let assert Ok(doc) = service.get(w.ws, at)
+    service.match(doc, q)
+  }
+  let assert Ok(hit) = matched("zh.md", "写作")
   assert hit.path == "zh.md" && hit.title == "晨间笔记"
   assert hit.count == 2
   // Byte offsets into the file.
@@ -451,22 +465,31 @@ pub fn search_matches_substrings_in_any_script_test() {
   assert !string.contains(hit.snippet, "\n")
   assert string.contains(hit.snippet, "适合写作。")
 
-  // ASCII letters match in either case; the title counts and comes first.
-  let assert Ok([hit]) = service.search(w.ws, "quick BROWN", 10)
+  // ASCII letters match in either case; the title counts.
+  let assert Ok(hit) = matched("en.md", "quick BROWN")
   assert hit.path == "en.md" && hit.count == 1
   mem_storage.plant(
     w.tree,
     "mentions.md",
     "# Notes\n\nabout writing, writing, writing\n",
   )
-  let assert Ok([first, second]) = service.search(w.ws, "writing", 10)
-  assert first.path == "en.md" && first.title_match
-  assert second.path == "mentions.md" && second.count == 3
-  let assert Ok([]) = service.search(w.ws, "absent", 10)
-  let assert Error(service.Invalid(_)) = service.search(w.ws, "  ", 10)
-  let assert Ok(hits) = service.search(w.ws, "n", 1)
-  assert list.length(hits) == 1
+  let assert Ok(first) = matched("en.md", "writing")
+  assert first.title_match
+  let assert Ok(second) = matched("mentions.md", "writing")
+  assert !second.title_match && second.count == 3
+  let assert Error(_) = matched("other.md", "absent")
   assert mem_storage.writes(w.tree) == before + 1
+  // A document the index matched by its words, not by the exact text.
+  let hit =
+    service.hit_of(
+      "other.md",
+      "Other",
+      "nothing relevant\n",
+      "relevant nothing",
+    )
+  assert hit.count == 0
+    && hit.offsets == []
+    && hit.snippet == "nothing relevant "
 
   // A snippet never cuts a character in half.
   let assert Ok(doc) =

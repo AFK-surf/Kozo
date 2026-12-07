@@ -84,6 +84,19 @@ export KOZO_SSH_HOST_KEY_FP=SHA256:...                     # pinned: a different
 
 Writes are atomic on every backend (`posix-rename@openssh.com` over SFTP where the server offers it).
 
+## Search and the Redis index (optional)
+
+The storage above is the only source of truth. Full-text search and listing a whole workspace come from an optional index in Redis, derived from the storage and never the other way round: set `KOZO_REDIS_URL` and Kozo keeps it up to date after every change (best effort: a Redis that is down, slow or failing never fails or delays a write), builds it from the storage on first use (and again after a `FLUSHDB` or lost updates), and reconciles it with the storage every `KOZO_REDIS_RECONCILE_SECONDS`, dropping what was deleted behind Kozo's back.
+
+```sh
+# Upstash Redis (TLS; Redis Search with SEARCH.*)
+export KOZO_REDIS_URL='rediss://default:<password>@<name>.upstash.io:6379'
+# or Redis 8 / Redis Stack (RediSearch FT.*), Valkey or Dragonfly (listing only, without a search module)
+export KOZO_REDIS_URL='redis://:<password>@127.0.0.1:6379/0'
+```
+
+Without it the server still works, but no request ever scans the storage in its place: `doc.search` answers `503 search_unavailable`, `doc.list` with `recursive=true` too, and the web app lists one folder at a time (one directory listing each). Search is word-based in any script: CJK text is indexed by pairs of characters (no dictionary), other scripts by words, in any case. `POST /api/v1/workspaces/{id}/index/rebuild` (MCP `index_rebuild`, admin role) reconciles a workspace now.
+
 ## Authentication and workspaces
 
 - **Password.** With no other sign-in provider configured, Kozo signs in with one instance password (`KOZO_PASSWORD`, else the generated `.kozo/password`). It signs in a single account, the instance owner. Setting `KOZO_PASSWORD` keeps password sign-in on beside other providers.
@@ -147,6 +160,9 @@ All configuration is environment variables, read once at start.
 | `KOZO_S3_REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION`, else `auto` with an endpoint, `us-east-1` without | the SigV4 signing region |
 | `KOZO_S3_PATH_STYLE` | `true` with an endpoint or a bucket name with a `.`, else `false` | `https://endpoint/bucket/key` instead of `https://bucket.endpoint/key` |
 | `KOZO_S3_PART_SIZE` | `8388608` (8 MiB) | uploads up to this size are one `PUT`; larger ones are multipart in parts of this size (at least 5 MiB) |
+| `KOZO_REDIS_URL` | — | the optional index: `redis://[user:password@]host[:port][/db]`, or `rediss://` for TLS (Upstash: `rediss://default:<password>@<name>.upstash.io:6379`); without it search answers 503 |
+| `KOZO_REDIS_FTS_DIALECT` | `auto` | `upstash` (`SEARCH.*`), `redisearch` (Redis 8 / RediSearch `FT.*`), or `auto` to ask the server once |
+| `KOZO_REDIS_RECONCILE_SECONDS` | `3600` | how often every indexed workspace is reconciled with the storage; `0` only builds on first use and on `index.rebuild` |
 
 There are no signing-key or encryption-key variables: the instance signing key is created in `.kozo/signing_key.json` of the storage on first start.
 

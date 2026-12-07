@@ -426,7 +426,10 @@ def walk(port, label, image_side=700):
             fail(f"{label} MCP {name}: {answer}")
         return answer["result"]["structuredContent"]
 
-    listed = tool("doc_list", {"workspace_id": ws})
+    # One folder (one directory listing): without KOZO_REDIS_URL the whole tree is the
+    # index's alone and the storage is never walked for a request.
+    folder = path.rsplit("/", 1)[0] if "/" in path else ""
+    listed = tool("doc_list", {"workspace_id": ws, "folder": folder, "recursive": False})
     if path not in json.dumps(listed):
         fail(f"{label} MCP doc_list: {listed}")
     got = tool("doc_get", {"workspace_id": ws, "path": path})

@@ -18,12 +18,17 @@ import kozo/auth/password
 import kozo/auth/provider
 import kozo/auth/signing
 import kozo/config.{type Config}
+import kozo/doc/service
 import kozo/events/hubs
 import kozo/http/router
+import kozo/index/index
+import kozo/index/reconcile
+import kozo/index/redis
 import kozo/storage/instance
 import kozo/storage/otp_ssh
 import kozo/storage/port.{type Storage}
 import kozo/store/control
+import kozo/workspace/access
 import logging
 import mist
 import wisp
@@ -56,10 +61,11 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
       "cannot load " <> password.path <> ": " <> string.inspect(e)
     }),
   )
-  use events <- result.map(
+  use events <- result.try(
     hubs.start()
     |> result.map_error(fn(e) { "cannot start events: " <> string.inspect(e) }),
   )
+  use index <- result.map(start_index(cfg, storage, c))
   Services(
     storage:,
     control: c,
@@ -70,7 +76,45 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
     refresh_ttl_ms:,
     public_url: cfg.public_url,
     events: events.data,
+    index:,
   )
+}
+
+/// The optional index in Redis: the client connects in the background, so a
+/// Redis that is down never stops the start (or any request); the periodic
+/// reconciliation starts with it.
+pub fn start_index(
+  cfg: Config,
+  storage: Storage,
+  c: control.Control,
+) -> Result(option.Option(index.Index), String) {
+  case cfg.redis_url {
+    None -> Ok(None)
+    Some(url) -> {
+      use settings <- result.try(redis.parse_url(url))
+      use dialect <- result.try(index.parse_dialect(cfg.redis_fts_dialect))
+      use client <- result.map(
+        redis.start(settings)
+        |> result.map_error(fn(e) { "cannot start the Redis client: " <> e }),
+      )
+      let idx =
+        index.Index(
+          client:,
+          dialect:,
+          reconcile_ms: cfg.redis_reconcile_seconds * 1000,
+        )
+      reconcile.start_periodic(idx, fn(ws_id) {
+        use _ <- result.map(access.read(c, ws_id) |> result.replace_error(Nil))
+        service.workspace(
+          ws_id,
+          context.workspace_storage(storage, ws_id),
+          fn(_) { Nil },
+          fn(_) { Nil },
+        )
+      })
+      Some(idx)
+    }
+  }
 }
 
 /// The sign-in providers a configuration enables: GitHub once it has a

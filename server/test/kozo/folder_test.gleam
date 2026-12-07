@@ -78,6 +78,7 @@ fn world() -> World {
       notify: process.send(events, _),
       moved: list.each(_, process.send(moves, _)),
       now_ms: fn() { 1_796_627_045_123 },
+      index: service.no_index,
     )
   World(tree:, ws:, events:, moves:, lists:, reads:)
 }
@@ -162,13 +163,7 @@ fn pages(
   acc: List(service.Page),
 ) -> List(service.Page) {
   let assert Ok(page) =
-    service.list_page(
-      w.ws,
-      folder:,
-      recursive: False,
-      limit: Some(limit),
-      cursor:,
-    )
+    service.list_page(w.ws, folder:, limit: Some(limit), cursor:)
   let acc = [page, ..acc]
   case page.has_more, page.next_cursor {
     True, Some(next) -> pages(w, folder, limit, Some(next), acc)
@@ -181,13 +176,7 @@ pub fn a_page_survives_changes_between_pages_test() {
   let w = world()
   let _ = big(w)
   let assert Ok(first) =
-    service.list_page(
-      w.ws,
-      folder: "big",
-      recursive: False,
-      limit: Some(10),
-      cursor: None,
-    )
+    service.list_page(w.ws, folder: "big", limit: Some(10), cursor: None)
   let assert Some(cursor) = first.next_cursor
   // A document before the cursor goes, one after it comes: the next page
   // starts right after the last item it saw.
@@ -197,7 +186,6 @@ pub fn a_page_survives_changes_between_pages_test() {
     service.list_page(
       w.ws,
       folder: "big",
-      recursive: False,
       limit: Some(10),
       cursor: Some(cursor),
     )
@@ -207,79 +195,30 @@ pub fn a_page_survives_changes_between_pages_test() {
   assert list.any(second.docs, fn(e) { e.path == "big/n0045.md" })
 }
 
-pub fn the_whole_tree_by_default_and_bad_arguments_test() {
+/// The whole tree is only ever walked to build or reconcile the index
+/// (`kozo/index/reconcile`) or to export the workspace.
+pub fn the_whole_tree_and_bad_arguments_test() {
   let w = world()
   let #(_, _) = big(w)
   plant(w, "top.md", "# top\n")
-  let assert Ok(all) =
-    service.list_page(
-      w.ws,
-      folder: "",
-      recursive: True,
-      limit: None,
-      cursor: None,
-    )
-  let assert Ok(listed) = service.list(w.ws, "")
-  assert list.map(all.docs, fn(e) { e.path })
-    == list.map(listed, fn(e) { e.path })
-  assert list.length(all.docs) == 1 + 23 + 10 + 40
-  assert !all.has_more
+  let assert Ok(#(folders, docs)) = service.scan_all(w.ws)
+  assert list.length(docs) == 1 + 23 + 10 + 40
   // Every folder below, hidden ones and their files left out.
-  let names = list.map(all.folders, fn(f) { f.path })
+  let names = list.map(folders, fn(f) { f.path })
   assert list.contains(names, "big/f1/many")
     && list.contains(names, "big/empty")
   assert !list.any(names, string.contains(_, ".git"))
-  // A recursive listing pages the same way.
-  let assert Ok(p) =
-    service.list_page(
-      w.ws,
-      folder: "",
-      recursive: True,
-      limit: Some(500),
-      cursor: None,
-    )
-  assert p.has_more == False
   let assert Error(service.Invalid(_)) =
-    service.list_page(
-      w.ws,
-      folder: "",
-      recursive: False,
-      limit: Some(0),
-      cursor: None,
-    )
+    service.list_page(w.ws, folder: "", limit: Some(0), cursor: None)
   let assert Error(service.Invalid(_)) =
-    service.list_page(
-      w.ws,
-      folder: "",
-      recursive: False,
-      limit: Some(501),
-      cursor: None,
-    )
+    service.list_page(w.ws, folder: "", limit: Some(501), cursor: None)
   let assert Error(service.Invalid(_)) =
-    service.list_page(
-      w.ws,
-      folder: "",
-      recursive: False,
-      limit: None,
-      cursor: Some("x"),
-    )
+    service.list_page(w.ws, folder: "", limit: None, cursor: Some("x"))
   let assert Error(service.Invalid(_)) =
-    service.list_page(
-      w.ws,
-      folder: ".trash",
-      recursive: False,
-      limit: None,
-      cursor: None,
-    )
+    service.list_page(w.ws, folder: ".trash", limit: None, cursor: None)
   // A folder that is not there holds nothing.
   let assert Ok(service.Page([], [], None, False)) =
-    service.list_page(
-      w.ws,
-      folder: "nowhere",
-      recursive: False,
-      limit: None,
-      cursor: None,
-    )
+    service.list_page(w.ws, folder: "nowhere", limit: None, cursor: None)
 }
 
 pub fn creating_folders_test() {
@@ -295,19 +234,12 @@ pub fn creating_folders_test() {
   assert exists(w, "projects/2026/q1-plans/" <> service.folder_marker)
   // An empty folder is listed as one, its marker never as a document.
   let assert Ok(page) =
-    service.list_page(
-      w.ws,
-      folder: "projects/2026",
-      recursive: False,
-      limit: None,
-      cursor: None,
-    )
+    service.list_page(w.ws, folder: "projects/2026", limit: None, cursor: None)
   assert page.folders == [service.Folder("projects/2026/q1-plans", "q1-plans")]
   let assert Ok(inside) =
     service.list_page(
       w.ws,
       folder: "projects/2026/q1-plans",
-      recursive: False,
       limit: None,
       cursor: None,
     )

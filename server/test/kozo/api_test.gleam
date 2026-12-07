@@ -32,10 +32,11 @@ type Api {
 }
 
 fn start() -> Api {
-  let services = support.services()
+  let #(services, _) = support.with_index(support.services(), "redisearch")
   let owner = support.ctx(services, support.sign_in(services, 1, "lin"))
   let other = support.ctx(services, support.sign_in(services, 2, "mei"))
   let assert Ok(ws) = workspace.create(owner, "Paper")
+  support.index_now(services, ws.id)
   let assert Ok(full) = tokens.create(owner, "agent", model.all_scopes, None)
   let assert Ok(read) = tokens.create(owner, "reader", [model.ScopeRead], None)
   let assert Ok(theirs) = tokens.create(other, "other", model.all_scopes, None)

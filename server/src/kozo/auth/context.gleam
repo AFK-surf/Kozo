@@ -8,6 +8,7 @@ import kozo/auth/problem.{type Problem, Forbidden, Unauthenticated}
 import kozo/auth/provider.{type AuthProvider}
 import kozo/auth/signing.{type Keyring}
 import kozo/events/hubs.{type Hubs}
+import kozo/index/index.{type Index}
 import kozo/storage/port.{type Storage}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Scope, type Token, type User}
@@ -35,6 +36,8 @@ pub type Services {
     public_url: String,
     /// The event hubs of this process, one per workspace with listeners.
     events: Hubs,
+    /// The optional derived index in Redis (`KOZO_REDIS_URL`).
+    index: Option(Index),
   )
 }
 

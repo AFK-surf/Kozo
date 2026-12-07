@@ -26,6 +26,8 @@ import kozo/auth/users
 import kozo/doc/markdown
 import kozo/doc/service
 import kozo/events/hubs
+import kozo/index/index
+import kozo/index/reconcile
 import kozo/media/asset
 import kozo/media/http as media_http
 import kozo/media/transfer
@@ -565,13 +567,94 @@ fn workspace_docs(
   access.storage(ctx, ws_id, model.Member)
   |> result.map_error(from_problem)
   |> result.map(fn(storage) {
-    service.workspace(
-      ws_id,
-      storage,
-      hubs.publish(ctx.services.events, ws_id, _),
-      share.follow_moves(share_store.shares(ctx.store), ws_id),
-    )
+    let ws =
+      service.workspace(
+        ws_id,
+        storage,
+        hubs.publish(ctx.services.events, ws_id, _),
+        share.follow_moves(share_store.shares(ctx.store), ws_id),
+      )
+    case ctx.services.index {
+      Some(idx) -> service.Workspace(..ws, index: index.indexer(idx, ws_id))
+      None -> ws
+    }
   })
+}
+
+/// The index, or 503 `search_unavailable` without `KOZO_REDIS_URL`: the
+/// storage is never scanned in its place.
+fn the_index(ctx: AuthContext) -> Result(index.Index, Failure) {
+  case ctx.services.index {
+    Some(idx) -> Ok(idx)
+    None ->
+      Error(Rejected(
+        503,
+        "search_unavailable",
+        "Full-text search requires KOZO_REDIS_URL",
+        json.object([]),
+      ))
+  }
+}
+
+/// `the_index` for what is not a search, with its own message.
+fn the_index_for(
+  ctx: AuthContext,
+  what: String,
+) -> Result(index.Index, Failure) {
+  case the_index(ctx) {
+    Error(Rejected(status:, code:, details:, ..)) ->
+      Error(Rejected(
+        status:,
+        code:,
+        message: what <> " requires KOZO_REDIS_URL",
+        details:,
+      ))
+    other -> other
+  }
+}
+
+fn index_failure(error: index.IndexError) -> Failure {
+  case error {
+    index.Invalid(m) -> InvalidArgument(m)
+    index.Building ->
+      Rejected(
+        503,
+        "index_building",
+        "the workspace's index is being built from its storage; try again in a moment",
+        json.object([]),
+      )
+    index.Unavailable(why) ->
+      Rejected(
+        503,
+        "search_unavailable",
+        "the index (Redis) is unavailable: " <> why,
+        json.object([]),
+      )
+  }
+}
+
+/// The workspace's ready index: a build starts in the background when it
+/// is not (503 `index_building` meanwhile).
+fn ready_index(
+  ctx: AuthContext,
+  ws: service.Workspace,
+) -> Result(index.Index, Failure) {
+  use idx <- result.try(the_index(ctx))
+  case reconcile.ensure(idx, ws) {
+    Ok(True) -> Ok(idx)
+    Ok(False) -> Error(index_failure(index.Building))
+    Error(e) -> Error(index_failure(e))
+  }
+}
+
+fn indexed(
+  r: Result(a, index.IndexError),
+  next: fn(a) -> Result(Json, Failure),
+) -> Result(Json, Failure) {
+  case r {
+    Ok(v) -> next(v)
+    Error(e) -> Error(index_failure(e))
+  }
 }
 
 fn actor(ctx: AuthContext) -> String {
@@ -944,7 +1027,7 @@ fn documents() -> List(Op) {
       name: "doc.list",
       method: Get,
       path: ws_path("/docs"),
-      summary: "The documents (.md files) and folders of a workspace, or of one folder. A document is identified by its `path`. By default the whole tree below `folder`; `recursive=false` lists only the folder's own folders and documents (one directory listing). With `limit`, one page: folders first, then documents, each by path; pass `next_cursor` as `cursor` for the next page while `has_more`.",
+      summary: "The documents (.md files) and folders of a workspace, or of one folder. A document is identified by its `path`. By default the whole tree below `folder`; `recursive=false` lists only the folder's own folders and documents. With `limit`, one page: folders first, then documents, each by path; pass `next_cursor` as `cursor` for the next page while `has_more`. With the Redis index (`KOZO_REDIS_URL`) ready, pages come from it (titles, fonts and tags included, nothing read from the storage); without it, `recursive=false` is one directory listing and `recursive=true` answers 503 `search_unavailable` (or `index_building` while the index is built): the whole tree is never walked for a request.",
       policy: read,
       params: [
         ws_param,
@@ -998,21 +1081,47 @@ fn documents() -> List(Op) {
         use cursor <- arg(opt_str(args, "cursor"))
         use detail <- arg(opt_bool(args, "detail"))
         use ws <- arg(workspace_docs(ctx, ws_id))
-        use page <- docs(service.list_page(
-          ws,
-          folder: option.unwrap(folder, ""),
-          recursive: option.unwrap(recursive, True),
-          limit:,
-          cursor:,
-        ))
-        // Only the page's own documents are read, and only on request.
-        let listed =
-          list.map(page.docs, fn(entry) {
-            case option.unwrap(detail, False) {
-              True -> service.summarize(ws, entry)
-              False -> service.unread(entry)
+        let folder = option.unwrap(folder, "")
+        let recursive = option.unwrap(recursive, True)
+        let from_index = case ctx.services.index, recursive {
+          // The whole tree is the index's alone.
+          _, True ->
+            Some({
+              use _ <- result.try(the_index_for(
+                ctx,
+                "Listing the whole tree (`recursive=true`)",
+              ))
+              ready_index(ctx, ws)
+            })
+          Some(idx), False ->
+            case reconcile.ensure(idx, ws) {
+              Ok(True) -> Some(Ok(idx))
+              // Not built yet, or Redis away: one directory listing.
+              _ -> None
             }
-          })
+          None, False -> None
+        }
+        use #(page, listed) <- arg(case from_index {
+          Some(Error(failure)) -> Error(failure)
+          Some(Ok(idx)) ->
+            index.list_page(idx, ws_id, folder:, recursive:, limit:, cursor:)
+            |> result.map_error(index_failure)
+          None ->
+            service.list_page(ws, folder:, limit:, cursor:)
+            |> result.map_error(doc_failure)
+            |> result.map(fn(page) {
+              // Only the page's own documents are read, and only on request.
+              #(
+                page,
+                list.map(page.docs, fn(entry) {
+                  case option.unwrap(detail, False) {
+                    True -> service.summarize(ws, entry)
+                    False -> service.unread(entry)
+                  }
+                }),
+              )
+            })
+        })
         Ok(
           json.object([
             #("folders", json.array(page.folders, folder_json)),
@@ -1225,12 +1334,19 @@ fn documents() -> List(Op) {
       name: "doc.search",
       method: Get,
       path: ws_path("/search"),
-      summary: "Find a piece of text in every document (any script; ASCII letters in either case). Offsets are UTF-8 byte offsets into the file.",
+      summary: "Full-text search of the workspace's documents in the Redis index (`KOZO_REDIS_URL`; Upstash `SEARCH.*` or RediSearch `FT.*`): documents holding every word of `q` in their title or text (CJK by pairs of characters, other scripts by words, any case). Title matches first. `offsets` (UTF-8 byte offsets into the file) and `snippet` show where `q` itself occurs in the start of the file. 503 `search_unavailable` without the index (the storage is never scanned instead), `index_building` while it is built.",
       policy: read,
       params: [
         ws_param,
         Param("q", Query, Str, True, "The text to find."),
         Param("limit", Query, Int, False, "1 to 200; default 50."),
+        Param(
+          "folder",
+          Query,
+          Str,
+          False,
+          "Only documents in this folder or below.",
+        ),
       ],
       returns: object_schema([
         #(
@@ -1238,6 +1354,7 @@ fn documents() -> List(Op) {
           array_schema(
             object_schema([
               #("path", type_schema(Str)),
+              #("folder", type_schema(Str)),
               #("title", type_schema(Str)),
               #("title_match", type_schema(Bool)),
               #("count", type_schema(Int)),
@@ -1252,8 +1369,20 @@ fn documents() -> List(Op) {
         use ws_id <- arg(str(args, "workspace_id"))
         use q <- arg(str(args, "q"))
         use limit <- arg(opt_int(args, "limit"))
+        use folder <- arg(opt_str(args, "folder"))
         use ws <- arg(workspace_docs(ctx, ws_id))
-        use hits <- docs(service.search(ws, q, option.unwrap(limit, 50)))
+        use _ <- arg(case string.trim(q) {
+          "" -> Error(InvalidArgument("the query is empty"))
+          _ -> Ok(Nil)
+        })
+        use idx <- arg(ready_index(ctx, ws))
+        use hits <- indexed(index.search(
+          idx,
+          ws_id,
+          q,
+          folder,
+          option.unwrap(limit, 50),
+        ))
         Ok(
           json.object([
             #(
@@ -1261,6 +1390,7 @@ fn documents() -> List(Op) {
               json.array(hits, fn(hit) {
                 json.object([
                   #("path", json.string(hit.path)),
+                  #("folder", json.string(folder_of(hit.path))),
                   #("title", json.string(hit.title)),
                   #("title_match", json.bool(hit.title_match)),
                   #("count", json.int(hit.count)),
@@ -1275,6 +1405,46 @@ fn documents() -> List(Op) {
             ),
           ]),
         )
+      },
+    ),
+    Op(
+      name: "index.rebuild",
+      method: Post,
+      path: ws_path("/index/rebuild"),
+      summary: "Reconcile the workspace's Redis index with its storage now (as the periodic reconciliation does): what was removed from the storage leaves the index, what is new or changed is read again, and the index is `ready` afterwards. The storage is the only source of truth; this is the one operation that walks the whole workspace. Needs the admin role; 409 `conflict` while another rebuild runs; 503 `search_unavailable` without `KOZO_REDIS_URL`.",
+      policy: write,
+      params: [ws_param],
+      returns: object_schema([
+        #("docs", type_schema(Int)),
+        #("folders", type_schema(Int)),
+        #("reindexed", type_schema(Int)),
+        #("removed", type_schema(Int)),
+        #("took_ms", type_schema(Int)),
+      ]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use storage <- arg(
+          access.storage(ctx, ws_id, model.Admin)
+          |> result.map_error(from_problem),
+        )
+        use idx <- arg(the_index_for(ctx, "The index"))
+        let ws = service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Nil })
+        case reconcile.run(idx, ws) {
+          Ok(done) ->
+            Ok(
+              json.object([
+                #("docs", json.int(done.docs)),
+                #("folders", json.int(done.folders)),
+                #("reindexed", json.int(done.reindexed)),
+                #("removed", json.int(done.removed)),
+                #("took_ms", json.int(done.took_ms)),
+              ]),
+            )
+          Error(reconcile.Busy) ->
+            Error(Conflict("a rebuild of this workspace's index is running"))
+          Error(reconcile.Failed(why)) ->
+            Error(index_failure(index.Unavailable(why)))
+        }
       },
     ),
     Op(
@@ -1489,7 +1659,7 @@ fn documents() -> List(Op) {
       name: "asset.delete",
       method: Delete,
       path: ws_path("/assets/{hash}"),
-      summary: "Delete a stored asset. Refused with 409 `asset_in_use` (and the documents in `details.paths`) while a document mentions it, unless `force` is true.",
+      summary: "Delete a stored asset. Refused with 409 `asset_in_use` (and the documents in `details.paths`) while a document mentions it, unless `force` is true. Which documents mention it comes from the Redis index: without it (503 `search_unavailable`) only `force` deletes.",
       policy: write,
       params: [
         ws_param,
@@ -1505,9 +1675,12 @@ fn documents() -> List(Op) {
         use _ <- arg(
           asset.ext_of(ws.storage, hash) |> result.map_error(media_failure),
         )
-        use users <- docs(case option.unwrap(force, False) {
+        use users <- arg(case option.unwrap(force, False) {
           True -> Ok([])
-          False -> service.search(ws, hash, 200)
+          False -> {
+            use idx <- result.try(ready_index(ctx, ws))
+            index.mentions(idx, ws_id, hash) |> result.map_error(index_failure)
+          }
         })
         case users {
           [] -> {
@@ -1522,7 +1695,7 @@ fn documents() -> List(Op) {
               "asset_in_use",
               "documents still mention this asset",
               json.object([
-                #("paths", json.array(users, fn(hit) { json.string(hit.path) })),
+                #("paths", json.array(users, json.string)),
               ]),
             ))
         }

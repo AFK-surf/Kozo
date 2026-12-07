@@ -10,6 +10,9 @@ import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/users
 import kozo/config
+import kozo/doc/service
+import kozo/index/reconcile
+import kozo/redis_mock
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
 
@@ -66,6 +69,44 @@ pub fn services_on(storage: Storage, github_url: String) -> context.Services {
       ),
     )
   services
+}
+
+/// `services` with the Redis index on a fresh loopback RESP2 server
+/// (`redis_mock`, `mode` `upstash`, `redisearch` or `plain`).
+pub fn with_index(
+  services: context.Services,
+  mode: String,
+) -> #(context.Services, redis_mock.Mock) {
+  let mock = redis_mock.start(mode, None)
+  let cfg =
+    config.Config(
+      ..config.load(),
+      redis_url: Some(
+        "redis://127.0.0.1:" <> int.to_string(redis_mock.port(mock)),
+      ),
+      redis_fts_dialect: None,
+      redis_reconcile_seconds: 0,
+    )
+  let assert Ok(Some(idx)) =
+    app.start_index(cfg, services.storage, services.control)
+  #(context.Services(..services, index: Some(idx)), mock)
+}
+
+/// Build a workspace's index now (as its first use would, in the
+/// background).
+pub fn index_now(services: context.Services, ws_id: String) -> Nil {
+  let assert Some(idx) = services.index
+  let assert Ok(_) =
+    reconcile.run(
+      idx,
+      service.workspace(
+        ws_id,
+        context.workspace_storage(services.storage, ws_id),
+        fn(_) { Nil },
+        fn(_) { Nil },
+      ),
+    )
+  Nil
 }
 
 pub fn services() -> context.Services {
