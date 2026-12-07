@@ -460,6 +460,9 @@ fn decode_empty(cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::SignOut => [ApiEvent::SignedOut]
     ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
+    // A link asked for is answered, made or not (its switch waits for it); one taken away is gone (a proxy's 204).
+    ApiCmd::CreateShare(_, _) => [ApiEvent::Failed(cmd.name(), "empty response")]
+    ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
     _ => []
   }
 }
