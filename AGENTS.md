@@ -7,7 +7,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
 1. **Zero External Services**:
    - Never add PostgreSQL, Redis, S3/MinIO, SQLite NIF, Mnesia, or DETS.
    - **The `kozo` process is stateless**: it never assumes a local persistent disk. All persistent state lives in the one instance `Storage` chosen by `KOZO_STORAGE` (`local:///path` or `ssh://user@host[:port]/path`); any number of replicas may share it.
-   - Control plane = JSON entity files under `.kozo/` of that storage (`users/<github_id>.json` with the user's `workspace_ids`/`token_hashes` index, `workspaces/<ws_id>.json` with members + invites, `tokens/<sha256>.json`, `sessions/<sha256>.json`, `session_families/<id>.json`, `shares/<token>.json`, `signing_key.json`), written with `write_atomic`, read point-wise with no cache (`kozo/store/control`). No WAL, snapshot, local lock file or ETS cache of entities. Audit events are JSON lines on stdout.
+   - Control plane = JSON entity files under `.kozo/` of that storage (`users/<usr_id>.json` with the user's `identities` and `workspace_ids`/`token_hashes` index, `identities/<provider>/<sha256(subject)>.json` → `user_id`, `workspaces/<ws_id>.json` with members + invites, `tokens/<sha256>.json`, `sessions/<sha256>.json`, `session_families/<id>.json`, `shares/<token>.json`, `signing_key.json`), written with `write_atomic`, read point-wise with no cache (`kozo/store/control`). No WAL, snapshot, local lock file or ETS cache of entities. Audit events are JSON lines on stdout.
    - Document index and search are 100% derived from the storage directory and rebuilt on demand (`binary:match` in-memory scan).
 
 2. **Open Files as Source of Truth**:
@@ -20,11 +20,12 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
    - The storage backend is per instance (deployment), never per workspace. `OtpSsh` uses OTP `:ssh` + `:ssh_sftp` strictly (never assume remote shell/bash — must work on `rsync.net`), the operator's key (`KOZO_SSH_KEY_FILE`/`KOZO_SSH_KEY`) and a mandatory pinned host key (`KOZO_SSH_HOST_KEY_FP`; `kozo ssh-fingerprint` prints it).
    - Prefer OTP 29's native `posix-rename@openssh.com` atomic rename; keep `write .tmp -> delete -> rename` + crash recovery only as fallback for servers without `posix-rename`.
    - One SSH connection per instance with bounded concurrent SFTP channels (semaphore). The server never connects to user-supplied addresses (no URL import).
+   - Accounts are provider-agnostic: a user is `usr_<ULID>` with a non-unique display `name` (never require or check a unique handle); a way to sign in is one `kozo/auth/provider.AuthProvider` in `Services.providers`, never provider-specific code in users, sessions, routes or ops. A provider's OAuth `state` names it and is refused at any other provider's callback.
    - Web sign-in: stateless 15-minute access token (`kozo_access`, signed with the instance key auto-created in `.kozo/signing_key.json`) + 30-day refresh token (`kozo_refresh`, `Path=/auth`, only its sha256 stored) rotated by `POST /auth/refresh`; reuse of a rotated refresh token (after a 10 s concurrent-refresh grace) revokes its whole family. PATs are stored as sha256 only. No signing-key or master-key environment variables.
 
 4. **Agent-First Mechanical Parity (`ops.gleam`)**:
    - Every user-facing capability MUST be declared once in `server/src/kozo/ops.gleam`, which projects REST (`/api/v1/*`), OpenAPI 3.1 (`/api/v1/openapi.json`), and MCP Streamable HTTP (`/mcp` tools).
-   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, GitHub OAuth (`/auth/github`, `/auth/github/callback`), `/auth/refresh`, `/auth/logout`, `/s/<token>` public share, raw media byte streaming, `/healthz`, `/api/v1/openapi.json`, and `/mcp`).
+   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, sign-in provider web flow (`/auth/{provider}`, `/auth/{provider}/callback`), `/auth/refresh`, `/auth/logout`, `/s/<token>` public share, raw media byte streaming, `/healthz`, `/api/v1/openapi.json`, and `/mcp`).
    - `Op.policy` (`Public` or `Authenticated(scope)`) is enforced by `ops.execute` for every transport; workspace roles (`owner` > `admin` > `member`) are checked inside the operation (`kozo/workspace/access`), and a workspace the caller is not in answers 404.
    - Web UI calls only registered ops + SSE (`/api/v1/workspaces/:ws/events`).
 

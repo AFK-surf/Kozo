@@ -2,6 +2,7 @@
 //// everything else is one of the `Infra` routes listed in `infra_routes`,
 //// which `route_parity_test` holds to the AGENTS.md §1.4 whitelist.
 
+import gleam/bool
 import gleam/dict
 import gleam/dynamic
 import gleam/dynamic/decode
@@ -15,7 +16,9 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context.{type AuthContext, type Services, AuthContext}
-import kozo/auth/github
+import kozo/auth/login
+import kozo/auth/problem as auth_problem
+import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/tokens
 import kozo/auth/users
@@ -41,8 +44,9 @@ pub type Infra {
   Healthz
   OpenApi
   Mcp
-  GitHubLogin
-  GitHubCallback
+  /// `GET /auth/{provider}` and its callback, for every sign-in provider.
+  SignIn
+  SignInCallback
   Refresh
   Logout
   /// Raw media bytes, streamed both ways.
@@ -67,8 +71,8 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Get, "/healthz", Healthz),
     #(Get, "/api/v1/openapi.json", OpenApi),
     #(Post, "/mcp", Mcp),
-    #(Get, "/auth/github", GitHubLogin),
-    #(Get, "/auth/github/callback", GitHubCallback),
+    #(Get, "/auth/{provider}", SignIn),
+    #(Get, "/auth/{provider}/callback", SignInCallback),
     #(Post, "/auth/refresh", Refresh),
     #(Post, "/auth/logout", Logout),
     #(Put, "/api/v1/workspaces/{workspace_id}/assets", AssetUpload),
@@ -195,7 +199,7 @@ fn streaming(
   }
 }
 
-fn refusal(problem: context.Problem) -> Refusal {
+fn refusal(problem: auth_problem.Problem) -> Refusal {
   let #(status, code, message) = ops.failure_status(ops.from_problem(problem))
   Refusal(status:, code:, message:, headers: [])
 }
@@ -239,8 +243,8 @@ pub fn handle(req: Request, services: Services) -> Response {
         #(status, None) -> wisp.response(status)
       }
     }
-    InfraRoute(GitHubLogin, _) -> github_login(req, services)
-    InfraRoute(GitHubCallback, _) -> github_callback(req, services)
+    InfraRoute(SignIn, args) -> sign_in_start(req, services, args)
+    InfraRoute(SignInCallback, args) -> sign_in_callback(req, services, args)
     InfraRoute(Refresh, _) -> refresh(req, services)
     InfraRoute(Logout, _) -> logout(req, services)
     // Streamed routes need the connection: only `serve` answers them.
@@ -433,39 +437,77 @@ fn lifetimes(services: Services) -> session.Lifetimes {
   session.Lifetimes(services.access_ttl_ms, services.refresh_ttl_ms)
 }
 
-fn github_login(req: Request, services: Services) -> Response {
-  case services.github.client_id {
-    "" -> problem(503, "unavailable", "GitHub sign-in is not configured")
-    _ -> {
+/// The enabled provider a `/auth/{provider}` route names.
+fn provider_of(
+  services: Services,
+  args: List(#(String, String)),
+) -> Result(provider.AuthProvider, Nil) {
+  list.key_find(args, "provider")
+  |> result.try(provider.find(services.providers, _))
+}
+
+fn sign_in_start(
+  req: Request,
+  services: Services,
+  args: List(#(String, String)),
+) -> Response {
+  case provider_of(services, args) {
+    Error(_) -> problem(404, "not_found", "no such sign-in provider")
+    Ok(p) -> {
       let return_to =
         list.key_find(wisp.get_query(req), "return_to") |> result.unwrap("/")
-      let start = github.start(services.github, services.keys, return_to)
+      let start = p.start(services.keys, return_to)
       wisp.redirect(start.url)
       |> response.set_header(
         "set-cookie",
-        cookie(github.state_cookie, start.nonce, "/auth", 600),
+        cookie(provider.state_cookie, start.nonce, "/auth", 600),
       )
     }
   }
 }
 
-fn github_callback(req: Request, services: Services) -> Response {
+fn sign_in_callback(
+  req: Request,
+  services: Services,
+  args: List(#(String, String)),
+) -> Response {
+  case provider_of(services, args) {
+    Error(_) -> problem(404, "not_found", "no such sign-in provider")
+    Ok(p) -> finish_sign_in(req, services, p)
+  }
+}
+
+fn finish_sign_in(
+  req: Request,
+  services: Services,
+  p: provider.AuthProvider,
+) -> Response {
   let query = wisp.get_query(req)
-  let nonce = cookie_of(req, github.state_cookie) |> result.unwrap("")
+  let nonce = cookie_of(req, provider.state_cookie) |> result.unwrap("")
+  let message = fn(e) { ops.failure_status(ops.from_problem(e)).2 }
   let outcome = {
     use code <- result.try(
       list.key_find(query, "code")
-      |> result.replace_error("GitHub sent no code"),
+      |> result.replace_error(p.label <> " sent no code"),
     )
     use state <- result.try(
       list.key_find(query, "state")
-      |> result.replace_error("GitHub sent no state"),
+      |> result.replace_error(p.label <> " sent no state"),
     )
-    use return_to <- result.try(github.check_state(services.keys, state, nonce))
-    use profile <- result.try(github.fetch_profile(services.github, code))
+    use return_to <- result.try(provider.check_state(
+      services.keys,
+      p.id,
+      state,
+      nonce,
+    ))
+    use profile <- result.try(p.finish(code) |> result.map_error(message))
+    // A provider only speaks for its own accounts.
+    use <- bool.guard(
+      profile.provider != p.id,
+      Error(p.label <> " answered for another provider"),
+    )
     use #(_, pair) <- result.map(
-      github.sign_in(services, profile)
-      |> result.map_error(fn(p) { ops.failure_status(ops.from_problem(p)).2 }),
+      login.sign_in(services, profile) |> result.map_error(message),
     )
     #(return_to, pair)
   }
@@ -474,7 +516,9 @@ fn github_callback(req: Request, services: Services) -> Response {
       wisp.html_response(
         "<!doctype html><title>Sign-in failed</title><p>Sign-in failed: "
           <> wisp.escape_html(reason)
-          <> "</p><p><a href=\"/auth/github\">Try again</a></p>",
+          <> "</p><p><a href=\""
+          <> provider.login_url(p)
+          <> "\">Try again</a></p>",
         400,
       )
     Ok(#(return_to, pair)) ->
@@ -482,7 +526,7 @@ fn github_callback(req: Request, services: Services) -> Response {
       |> with_pair(services, pair)
       |> response.prepend_header(
         "set-cookie",
-        cookie(github.state_cookie, "", "/auth", 0),
+        cookie(provider.state_cookie, "", "/auth", 0),
       )
   }
 }
@@ -506,7 +550,9 @@ fn refresh(req: Request, services: Services) -> Response {
           |> with_pair(services, pair)
         Error(session.StorageFailed(e)) -> {
           let #(status, code, message) =
-            ops.failure_status(ops.from_problem(context.storage_problem(e)))
+            ops.failure_status(
+              ops.from_problem(auth_problem.storage_problem(e)),
+            )
           problem(status, code, message)
         }
         // Keep the cookies: a concurrent refresh already replaced them.

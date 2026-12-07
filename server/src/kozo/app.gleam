@@ -5,12 +5,15 @@
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
 import gleam/string
-import kozo/auth/context.{type Services, GitHub, Services}
+import kozo/auth/context.{type Services, Services}
+import kozo/auth/github
+import kozo/auth/provider
 import kozo/auth/signing
 import kozo/config.{type Config}
 import kozo/events/hubs
@@ -37,12 +40,6 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
       "cannot load the signing key: " <> string.inspect(e)
     }),
   )
-  let defaults =
-    context.github_defaults(
-      cfg.github_client_id,
-      cfg.github_client_secret,
-      cfg.public_url,
-    )
   use events <- result.map(
     hubs.start()
     |> result.map_error(fn(e) { "cannot start events: " <> string.inspect(e) }),
@@ -51,20 +48,37 @@ pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
     storage:,
     control: c,
     keys:,
-    github: GitHub(
-      ..defaults,
-      authorize_url: option.unwrap(
-        cfg.github_authorize_url,
-        defaults.authorize_url,
-      ),
-      token_url: option.unwrap(cfg.github_token_url, defaults.token_url),
-      api_url: option.unwrap(cfg.github_api_url, defaults.api_url),
-    ),
+    providers: providers(cfg),
     access_ttl_ms:,
     refresh_ttl_ms:,
     public_url: cfg.public_url,
     events: events.data,
   )
+}
+
+/// The sign-in providers a configuration enables: GitHub once it has a
+/// client id.
+pub fn providers(cfg: Config) -> List(provider.AuthProvider) {
+  case cfg.github_client_id {
+    "" -> []
+    client_id -> {
+      let d =
+        github.defaults(client_id, cfg.github_client_secret, cfg.public_url)
+      [
+        github.provider(
+          github.Config(
+            ..d,
+            authorize_url: option.unwrap(
+              cfg.github_authorize_url,
+              d.authorize_url,
+            ),
+            token_url: option.unwrap(cfg.github_token_url, d.token_url),
+            api_url: option.unwrap(cfg.github_api_url, d.api_url),
+          ),
+        ),
+      ]
+    }
+  }
 }
 
 /// The instance storage of a configuration.
@@ -128,9 +142,9 @@ pub fn start(
       <> int.to_string(cfg.port)
       <> ", storage "
       <> cfg.storage
-      <> case services.github.client_id {
-      "" -> " (GitHub sign-in not configured)"
-      _ -> ""
+      <> case services.providers {
+      [] -> " (no sign-in provider configured)"
+      ps -> ", sign-in: " <> string.join(list.map(ps, fn(p) { p.id }), ", ")
     },
   )
   started

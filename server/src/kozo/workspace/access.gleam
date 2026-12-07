@@ -4,7 +4,8 @@
 import gleam/list
 import gleam/option.{Some}
 import gleam/result
-import kozo/auth/context.{type AuthContext, type Problem, Forbidden, Missing}
+import kozo/auth/context.{type AuthContext}
+import kozo/auth/problem.{type Problem, Forbidden, Missing}
 import kozo/storage/port.{type Storage}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Membership, type Role, type User, type Workspace}
@@ -23,7 +24,7 @@ pub fn role_name(role: Role) -> String {
 
 pub fn parse_role(name: String) -> Result(Role, Problem) {
   model.parse_role(name)
-  |> result.replace_error(context.Invalid("role must be owner, admin or member"))
+  |> result.replace_error(problem.Invalid("role must be owner, admin or member"))
 }
 
 pub fn membership(ws: Workspace, user_id: String) -> Result(Membership, Nil) {
@@ -53,7 +54,7 @@ pub fn read(c: Control, ws_id: String) -> Result(Workspace, Problem) {
   case control.read(c, model.workspace_path(ws_id), model.workspace_decoder()) {
     Ok(Some(ws)) -> Ok(ws)
     Ok(_) -> Error(Missing("no such workspace"))
-    Error(e) -> Error(context.storage_problem(e))
+    Error(e) -> Error(problem.storage_problem(e))
   }
 }
 

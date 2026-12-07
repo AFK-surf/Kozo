@@ -36,7 +36,7 @@ if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 5 ]; then fail "expected 5 passi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-"${native[@]}" KOZO_PORT="$port" "$OUT/kozo" serve > "$WORK/server.log" 2>&1 &
+"${native[@]}" KOZO_PORT="$port" KOZO_GITHUB_CLIENT_ID=smoke-cid "$OUT/kozo" serve > "$WORK/server.log" 2>&1 &
 server_pid=$!
 base="http://127.0.0.1:$port"
 for _ in $(seq 1 100); do
@@ -69,6 +69,17 @@ check "POST /mcp tools/list" \
 status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$base/api/v1/auth/me")" || fail "auth.me: no answer"
 if [ "$status" != 401 ]; then fail "anonymous GET /api/v1/auth/me: HTTP $status, expected 401"; fi
 echo "PASS http anonymous GET /api/v1/auth/me is 401"
+check "GET /api/v1/auth/providers" \
+  'json.loads(body) == {"providers": [{"id": "github", "label": "GitHub", "login_url": "/auth/github"}]}' \
+  "$base/api/v1/auth/providers"
+location="$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{redirect_url}' "$base/auth/github")" || fail "/auth/github: no answer"
+case "$location" in
+  "303 https://github.com/login/oauth/authorize?"*state=*) echo "PASS http GET /auth/github redirects with a state" ;;
+  *) fail "GET /auth/github: $location" ;;
+esac
+status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$base/auth/nope")" || fail "/auth/nope: no answer"
+if [ "$status" != 404 ]; then fail "GET /auth/nope: HTTP $status, expected 404"; fi
+echo "PASS http unknown sign-in provider is 404"
 # The streamed routes are answered on the connection itself, outside the op table.
 status="$(curl -sS -m 10 -o "$WORK/body" -w '%{http_code}' "$base/s/no-such-share-token-0000000000000")" || fail "share: no answer"
 if [ "$status" != 404 ] || ! grep -q "no longer shared" "$WORK/body"; then fail "GET /s/<unknown>: HTTP $status"; fi

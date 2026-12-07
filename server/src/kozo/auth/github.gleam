@@ -1,10 +1,7 @@
-//// GitHub OAuth web flow (`GET /auth/github` -> GitHub ->
-//// `GET /auth/github/callback`).  The `state` is HMAC-signed, expires after
-//// ten minutes and is bound to the browser by a nonce cookie, so a callback
-//// cannot be replayed or forged across browsers.  Endpoints come from
-//// `context.GitHub`, so tests and offline setups point them at a mock.
+//// GitHub as a sign-in provider (`/auth/github`): the OAuth web flow.
+//// Endpoints come from `Config`, so tests and offline setups point them at
+//// a mock.
 
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
@@ -16,37 +13,54 @@ import gleam/option.{type Option}
 import gleam/result
 import gleam/string
 import gleam/uri
-import kozo/auth/context.{type GitHub, type Services}
-import kozo/auth/session
+import kozo/auth/problem
+import kozo/auth/provider.{
+  type AuthProvider, type ExternalProfile, AuthProvider, ExternalProfile, Start,
+}
 import kozo/auth/signing.{type Keyring}
-import kozo/auth/tokens
-import kozo/auth/users
-import kozo/store/control
-import kozo/store/id
-import kozo/store/model.{type User, User}
-import kozo/workspace/workspace
 
-pub const state_cookie = "kozo_oauth"
+pub const provider_id = "github"
 
-const state_ttl_ms = 600_000
-
-pub type Start {
-  /// Send the browser to `url`, with cookie `state_cookie` = `nonce`.
-  Start(url: String, nonce: String)
+pub type Config {
+  Config(
+    client_id: String,
+    client_secret: String,
+    /// Where GitHub sends the browser back: `<public url>/auth/github/callback`.
+    redirect_uri: String,
+    authorize_url: String,
+    token_url: String,
+    api_url: String,
+  )
 }
 
-pub fn start(gh: GitHub, keys: Keyring, return_to: String) -> Start {
-  let nonce = id.secret("n")
-  let payload =
-    json.to_string(
-      json.object([
-        #("t", json.string("oauth_state")),
-        #("n", json.string(nonce)),
-        #("e", json.int(id.now_ms() + state_ttl_ms)),
-        #("r", json.string(safe_return(return_to))),
-      ]),
-    )
-  let state = signing.sign(keys, payload)
+pub fn defaults(
+  client_id: String,
+  client_secret: String,
+  public_url: String,
+) -> Config {
+  Config(
+    client_id:,
+    client_secret:,
+    redirect_uri: public_url <> "/auth/" <> provider_id <> "/callback",
+    authorize_url: "https://github.com/login/oauth/authorize",
+    token_url: "https://github.com/login/oauth/access_token",
+    api_url: "https://api.github.com",
+  )
+}
+
+pub fn provider(gh: Config) -> AuthProvider {
+  AuthProvider(
+    id: provider_id,
+    label: "GitHub",
+    start: fn(keys, return_to) { start(gh, keys, return_to) },
+    finish: fn(code) {
+      fetch_profile(gh, code) |> result.map_error(problem.Unavailable)
+    },
+  )
+}
+
+fn start(gh: Config, keys: Keyring, return_to: String) -> provider.Start {
+  let #(state, nonce) = provider.new_state(keys, provider_id, return_to)
   let query =
     uri.query_to_string([
       #("client_id", gh.client_id),
@@ -58,67 +72,8 @@ pub fn start(gh: GitHub, keys: Keyring, return_to: String) -> Start {
   Start(url: gh.authorize_url <> "?" <> query, nonce:)
 }
 
-/// Only same-site paths: never `//host` or a full URL (open redirect).
-fn safe_return(r: String) -> String {
-  case r {
-    "//" <> _ -> "/"
-    "/\\" <> _ -> "/"
-    "/" <> _ -> r
-    _ -> "/"
-  }
-}
-
-/// The `return_to` of a valid state for this browser's nonce.
-pub fn check_state(
-  keys: Keyring,
-  state: String,
-  nonce: String,
-) -> Result(String, String) {
-  use raw <- result.try(
-    signing.verify(keys, state)
-    |> result.replace_error("forged or malformed state"),
-  )
-  let decoder = {
-    use _ <- decode.field(
-      "t",
-      decode.string
-        |> decode.then(fn(t) {
-          case t {
-            "oauth_state" -> decode.success(Nil)
-            _ -> decode.failure(Nil, "OAuth state")
-          }
-        }),
-    )
-    use n <- decode.field("n", decode.string)
-    use e <- decode.field("e", decode.int)
-    use r <- decode.field("r", decode.string)
-    decode.success(#(n, e, r))
-  }
-  use #(n, e, r) <- result.try(
-    json.parse(raw, decoder) |> result.replace_error("malformed state"),
-  )
-  case
-    e > id.now_ms(),
-    nonce != "" && crypto.secure_compare(<<n:utf8>>, <<nonce:utf8>>)
-  {
-    False, _ -> Error("the sign-in took too long; try again")
-    _, False -> Error("this sign-in was started in another browser")
-    True, True -> Ok(safe_return(r))
-  }
-}
-
-pub type Profile {
-  Profile(
-    github_id: Int,
-    login: String,
-    name: String,
-    email: String,
-    avatar_url: String,
-  )
-}
-
 /// Trade the callback's `code` for an access token and read the profile.
-pub fn fetch_profile(gh: GitHub, code: String) -> Result(Profile, String) {
+fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, String) {
   use token_req <- result.try(
     request.to(gh.token_url) |> result.replace_error("bad token URL"),
   )
@@ -155,7 +110,17 @@ pub fn fetch_profile(gh: GitHub, code: String) -> Result(Profile, String) {
       decode.optional(decode.string) |> decode.map(option.unwrap(_, "")),
     )
     use avatar <- decode.optional_field("avatar_url", "", decode.string)
-    decode.success(Profile(id, login, name, email, avatar))
+    // GitHub's numeric id is the account; the login can be renamed.
+    decode.success(ExternalProfile(
+      provider: provider_id,
+      subject: int.to_string(id),
+      name: case name {
+        "" -> login
+        n -> n
+      },
+      email:,
+      avatar_url: avatar,
+    ))
   }
   use profile <- result.try(
     json.parse(user_body, profile_decoder)
@@ -164,7 +129,7 @@ pub fn fetch_profile(gh: GitHub, code: String) -> Result(Profile, String) {
   case profile.email {
     "" ->
       Ok(
-        Profile(
+        ExternalProfile(
           ..profile,
           email: primary_email(gh, access) |> option.unwrap(""),
         ),
@@ -173,7 +138,7 @@ pub fn fetch_profile(gh: GitHub, code: String) -> Result(Profile, String) {
   }
 }
 
-fn primary_email(gh: GitHub, access: String) -> Option(String) {
+fn primary_email(gh: Config, access: String) -> Option(String) {
   let decoder =
     decode.list({
       use email <- decode.field("email", decode.string)
@@ -191,7 +156,7 @@ fn primary_email(gh: GitHub, access: String) -> Option(String) {
   |> option.from_result
 }
 
-fn api(gh: GitHub, access: String, path: String) -> Result(String, String) {
+fn api(gh: Config, access: String, path: String) -> Result(String, String) {
   use req <- result.try(
     request.to(gh.api_url <> path) |> result.replace_error("bad API URL"),
   )
@@ -208,58 +173,4 @@ fn send(req: request.Request(String)) -> Result(String, String) {
     Ok(resp) -> Error("GitHub answered HTTP " <> int.to_string(resp.status))
     Error(e) -> Error("cannot reach GitHub: " <> string.inspect(e))
   }
-}
-
-/// Sign the profile in: create the user and their personal workspace on
-/// first sign-in, refresh the profile otherwise, and start a web session.
-pub fn sign_in(
-  services: Services,
-  p: Profile,
-) -> Result(#(User, session.Pair), context.Problem) {
-  let c = services.control
-  let fresh =
-    User(
-      id: model.user_id(p.github_id),
-      github_id: p.github_id,
-      login: p.login,
-      name: p.name,
-      email: p.email,
-      avatar_url: p.avatar_url,
-      created_at: id.now_ms(),
-      workspace_ids: [],
-      token_hashes: [],
-    )
-  use #(user, is_new) <- result.try(users.upsert(c, fresh))
-  use _ <- result.try(case is_new {
-    True -> workspace.create_personal(services, user) |> result.replace(Nil)
-    False -> Ok(Nil)
-  })
-  use pair <- result.map(
-    session.start(
-      c,
-      services.keys,
-      user.id,
-      session.Lifetimes(services.access_ttl_ms, services.refresh_ttl_ms),
-    )
-    |> result.map_error(context.storage_problem),
-  )
-  control.audit(
-    c,
-    tokens.event("auth.login", user.id, [
-      #("github_id", json.int(p.github_id)),
-      #("first", json.bool(is_new)),
-    ]),
-  )
-  #(user, pair)
-}
-
-pub fn user_json(u: User) -> json.Json {
-  json.object([
-    #("id", json.string(u.id)),
-    #("github_id", json.int(u.github_id)),
-    #("login", json.string(u.login)),
-    #("name", json.string(u.name)),
-    #("email", json.string(u.email)),
-    #("avatar_url", json.string(u.avatar_url)),
-  ])
 }

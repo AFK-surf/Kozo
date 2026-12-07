@@ -16,10 +16,12 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context.{
-  type AuthContext, type AuthPolicy, type Problem, Authenticated, Public,
+  type AuthContext, type AuthPolicy, Authenticated, Public,
 }
-import kozo/auth/github
+import kozo/auth/problem.{type Problem}
+import kozo/auth/provider
 import kozo/auth/tokens
+import kozo/auth/users
 import kozo/doc/markdown
 import kozo/doc/service
 import kozo/events/hubs
@@ -74,12 +76,12 @@ pub type Failure {
 
 pub fn from_problem(p: Problem) -> Failure {
   case p {
-    context.Invalid(m) -> InvalidArgument(m)
-    context.Unauthenticated(m) -> Unauthenticated(m)
-    context.Forbidden(m) -> Forbidden(m)
-    context.Missing(m) -> NotFound(m)
-    context.Conflict(m) -> Conflict(m)
-    context.Unavailable(m) -> Unavailable(m)
+    problem.Invalid(m) -> InvalidArgument(m)
+    problem.Unauthenticated(m) -> Unauthenticated(m)
+    problem.Forbidden(m) -> Forbidden(m)
+    problem.Missing(m) -> NotFound(m)
+    problem.Conflict(m) -> Conflict(m)
+    problem.Unavailable(m) -> Unavailable(m)
   }
 }
 
@@ -180,6 +182,33 @@ fn control_plane() -> List(Op) {
   let admin = Authenticated(model.ScopeAdmin)
   [
     Op(
+      name: "auth.providers",
+      method: Get,
+      path: "/api/v1/auth/providers",
+      summary: "The ways to sign in to this server: send the browser to a provider's `login_url` (optionally with `?return_to=/path`).",
+      policy: Public,
+      params: [],
+      returns: object_schema([
+        #(
+          "providers",
+          array_schema(
+            object_schema([
+              #("id", type_schema(Str)),
+              #("label", type_schema(Str)),
+              #("login_url", type_schema(Str)),
+            ]),
+          ),
+        ),
+      ]),
+      run: fn(ctx, _) {
+        Ok(
+          json.object([
+            #("providers", json.array(ctx.services.providers, provider.to_json)),
+          ]),
+        )
+      },
+    ),
+    Op(
       name: "auth.me",
       method: Get,
       path: "/api/v1/auth/me",
@@ -195,7 +224,7 @@ fn control_plane() -> List(Op) {
         use user <- with(context.require_user(ctx))
         Ok(
           json.object([
-            #("user", github.user_json(user)),
+            #("user", users.user_json(user)),
             #(
               "scopes",
               json.array(ctx.token_scopes, fn(s) {
@@ -592,14 +621,14 @@ fn doc_failure(error: service.DocError) -> Failure {
         "not UTF-8 text, or larger than 16 MiB: " <> path,
         json.object([#("path", json.string(path))]),
       )
-    service.Storage(e) -> from_problem(context.storage_problem(e))
+    service.Storage(e) -> from_problem(problem.storage_problem(e))
   }
 }
 
 fn media_failure(error: asset.MediaError) -> Failure {
   case error {
     asset.NotFound -> NotFound("no such asset")
-    asset.Storage(e) -> from_problem(context.storage_problem(e))
+    asset.Storage(e) -> from_problem(problem.storage_problem(e))
     asset.Unsupported -> InvalidArgument("not a supported image or video")
     asset.Empty -> InvalidArgument("empty")
     asset.TooLarge(_) -> InvalidArgument("too large")
@@ -1592,11 +1621,20 @@ fn ok_schema() -> Json {
 fn user_schema() -> Json {
   object_schema([
     #("id", type_schema(Str)),
-    #("github_id", type_schema(Int)),
-    #("login", type_schema(Str)),
     #("name", type_schema(Str)),
     #("email", type_schema(Str)),
     #("avatar_url", type_schema(Str)),
+    #(
+      "identities",
+      array_schema(
+        object_schema([
+          #("provider", type_schema(Str)),
+          #("display", type_schema(Str)),
+          #("email", type_schema(Str)),
+          #("linked_at", type_schema(Int)),
+        ]),
+      ),
+    ),
   ])
 }
 
@@ -1623,8 +1661,8 @@ fn workspace_schema() -> Json {
 fn member_schema() -> Json {
   object_schema([
     #("user_id", type_schema(Str)),
-    #("login", type_schema(Str)),
     #("name", type_schema(Str)),
+    #("email", type_schema(Str)),
     #("avatar_url", type_schema(Str)),
     #("role", type_schema(Str)),
     #("joined_at", type_schema(Int)),

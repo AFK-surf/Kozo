@@ -12,7 +12,9 @@ import gleam/option.{None, Some}
 import gleam/string
 import gleam/uri
 import kozo/auth/context
-import kozo/auth/github
+import kozo/auth/login
+import kozo/auth/problem
+import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/signing
 import kozo/auth/users
@@ -22,6 +24,7 @@ import kozo/store/control
 import kozo/store/id
 import kozo/store/model
 import kozo/support
+import kozo/workspace/workspace
 import wisp
 import wisp/simulate
 
@@ -97,9 +100,9 @@ pub fn github_oauth_web_flow_test() {
   let assert Ok("https://kozo.test/auth/github/callback") =
     list.key_find(query, "redirect_uri")
   let assert Ok(state) = list.key_find(query, "state")
-  let nonce = cookie_value(start, github.state_cookie)
+  let nonce = cookie_value(start, provider.state_cookie)
   let assert Ok(nonce_cookie) =
-    list.find(set_cookies(start), string.starts_with(_, github.state_cookie))
+    list.find(set_cookies(start), string.starts_with(_, provider.state_cookie))
   assert string.contains(nonce_cookie, "HttpOnly")
 
   let callback = fn(code, state, nonce) {
@@ -110,7 +113,7 @@ pub fn github_oauth_web_flow_test() {
         <> "&state="
         <> uri.percent_encode(state),
     )
-    |> with_cookie(github.state_cookie, nonce)
+    |> with_cookie(provider.state_cookie, nonce)
     |> router.handle(services)
   }
 
@@ -149,9 +152,21 @@ pub fn github_oauth_web_flow_test() {
     |> with_cookie(session.access_cookie, access)
     |> router.handle(services)
   assert me.status == 200
-  assert body_at(me, ["user", "login"], decode.string) == "lin"
+  assert body_at(me, ["user", "name"], decode.string) == "Lin"
   assert body_at(me, ["user", "email"], decode.string) == "lin@example.com"
-  assert body_at(me, ["user", "github_id"], decode.int) == 4242
+  let user_id = body_at(me, ["user", "id"], decode.string)
+  assert string.starts_with(user_id, "usr_")
+  assert body_at(
+      me,
+      ["user", "identities"],
+      decode.list(decode.at(["provider"], decode.string)),
+    )
+    == ["github"]
+  // No provider account id or handle leaks into the user.
+  let me_body = simulate.read_body(me)
+  assert !string.contains(me_body, "github_id")
+  assert !string.contains(me_body, "\"login\"")
+  assert !string.contains(me_body, "subject")
   assert body_at(me, ["token_kind"], decode.string) == "session"
 
   // First sign-in made a default workspace, owned by the user.
@@ -166,8 +181,19 @@ pub fn github_oauth_web_flow_test() {
   // Signing in again is the same user, with no second workspace.
   let again = support.sign_in(services, 4242, "lin")
   assert list_ws(again.access) == ["owner"]
+  let me_again =
+    simulate.request(Get, "/api/v1/auth/me")
+    |> with_cookie(session.access_cookie, again.access)
+    |> router.handle(services)
+  assert body_at(me_again, ["user", "id"], decode.string) == user_id
   let assert Ok(users_dir) = { services.storage }.list(".kozo/users")
-  assert list.map(users_dir, fn(e) { e.path }) == [".kozo/users/4242.json"]
+  assert list.map(users_dir, fn(e) { e.path })
+    == [".kozo/users/" <> user_id <> ".json"]
+  // The account is found through its identity file, named by the hash of
+  // the subject.
+  let assert Ok(links) = { services.storage }.list(".kozo/identities/github")
+  assert list.map(links, fn(e) { e.path })
+    == [".kozo/identities/github/" <> id.sha256_hex("4242") <> ".json"]
 }
 
 pub fn open_redirects_are_refused_test() {
@@ -175,22 +201,31 @@ pub fn open_redirects_are_refused_test() {
   list.each(
     ["//evil.example", "https://evil.example", "/\\evil.example"],
     fn(r) {
-      let s = github.start(services.github, services.keys, r)
+      let assert Ok(gh) = provider.find(services.providers, "github")
+      let s = gh.start(services.keys, r)
       let assert Ok(u) = uri.parse(s.url)
       let assert Some(q) = u.query
       let assert Ok(query) = uri.parse_query(q)
       let assert Ok(state) = list.key_find(query, "state")
-      assert github.check_state(services.keys, state, s.nonce) == Ok("/") as r
+      assert provider.check_state(services.keys, "github", state, s.nonce)
+        == Ok("/")
+        as r
     },
   )
 }
 
-pub fn unconfigured_github_is_unavailable_test() {
-  let s = support.services()
-  let services =
-    context.Services(..s, github: context.GitHub(..s.github, client_id: ""))
+pub fn unconfigured_or_unknown_providers_are_not_found_test() {
+  let services = context.Services(..support.services(), providers: [])
   assert router.handle(simulate.request(Get, "/auth/github"), services).status
-    == 503
+    == 404
+  assert router.handle(
+      simulate.request(Get, "/auth/github/callback?code=good&state=x"),
+      services,
+    ).status
+    == 404
+  let services = support.services()
+  assert router.handle(simulate.request(Get, "/auth/nope"), services).status
+    == 404
 }
 
 pub fn web_sessions_test() {
@@ -399,7 +434,8 @@ pub fn personal_access_tokens_test() {
     == 2
   // Another user's token ids are not theirs to revoke.
   let other = support.sign_in(services, 8, "kai")
-  let assert Ok(lin) = users.get(services.control, model.user_id(7))
+  let assert Ok(lin_access) = session.check_access(services.keys, pair.access)
+  let assert Ok(lin) = users.get(services.control, lin_access.user_id)
   let assert [admin_hash, ..] = lin.token_hashes
   assert simulate.request(
       Delete,
@@ -423,4 +459,240 @@ pub fn cross_site_cookie_writes_are_refused_test() {
     |> simulate.json_body(json.object([#("name", json.string("x"))]))
     |> router.handle(services)
   assert r.status == 403
+}
+
+// ---------------------------------------------------------------- providers
+
+/// A second sign-in provider made only of the `AuthProvider` interface: its
+/// "IdP" signs whoever the code names in, with subjects that are not
+/// GitHub-like (`lin@example.com|idp-1`).
+fn demo_provider(answers_as: String) -> provider.AuthProvider {
+  provider.AuthProvider(
+    id: "oidc_demo",
+    label: "Demo OIDC",
+    start: fn(keys, return_to) {
+      let #(state, nonce) = provider.new_state(keys, "oidc_demo", return_to)
+      provider.Start(
+        url: "https://idp.example/authorize?state=" <> uri.percent_encode(state),
+        nonce:,
+      )
+    },
+    finish: fn(code) {
+      case code {
+        "bad" -> Error(problem.Invalid("the IdP refused the code"))
+        _ ->
+          Ok(provider.ExternalProfile(
+            provider: answers_as,
+            subject: code <> "|idp-1",
+            name: "Lin",
+            email: "lin@example.com",
+            avatar_url: "",
+          ))
+      }
+    },
+  )
+}
+
+fn with_demo(services: context.Services, answers_as: String) {
+  context.Services(
+    ..services,
+    providers: list.append(services.providers, [demo_provider(answers_as)]),
+  )
+}
+
+/// Start a sign-in at `/auth/{id}`: `#(state, nonce)`.
+fn start_at(services, id: String) -> #(String, String) {
+  let start = router.handle(simulate.request(Get, "/auth/" <> id), services)
+  assert start.status == 303
+  let assert Ok(u) = uri.parse(header(start, "location"))
+  let assert Some(q) = u.query
+  let assert Ok(query) = uri.parse_query(q)
+  let assert Ok(state) = list.key_find(query, "state")
+  #(state, cookie_value(start, provider.state_cookie))
+}
+
+fn callback_at(services, id: String, code: String, state: String, nonce) {
+  simulate.request(
+    Get,
+    "/auth/"
+      <> id
+      <> "/callback?code="
+      <> uri.percent_encode(code)
+      <> "&state="
+      <> uri.percent_encode(state),
+  )
+  |> with_cookie(provider.state_cookie, nonce)
+  |> router.handle(services)
+}
+
+fn me_of(services, resp: Response(wisp.Body)) {
+  simulate.request(Get, "/api/v1/auth/me")
+  |> with_cookie(
+    session.access_cookie,
+    cookie_value(resp, session.access_cookie),
+  )
+  |> router.handle(services)
+}
+
+pub fn providers_are_listed_test() {
+  let list_providers = fn(services) {
+    let resp =
+      router.handle(simulate.request(Get, "/api/v1/auth/providers"), services)
+    assert resp.status == 200
+    body_at(
+      resp,
+      ["providers"],
+      decode.list({
+        use id <- decode.field("id", decode.string)
+        use label <- decode.field("label", decode.string)
+        use url <- decode.field("login_url", decode.string)
+        decode.success(#(id, label, url))
+      }),
+    )
+  }
+  let services = support.services()
+  // Anonymous: the sign-in page needs it before anyone signs in.
+  assert list_providers(services) == [#("github", "GitHub", "/auth/github")]
+  assert list_providers(with_demo(services, "oidc_demo"))
+    == [
+      #("github", "GitHub", "/auth/github"),
+      #("oidc_demo", "Demo OIDC", "/auth/oidc_demo"),
+    ]
+  assert list_providers(context.Services(..services, providers: [])) == []
+}
+
+pub fn a_second_provider_needs_no_core_change_test() {
+  let services = with_demo(support.services(), "oidc_demo")
+  let #(state, nonce) = start_at(services, "oidc_demo")
+  assert callback_at(services, "oidc_demo", "bad", state, nonce).status == 400
+  let done = callback_at(services, "oidc_demo", "lin", state, nonce)
+  assert done.status == 303
+  let me = me_of(services, done)
+  assert me.status == 200
+  let user_id = body_at(me, ["user", "id"], decode.string)
+  assert string.starts_with(user_id, "usr_")
+  assert body_at(
+      me,
+      ["user", "identities"],
+      decode.list(decode.at(["provider"], decode.string)),
+    )
+    == ["oidc_demo"]
+  // Its subject has characters no file name may have; the file is its hash.
+  let assert Ok(links) = { services.storage }.list(".kozo/identities/oidc_demo")
+  assert list.map(links, fn(e) { e.path })
+    == [".kozo/identities/oidc_demo/" <> id.sha256_hex("lin|idp-1") <> ".json"]
+  // Signing in again is the same user.
+  let #(state, nonce) = start_at(services, "oidc_demo")
+  let again = callback_at(services, "oidc_demo", "lin", state, nonce)
+  assert body_at(me_of(services, again), ["user", "id"], decode.string)
+    == user_id
+  // The same person through GitHub is another account: nothing links them
+  // by name or email.
+  let gh = support.sign_in(services, 4242, "Lin")
+  let gh_me =
+    simulate.request(Get, "/api/v1/auth/me")
+    |> with_cookie(session.access_cookie, gh.access)
+    |> router.handle(services)
+  assert body_at(gh_me, ["user", "id"], decode.string) != user_id
+}
+
+pub fn a_state_only_works_at_its_own_provider_test() {
+  let #(gh_url, mock) = start_mock(profile)
+  let services = with_demo(support.services_with(gh_url), "oidc_demo")
+  // A GitHub state delivered to the demo provider's callback, and back.
+  let #(gh_state, gh_nonce) = start_at(services, "github")
+  let #(demo_state, demo_nonce) = start_at(services, "oidc_demo")
+  assert callback_at(services, "oidc_demo", "lin", gh_state, gh_nonce).status
+    == 400
+  assert callback_at(services, "github", "good", demo_state, demo_nonce).status
+    == 400
+  assert mock_requests(mock) == []
+  // Each works where it was started.
+  assert callback_at(services, "github", "good", gh_state, gh_nonce).status
+    == 303
+  assert callback_at(services, "oidc_demo", "lin", demo_state, demo_nonce).status
+    == 303
+  // And the check itself names the provider.
+  assert provider.check_state(services.keys, "github", demo_state, demo_nonce)
+    == Error("this sign-in was started with another provider")
+}
+
+pub fn a_provider_cannot_sign_in_another_providers_accounts_test() {
+  // A demo provider that claims to answer for GitHub accounts.
+  let services = with_demo(support.services(), "github")
+  let #(state, nonce) = start_at(services, "oidc_demo")
+  assert callback_at(services, "oidc_demo", "4242", state, nonce).status == 400
+  assert result_paths({ services.storage }.list(".kozo/identities/github"))
+    == []
+}
+
+fn result_paths(
+  r: Result(List(port.Entry), port.StorageError),
+) -> List(String) {
+  case r {
+    Ok(entries) -> list.map(entries, fn(e) { e.path })
+    Error(_) -> []
+  }
+}
+
+pub fn names_are_not_unique_test() {
+  let services = support.services()
+  let lin_a = support.ctx(services, support.sign_in(services, 1, "Lin"))
+  let lin_b = support.ctx(services, support.sign_in(services, 2, "Lin"))
+  let assert Some(a) = lin_a.user
+  let assert Some(b) = lin_b.user
+  assert a.id != b.id
+  assert a.name == "Lin" && b.name == "Lin"
+  // Both are members of one workspace, told apart by id.
+  let assert Ok(ws) = workspace.create(lin_a, "Shared")
+  let assert Ok(#(_, secret)) =
+    workspace.create_invite(lin_a, ws.id, model.Member, 3600)
+  let assert Ok(_) = workspace.accept_invite(lin_b, secret)
+  let members =
+    simulate.request(Get, "/api/v1/workspaces/" <> ws.id <> "/members")
+    |> with_cookie(
+      session.access_cookie,
+      support.sign_in(services, 1, "Lin").access,
+    )
+    |> router.handle(services)
+  assert members.status == 200
+  let body = simulate.read_body(members)
+  assert !string.contains(body, "\"login\"")
+  assert !string.contains(body, "github_id")
+  assert body_at(
+      members,
+      ["members"],
+      decode.list({
+        use name <- decode.field("name", decode.string)
+        use email <- decode.field("email", decode.string)
+        decode.success(#(name, email))
+      }),
+    )
+    |> list.sort(fn(x, y) { string.compare(x.1, y.1) })
+    == [#("Lin", "Lin@example.com"), #("Lin", "Lin@example.com")]
+}
+
+pub fn sign_in_refreshes_only_given_fields_test() {
+  let services = support.services()
+  let p =
+    provider.ExternalProfile(
+      "github",
+      "77",
+      "Lin",
+      "lin@example.com",
+      "https://avatars.example.com/77",
+    )
+  let assert Ok(#(first, _)) = login.sign_in(services, p)
+  let assert Ok(#(again, _)) =
+    login.sign_in(
+      services,
+      provider.ExternalProfile(..p, name: "Lin Wu", email: "", avatar_url: ""),
+    )
+  assert again.id == first.id
+  assert again.name == "Lin Wu"
+  assert again.email == "lin@example.com"
+  assert again.avatar_url == "https://avatars.example.com/77"
+  let assert [identity] = again.identities
+  assert identity.display == "Lin Wu"
+  assert identity.linked_at == first.created_at
 }

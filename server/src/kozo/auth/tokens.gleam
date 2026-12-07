@@ -9,10 +9,8 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import kozo/auth/context.{
-  type AuthContext, type Problem, Forbidden, Invalid, Missing, PersonalToken,
-  WebSession,
-}
+import kozo/auth/context.{type AuthContext, PersonalToken, WebSession}
+import kozo/auth/problem.{type Problem, Forbidden, Invalid, Missing}
 import kozo/auth/users
 import kozo/store/control.{Keep, Put}
 import kozo/store/id
@@ -62,7 +60,7 @@ pub fn create(
             "personal access tokens are created from a web session, or with an `admin` token",
           ))
       }
-    context.Anonymous -> Error(context.Unauthenticated("sign in first"))
+    context.Anonymous -> Error(problem.Unauthenticated("sign in first"))
   })
   let name = string.trim(name)
   use _ <- result.try(case name, scopes {
@@ -104,7 +102,7 @@ pub fn create(
   )
   use _ <- result.map(
     control.write(ctx.store, model.token_path(hash), model.token_to_json(token))
-    |> result.map_error(context.storage_problem),
+    |> result.map_error(problem.storage_problem),
   )
   control.audit(
     ctx.store,
@@ -125,7 +123,7 @@ pub fn list_mine(ctx: AuthContext) -> Result(List(Token), Problem) {
   use user <- result.try(context.require_user(ctx))
   use user <- result.map(
     users.get(ctx.store, user.id)
-    |> result.replace_error(context.Unauthenticated("no such user")),
+    |> result.replace_error(problem.Unauthenticated("no such user")),
   )
   user.token_hashes
   |> list.filter_map(fn(hash) {
@@ -144,7 +142,7 @@ pub fn revoke(ctx: AuthContext, token_id: String) -> Result(Nil, Problem) {
   use user <- result.try(context.require_user(ctx))
   use user <- result.try(
     users.get(ctx.store, user.id)
-    |> result.replace_error(context.Unauthenticated("no such user")),
+    |> result.replace_error(problem.Unauthenticated("no such user")),
   )
   use hash <- result.try(
     list.find(user.token_hashes, fn(h) { model.token_id(h) == token_id })
@@ -156,7 +154,7 @@ pub fn revoke(ctx: AuthContext, token_id: String) -> Result(Nil, Problem) {
       model.token_path(hash),
       model.token_decoder(),
       model.token_to_json,
-      context.storage_problem,
+      problem.storage_problem,
       fn(found) {
         case found {
           Some(t) -> Ok(#(Put(Token(..t, revoked: True)), Nil))
