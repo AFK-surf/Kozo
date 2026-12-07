@@ -113,18 +113,23 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
 ///| How long a notice stays.
 let notice_ms : Double = 8000.0
 
-///| What the app has to say: a toast over the foot of the page (which it never moves), gone by itself after a while.
+///| What the app has to say: a toast over the foot of the page (which it never moves), gone by itself after a while (but for what is
+///| said of a person's own words: a conflict, a document gone under them).
 fn build_notice(root : view::View, app : App) -> Unit {
   // (the words stay while it goes)
   let said = signals::signal("")
   root.reacts(fn() { app.notice.get() }, fn(words : String) -> Unit {
     if words != "" {
       said.set(words)
-      ignore(ui::after(root, notice_ms, fn() {
-        if app.notice.untracked() == words {
-          app.notice.set("")
-        }
-      }))
+      if !app.lasting.v {
+        ignore(ui::after(root, notice_ms, fn() {
+          if app.notice.untracked() == words && !app.lasting.v {
+            app.notice.set("")
+          }
+        }))
+      }
+    } else {
+      app.lasting.v = false
     }
   })
   root.box(fn(foot : view::View) -> Unit {
@@ -247,7 +252,12 @@ fn status_corner(root : view::View, app : App) -> Unit {
     // should know wherever they are: no server in reach, or words that did not get there.
     let narrow = fn() -> Bool { c.window_w() < 760.0 }
     c
-    .alpha(fn() { if narrow() && !notable(app.save.get()) { 0.0 } else { a() * 0.92 } })
+    .alpha(fn() {
+      let s = app.save.get()
+      // (words at risk, or just made a copy: said while the rest is out of the way too)
+      let shown = if s == SaveState::OfflineOnly || s == SaveState::Failed || s == SaveState::Conflict { 1.0 } else { a() }
+      if narrow() && !notable(s) { 0.0 } else { shown * 0.92 }
+    })
     .points(false)
     .row(true)
     .gap(14.0)

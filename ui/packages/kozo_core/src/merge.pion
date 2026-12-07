@@ -232,7 +232,21 @@ pub fn EditDoc::take(self : EditDoc, text : String) -> Unit {
   let index = self.caret.block
   let words = if index < self.blocks.length() { self.blocks[index].edit_text() } else { "" }
   let offset = self.caret.offset
+  let before = self.blocks
   self.load(text)
+  // A block that is as it was stays the one it was, its field with it (the caret, an input method's unfinished word).
+  let mut from = 0
+  for i in 0..<self.blocks.length() {
+    let b = self.blocks[i]
+    let mut k = from
+    while k < before.length() && !(before[k].block == b.block && before[k].raw_text == b.raw_text) {
+      k += 1
+    }
+    if k < before.length() {
+      self.blocks[i] = EditBlock::{ id: before[k].id, block: b.block, raw_text: b.raw_text, source: b.source }
+      from = k + 1
+    }
+  }
   self.restore_caret(index, words, offset)
 }
 

@@ -163,7 +163,9 @@ test "a text taken from elsewhere keeps the caret by its words, and undo never t
   let doc = EditDoc::open("one\n\ntwo\n\nthree\n")
   doc.set_caret(2, 3)
   doc.type_text(2, "three!", 6)
+  let typing = doc.blocks[2].id
   doc.take("zero\n\none\n\ntwo\n\nthree!\n")
+  debug_assert(doc.blocks[3].id == typing && doc.blocks[0].id != typing, "the block typed in is the one it was")
   debug_assert(doc.caret == Caret::{ block: 3, offset: 6 }, "the caret followed `three!`")
   debug_assert(!doc.can_undo() && doc.to_markdown() == "zero\n\none\n\ntwo\n\nthree!\n", doc.to_markdown())
   // The same text changes nothing, undo included.
