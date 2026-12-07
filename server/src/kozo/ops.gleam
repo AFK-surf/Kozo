@@ -632,6 +632,26 @@ fn doc_failure(error: service.DocError) -> Failure {
         "not UTF-8 text, or larger than 16 MiB: " <> path,
         json.object([#("path", json.string(path))]),
       )
+    service.Exists(path:) ->
+      Rejected(
+        409,
+        "conflict",
+        "a folder is already there: " <> path,
+        json.object([#("path", json.string(path))]),
+      )
+    service.NotEmpty(path:, entries:) ->
+      Rejected(
+        409,
+        "folder_not_empty",
+        "the folder still holds "
+          <> int.to_string(entries)
+          <> " documents, folders or other files: "
+          <> path,
+        json.object([
+          #("path", json.string(path)),
+          #("entries", json.int(entries)),
+        ]),
+      )
     service.Storage(e) -> from_problem(problem.storage_problem(e))
   }
 }
@@ -733,6 +753,17 @@ fn listed_json(summary: service.Summary) -> Json {
     #("tags", json.array(summary.tags, json.string)),
     #("size", json.int(summary.size)),
     #("updated_at", json.int(summary.mtime_ms)),
+  ])
+}
+
+fn folder_schema() -> Json {
+  object_schema([#("path", type_schema(Str)), #("name", type_schema(Str))])
+}
+
+fn folder_json(folder: service.Folder) -> Json {
+  json.object([
+    #("path", json.string(folder.path)),
+    #("name", json.string(folder.name)),
   ])
 }
 
@@ -913,34 +944,83 @@ fn documents() -> List(Op) {
       name: "doc.list",
       method: Get,
       path: ws_path("/docs"),
-      summary: "The documents (.md files) of a workspace, or of one folder and below. A document is identified by its `path`.",
+      summary: "The documents (.md files) and folders of a workspace, or of one folder. A document is identified by its `path`. By default the whole tree below `folder`; `recursive=false` lists only the folder's own folders and documents (one directory listing). With `limit`, one page: folders first, then documents, each by path; pass `next_cursor` as `cursor` for the next page while `has_more`.",
       policy: read,
       params: [
         ws_param,
-        Param("folder", Query, Str, False, "Only this folder and below."),
+        Param(
+          "folder",
+          Query,
+          Str,
+          False,
+          "Only this folder (and below, unless `recursive=false`). Default: the top.",
+        ),
+        Param(
+          "recursive",
+          Query,
+          Bool,
+          False,
+          "Default true: every folder and document below `folder`. False: only its direct folders and documents.",
+        ),
+        Param(
+          "limit",
+          Query,
+          Int,
+          False,
+          "1 to 500: at most this many folders and documents (together), then `next_cursor`. Default: all.",
+        ),
+        Param(
+          "cursor",
+          Query,
+          Str,
+          False,
+          "The `next_cursor` of the page before.",
+        ),
         Param(
           "detail",
           Query,
           Bool,
           False,
-          "True reads the start of each file for its title, font and tags. Default false: from the directory listing alone, titled by file name.",
+          "True reads the start of each document of the page for its title, font and tags. Default false: from the directory listing alone, titled by file name.",
         ),
       ],
-      returns: object_schema([#("docs", array_schema(listed_schema()))]),
+      returns: object_schema([
+        #("folders", array_schema(folder_schema())),
+        #("docs", array_schema(listed_schema())),
+        #("next_cursor", nullable_schema(Str)),
+        #("has_more", type_schema(Bool)),
+      ]),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
         use folder <- arg(opt_str(args, "folder"))
+        use recursive <- arg(opt_bool(args, "recursive"))
+        use limit <- arg(opt_int(args, "limit"))
+        use cursor <- arg(opt_str(args, "cursor"))
         use detail <- arg(opt_bool(args, "detail"))
         use ws <- arg(workspace_docs(ctx, ws_id))
-        use entries <- docs(service.list(ws, option.unwrap(folder, "")))
+        use page <- docs(service.list_page(
+          ws,
+          folder: option.unwrap(folder, ""),
+          recursive: option.unwrap(recursive, True),
+          limit:,
+          cursor:,
+        ))
+        // Only the page's own documents are read, and only on request.
         let listed =
-          list.map(entries, fn(entry) {
+          list.map(page.docs, fn(entry) {
             case option.unwrap(detail, False) {
               True -> service.summarize(ws, entry)
               False -> service.unread(entry)
             }
           })
-        Ok(json.object([#("docs", json.array(listed, listed_json))]))
+        Ok(
+          json.object([
+            #("folders", json.array(page.folders, folder_json)),
+            #("docs", json.array(listed, listed_json)),
+            #("next_cursor", json.nullable(page.next_cursor, json.string)),
+            #("has_more", json.bool(page.has_more)),
+          ]),
+        )
       },
     ),
     Op(
@@ -1193,6 +1273,96 @@ fn documents() -> List(Op) {
                 ])
               }),
             ),
+          ]),
+        )
+      },
+    ),
+    Op(
+      name: "folder.create",
+      method: Post,
+      path: ws_path("/folders"),
+      summary: "Create a folder (and its parents). A new name is slugified as doc.create names folders; parts that exist are kept as they are. 409 `conflict` if a folder is already there. An empty folder holds a hidden `.keep` file, so it exists on every storage.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("path", Body, Str, True, "The folder, e.g. `notes/daily`."),
+      ],
+      returns: object_schema([#("folder", folder_schema())]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use at <- arg(str(args, "path"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use folder <- docs(service.create_folder(ws, at:, actor: actor(ctx)))
+        Ok(json.object([#("folder", folder_json(folder))]))
+      },
+    ),
+    Op(
+      name: "folder.move",
+      method: Post,
+      path: ws_path("/folders/move"),
+      summary: "Move or rename a folder with everything in it. `to` is the folder's new path (new parts slugified); it must not exist (409 `conflict`) and must not be `from` or inside it. Public shares of its documents follow them.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("from", Body, Str, True, "The folder's current path."),
+        Param("to", Body, Str, True, "Its new path, e.g. `archive/2026`."),
+      ],
+      returns: object_schema([
+        #("from", type_schema(Str)),
+        #("to", type_schema(Str)),
+        #("docs", type_schema(Int)),
+      ]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use from <- arg(str(args, "from"))
+        use to <- arg(str(args, "to"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use moved <- docs(service.move_folder(ws, from:, to:, actor: actor(ctx)))
+        Ok(
+          json.object([
+            #("from", json.string(moved.from)),
+            #("to", json.string(moved.to)),
+            #("docs", json.int(moved.docs)),
+          ]),
+        )
+      },
+    ),
+    Op(
+      name: "folder.delete",
+      method: Delete,
+      path: ws_path("/folders"),
+      summary: "Delete a folder. Only an empty one (409 `folder_not_empty` otherwise) unless `recursive=true`: then every document in it goes to the trash (doc.trash.restore brings each back to its folder); a folder holding files that are not documents is refused (409), never silently lost.",
+      policy: write,
+      params: [
+        ws_param,
+        Param("path", Query, Str, True, "The folder."),
+        Param(
+          "recursive",
+          Query,
+          Bool,
+          False,
+          "Default false. True: its documents go to the trash with it.",
+        ),
+      ],
+      returns: object_schema([
+        #("path", type_schema(Str)),
+        #("trashed", type_schema(Int)),
+      ]),
+      run: fn(ctx, args) {
+        use ws_id <- arg(str(args, "workspace_id"))
+        use at <- arg(str(args, "path"))
+        use recursive <- arg(opt_bool(args, "recursive"))
+        use ws <- arg(workspace_docs(ctx, ws_id))
+        use trashed <- docs(service.delete_folder(
+          ws,
+          at:,
+          recursive: option.unwrap(recursive, False),
+          actor: actor(ctx),
+        ))
+        Ok(
+          json.object([
+            #("path", json.string(at)),
+            #("trashed", json.int(trashed)),
           ]),
         )
       },

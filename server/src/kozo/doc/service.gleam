@@ -25,9 +25,10 @@ pub type Workspace {
     storage: Storage,
     /// Receives every event; must not block.
     notify: fn(Event) -> Nil,
-    /// Called with `(from, to)` after a document moved, so that whatever
-    /// points at a path (public shares) can follow it.
-    moved: fn(String, String) -> Nil,
+    /// Called with every `#(from, to)` after documents moved (one, or all
+    /// of a folder's at once), so that whatever points at a path (public
+    /// shares) can follow them.
+    moved: fn(List(#(String, String))) -> Nil,
     now_ms: fn() -> Int,
   )
 }
@@ -37,7 +38,7 @@ pub fn workspace(
   key: String,
   storage: Storage,
   notify: fn(Event) -> Nil,
-  moved: fn(String, String) -> Nil,
+  moved: fn(List(#(String, String))) -> Nil,
 ) -> Workspace {
   Workspace(key:, storage:, notify:, moved:, now_ms: system_now_ms)
 }
@@ -93,6 +94,10 @@ pub type DocError {
   /// An empty `old_text` matches everywhere.
   EditEmpty(index: Int)
   Invalid(message: String)
+  /// A folder is already at `path`.
+  Exists(path: String)
+  /// The folder still holds `entries` documents, folders or other files.
+  NotEmpty(path: String, entries: Int)
   /// The file is not UTF-8 text or is larger than `max_doc_bytes`.
   NotText(path: String)
   Storage(StorageError)
@@ -158,38 +163,191 @@ pub fn list(ws: Workspace, folder: String) -> Result(List(Entry), DocError) {
   use folder <- result.try(
     path.check_folder(folder) |> result.map_error(Invalid),
   )
-  use found <- result.map(walk(ws.storage, folder, 0))
-  list.sort(found, fn(a, b) { string.compare(a.path, b.path) })
+  use #(_, found) <- result.map(walk(ws.storage, folder, 0))
+  list.sort(found, by_path)
 }
 
+fn by_path(a: Entry, b: Entry) -> order.Order {
+  string.compare(a.path, b.path)
+}
+
+/// A folder of documents, named by its path (`notes/daily`).
+pub type Folder {
+  Folder(path: String, name: String)
+}
+
+/// One page of a folder's listing: folders first, then documents, each by
+/// path.
+pub type Page {
+  Page(
+    folders: List(Folder),
+    docs: List(Entry),
+    /// Where the next page starts, while `has_more`.
+    next_cursor: Option(String),
+    has_more: Bool,
+  )
+}
+
+/// The most a page holds.
+pub const max_page = 500
+
+/// What keeps a folder that holds nothing else: object stores have no empty
+/// directories.  A hidden file, so it is never a document; `.kozo-*` names
+/// are the storages' own (in-flight writes), so it is not one of those.
+pub const folder_marker = ".keep"
+
+/// A page of `folder`: with `recursive` the whole tree below it (one
+/// listing per folder), otherwise only its own folders and documents, from
+/// one directory listing (on S3 one `delimiter=/` listing, never the keys
+/// below).  Folders come before documents, each by path; `limit` (1 to
+/// `max_page`) items after `cursor` (the `next_cursor` of the page before),
+/// or all of them without a limit.  No file is read.
+pub fn list_page(
+  ws: Workspace,
+  folder folder: String,
+  recursive recursive: Bool,
+  limit limit: Option(Int),
+  cursor cursor: Option(String),
+) -> Result(Page, DocError) {
+  use folder <- result.try(
+    path.check_folder(folder) |> result.map_error(Invalid),
+  )
+  use after <- result.try(parse_cursor(cursor))
+  use limit <- result.try(case limit {
+    Some(n) if n < 1 || n > max_page ->
+      Error(Invalid("`limit` must be 1 to " <> int.to_string(max_page)))
+    _ -> Ok(limit)
+  })
+  use #(folders, docs) <- result.map(case recursive {
+    True -> walk(ws.storage, folder, 0)
+    False -> children(ws.storage, folder)
+  })
+  let items =
+    list.append(
+      list.sort(folders, fn(a, b) { string.compare(a.path, b.path) })
+        |> list.map(FolderItem),
+      list.sort(docs, by_path) |> list.map(DocItem),
+    )
+  let items = case after {
+    None -> items
+    Some(mark) ->
+      list.drop_while(items, fn(item) {
+        compare_key(key_of(item), mark) != order.Gt
+      })
+  }
+  let #(page, more) = case limit {
+    None -> #(items, False)
+    Some(n) -> {
+      let #(page, rest) = list.split(items, n)
+      #(page, rest != [])
+    }
+  }
+  let next = case more, list.last(page) {
+    True, Ok(last) -> Some(cursor_of(key_of(last)))
+    _, _ -> None
+  }
+  Page(
+    folders: list.filter_map(page, fn(item) {
+      case item {
+        FolderItem(f) -> Ok(f)
+        DocItem(_) -> Error(Nil)
+      }
+    }),
+    docs: list.filter_map(page, fn(item) {
+      case item {
+        DocItem(e) -> Ok(e)
+        FolderItem(_) -> Error(Nil)
+      }
+    }),
+    next_cursor: next,
+    has_more: more,
+  )
+}
+
+type Item {
+  FolderItem(Folder)
+  DocItem(Entry)
+}
+
+/// Where an item sorts: folders (0) before documents (1), then by path.
+fn key_of(item: Item) -> #(Int, String) {
+  case item {
+    FolderItem(f) -> #(0, f.path)
+    DocItem(e) -> #(1, e.path)
+  }
+}
+
+fn compare_key(a: #(Int, String), b: #(Int, String)) -> order.Order {
+  int.compare(a.0, b.0) |> order.break_tie(string.compare(a.1, b.1))
+}
+
+fn cursor_of(key: #(Int, String)) -> String {
+  case key.0 {
+    0 -> "f:" <> key.1
+    _ -> "d:" <> key.1
+  }
+}
+
+fn parse_cursor(
+  cursor: Option(String),
+) -> Result(Option(#(Int, String)), DocError) {
+  case cursor {
+    None | Some("") -> Ok(None)
+    Some("f:" <> at) -> Ok(Some(#(0, at)))
+    Some("d:" <> at) -> Ok(Some(#(1, at)))
+    Some(_) -> Error(Invalid("not a `next_cursor` of doc.list"))
+  }
+}
+
+/// Not a document or a folder of documents: hidden, or the media store.
+fn hidden(dir: String, name: String) -> Bool {
+  string.starts_with(name, ".") || { dir == "" && name == path.assets }
+}
+
+/// The folders and documents directly in `dir`: one listing.
+fn children(
+  storage: Storage,
+  dir: String,
+) -> Result(#(List(Folder), List(Entry)), DocError) {
+  case storage.list(dir) {
+    Error(port.NotFound) -> Ok(#([], []))
+    Error(e) -> Error(Storage(e))
+    Ok(entries) ->
+      Ok(
+        list.fold(entries, #([], []), fn(acc, entry) {
+          let full = path.child(dir, entry.path)
+          let name = path.split(full).1
+          case entry.is_dir, hidden(dir, name) {
+            _, True -> acc
+            True, False -> #([Folder(full, name), ..acc.0], acc.1)
+            False, False ->
+              case path.is_doc(full) {
+                True -> #(acc.0, [
+                  Entry(full, entry.size, entry.mtime_ms),
+                  ..acc.1
+                ])
+                False -> acc
+              }
+          }
+        }),
+      )
+  }
+}
+
+/// Every folder and document in `dir` and below.
 fn walk(
   storage: Storage,
   dir: String,
   depth: Int,
-) -> Result(List(Entry), DocError) {
-  case storage.list(dir) {
-    // A folder that is not there holds nothing.
-    Error(port.NotFound) -> Ok([])
-    Error(e) -> Error(Storage(e))
-    Ok(entries) ->
-      list.try_map(entries, fn(entry) {
-        let full = path.child(dir, entry.path)
-        let name = path.split(full).1
-        let skip =
-          string.starts_with(name, ".")
-          || { dir == "" && name == path.assets }
-          || depth >= max_depth
-        case entry.is_dir, skip {
-          _, True -> Ok([])
-          True, False -> walk(storage, full, depth + 1)
-          False, False ->
-            case path.is_doc(full) {
-              True -> Ok([Entry(full, entry.size, entry.mtime_ms)])
-              False -> Ok([])
-            }
-        }
+) -> Result(#(List(Folder), List(Entry)), DocError) {
+  use #(folders, docs) <- result.try(children(storage, dir))
+  case depth + 1 >= max_depth {
+    True -> Ok(#(folders, docs))
+    False ->
+      list.try_fold(folders, #(folders, docs), fn(acc, folder) {
+        use #(fs, ds) <- result.map(walk(storage, folder.path, depth + 1))
+        #(list.append(fs, acc.0), list.append(ds, acc.1))
       })
-      |> result.map(list.flatten)
   }
 }
 
@@ -644,10 +802,303 @@ pub fn move(
       use _ <- result.try(make_folder(ws, folder))
       use _ <- result.try(io(ws.storage.write_atomic(dest, bytes)))
       use _ <- result.map(io(ws.storage.delete(from)))
-      ws.moved(from, dest)
+      ws.moved([#(from, dest)])
       ws.notify(event.DocMoved(from, dest, rev_of(bytes), actor, ws.now_ms()))
       announce(ws, "doc.moved", actor)
       Moved(from, dest)
+    }
+  }
+}
+
+// --- folders -----------------------------------------------------------------
+
+fn is_folder(ws: Workspace, at: String) -> Bool {
+  case ws.storage.stat(at) {
+    Ok(stat) -> stat.is_dir
+    Error(_) -> False
+  }
+}
+
+/// A folder a client names that is there.
+fn existing_folder(ws: Workspace, at: String) -> Result(String, DocError) {
+  use at <- result.try(path.check_folder(at) |> result.map_error(Invalid))
+  case at, is_folder(ws, at) {
+    "", _ -> Error(Invalid("the workspace's top is not a folder to change"))
+    _, True -> Ok(at)
+    _, False -> Error(NotFound)
+  }
+}
+
+/// Where a new folder goes: each part that is a folder already as it is
+/// named, the rest slugified (as `create` names a new folder).
+fn new_folder_path(ws: Workspace, raw: String) -> Result(String, DocError) {
+  use plain <- result.try(path.check_folder(raw) |> result.map_error(Invalid))
+  let parts = string.split(plain, "/")
+  case plain, list.length(parts) >= max_depth {
+    "", _ -> Error(Invalid("a folder needs a name"))
+    _, True ->
+      Error(Invalid(
+        "folders nest at most " <> int.to_string(max_depth - 1) <> " deep",
+      ))
+    _, False -> {
+      // Matched against the parent's listing, not `stat`: on a file system
+      // that ignores case, `Notes` would otherwise name `notes`.
+      let at =
+        list.fold(parts, "", fn(base, part) {
+          let named = path.join(base, part)
+          let there = case ws.storage.list(base) {
+            Ok(entries) ->
+              list.any(entries, fn(e) {
+                e.is_dir && path.child(base, e.path) == named
+              })
+            Error(_) -> False
+          }
+          case there {
+            True -> named
+            False -> path.join(base, path.slugify(part))
+          }
+        })
+      case string.split(at, "/") {
+        [first, ..] if first == path.assets ->
+          Error(Invalid(
+            "the top-level folder `assets` holds media, not documents",
+          ))
+        _ -> Ok(at)
+      }
+    }
+  }
+}
+
+/// A new, empty folder (and its parents): it holds the hidden
+/// `folder_marker`, so that it is there on every storage.  A folder already
+/// at that path is `Exists`.
+pub fn create_folder(
+  ws: Workspace,
+  at raw: String,
+  actor actor: String,
+) -> Result(Folder, DocError) {
+  use <- exclusive(ws)
+  use at <- result.try(new_folder_path(ws, raw))
+  case ws.storage.stat(at) {
+    Ok(_) -> Error(Exists(at))
+    Error(port.NotFound) -> {
+      use _ <- result.try(io(ws.storage.mkdir_p(at)))
+      use _ <- result.try(
+        io(ws.storage.write_atomic(path.join(at, folder_marker), <<>>)),
+      )
+      announce(ws, "folder.created", actor)
+      Ok(Folder(at, path.split(at).1))
+    }
+    Error(e) -> Error(Storage(e))
+  }
+}
+
+/// Everything below a folder: its folders, top-down (hidden ones too), and
+/// its files.  Deeper than documents are listed is refused, so a move or a
+/// delete never does part of a tree.
+fn tree_below(
+  storage: Storage,
+  dir: String,
+  depth: Int,
+) -> Result(#(List(String), List(String)), DocError) {
+  case depth >= max_depth {
+    True -> Error(Invalid("folders nest too deep below " <> dir))
+    False ->
+      case storage.list(dir) {
+        Error(port.NotFound) -> Ok(#([], []))
+        Error(e) -> Error(Storage(e))
+        Ok(entries) ->
+          list.try_fold(entries, #([], []), fn(acc, entry) {
+            let full = path.child(dir, entry.path)
+            case entry.is_dir {
+              False -> Ok(#(acc.0, [full, ..acc.1]))
+              True -> {
+                use #(dirs, files) <- result.map(tree_below(
+                  storage,
+                  full,
+                  depth + 1,
+                ))
+                #(list.append(acc.0, [full, ..dirs]), list.append(files, acc.1))
+              }
+            }
+          })
+      }
+  }
+}
+
+/// `at` with its `from` prefix replaced by `to`.
+fn rebase(at: String, from: String, to: String) -> String {
+  to <> string.drop_start(at, string.length(from))
+}
+
+const copy_piece = 1_048_576
+
+/// Copy one file byte for byte: at once when small, else streamed in pieces
+/// (memory stays at one piece).  The target's folder must exist.
+fn copy_file(ws: Workspace, from: String, to: String) -> Result(Nil, DocError) {
+  use stat <- result.try(io(ws.storage.stat(from)))
+  case stat.size <= max_doc_bytes {
+    True -> {
+      use bytes <- result.try(io(ws.storage.read_all(from)))
+      io(ws.storage.write_atomic(to, bytes))
+    }
+    False -> {
+      use handle <- result.try(io(ws.storage.open_temp_write(path.split(to).0)))
+      case copy_pieces(ws, from, handle, 0) {
+        Ok(_) -> io(handle.commit(to))
+        Error(e) -> {
+          handle.abort()
+          Error(e)
+        }
+      }
+    }
+  }
+}
+
+fn copy_pieces(
+  ws: Workspace,
+  from: String,
+  handle: port.WriteHandle,
+  offset: Int,
+) -> Result(Nil, DocError) {
+  use piece <- result.try(io(ws.storage.read_range(from, offset, copy_piece)))
+  case bit_array.byte_size(piece) {
+    0 -> Ok(Nil)
+    n -> {
+      use _ <- result.try(io(handle.write(piece)))
+      copy_pieces(ws, from, handle, offset + n)
+    }
+  }
+}
+
+/// Remove folders deepest first; one that is gone already, or that something
+/// was put in meanwhile, is left as it is.
+fn remove_dirs(ws: Workspace, dirs: List(String)) -> Nil {
+  list.each(list.reverse(dirs), fn(dir) {
+    let _ = ws.storage.delete(dir)
+    Nil
+  })
+}
+
+pub type FolderMoved {
+  FolderMoved(from: String, to: String, docs: Int)
+}
+
+/// Move or rename a folder with everything in it, byte for byte: every file
+/// is copied under `to` first, and only then are the originals removed, so
+/// a failure halfway leaves copies, never a loss.  `to` must not be there
+/// yet, nor be `from` or inside it.  Shares of the documents follow them.
+pub fn move_folder(
+  ws: Workspace,
+  from from: String,
+  to to: String,
+  actor actor: String,
+) -> Result(FolderMoved, DocError) {
+  use <- exclusive(ws)
+  use from <- result.try(existing_folder(ws, from))
+  use dest <- result.try(new_folder_path(ws, to))
+  let same_name = string.lowercase(dest) == string.lowercase(from)
+  case dest == from || path.within(dest, from), same_name {
+    True, _ -> Error(Invalid("a folder cannot move into itself: " <> dest))
+    _, True ->
+      Error(Invalid(
+        "the new name differs only in letter case; rename it to another name first",
+      ))
+    False, False ->
+      case ws.storage.stat(dest) {
+        Ok(_) -> Error(Exists(dest))
+        Error(port.NotFound) -> {
+          use #(dirs, files) <- result.try(tree_below(ws.storage, from, 0))
+          use _ <- result.try(
+            list.try_each(
+              [dest, ..list.map(dirs, rebase(_, from, dest))],
+              fn(d) { io(ws.storage.mkdir_p(d)) },
+            ),
+          )
+          use _ <- result.try(case files {
+            // A directory that held nothing (an editor's): the folder stays one.
+            [] ->
+              io(ws.storage.write_atomic(path.join(dest, folder_marker), <<>>))
+            _ ->
+              list.try_each(files, fn(f) {
+                copy_file(ws, f, rebase(f, from, dest))
+              })
+          })
+          use _ <- result.try(
+            list.try_each(files, fn(f) {
+              case ws.storage.delete(f) {
+                Ok(_) | Error(port.NotFound) -> Ok(Nil)
+                Error(e) -> Error(Storage(e))
+              }
+            }),
+          )
+          remove_dirs(ws, [from, ..dirs])
+          let moved =
+            list.filter_map(files, fn(f) {
+              case path.is_doc(f) {
+                True -> Ok(#(f, rebase(f, from, dest)))
+                False -> Error(Nil)
+              }
+            })
+          ws.moved(moved)
+          ws.notify(event.FolderMoved(from, dest, actor, ws.now_ms()))
+          announce(ws, "folder.moved", actor)
+          Ok(FolderMoved(from, dest, list.length(moved)))
+        }
+        Error(e) -> Error(Storage(e))
+      }
+  }
+}
+
+/// Files a folder may hold and still be empty: the marker, and what macOS's
+/// Finder leaves.
+fn is_litter(at: String) -> Bool {
+  let name = path.split(at).1
+  name == folder_marker || name == ".DS_Store"
+}
+
+/// Delete a folder.  Without `recursive` only an empty one (nothing in it
+/// but its marker; else `NotEmpty`).  With it, every document in it goes to
+/// `.trash/` first, as `delete` puts one there (`doc.trash.restore` brings
+/// it back to its folder); a folder that holds other files is `NotEmpty`,
+/// never silently lost.  Answers how many documents went to the trash.
+pub fn delete_folder(
+  ws: Workspace,
+  at raw: String,
+  recursive recursive: Bool,
+  actor actor: String,
+) -> Result(Int, DocError) {
+  use <- exclusive(ws)
+  use at <- result.try(existing_folder(ws, raw))
+  use #(dirs, files) <- result.try(tree_below(ws.storage, at, 0))
+  let docs = list.filter(files, path.is_doc)
+  let others = list.filter(files, fn(f) { !path.is_doc(f) && !is_litter(f) })
+  let clear = fn() {
+    list.each(list.filter(files, is_litter), fn(f) {
+      let _ = ws.storage.delete(f)
+      Nil
+    })
+    remove_dirs(ws, [at, ..dirs])
+  }
+  case recursive, docs, others, dirs {
+    False, [], [], [] -> {
+      clear()
+      ws.notify(event.FolderDeleted(at, actor, ws.now_ms()))
+      announce(ws, "folder.deleted", actor)
+      Ok(0)
+    }
+    False, _, _, _ ->
+      Error(NotEmpty(
+        at,
+        list.length(docs) + list.length(others) + list.length(dirs),
+      ))
+    True, _, [_, ..], _ -> Error(NotEmpty(at, list.length(others)))
+    True, _, [], _ -> {
+      use _ <- result.try(list.try_each(docs, trash_file(ws, _)))
+      clear()
+      ws.notify(event.FolderDeleted(at, actor, ws.now_ms()))
+      announce(ws, "folder.deleted", actor)
+      Ok(list.length(docs))
     }
   }
 }
@@ -695,6 +1146,14 @@ pub fn delete(
 ) -> Result(Trashed, DocError) {
   use <- exclusive(ws)
   use at <- result.try(checked(at))
+  use trashed <- result.map(trash_file(ws, at))
+  ws.notify(event.DocDeleted(at, actor, ws.now_ms()))
+  announce(ws, "doc.deleted", actor)
+  trashed
+}
+
+/// `delete` without the lock and the events.
+fn trash_file(ws: Workspace, at: String) -> Result(Trashed, DocError) {
   use bytes <- result.try(io(ws.storage.read_all(at)))
   let base = utc_stamp(ws.now_ms()) <> "-" <> path.stem(at)
   let name = free_trash_name(ws, base, 1)
@@ -704,8 +1163,6 @@ pub fn delete(
     io(ws.storage.write_atomic(origin_path(name), <<at:utf8>>)),
   )
   use _ <- result.map(io(ws.storage.delete(at)))
-  ws.notify(event.DocDeleted(at, actor, ws.now_ms()))
-  announce(ws, "doc.deleted", actor)
   Trashed(name, Some(at), bit_array.byte_size(bytes), ws.now_ms())
 }
 

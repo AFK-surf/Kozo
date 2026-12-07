@@ -164,9 +164,7 @@ pub fn document_changes_reach_subscribers_test() {
   let h = hub(16)
   let #(_, storage) = mem_storage.new()
   let ws =
-    service.workspace("events-test", storage, hub.publish(h, _), fn(_, _) {
-      Nil
-    })
+    service.workspace("events-test", storage, hub.publish(h, _), fn(_) { Nil })
   let inbox = listen(h, None)
   let assert Ok(doc) =
     service.create(ws, "", "Live", "one\n", None, [], "user:1")

@@ -7,6 +7,7 @@
 
 import gleam/bit_array
 import gleam/crypto
+import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -85,16 +86,27 @@ pub fn revoke(
   }
 }
 
-/// The `moved` callback of a workspace: shares of `from` now point at `to`,
-/// so a link survives a rename.
+/// The `moved` callback of a workspace: shares of each `from` now point at
+/// its `to`, so a link survives a rename (or its folder's move).  The
+/// workspace's shares are read once, however many documents moved.
 pub fn follow_moves(
   shares: Shares,
   workspace_id: String,
-) -> fn(String, String) -> Nil {
-  fn(from, to) {
-    shares.of_workspace(workspace_id)
-    |> list.filter(fn(s) { s.path == from })
-    |> list.each(fn(s) { shares.put(Share(..s, path: to)) })
+) -> fn(List(#(String, String))) -> Nil {
+  fn(moves) {
+    case moves {
+      [] -> Nil
+      _ -> {
+        let to = dict.from_list(moves)
+        shares.of_workspace(workspace_id)
+        |> list.each(fn(s) {
+          case dict.get(to, s.path) {
+            Ok(dest) -> shares.put(Share(..s, path: dest))
+            Error(_) -> Ok(Nil)
+          }
+        })
+      }
+    }
   }
 }
 
