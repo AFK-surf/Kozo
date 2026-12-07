@@ -1,0 +1,365 @@
+///| An in-memory server speaking `ApiCmd`/`ApiEvent`: what tests, offscreen shots and a server-less preview run
+///| against. Deterministic: revisions are content hashes, times are fixed.
+
+pub struct MockServer {
+  workspaces : Array[Workspace]
+  keys : Map[String, DeployKey]
+  docs : Map[String, Array[MockDoc]]
+  shares : Map[String, Share]
+  assets : Array[Asset]
+  mut next : Int
+}
+
+struct MockDoc {
+  meta : DocMeta
+  body : String
+  trashed : Bool
+}
+
+///| FNV-1a of `s`, as hex: the mock's `rev`.
+pub fn content_rev(s : String) -> String {
+  let mut h = 0xcbf29ce484222325L
+  for i in 0..<s.length() {
+    h = h ^ s.code_unit_at(i).to_int64()
+    h = h * 0x100000001b3L
+  }
+  let digits = "0123456789abcdef"
+  let sb = StringBuilder::new()
+  for k in 0..<16 {
+    let nib = ((h >> ((15 - k) * 4).to_int64()) & 15L).to_int()
+    sb.write_string(digits.slice(nib, nib + 1))
+  }
+  sb.to_string()
+}
+
+fn title_of(body : String, fallback : String) -> String {
+  let t = EditDoc::open(body).title()
+  if t == "" { fallback } else { t }
+}
+
+fn meta(id : String, folder : String, slug : String, body : String, updated : String) -> DocMeta {
+  let path = if folder == "" { "\{slug}.md" } else { "\{folder}/\{slug}.md" }
+  DocMeta::{ id, path, title: title_of(body, slug), folder, updated, rev: content_rev(body) }
+}
+
+pub let showcase_doc : String = "---\nid: 01JKOZO0000000000000000001\ntitle: 纸与字 · Paper and Ink\nfont: serif\ntags: [essay, typography]\n---\n\n# 纸与字\n\n写作的时候，界面应当退到纸的后面。Kozo 只留下一张安静的纸：**没有工具栏**，没有侧栏，也没有通知——只有你和正在成形的句子。When you start typing, everything else *steps back*; move the pointer to the top edge and it returns.\n\n> 好的排版是看不见的。它不替文字说话，只让文字被听见。\n> — Beatrice Warde, *The Crystal Goblet*\n\n## 每一篇都是普通的 Markdown\n\n文件就放在你自己的目录或 SSH 服务器上，路径是可读的 `notes/paper-and-ink.md`。Any editor can open it, and any agent can edit it through the same operations the app uses.\n\n- 纸面 100% 实色：Light、Dark、Sepia\n  - 浮动控件才用液态玻璃\n- 三套自托管字体：Sans、Serif、Mono\n- [x] 中英混排的行距与标点挤压\n- [ ] 公开分享单篇文档\n\n1. 打开文档\n2. 选一种字体\n3. 开始写\n\n```pion\nfn main() -> Unit {\n  io_println(\"纸与字\")\n}\n```\n\n![晨光里的书桌](assets/7a/7a3f9c.jpg)\n\n![一段打字的录像](assets/c1/c1d2e3.mp4)\n\n| 预设 | 拉丁 | 中文 |\n| --- | --- | --- |\n| Sans | Inter | 苹方 / Noto Sans SC |\n| Serif | Source Serif 4 | 思源宋体 |\n| Mono | JetBrains Mono | 同 Sans |\n\n---\n\n最后一段：保存只是把这张纸放回原处。The file on disk is exactly what you see, byte for byte, until you change it.\n"
+
+pub fn MockServer::new() -> MockServer {
+  let personal = Workspace::{
+    id: "ws_personal",
+    name: "个人笔记",
+    kind: WorkspaceKind::Personal,
+    storage: Storage::Local,
+    role: "owner",
+  }
+  let team = Workspace::{
+    id: "ws_team",
+    name: "Studio Notes",
+    kind: WorkspaceKind::Team,
+    storage: Storage::Ssh(SshTarget::{ host: "files.example.com", port: 22, user: "kozo", base_path: "/home/kozo/notes" }),
+    role: "editor",
+  }
+  let docs : Map[String, Array[MockDoc]] = Map::new()
+  let mine : Array[MockDoc] = []
+  let add = fn(list : Array[MockDoc], id : String, folder : String, slug : String, body : String, day : String) {
+    list.push(MockDoc::{ meta: meta(id, folder, slug, body, "2026-12-\{day}T09:30:00Z"), body, trashed: false })
+  }
+  add(mine, "doc_paper", "notes", "paper-and-ink", showcase_doc, "07")
+  add(mine, "doc_reading", "notes", "reading-list", "# 阅读清单\n\n- [ ] 《字体排印》\n- [x] The Elements of Typographic Style\n", "06")
+  add(mine, "doc_trip", "journal", "kyoto", "# 京都的雨\n\n雨落在石板上，像一行没写完的句子。\n", "03")
+  add(mine, "doc_ideas", "", "ideas", "# Ideas\n\nA quiet place for half-formed thoughts.\n", "01")
+  mine.push(MockDoc::{
+    meta: meta("doc_old", "", "old-draft", "# Old draft\n", "2026-11-20T08:00:00Z"),
+    body: "# Old draft\n",
+    trashed: true,
+  })
+  docs.set("ws_personal", mine)
+  let theirs : Array[MockDoc] = []
+  add(theirs, "doc_brief", "", "brief", "# Studio brief\n\nShared notes for the team.\n", "05")
+  docs.set("ws_team", theirs)
+  let keys : Map[String, DeployKey] = Map::new()
+  keys.set("ws_team", DeployKey::{
+    public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK0z9vQ4mXb7Tq2Lr8YwHc3pN6eJ5uFsD1aGk0WvR2xE kozo-ws_team",
+    fingerprint: "SHA256:q3H7mZ0r8YxP2vKcN5tW1sJdF6eL9aBgU4oQyTiR0Mc",
+    created: "2026-12-05",
+  })
+  MockServer::{
+    workspaces: [personal, team],
+    keys,
+    docs,
+    shares: Map::new(),
+    assets: [
+      Asset::{ src: "assets/7a/7a3f9c.jpg", width: 1600, height: 1000 },
+      Asset::{ src: "assets/c1/c1d2e3.mp4", width: 1920, height: 1080 },
+    ],
+    next: 1,
+  }
+}
+
+fn MockServer::docs_of(self : MockServer, ws : String) -> Array[MockDoc] {
+  match self.docs.get(ws) {
+    Some(d) => d
+    None => {
+      let d : Array[MockDoc] = []
+      self.docs.set(ws, d)
+      d
+    }
+  }
+}
+
+fn MockServer::find(self : MockServer, ws : String, id : String) -> Int {
+  let list = self.docs_of(ws)
+  for i in 0..<list.length() {
+    if list[i].meta.id == id {
+      return i
+    }
+  }
+  -1
+}
+
+fn MockServer::fresh_id(self : MockServer, prefix : String) -> String {
+  self.next += 1
+  "\{prefix}_\{self.next}"
+}
+
+fn slug_of(title : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<title.length() {
+    let c = title.code_unit_at(i)
+    if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) {
+      sb.write_byte(c.to_byte())
+    } else if c >= 65 && c <= 90 {
+      sb.write_byte((c + 32).to_byte())
+    } else if c == 32 || c == 45 {
+      sb.write_string("-")
+    }
+  }
+  let s = sb.to_string()
+  if s == "" { "untitled" } else { s }
+}
+
+///| The events that answer `cmd`.
+pub fn MockServer::handle(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
+  match cmd {
+    ApiCmd::Me => [ApiEvent::SignedIn(User::{ login: "lin", name: "Lin" })]
+    ApiCmd::SignOut => [ApiEvent::SignedOut]
+    ApiCmd::ListWorkspaces => [ApiEvent::Workspaces(self.workspaces.copy())]
+    ApiCmd::CreateWorkspace(name, kind, storage) => {
+      if trim(name) == "" {
+        return [ApiEvent::Failed(cmd.name(), "A workspace needs a name.")]
+      }
+      let w = Workspace::{ id: self.fresh_id("ws"), name, kind, storage, role: "owner" }
+      self.workspaces.push(w)
+      let key = match storage {
+        Storage::Ssh(_) => {
+          let k = DeployKey::{
+            public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF\{content_rev(w.id)}Qm8 kozo-\{w.id}",
+            fingerprint: "SHA256:\{content_rev(w.id + "fp")}x2Vh9Kc",
+            created: "2026-12-07",
+          }
+          self.keys.set(w.id, k)
+          Some(k)
+        }
+        Storage::Local => None
+      }
+      [ApiEvent::WorkspaceCreated(w, key)]
+    }
+    ApiCmd::DeployKeyOf(ws) =>
+    match self.keys.get(ws) {
+      Some(k) => [ApiEvent::DeployKeyIs(ws, k)]
+      None => [ApiEvent::Failed(cmd.name(), "This workspace is stored on this server, not over SSH.")]
+    }
+    ApiCmd::RotateDeployKey(ws) => {
+      let k = DeployKey::{
+        public_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIR\{content_rev(ws + "r")}Zp1 kozo-\{ws}",
+        fingerprint: "SHA256:\{content_rev(ws + "rfp")}Lw7Tq0b",
+        created: "2026-12-07",
+      }
+      self.keys.set(ws, k)
+      [ApiEvent::DeployKeyIs(ws, k)]
+    }
+    ApiCmd::TestSsh(ws, t) =>
+    if t.host == "" {
+      [ApiEvent::SshFailed(ws, "Enter the server's host name.")]
+    } else if t.host.ends_with(".invalid") {
+      [ApiEvent::SshFailed(ws, "Could not resolve \{t.host}.")]
+    } else {
+      [
+        ApiEvent::SshReached(ws, HostKey::{
+          algorithm: "ssh-ed25519",
+          fingerprint: "SHA256:Xk4nP9qV2rT7wZ1bC6dF3gH8jK0mL5sA9eY2uI4oQ7w",
+          pinned: false,
+        }),
+      ]
+    }
+    ApiCmd::TrustHost(ws, fp) =>
+    [ApiEvent::HostTrusted(ws, HostKey::{ algorithm: "ssh-ed25519", fingerprint: fp, pinned: true })]
+    ApiCmd::ListDocs(ws) => {
+      let out : Array[DocMeta] = []
+      for d in self.docs_of(ws) {
+        if !d.trashed {
+          out.push(d.meta)
+        }
+      }
+      [ApiEvent::Docs(ws, out)]
+    }
+    ApiCmd::ListTrash(ws) => {
+      let out : Array[DocMeta] = []
+      for d in self.docs_of(ws) {
+        if d.trashed {
+          out.push(d.meta)
+        }
+      }
+      [ApiEvent::Trash(ws, out)]
+    }
+    ApiCmd::OpenDoc(ws, id) => {
+      let i = self.find(ws, id)
+      if i < 0 {
+        return [ApiEvent::Failed(cmd.name(), "No such document.")]
+      }
+      let d = self.docs_of(ws)[i]
+      [ApiEvent::DocOpened(d.meta, d.body, self.assets.copy())]
+    }
+    ApiCmd::WriteDoc(ws, id, md, base) => {
+      let i = self.find(ws, id)
+      if i < 0 {
+        return [ApiEvent::Failed(cmd.name(), "No such document.")]
+      }
+      let list = self.docs_of(ws)
+      let d = list[i]
+      if d.meta.rev != base {
+        return [ApiEvent::DocConflict(d.meta, d.body)]
+      }
+      let m = DocMeta::{
+        id: d.meta.id,
+        path: d.meta.path,
+        title: title_of(md, d.meta.title),
+        folder: d.meta.folder,
+        updated: "2026-12-07T10:00:00Z",
+        rev: content_rev(md),
+      }
+      list[i] = MockDoc::{ meta: m, body: md, trashed: false }
+      [ApiEvent::DocSaved(m)]
+    }
+    ApiCmd::CreateDoc(ws, folder, title) => {
+      let body = if title == "" { "" } else { "# \{title}\n" }
+      let id = self.fresh_id("doc")
+      let m = meta(id, folder, slug_of(title), body, "2026-12-07T10:00:00Z")
+      self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false })
+      [ApiEvent::DocCreated(m)]
+    }
+    ApiCmd::TrashDoc(ws, id) => {
+      let i = self.find(ws, id)
+      if i >= 0 {
+        let list = self.docs_of(ws)
+        list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: true }
+      }
+      [ApiEvent::DocTrashed(id)]
+    }
+    ApiCmd::RestoreDoc(ws, id) => {
+      let i = self.find(ws, id)
+      if i >= 0 {
+        let list = self.docs_of(ws)
+        list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: false }
+      }
+      self.handle(ApiCmd::ListTrash(ws))
+    }
+    ApiCmd::Search(ws, query) => {
+      let hits : Array[SearchHit] = []
+      let needle = trim(query)
+      if needle != "" {
+        for d in self.docs_of(ws) {
+          let at = d.body.index_of(needle)
+          if !d.trashed && (at >= 0 || d.meta.title.contains(needle)) {
+            hits.push(SearchHit::{ doc: d.meta, snippet: snippet(d.body, if at < 0 { 0 } else { at }) })
+          }
+        }
+      }
+      [ApiEvent::Found(query, hits)]
+    }
+    ApiCmd::UploadAsset(_, name, bytes) => {
+      let ext = match name.split(".").pop() {
+        Some(e) => e
+        None => "bin"
+      }
+      let hash = content_rev(name + "\{bytes.length()}")
+      let a = Asset::{ src: "assets/\{hash.slice(0, 2)}/\{hash}.\{ext}", width: 1200, height: 800 }
+      self.assets.push(a)
+      [ApiEvent::AssetUploaded(name, a)]
+    }
+    ApiCmd::Import(ws, name, bytes) => {
+      if !name.ends_with(".md") {
+        return [ApiEvent::Failed(cmd.name(), "The mock server imports .md files only.")]
+      }
+      let body = bytes
+      let id = self.fresh_id("doc")
+      let m = meta(id, "", slug_of(name.slice(0, name.length() - 3)), body, "2026-12-07T10:00:00Z")
+      self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false })
+      [ApiEvent::Imported([m])]
+    }
+    ApiCmd::Export(ws, id, f) => {
+      let i = self.find(ws, id)
+      if i < 0 {
+        return [ApiEvent::Failed(cmd.name(), "No such document.")]
+      }
+      let d = self.docs_of(ws)[i]
+      let ext = if f == ExportFormat::Zip { "zip" } else { "md" }
+      let file = slug_of(d.meta.title)
+      [ApiEvent::Exported("\{file}.\{ext}", cmd.route().path)]
+    }
+    ApiCmd::ShareOf(_, id) =>
+    match self.shares.get(id) {
+      Some(s) => [ApiEvent::ShareIs(s)]
+      None => [ApiEvent::ShareIs(Share::{ doc_id: id, enabled: false, token: "" })]
+    }
+    ApiCmd::SetShare(_, id, on) => {
+      let token = match self.shares.get(id) {
+        Some(s) => s.token
+        None => "k" + content_rev(id).slice(0, 10)
+      }
+      let s = Share::{ doc_id: id, enabled: on, token }
+      self.shares.set(id, s)
+      [ApiEvent::ShareIs(s)]
+    }
+    ApiCmd::Subscribe(_) => []
+  }
+}
+
+///| Someone else wrote doc `id` (a test's or a shot's stand-in for an SSE `doc.changed`).
+pub fn MockServer::write_elsewhere(self : MockServer, ws : String, id : String, md : String) -> Array[ApiEvent] {
+  let i = self.find(ws, id)
+  if i < 0 {
+    return []
+  }
+  let list = self.docs_of(ws)
+  let d = list[i]
+  let m = DocMeta::{
+    id: d.meta.id,
+    path: d.meta.path,
+    title: d.meta.title,
+    folder: d.meta.folder,
+    updated: d.meta.updated,
+    rev: content_rev(md),
+  }
+  list[i] = MockDoc::{ meta: m, body: md, trashed: false }
+  [ApiEvent::DocChanged(ws, id, m.rev)]
+}
+
+fn snippet(body : String, at : Int) -> String {
+  // Back to the start of the line, at most 40 bytes, then on to its end: whole UTF-8 characters only.
+  let mut a = at
+  while a > 0 && body.code_unit_at(a - 1) != 10 && at - a < 40 {
+    a -= 1
+  }
+  while a < body.length() && (body.code_unit_at(a) & 0xC0) == 0x80 {
+    a += 1
+  }
+  let mut b = at
+  while b < body.length() && body.code_unit_at(b) != 10 && b - at < 80 {
+    b += 1
+  }
+  while b < body.length() && (body.code_unit_at(b) & 0xC0) == 0x80 {
+    b += 1
+  }
+  trim(body.slice(a, b))
+}

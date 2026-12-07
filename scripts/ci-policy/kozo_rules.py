@@ -26,7 +26,8 @@ LANE_COMMANDS = [
     '"$PIONC" test --locked --only-pkg ui/packages/kozo_core',
     '"$PIONC" test --locked --only-pkg ui/packages/kozo_ui',
     "kozo_golden -- spec/markdown-golden",
-    "web build --json",
+    "scripts/build-web.sh",
+    "scripts/fetch-fonts.sh",
 ]
 
 

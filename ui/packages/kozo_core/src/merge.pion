@@ -1,0 +1,193 @@
+///| What happens when the file changes elsewhere while it is open (SSE `doc.changed`): with nothing unsaved it is read
+///| again, the caret kept by the words it was in; with unsaved changes the two versions are merged block by block
+///| against the version both started from. Where both changed the same blocks differently the local blocks are kept
+///| and the other version is handed back whole, to be saved as a conflict copy: nothing written by either is lost.
+
+import "diff"
+
+///| A three-way merge of documents given as their blocks' sources.
+pub struct BlockMerge {
+  pub blocks : Array[String]
+  ///| Stretches both sides changed differently (local kept).
+  pub conflicts : Int
+}
+
+struct Change {
+  start : Int
+  end : Int
+  ours : Bool
+  ///| Blocks on its side minus blocks of the base.
+  delta : Int
+}
+
+fn delta_of(h : diff::Hunk) -> Int {
+  h.after_end - h.after_start - (h.before_end - h.before_start)
+}
+
+fn slice_of(a : Array[String], from : Int, to : Int) -> Array[String] {
+  let out : Array[String] = []
+  for i in from..<to {
+    out.push(a[i])
+  }
+  out
+}
+
+fn same(a : Array[String], b : Array[String]) -> Bool {
+  if a.length() != b.length() {
+    return false
+  }
+  for i in 0..<a.length() {
+    if a[i] != b[i] {
+      return false
+    }
+  }
+  true
+}
+
+pub fn merge_blocks(base : Array[String], ours : Array[String], theirs : Array[String]) -> BlockMerge {
+  let mine = diff::diff_slices(base, ours, diff::Algorithm::Histogram).hunks
+  let other = diff::diff_slices(base, theirs, diff::Algorithm::Histogram).hunks
+  let changes : Array[Change] = []
+  let mut i = 0
+  let mut j = 0
+  while i < mine.length() || j < other.length() {
+    let take_mine = j >= other.length() || (i < mine.length() && mine[i].before_start <= other[j].before_start)
+    if take_mine {
+      changes.push(Change::{ start: mine[i].before_start, end: mine[i].before_end, ours: true, delta: delta_of(mine[i]) })
+      i += 1
+    } else {
+      changes.push(Change::{ start: other[j].before_start, end: other[j].before_end, ours: false, delta: delta_of(other[j]) })
+      j += 1
+    }
+  }
+  let out : Array[String] = []
+  let mut conflicts = 0
+  let mut b = 0
+  let mut k = 0
+  // How far each side's indices run ahead of the base's before the stretch being merged.
+  let mut shift_ours = 0
+  let mut shift_theirs = 0
+  while k < changes.length() {
+    let start = changes[k].start
+    let mut end = changes[k].end
+    let mut has_ours = changes[k].ours
+    let mut has_theirs = !changes[k].ours
+    let mut d_ours = if changes[k].ours { changes[k].delta } else { 0 }
+    let mut d_theirs = if changes[k].ours { 0 } else { changes[k].delta }
+    let mut m = k + 1
+    while m < changes.length() {
+      let c = changes[m]
+      let touches = c.start < end || (c.start == end && (c.start == c.end || start == end))
+      if !touches {
+        break
+      }
+      if c.end > end {
+        end = c.end
+      }
+      has_ours = has_ours || c.ours
+      has_theirs = has_theirs || !c.ours
+      if c.ours {
+        d_ours += c.delta
+      } else {
+        d_theirs += c.delta
+      }
+      m += 1
+    }
+    // Unchanged blocks before the stretch.
+    for x in b..<start {
+      out.push(base[x])
+    }
+    let o = slice_of(ours, start + shift_ours, end + shift_ours + d_ours)
+    let t = slice_of(theirs, start + shift_theirs, end + shift_theirs + d_theirs)
+    shift_ours += d_ours
+    shift_theirs += d_theirs
+    let chosen = if has_ours && has_theirs {
+      if !same(o, t) {
+        conflicts += 1
+      }
+      o
+    } else if has_ours {
+      o
+    } else {
+      t
+    }
+    for s in chosen {
+      out.push(s)
+    }
+    b = end
+    k = m
+  }
+  for x in b..<base.length() {
+    out.push(base[x])
+  }
+  BlockMerge::{ blocks: out, conflicts }
+}
+
+///| What a remote change did to the open document.
+pub enum RemoteOutcome {
+  ///| Nothing was unsaved: the document is the remote one now.
+  Reloaded
+  ///| Unsaved changes were merged in cleanly; the document is still unsaved.
+  Merged
+  ///| Unsaved changes collided with the remote ones: local blocks were kept where they collided, and `String` (the
+  ///| remote text) should be saved as a conflict copy.
+  Conflicted(String)
+}
+
+///| The file was changed elsewhere and now reads `remote`.
+pub fn EditDoc::remote_changed(self : EditDoc, remote : String) -> RemoteOutcome {
+  let anchor_index = self.caret.block
+  let anchor_text = if anchor_index < self.blocks.length() { self.blocks[anchor_index].text() } else { "" }
+  let anchor_offset = self.caret.offset
+  if !self.dirty() {
+    self.load(remote)
+    self.restore_caret(anchor_index, anchor_text, anchor_offset)
+    return RemoteOutcome::Reloaded
+  }
+  let remote_doc = parse(remote)
+  let theirs = block_raws(remote_doc)
+  let ours = self.block_sources()
+  let merged = merge_blocks(self.base, ours, theirs)
+  let sb = StringBuilder::new()
+  // The frontmatter: ours when we changed it, else theirs.
+  let fm = match (self.frontmatter, remote_doc.frontmatter) {
+    (Some(f), _) => f.raw
+    (None, Some(f)) => f.raw
+    (None, None) => ""
+  }
+  sb.write_string(fm)
+  for s in merged.blocks {
+    sb.write_string(s)
+  }
+  let undo = self.undo_steps.copy()
+  self.load(sb.to_string())
+  // Still unsaved (it differs from the file), and the remote version is what the next merge starts from.
+  for s in undo {
+    self.undo_steps.push(s)
+  }
+  self.base = theirs
+  self.saved_version = self.version - 1
+  self.restore_caret(anchor_index, anchor_text, anchor_offset)
+  if merged.conflicts > 0 {
+    RemoteOutcome::Conflicted(remote)
+  } else {
+    RemoteOutcome::Merged
+  }
+}
+
+///| Puts the caret back in the block holding `text` nearest `index` (else at `index`), at `offset`.
+fn EditDoc::restore_caret(self : EditDoc, index : Int, text : String, offset : Int) -> Unit {
+  let mut best = -1
+  for i in 0..<self.blocks.length() {
+    if self.blocks[i].text() == text {
+      if best < 0 || (i - index).abs() < (best - index).abs() {
+        best = i
+      }
+    }
+  }
+  if best >= 0 {
+    self.set_caret(best, offset)
+  } else {
+    self.set_caret(index, offset)
+  }
+}

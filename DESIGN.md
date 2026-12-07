@@ -34,6 +34,8 @@ scripts/
   build-server-beamc.sh # Gleam + OTP -> server/build/native (beamc-linked release, no Erlang VM)
   smoke-beamc.sh        # HTTP, crypto, ssh_sftp and ssl checks inside that executable
   fetch-pion.sh         # Installs the pinned pionc and invar
+  fetch-fonts.sh        # Fetches the self-hosted font presets (pinned, SHA-256 checked) + fonts-css.py
+  build-web.sh          # wasm32 web app + kozo.js page bridge + fonts
   ci-lanes.sh           # The two CI lanes (server, ui)
   check-ci-policy.sh    # Enforces single-job <= 3m CI policy
 ```

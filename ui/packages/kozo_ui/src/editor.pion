@@ -1,0 +1,530 @@
+// The page: one solid sheet of paper and a centred column of blocks. Each block's words are a `ui::field` showing the
+// Markdown as written (marks faint beside the words they set, as iA Writer does), so the caret, the selection, the
+// input method and undo within a block are the field's own; Enter, Backspace at a block's start, Tab and the
+// formatting shortcuts are the document's (kozo_core::EditDoc).
+
+import "hostapi"
+import "kozo_core"
+import "lg"
+import "signals"
+import "text"
+import "ui"
+import "view"
+
+let big : Int = 100000
+
+///| The face slot the serif preset's files are given in (kozo_web's kozo.js registers it).
+pub let serif_face : Int = 8
+
+///| How a block's words are set: size, line height, weight, and whether a face is the code one.
+struct Setting {
+  size : Double
+  line : Double
+  weight : Int
+  mono : Bool
+  italic : Bool
+}
+
+fn setting_of(block : kozo_core::Block, t : Type) -> Setting {
+  let body = Setting::{ size: t.size, line: t.line, weight: 400, mono: t.mono, italic: false }
+  match block {
+    kozo_core::Block::Heading(level, _) => {
+      let size = match level {
+        1 => t.size * 1.82
+        2 => t.size * 1.42
+        3 => t.size * 1.18
+        _ => t.size
+      }
+      Setting::{ size, line: size * 1.36, weight: if level <= 2 { 700 } else { 650 }, mono: t.mono, italic: false }
+    }
+    kozo_core::Block::CodeBlock(_, _) => Setting::{ size: 14.0, line: 14.0 * 1.62, weight: 400, mono: true, italic: false }
+    kozo_core::Block::RawBlock => Setting::{ size: 14.0, line: 14.0 * 1.62, weight: 400, mono: true, italic: false }
+    kozo_core::Block::Blockquote(_) => Setting::{ size: t.size, line: t.line, weight: 400, mono: t.mono, italic: false }
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) =>
+    Setting::{ size: 13.0, line: 13.0 * 1.5, weight: 400, mono: false, italic: false }
+    _ => body
+  }
+}
+
+///| The stretches of a block's words set apart from the rest, for `Field::sets`: inline marks faint, bold, italic,
+///| code, struck words, links; and the whole in the preset's face.
+fn sets_of(app : App, block_id : Int) -> (String) -> Array[ui::WordsSet] {
+  fn(shown : String) -> Array[ui::WordsSet] {
+    let paper = paper_of(app.theme.get())
+    let t = type_of(app.font.get())
+    let i = app.index_of(block_id)
+    let block = if i >= 0 { app.doc.blocks[i].block } else { kozo_core::Block::Paragraph("") }
+    let s = setting_of(block, t)
+    let base_style = if s.mono {
+      hostapi::style_mono
+    } else if t.serif {
+      // Face 8 is the self-hosted serif where the page gives it (kozo_web); elsewhere the system's serif.
+      hostapi::style_serif | hostapi::style_face(serif_face)
+    } else {
+      0
+    }
+    let out : Array[ui::WordsSet] = []
+    let verbatim = match block {
+      kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => true
+      _ => false
+    }
+    if verbatim {
+      out.push(ui::WordsSet::{
+        from: 0,
+        to: kozo_core::utf16_of_byte(shown, shown.length()),
+        weight: 0,
+        style: hostapi::style_mono,
+        color: 0L,
+        ground: 0L,
+        strike: false,
+        leads: false,
+      })
+      return out
+    }
+    let checked = match block {
+      kozo_core::Block::CheckItem(_, true, _) => true
+      _ => false
+    }
+    for sp in kozo_core::inline_spans(shown) {
+      let mut style = base_style
+      if sp.italic {
+        style = style | hostapi::style_italic
+      }
+      if sp.code {
+        // Code is the code face whatever the preset (no serif bit, no named face).
+        style = hostapi::style_mono | (style & hostapi::style_italic)
+      }
+      let color = if sp.mark {
+        paper.faint
+      } else if sp.link {
+        paper.accent
+      } else if checked {
+        paper.soft
+      } else {
+        0L
+      }
+      out.push(ui::WordsSet::{
+        from: kozo_core::utf16_of_byte(shown, sp.from),
+        to: kozo_core::utf16_of_byte(shown, sp.to),
+        weight: if sp.bold { 700 } else { 0 },
+        style,
+        color,
+        ground: if sp.code && !sp.mark { paper.well } else { 0L },
+        strike: sp.strike || checked,
+        leads: false,
+      })
+    }
+    out
+  }
+}
+
+///| The page: a full-height scrolling sheet of paper with the column of blocks centred on it.
+pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
+  parent.box(fn(sheet : view::View) -> Unit {
+    sheet
+    .width_share(1.0)
+    .min_height(fn() { Some(sheet.window_h()) })
+    .ground(fn() { paper_of(app.theme.get()).canvas })
+    .padding(fn() {
+      let narrow = sheet.window_w() < 600.0
+      let side = if narrow { 22.0 } else { 40.0 }
+      (side, top + if narrow { 28.0 } else { 72.0 }, side, 160.0)
+    })
+    .align_items(view::Along::Middle)
+    sheet.box(fn(column : view::View) -> Unit {
+      column.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
+      column.each(
+        fn() { app.blocks.get() },
+        fn(b : kozo_core::EditBlock) -> Int { b.id },
+        fn(slot : view::View, b : signals::Signal[kozo_core::EditBlock]) -> Unit { block_view(slot, app, b) },
+      )
+    })
+  })
+}
+
+///| The space above a block, by what it is and what comes before it.
+fn space_before(app : App, id : Int) -> Double {
+  let i = app.index_of(id)
+  if i <= 0 {
+    return 0.0
+  }
+  let t = type_of(app.font.get())
+  let gap = t.line * 0.62
+  let prev = app.doc.blocks[i - 1].block
+  let cur = app.doc.blocks[i].block
+  match (kozo_core::list_indent(prev), kozo_core::list_indent(cur)) {
+    (Some(_), Some(_)) => return t.line * 0.12
+    _ => ()
+  }
+  match cur {
+    kozo_core::Block::Heading(1, _) => gap * 2.2
+    kozo_core::Block::Heading(_, _) => gap * 1.8
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) | kozo_core::Block::Divider => gap * 1.6
+    _ =>
+    match prev {
+      kozo_core::Block::Heading(_, _) => gap * 0.55
+      _ => gap
+    }
+  }
+}
+
+fn block_view(slot : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  let id = b.untracked().id
+  slot.padding(fn() {
+    ignore(app.blocks.get())
+    ignore(app.font.get())
+    (0.0, space_before(app, id), 0.0, 0.0)
+  })
+  slot.pick(
+    fn() { block_shape(b.get().block) },
+    fn(v : view::View, shape : Int) -> Unit {
+      match shape {
+        0 => text_block(v, app, b)
+        1 => list_block(v, app, b)
+        2 => quote_block(v, app, b)
+        3 => code_block(v, app, b)
+        4 => divider_block(v, app)
+        5 => media_block(v, app, b)
+        _ => raw_block(v, app, b)
+      }
+    },
+    at_once=true,
+  )
+}
+
+///| What a block is drawn as: words, a list item, a quote, code, a rule, media, raw Markdown.
+fn block_shape(block : kozo_core::Block) -> Int {
+  match block {
+    kozo_core::Block::Paragraph(_) | kozo_core::Block::Heading(_, _) => 0
+    kozo_core::Block::BulletItem(_, _) | kozo_core::Block::OrderedItem(_, _, _) | kozo_core::Block::CheckItem(_, _, _) => 1
+    kozo_core::Block::Blockquote(_) => 2
+    kozo_core::Block::CodeBlock(_, _) => 3
+    kozo_core::Block::Divider => 4
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 5
+    kozo_core::Block::RawBlock => 6
+  }
+}
+
+///| A block's words as a field: what typing in it, Enter, Backspace and the shortcuts do to the document.
+fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::EditBlock], placeholder~ : String = "") -> Unit {
+  let first = b.untracked()
+  let id = first.id
+  let field = app.field_of(id, first.text())
+  field.sets(sets_of(app, id))
+  let verbatim = match first.block {
+    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => true
+    _ => false
+  }
+  let f = ui::field(
+    parent,
+    field,
+    placeholder~,
+    font_size=setting_of(first.block, type_of(app.font.untracked())).size,
+    max_lines=big,
+    enter_sends=!verbatim,
+    command_sends=verbatim,
+    size_by=fn() { setting_of(b.get().block, type_of(app.font.get())).size },
+    line_by=fn() { setting_of(b.get().block, type_of(app.font.get())).line },
+    colors_by=fn() {
+      let p = paper_of(app.theme.get())
+      let ink = match b.get().block {
+        kozo_core::Block::Blockquote(_) => p.soft
+        kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => p.soft
+        _ => p.ink
+      }
+      (ink, p.faint, p.accent)
+    },
+    edited=fn(words : String) -> Unit {
+      let i = app.index_of(id)
+      if i < 0 {
+        return
+      }
+      let (_, caret_u) = field.selection()
+      let caret = kozo_core::byte_of_utf16(words, caret_u)
+      let now = ui::clock_now()
+      let before = app.doc.blocks[i].block
+      app.doc.type_text(i, words, caret, now~)
+      app.typed(now)
+      let after = app.doc.blocks[i]
+      if after.text() != words || app.doc.blocks.length() != app.blocks.get().length() || block_shape(after.block) != block_shape(before) {
+        app.settle()
+      } else {
+        app.sync()
+      }
+    },
+    submitted=fn(words : String) -> Unit {
+      let i = app.index_of(id)
+      if i < 0 {
+        return
+      }
+      let (_, caret_u) = field.selection()
+      app.doc.enter(i, kozo_core::byte_of_utf16(words, caret_u), now=ui::clock_now())
+      app.settle()
+    },
+    label="Block",
+  )
+  f.fills_across(true)
+  f.on_focused_key_first(fn(k : view::Key) -> Bool { block_key(app, field, id, k) })
+}
+
+///| Keys a block's field leaves to the document.
+fn block_key(app : App, field : ui::Field, id : Int, k : view::Key) -> Bool {
+  let i = app.index_of(id)
+  if i < 0 {
+    return false
+  }
+  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
+  let shift = (k.mods & ui::mod_shift_key) != 0
+  let text_now = field.text()
+  let (a_u, c_u) = field.selection()
+  let a = kozo_core::byte_of_utf16(text_now, a_u)
+  let c = kozo_core::byte_of_utf16(text_now, c_u)
+  let now = k.at
+  if k.code == ui::key_code_backspace && a == 0 && c == 0 && !cmd {
+    app.doc.backspace_at_start(i, now~)
+    app.settle()
+    return true
+  }
+  if k.code == ui::key_tab {
+    if app.doc.indent(i, if shift { -1 } else { 1 }, now~) {
+      app.settle()
+    }
+    // Tab never leaves the page for the chrome while writing.
+    return true
+  }
+  if k.code == ui::key_code_up && c == 0 && a == 0 && i > 0 && !shift {
+    app.doc.set_caret(i - 1, big)
+    app.settle()
+    return true
+  }
+  if k.code == ui::key_code_down && c == text_now.length() && a == c && i + 1 < app.doc.blocks.length() && !shift {
+    app.doc.set_caret(i + 1, 0)
+    app.settle()
+    return true
+  }
+  if cmd && (k.code == ui::key_of_char('z')) {
+    let done = if shift { app.doc.redo() } else { app.doc.undo() }
+    if done {
+      app.settle()
+    }
+    return true
+  }
+  if cmd {
+    let mark = if k.code == ui::key_of_char('b') && !shift {
+      "**"
+    } else if k.code == ui::key_of_char('i') && !shift {
+      "*"
+    } else if k.code == ui::key_of_char('e') && !shift {
+      "`"
+    } else if k.code == ui::key_of_char('x') && shift {
+      "~~"
+    } else {
+      ""
+    }
+    if mark != "" || (k.code == ui::key_of_char('k') && !shift && a != c) {
+      let f = if mark == "" { kozo_core::make_link(text_now, a, c) } else { kozo_core::toggle_mark(text_now, a, c, mark) }
+      app.doc.type_text(i, f.text, f.to, now~)
+      app.doc.break_undo()
+      field.set(f.text)
+      field.pick(kozo_core::utf16_of_byte(f.text, f.from), kozo_core::utf16_of_byte(f.text, f.to))
+      app.sync()
+      return true
+    }
+  }
+  false
+}
+
+fn text_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  let placeholder = if app.index_of(b.untracked().id) == 0 && app.doc.blocks.length() == 1 { "Start writing" } else { "" }
+  words_field(v, app, b, placeholder~)
+}
+
+fn list_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  let id = b.untracked().id
+  v.row(true).align_items(view::Along::Start)
+  v.padding(fn() {
+    let depth = match kozo_core::list_indent(b.get().block) {
+      Some(d) => d
+      None => 0
+    }
+    (depth.to_double() * 26.0, 0.0, 0.0, 0.0)
+  })
+  v.box(fn(mark : view::View) -> Unit {
+    mark.width(30.0).shrink(0.0)
+    mark.pick(
+      fn() {
+        match b.get().block {
+          kozo_core::Block::CheckItem(_, c, _) => if c { 2 } else { 1 }
+          _ => 0
+        }
+      },
+      fn(m : view::View, kind : Int) -> Unit {
+        if kind == 0 {
+          // The marker set like the words beside it (same size and line), so their baselines meet.
+          m.pick(fn() { app.font.get() }, fn(mm : view::View, f : kozo_core::FontPreset) -> Unit {
+            let t = type_of(f)
+            mm
+            .words_runs(fn() { [list_marker(app, id, b.get().block)] }, look=view::WordsLook::of(t.size, line=t.line, tabular=Some(true)))
+            .ink(fn() { paper_of(app.theme.get()).faint })
+          }, at_once=true)
+        } else {
+          m.padding(fn() { (0.0, (type_of(app.font.get()).line - 17.0) / 2.0, 0.0, 0.0) })
+          check_box(m, app, id, kind == 2)
+        }
+      },
+      at_once=true,
+    )
+  })
+  v.box(fn(w : view::View) -> Unit {
+    w.grow(1.0).min_width(0.0)
+    words_field(w, app, b)
+  })
+}
+
+fn list_marker(app : App, id : Int, block : kozo_core::Block) -> text::Run {
+  let t = type_of(app.font.untracked())
+  match block {
+    kozo_core::Block::OrderedItem(_, n, _) => text::span("\{n}.", serif=t.serif, mono=t.mono, tabular=Some(true))
+    kozo_core::Block::BulletItem(d, _) => {
+      ignore(id)
+      text::span(if d % 2 == 0 { "•" } else { "◦" })
+    }
+    _ => text::span("")
+  }
+}
+
+fn check_box(m : view::View, app : App, id : Int, checked : Bool) -> Unit {
+  m.box(fn(box : view::View) -> Unit {
+    box
+    .width(17.0)
+    .height(17.0)
+    .radius(5.0)
+    .ring(fn() {
+      let p = paper_of(app.theme.get())
+      (if checked { 0.0 } else { 1.5 }, 0.0, p.faint)
+    })
+    .ground(fn() { if checked { paper_of(app.theme.get()).accent } else { 0L } })
+    .align_items(view::Along::Middle)
+    .lines_up(Some(view::Along::Middle))
+    .says(fn() {
+      let i = app.index_of(id)
+      let words = if i >= 0 { app.doc.blocks[i].text() } else { "" }
+      Some(view::said(view::Role::Checkbox, label=if words == "" { "Task" } else { words }, check=if checked { view::Check::On } else { view::Check::Off }))
+    })
+    .on_press(fn() {
+      let i = app.index_of(id)
+      if i >= 0 {
+        app.doc.toggle_check(i, now=ui::clock_now())
+        app.sync()
+      }
+    })
+    if checked {
+      <lg::Icon in={box} kind={.Check} size={12.0} color=>{paper_of(app.theme.get()).canvas} />
+    }
+  })
+}
+
+fn quote_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  v.row(true)
+  v.box(fn(bar : view::View) -> Unit {
+    bar.width(2.5).radius(1.25).fills_across(true).ground(fn() { paper_of(app.theme.get()).rule })
+  })
+  v.box(fn(w : view::View) -> Unit {
+    w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
+    words_field(w, app, b)
+  })
+}
+
+fn code_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  v
+  .ground(fn() { paper_of(app.theme.get()).well })
+  .radius(12.0)
+  .padding((18.0, 12.0, 18.0, 14.0))
+  .gap(6.0)
+  v.box(fn(head : view::View) -> Unit {
+    head
+    .words(fn() {
+      match b.get().block {
+        kozo_core::Block::CodeBlock(lang, _) => if lang == "" { "code" } else { lang }
+        _ => ""
+      }
+    }, look=view::WordsLook::of(11.5, weight=500))
+    .ink(fn() { paper_of(app.theme.get()).faint })
+  })
+  words_field(v, app, b)
+}
+
+fn raw_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  v
+  .ring(fn() { (1.0, 0.0, paper_of(app.theme.get()).rule) })
+  .radius(10.0)
+  .padding((16.0, 12.0, 16.0, 12.0))
+  words_field(v, app, b)
+}
+
+fn divider_block(v : view::View, app : App) -> Unit {
+  v.align_items(view::Along::Middle).padding((0.0, 6.0, 0.0, 6.0))
+  v.box(fn(line : view::View) -> Unit {
+    line.width(96.0).height(1.0).ground(fn() { paper_of(app.theme.get()).rule })
+  })
+}
+
+///| An image or a video: as wide as the column at the file's own aspect (known before it loads: no jump), its alt
+///| text as an editable caption under it.
+fn media_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  v.gap(10.0).align_items(view::Along::Middle)
+  v.box(fn(frame : view::View) -> Unit {
+    frame
+    .width_share(1.0)
+    .aspect(fn() {
+      let src = media_src(b.get().block)
+      match app.media_size(src) {
+        Some((w, h)) => if h > 0 { w.to_double() / h.to_double() } else { 16.0 / 9.0 }
+        None => 16.0 / 9.0
+      }
+    })
+    .radius(12.0)
+    .clips(true)
+    .ground(fn() { paper_of(app.theme.get()).well })
+    frame.pick(
+      fn() {
+        match b.get().block {
+          kozo_core::Block::Video(_, _) => true
+          _ => false
+        }
+      },
+      fn(f : view::View, video : Bool) -> Unit {
+        // The picture covers the frame, whose size is known before it loads.
+        f.over(true)
+        if video {
+          video_poster(f, app, b)
+        } else {
+          f.image_covers(true).image(fn() { Some((media_url(app, media_src(b.get().block)), "", 2400)) })
+        }
+      },
+      at_once=true,
+    )
+  })
+  v.box(fn(cap : view::View) -> Unit {
+    cap.width_share(1.0)
+    words_field(cap, app, b, placeholder="Caption")
+  })
+}
+
+fn media_src(block : kozo_core::Block) -> String {
+  match block {
+    kozo_core::Block::Image(_, src) | kozo_core::Block::Video(_, src) => src
+    _ => ""
+  }
+}
+
+///| Where a document's media file is fetched from: workspace assets are served by the server.
+pub fn media_url(app : App, src : String) -> String {
+  if src.starts_with("http://") || src.starts_with("https://") || src.starts_with("/") {
+    src
+  } else if app.media_root != "" {
+    "\{app.media_root}/\{src}"
+  } else {
+    "\{app.origin}/api/v1/workspaces/\{kozo_core::url_encode(app.workspace.untracked())}/\{src}"
+  }
+}

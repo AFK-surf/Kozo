@@ -2,7 +2,7 @@
 # The two CI lanes, in parallel on one runner, fail-fast:
 #
 #   server: gleam format, build, test; native beamc build; smoke of the native executable
-#   ui:     pionc fmt, check, test; golden corpus; wasm32 build; zero `Glass::liquid`
+#   ui:     pionc fmt, check, test; golden corpus; wasm32 web build with fonts; zero `Glass::liquid`
 #
 # Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
 # parent waits for whichever finishes first and on a failure kills the other's process tree.
@@ -37,6 +37,8 @@ ui_lane() {
     echo "Glass::liquid outside invar: use an lg component (AGENTS.md §1.6)" >&2
     return 1
   fi
+  step scripts/fetch-fonts.sh &
+  local fonts=$!
   step scripts/fetch-pion.sh
   source scripts/pion-env.sh
   export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
@@ -48,8 +50,8 @@ ui_lane() {
     step "$PIONC" check --locked "ui/packages/$pkg"
   done
   step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
-  step python3 "$INVAR_ROOT/scripts/invar" web build --json --title Kozo \
-    --pkg "$ROOT/ui/packages/kozo_web" --out "$LANE_DIR/web" &
+  wait "$fonts"
+  step scripts/build-web.sh "$LANE_DIR/web" &
   local web=$!
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui

@@ -3,38 +3,97 @@ import "lg"
 import "ui"
 import "view"
 
-fn tester(shell : Shell, w : Double, h : Double) -> ui::Tester {
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_shell(root, shell) }, w=w, h=h, theme=lg::ui_theme)
-  t.frame()
-  t.frame()
-  t
+fn tester(w : Double, h : Double) -> (ui::Tester, App) {
+  let (app, _) = mock_app()
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
+  t.frames(20)
+  (t, app)
 }
 
 // Desktop, phone, and a window shorter than the document (which then scrolls).
-let sizes : Array[(Double, Double)] = [(1200.0, 800.0), (390.0, 844.0), (900.0, 260.0)]
+let sizes : Array[(Double, Double)] = [(1440.0, 900.0), (390.0, 844.0), (900.0, 300.0)]
 
-test "every font and paper passes the Apple UI gate at every size" {
+test "the showcase document opens and every paper and font passes the Apple UI gate at every size" {
   for size in sizes {
-    let shell = Shell::new()
-    let t = tester(shell, size.0, size.1)
-    lg::assert_apple_ui(t, label="kozo_shell")
+    let (t, app) = tester(size.0, size.1)
+    debug_assert(app.doc.blocks.length() > 15, "the document opened: \{app.doc.blocks.length()} blocks")
+    debug_assert(app.doc.to_markdown() == kozo_core::showcase_doc, "opening changes no byte")
+    lg::assert_apple_ui(t, label="kozo_page")
     for f in kozo_core::font_presets {
-      t.click(view::Role::Button, label=font_label(f))
-      t.frames(30)
-      debug_assert(shell.font.untracked() == f, "pressing \{font_label(f)} sets the font")
       for p in kozo_core::paper_themes {
-        t.click(view::Role::Button, label=theme_label(p))
-        t.frames(30)
-        debug_assert(shell.theme.untracked() == p, "pressing \{theme_label(p)} sets the paper")
-        lg::assert_apple_ui(t, label="kozo_shell")
+        app.set_font(f)
+        app.theme.set(p)
+        t.frames(10)
+        lg::assert_apple_ui(t, label="kozo_page_\{font_label(f)}_\{theme_label(p)}")
       }
     }
     t.dispose()
   }
 }
 
-test "the chrome is exactly two floating glass islands" {
-  let t = tester(Shell::new(), 1200.0, 800.0)
+test "the chrome is exactly two floating glass islands over solid paper" {
+  let (t, _) = tester(1440.0, 900.0)
   debug_assert(lg::count_liquid_glass(t) == 2, "glass islands: \{lg::count_liquid_glass(t)}")
+  t.dispose()
+}
+
+test "every overlay passes the Apple UI gate" {
+  for size in [(1440.0, 900.0), (390.0, 844.0)] {
+    let (t, app) = tester(size.0, size.1)
+    let opens : Array[(String, () -> Unit, () -> Unit)] = [
+      ("palette", fn() { app.palette.set(true) }, fn() { app.palette.set(false) }),
+      ("drawer", fn() { app.drawer.set(true) }, fn() { app.drawer.set(false) }),
+      ("typography", fn() { app.typography.set(true) }, fn() { app.typography.set(false) }),
+      ("share", fn() { app.sharing.set(true) }, fn() { app.sharing.set(false) }),
+      ("ssh", fn() { app.sheet.set(SheetKind::Ssh) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
+      ("new_workspace", fn() { app.sheet.set(SheetKind::NewWorkspace) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
+    ]
+    for o in opens {
+      let (name, open, close) = o
+      open()
+      t.frames(40)
+      lg::assert_apple_ui(t, label="kozo_\{name}", allow_large_overlay=true)
+      close()
+      t.frames(40)
+    }
+    t.dispose()
+  }
+}
+
+test "the palette finds commands as you type and runs them" {
+  let (t, app) = tester(1440.0, 900.0)
+  t.key(ui::key_of_char('k'), mods=ui::mod_cmd)
+  t.frames(20)
+  debug_assert(app.palette.untracked(), "⌘K opens the palette")
+  t.type_text("paper: sepia")
+  t.frames(5)
+  t.key(ui::key_enter)
+  t.frames(20)
+  debug_assert(app.theme.untracked() == kozo_core::PaperTheme::Sepia, "ran the command")
+  debug_assert(!app.palette.untracked(), "and closed")
+  t.dispose()
+}
+
+test "typing in a block edits the document, hides the chrome after a moment, and saves" {
+  let (t, app) = tester(1440.0, 900.0)
+  // Into the empty document of a new one.
+  app.new_doc()
+  t.frames(20)
+  let n = app.doc.blocks.length()
+  debug_assert(n == 1, "a new doc is a heading: \{n}")
+  let id = app.doc.blocks[0].id
+  let field = app.field_of(id, app.doc.blocks[0].text())
+  field.focus()
+  t.frames(2)
+  t.key(ui::key_code_end)
+  t.type_text(" and more")
+  t.frames(2)
+  debug_assert(app.doc.blocks[0].text() == " and more" || app.doc.blocks[0].text().ends_with(" and more"), app.doc.blocks[0].text())
+  debug_assert(app.doc.dirty() || app.save.untracked() != SaveState::Saved, "edited")
+  t.frames(70, ms=16.0)
+  debug_assert(!app.chrome.untracked(), "the chrome went while typing")
+  app.reveal()
+  t.frames(100, ms=16.0)
+  debug_assert(app.save.untracked() == SaveState::Saved, "saved after the pause: \{app.doc.dirty()}")
   t.dispose()
 }

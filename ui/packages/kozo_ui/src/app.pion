@@ -1,0 +1,483 @@
+// The app's state and what changes it. Everything the server does goes through `worker` as a typed `ApiCmd`; its
+// answers come back as `ApiEvent`s on the render thread (ui::Worker::bind), never blocking it.
+
+import "kozo_core"
+import "signals"
+import "ui"
+
+#derive(Eq)
+pub enum SaveState {
+  Saved
+  Unsaved
+  Saving
+  ///| The last write failed; it is tried again with the next change.
+  Failed
+}
+
+///| Which sheet is up (at most one).
+#derive(Eq)
+pub enum SheetKind {
+  NoSheet
+  Ssh
+  NewWorkspace
+}
+
+pub struct App {
+  pub worker : ui::Worker[kozo_core::ApiCmd, kozo_core::ApiEvent]
+  ///| Where the page is served from (for share links).
+  pub origin : String
+  ///| Where media files are read from directly (a local folder for native hosts and offscreen shots; "" on the web,
+  ///| where the server serves them).
+  pub media_root : String
+  // what the reader chose
+  pub font : signals::Signal[kozo_core::FontPreset]
+  pub theme : signals::Signal[kozo_core::PaperTheme]
+  pub measure : signals::Signal[Measure]
+  // the vanishing chrome
+  pub chrome : signals::Signal[Bool]
+  pub typed_at : signals::Ref[Double]
+  pub hover_status : signals::Signal[Bool]
+  // overlays
+  pub palette : signals::Signal[Bool]
+  pub drawer : signals::Signal[Bool]
+  pub typography : signals::Signal[Bool]
+  pub sharing : signals::Signal[Bool]
+  pub sheet : signals::Signal[SheetKind]
+  // the server's
+  pub user : signals::Signal[Option[kozo_core::User]]
+  pub workspaces : signals::Signal[Array[kozo_core::Workspace]]
+  pub workspace : signals::Signal[String]
+  pub docs : signals::Signal[Array[kozo_core::DocMeta]]
+  pub trash : signals::Signal[Array[kozo_core::DocMeta]]
+  pub show_trash : signals::Signal[Bool]
+  pub query : ui::Field
+  pub hits : signals::Signal[Array[kozo_core::SearchHit]]
+  pub share : signals::Signal[Option[kozo_core::Share]]
+  pub deploy_key : signals::Signal[Option[kozo_core::DeployKey]]
+  pub host_key : signals::Signal[Option[kozo_core::HostKey]]
+  pub ssh_status : signals::Signal[String]
+  pub notice : signals::Signal[String]
+  // the open document
+  pub doc : kozo_core::EditDoc
+  pub meta : signals::Signal[Option[kozo_core::DocMeta]]
+  ///| The blocks as the view shows them, set again after every change to `doc`.
+  pub blocks : signals::Signal[Array[kozo_core::EditBlock]]
+  pub words : signals::Signal[Int]
+  ///| The document's version as the view last saw it (what autosave and the vanishing chrome follow).
+  pub rev : signals::Signal[Int]
+  pub save : signals::Signal[SaveState]
+  pub assets : signals::Ref[Map[String, (Int, Int)]]
+  ///| A block's field, by block id.
+  pub fields : Map[Int, ui::Field]
+  ///| The block to focus once it is built, and where (bytes; -1: its end).
+  pub focus_next : signals::Ref[(Int, Int)]
+  ///| A write in flight: the doc version it carries and its blocks' sources.
+  pending : signals::Ref[Option[(Int, Array[String])]]
+  ///| `OpenDoc` sent because the file changed elsewhere (merge rather than replace).
+  remote_reload : signals::Ref[Bool]
+  // forms
+  pub ssh_host : ui::Field
+  pub ssh_port : ui::Field
+  pub ssh_user : ui::Field
+  pub ssh_path : ui::Field
+  pub new_ws_name : ui::Field
+  pub new_ws_team : signals::Signal[Bool]
+  pub new_ws_ssh : signals::Signal[Bool]
+  ///| Opens the host's picker for images and videos to upload (the web page's; elsewhere: a hint to drop files).
+  pub pick_media : signals::Ref[() -> Unit]
+  pub palette_query : ui::Field
+  pub palette_at : signals::Signal[Int]
+}
+
+pub fn App::new(
+  worker : ui::Worker[kozo_core::ApiCmd, kozo_core::ApiEvent],
+  origin~ : String = "",
+  media_root~ : String = "",
+) -> App {
+  let app = App::{
+    worker,
+    origin,
+    media_root,
+    font: signals::signal(kozo_core::FontPreset::Sans),
+    theme: signals::signal(kozo_core::PaperTheme::Light),
+    measure: signals::signal(Measure::Medium),
+    chrome: signals::signal(true),
+    typed_at: signals::ref_new(-100000.0),
+    hover_status: signals::signal(false),
+    palette: signals::signal(false),
+    drawer: signals::signal(false),
+    typography: signals::signal(false),
+    sharing: signals::signal(false),
+    sheet: signals::signal(SheetKind::NoSheet),
+    user: signals::signal(None),
+    workspaces: signals::signal([]),
+    workspace: signals::signal(""),
+    docs: signals::signal([]),
+    trash: signals::signal([]),
+    show_trash: signals::signal(false),
+    query: ui::Field::new(),
+    hits: signals::signal([]),
+    share: signals::signal(None),
+    deploy_key: signals::signal(None),
+    host_key: signals::signal(None),
+    ssh_status: signals::signal(""),
+    notice: signals::signal(""),
+    doc: kozo_core::EditDoc::open(""),
+    meta: signals::signal(None),
+    blocks: signals::signal([]),
+    words: signals::signal(0),
+    rev: signals::signal(0),
+    save: signals::signal(SaveState::Saved),
+    assets: signals::ref_new(Map::new()),
+    fields: Map::new(),
+    focus_next: signals::ref_new((-1, 0)),
+    pending: signals::ref_new(None),
+    remote_reload: signals::ref_new(false),
+    ssh_host: ui::Field::new(),
+    ssh_port: ui::Field::new(text="22"),
+    ssh_user: ui::Field::new(),
+    ssh_path: ui::Field::new(),
+    new_ws_name: ui::Field::new(),
+    new_ws_team: signals::signal(false),
+    new_ws_ssh: signals::signal(false),
+    pick_media: signals::ref_new(fn() { () }),
+    palette_query: ui::Field::new(),
+    palette_at: signals::signal(0),
+  }
+  app.pick_media.v = fn() { app.notice.set("Drop an image or a video on the page to add it.") }
+  app.sync()
+  worker.bind(fn(ev : kozo_core::ApiEvent) -> Unit { app.on_event(ev) })
+  app
+}
+
+///| Starts the session: who is signed in, their workspaces.
+pub fn App::start(self : App) -> Unit {
+  self.send(kozo_core::ApiCmd::Me)
+  self.send(kozo_core::ApiCmd::ListWorkspaces)
+}
+
+pub fn App::send(self : App, cmd : kozo_core::ApiCmd) -> Unit {
+  self.worker.send(cmd)
+}
+
+///| The view's copy of the document follows it.
+pub fn App::sync(self : App) -> Unit {
+  self.blocks.set(self.doc.blocks.copy())
+  let mut n = 0
+  for b in self.doc.blocks {
+    n += kozo_core::word_count(b.text())
+  }
+  self.words.set(n)
+  self.rev.set(self.doc.version)
+  if self.doc.dirty() && self.save.get() != SaveState::Saving {
+    self.save.set(SaveState::Unsaved)
+  }
+}
+
+pub fn App::field_of(self : App, id : Int, text : String) -> ui::Field {
+  match self.fields.get(id) {
+    Some(f) => f
+    None => {
+      let f = ui::Field::new(text~)
+      self.fields.set(id, f)
+      f
+    }
+  }
+}
+
+pub fn App::index_of(self : App, id : Int) -> Int {
+  for i in 0..<self.doc.blocks.length() {
+    if self.doc.blocks[i].id == id {
+      return i
+    }
+  }
+  -1
+}
+
+///| After a change to the document's structure: every field that shows a block holds its words, and the caret's block
+///| is focused at the caret.
+pub fn App::settle(self : App) -> Unit {
+  for b in self.doc.blocks {
+    match self.fields.get(b.id) {
+      Some(f) => if f.text() != b.text() { f.set(b.text()) }
+      None => ()
+    }
+  }
+  let c = self.doc.caret
+  if c.block >= 0 && c.block < self.doc.blocks.length() {
+    let b = self.doc.blocks[c.block]
+    self.focus_next.v = (b.id, c.offset)
+    match self.fields.get(b.id) {
+      Some(f) => {
+        let u = kozo_core::utf16_of_byte(b.text(), c.offset)
+        f.set(b.text(), caret=u)
+        f.focus()
+      }
+      None => ()
+    }
+  }
+  self.sync()
+}
+
+// --- the vanishing chrome ------------------------------------------------------
+
+pub let chrome_fade_ms : Double = 800.0
+
+///| A keystroke in the document: the chrome goes once typing has gone on for `chrome_fade_ms`.
+pub fn App::typed(self : App, now : Double) -> Unit {
+  self.typed_at.v = now
+}
+
+pub fn App::any_overlay(self : App) -> Bool {
+  self.palette.get() ||
+  self.drawer.get() ||
+  self.typography.get() ||
+  self.sharing.get() ||
+  self.sheet.get() != SheetKind::NoSheet
+}
+
+pub fn App::reveal(self : App) -> Unit {
+  self.typed_at.v = -100000.0
+  self.chrome.set(true)
+}
+
+// --- documents -----------------------------------------------------------------
+
+pub fn App::open_doc(self : App, id : String) -> Unit {
+  self.flush()
+  self.send(kozo_core::ApiCmd::OpenDoc(self.workspace.get(), id))
+}
+
+///| Saves now if anything is unsaved and nothing is in flight.
+pub fn App::flush(self : App) -> Unit {
+  if !self.doc.dirty() || self.pending.v is Some(_) {
+    return
+  }
+  match self.meta.get() {
+    Some(m) => {
+      self.pending.v = Some((self.doc.version, self.doc.block_sources()))
+      self.save.set(SaveState::Saving)
+      self.send(kozo_core::ApiCmd::WriteDoc(self.workspace.get(), m.id, self.doc.to_markdown(), m.rev))
+    }
+    None => ()
+  }
+}
+
+pub fn App::new_doc(self : App) -> Unit {
+  self.send(kozo_core::ApiCmd::CreateDoc(self.workspace.get(), "", ""))
+}
+
+pub fn App::switch_workspace(self : App, id : String) -> Unit {
+  if id == self.workspace.get() {
+    return
+  }
+  self.flush()
+  self.workspace.set(id)
+  self.meta.set(None)
+  self.share.set(None)
+  self.send(kozo_core::ApiCmd::ListDocs(id))
+  self.send(kozo_core::ApiCmd::Subscribe(id))
+}
+
+pub fn App::current_workspace(self : App) -> Option[kozo_core::Workspace] {
+  for w in self.workspaces.get() {
+    if w.id == self.workspace.get() {
+      return Some(w)
+    }
+  }
+  None
+}
+
+pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
+  self.font.set(f)
+  if self.meta.get() is Some(_) && self.doc.font() != Some(f) {
+    self.doc.set_font(f)
+    self.sync()
+  }
+}
+
+// --- events --------------------------------------------------------------------
+
+pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
+  match ev {
+    kozo_core::ApiEvent::SignedIn(u) => self.user.set(Some(u))
+    kozo_core::ApiEvent::SignedOut => self.user.set(None)
+    kozo_core::ApiEvent::Workspaces(list) => {
+      self.workspaces.set(list)
+      if self.workspace.get() == "" && list.length() > 0 {
+        self.switch_workspace(list[0].id)
+      }
+    }
+    kozo_core::ApiEvent::WorkspaceCreated(w, key) => {
+      let list = self.workspaces.get().copy()
+      list.push(w)
+      self.workspaces.set(list)
+      self.deploy_key.set(key)
+      self.switch_workspace(w.id)
+      self.sheet.set(if key is Some(_) { SheetKind::Ssh } else { SheetKind::NoSheet })
+    }
+    kozo_core::ApiEvent::DeployKeyIs(_, k) => self.deploy_key.set(Some(k))
+    kozo_core::ApiEvent::SshReached(_, h) => {
+      self.host_key.set(Some(h))
+      self.ssh_status.set("Connected. Check the host's fingerprint before trusting it.")
+    }
+    kozo_core::ApiEvent::SshFailed(_, why) => {
+      self.host_key.set(None)
+      self.ssh_status.set(why)
+    }
+    kozo_core::ApiEvent::HostTrusted(_, h) => {
+      self.host_key.set(Some(h))
+      self.ssh_status.set("Host trusted. Kozo will refuse any other key for it.")
+    }
+    kozo_core::ApiEvent::Docs(ws, list) =>
+    if ws == self.workspace.get() {
+      self.docs.set(list)
+      if self.meta.get() is None && list.length() > 0 {
+        self.open_doc(list[0].id)
+      }
+    }
+    kozo_core::ApiEvent::Trash(ws, list) => if ws == self.workspace.get() { self.trash.set(list) }
+    kozo_core::ApiEvent::DocOpened(m, body, assets) => {
+      let sizes = self.assets.v
+      for a in assets {
+        sizes.set(a.src, (a.width, a.height))
+      }
+      let same = match self.meta.get() {
+        Some(cur) => cur.id == m.id
+        None => false
+      }
+      if same && self.remote_reload.v {
+        self.remote_reload.v = false
+        match self.doc.remote_changed(body) {
+          kozo_core::RemoteOutcome::Conflicted(copy) => {
+            self.send(kozo_core::ApiCmd::Import(self.workspace.get(), "\{m.title} (conflict copy).md", copy))
+            self.notice.set("Edited elsewhere at the same time: their version is saved as a conflict copy.")
+          }
+          _ => ()
+        }
+      } else {
+        self.doc.load(body)
+        self.fields.clear()
+        self.pending.v = None
+        self.save.set(SaveState::Saved)
+      }
+      self.meta.set(Some(m))
+      match self.doc.font() {
+        Some(f) => self.font.set(f)
+        None => ()
+      }
+      self.sync()
+      self.send(kozo_core::ApiCmd::ShareOf(self.workspace.get(), m.id))
+    }
+    kozo_core::ApiEvent::DocSaved(m) => {
+      match self.pending.v {
+        Some((version, sources)) => {
+          if self.doc.version == version {
+            self.doc.saved_version = version
+          }
+          self.doc.base = sources
+        }
+        None => ()
+      }
+      self.pending.v = None
+      self.meta.set(Some(m))
+      self.save.set(if self.doc.dirty() { SaveState::Unsaved } else { SaveState::Saved })
+      self.update_meta(m)
+    }
+    kozo_core::ApiEvent::DocConflict(m, body) => {
+      // Our write was based on an old revision: merge theirs in and write again.
+      self.pending.v = None
+      self.meta.set(Some(m))
+      match self.doc.remote_changed(body) {
+        kozo_core::RemoteOutcome::Conflicted(copy) => {
+          self.send(kozo_core::ApiCmd::Import(self.workspace.get(), "\{m.title} (conflict copy).md", copy))
+          self.notice.set("Edited elsewhere at the same time: their version is saved as a conflict copy.")
+        }
+        _ => ()
+      }
+      self.settle()
+      self.flush()
+    }
+    kozo_core::ApiEvent::DocCreated(m) => {
+      let list = self.docs.get().copy()
+      list.push(m)
+      self.docs.set(list)
+      self.drawer.set(false)
+      self.palette.set(false)
+      self.open_doc(m.id)
+    }
+    kozo_core::ApiEvent::DocTrashed(id) => {
+      let list : Array[kozo_core::DocMeta] = []
+      for d in self.docs.get() {
+        if d.id != id {
+          list.push(d)
+        }
+      }
+      self.docs.set(list)
+      self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
+    }
+    kozo_core::ApiEvent::Found(_, hits) => self.hits.set(hits)
+    kozo_core::ApiEvent::AssetUploaded(name, a) => {
+      self.assets.v.set(a.src, (a.width, a.height))
+      self.doc.insert_media(self.doc.caret.block, name, a.src)
+      self.settle()
+    }
+    kozo_core::ApiEvent::Imported(list) => {
+      let all = self.docs.get().copy()
+      for d in list {
+        all.push(d)
+      }
+      self.docs.set(all)
+    }
+    kozo_core::ApiEvent::Exported(name, _) => self.notice.set("Exported \{name}.")
+    kozo_core::ApiEvent::ShareIs(s) => {
+      match self.meta.get() {
+        Some(m) => if m.id == s.doc_id { self.share.set(Some(s)) }
+        None => ()
+      }
+    }
+    kozo_core::ApiEvent::DocChanged(ws, id, rev) => {
+      match self.meta.get() {
+        Some(m) =>
+        if ws == self.workspace.get() && m.id == id && m.rev != rev && self.pending.v is None {
+          self.remote_reload.v = true
+          self.send(kozo_core::ApiCmd::OpenDoc(ws, id))
+        }
+        None => ()
+      }
+    }
+    kozo_core::ApiEvent::Failed(op, why) => {
+      if op == "doc.write" {
+        self.pending.v = None
+        self.save.set(SaveState::Failed)
+      }
+      self.notice.set(why)
+    }
+  }
+}
+
+fn App::update_meta(self : App, m : kozo_core::DocMeta) -> Unit {
+  let list : Array[kozo_core::DocMeta] = []
+  for d in self.docs.get() {
+    list.push(if d.id == m.id { m } else { d })
+  }
+  self.docs.set(list)
+}
+
+///| The pixel size of a media block's file, when the server said it.
+pub fn App::media_size(self : App, src : String) -> Option[(Int, Int)] {
+  self.assets.v.get(src)
+}
+
+///| An app over the in-memory server (tests, offscreen shots, a server-less preview).
+pub fn mock_app(origin~ : String = "https://kozo.example", media_root~ : String = "") -> (App, kozo_core::MockServer) {
+  let server = kozo_core::MockServer::new()
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    for ev in server.handle(cmd) {
+      emit(ev)
+    }
+  })
+  let app = App::new(worker, origin~, media_root~)
+  app.start()
+  (app, server)
+}

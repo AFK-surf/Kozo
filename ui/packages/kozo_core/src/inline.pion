@@ -1,0 +1,344 @@
+///| Inline Markdown as it is written: the editor shows the marks (`**`, `*`, `` ` ``, `~~`, `[`, `](…)`) in a faint
+///| ink beside the words they set, as iA Writer does, so what is on the page is exactly what is in the file.
+
+///| A stretch `[from, to)` (bytes) of a block's text and how it is set.
+#derive(Eq)
+pub struct Inline {
+  pub from : Int
+  pub to : Int
+  pub bold : Bool
+  pub italic : Bool
+  pub code : Bool
+  pub strike : Bool
+  pub link : Bool
+  ///| A mark itself (faint).
+  pub mark : Bool
+}
+
+struct Style {
+  bold : Bool
+  italic : Bool
+  code : Bool
+  strike : Bool
+  link : Bool
+}
+
+let plain_style : Style = Style::{ bold: false, italic: false, code: false, strike: false, link: false }
+
+///| The stretches of `text` in order, covering it all; neighbours set alike are merged.
+pub fn inline_spans(text : String) -> Array[Inline] {
+  let out : Array[Inline] = []
+  scan(text, 0, text.length(), plain_style, out)
+  out
+}
+
+fn push(out : Array[Inline], from : Int, to : Int, s : Style, mark : Bool) -> Unit {
+  if to <= from {
+    return
+  }
+  let n = out.length()
+  if n > 0 {
+    let last = out[n - 1]
+    if last.to == from &&
+    last.bold == s.bold &&
+    last.italic == s.italic &&
+    last.code == s.code &&
+    last.strike == s.strike &&
+    last.link == s.link &&
+    last.mark == mark {
+      out[n - 1] = Inline::{
+        from: last.from,
+        to,
+        bold: s.bold,
+        italic: s.italic,
+        code: s.code,
+        strike: s.strike,
+        link: s.link,
+        mark,
+      }
+      return
+    }
+  }
+  out.push(Inline::{ from, to, bold: s.bold, italic: s.italic, code: s.code, strike: s.strike, link: s.link, mark })
+}
+
+fn at(text : String, i : Int, c : Int) -> Bool {
+  i >= 0 && i < text.length() && text.code_unit_at(i) == c
+}
+
+fn is_word_byte(c : Int) -> Bool {
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128
+}
+
+///| Where `delim` next closes in `[from, end)`, not right after a space; -1 when it does not.
+fn find_close(text : String, from : Int, end : Int, delim : String) -> Int {
+  let mut i = from
+  while i + delim.length() <= end {
+    if text.code_unit_at(i) == 92 {
+      i += 2
+      continue
+    }
+    if text.slice(i, i + delim.length()) == delim && i > from && !is_space_byte(text.code_unit_at(i - 1)) {
+      let c = delim.code_unit_at(0)
+      // `*` must not be the start of `**` when looking for a single one.
+      if delim.length() == 1 && i + 1 < end && at(text, i + 1, c) {
+        i += 2
+        continue
+      }
+      // A longer run closes with its last characters (`***` after `*x` closes `**` too).
+      let mut j = i
+      while j + delim.length() < end && text.code_unit_at(j + delim.length()) == c {
+        j += 1
+      }
+      return j
+    }
+    i += 1
+  }
+  -1
+}
+
+fn is_space_byte(c : Int) -> Bool {
+  c == 32 || c == 9 || c == 10
+}
+
+fn with(s : Style, bold~ : Bool = false, italic~ : Bool = false, strike~ : Bool = false, link~ : Bool = false) -> Style {
+  Style::{
+    bold: s.bold || bold,
+    italic: s.italic || italic,
+    code: s.code,
+    strike: s.strike || strike,
+    link: s.link || link,
+  }
+}
+
+fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) -> Unit {
+  let mut i = from
+  let mut plain_from = from
+  while i < end {
+    let c = text.code_unit_at(i)
+    // A backslash escape: the backslash is a mark, the character after it plain.
+    if c == 92 && i + 1 < end {
+      push(out, plain_from, i, s, false)
+      push(out, i, i + 1, s, true)
+      plain_from = i + 1
+      i += 2
+      continue
+    }
+    if c == 96 {
+      // `code`, with as many backticks to close as opened it.
+      let mut n = 0
+      while at(text, i + n, 96) {
+        n += 1
+      }
+      let ticks = text.slice(i, i + n)
+      let close = index_from(text, ticks, i + n)
+      if close >= 0 && close + n <= end {
+        push(out, plain_from, i, s, false)
+        push(out, i, i + n, s, true)
+        push(out, i + n, close, Style::{ bold: s.bold, italic: s.italic, code: true, strike: s.strike, link: s.link }, false)
+        push(out, close, close + n, s, true)
+        i = close + n
+        plain_from = i
+        continue
+      }
+      i += n
+      continue
+    }
+    let pairs : Array[(String, Int)] = [("**", 0), ("__", 0), ("~~", 2), ("*", 1), ("_", 1)]
+    let mut matched = false
+    for p in pairs {
+      let (delim, kind) = p
+      if i + delim.length() <= end && text.slice(i, i + delim.length()) == delim {
+        // `_` only opens at the start of a word (snake_case stays plain).
+        if delim.code_unit_at(0) == 95 && i > 0 && is_word_byte(text.code_unit_at(i - 1)) {
+          continue
+        }
+        let inner = i + delim.length()
+        if inner >= end || is_space_byte(text.code_unit_at(inner)) {
+          continue
+        }
+        let close = find_close(text, inner, end, delim)
+        if close < 0 {
+          continue
+        }
+        push(out, plain_from, i, s, false)
+        push(out, i, inner, s, true)
+        let inner_style = match kind {
+          0 => with(s, bold=true)
+          1 => with(s, italic=true)
+          _ => with(s, strike=true)
+        }
+        scan(text, inner, close, inner_style, out)
+        push(out, close, close + delim.length(), s, true)
+        i = close + delim.length()
+        plain_from = i
+        matched = true
+        break
+      }
+    }
+    if matched {
+      continue
+    }
+    if c == 91 || (c == 33 && at(text, i + 1, 91)) {
+      // [words](url) and ![alt](src): the words set as a link, the rest marks.
+      let open = if c == 33 { i + 1 } else { i }
+      let close = find_bracket(text, open + 1, end)
+      if close >= 0 && at(text, close + 1, 40) {
+        let paren = index_from(text, ")", close + 2)
+        if paren >= 0 && paren < end {
+          push(out, plain_from, i, s, false)
+          push(out, i, open + 1, s, true)
+          scan(text, open + 1, close, with(s, link=true), out)
+          push(out, close, paren + 1, s, true)
+          i = paren + 1
+          plain_from = i
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  push(out, plain_from, end, s, false)
+}
+
+fn index_from(s : String, needle : String, from : Int) -> Int {
+  if from >= s.length() {
+    return -1
+  }
+  let k = s.slice(from, s.length()).index_of(needle)
+  if k < 0 { -1 } else { from + k }
+}
+
+fn find_bracket(text : String, from : Int, end : Int) -> Int {
+  let mut depth = 0
+  let mut i = from
+  while i < end {
+    let c = text.code_unit_at(i)
+    if c == 92 {
+      i += 2
+      continue
+    }
+    if c == 91 {
+      depth += 1
+    } else if c == 93 {
+      if depth == 0 {
+        return i
+      }
+      depth -= 1
+    }
+    i += 1
+  }
+  -1
+}
+
+// --- inline formatting commands ----------------------------------------------
+
+///| The result of a formatting command: the block's new text and its selection (bytes).
+#derive(Eq)
+pub struct Formatted {
+  pub text : String
+  pub from : Int
+  pub to : Int
+}
+
+///| ⌘B / ⌘I / ⌘E / ⇧⌘X: `mark` (`**`, `*`, `` ` ``, `~~`) around the selection `[from, to)`, or taken off when it is
+///| already around it. With nothing selected the pair goes in with the caret between them.
+pub fn toggle_mark(text : String, from : Int, to : Int, mark : String) -> Formatted {
+  let (a, b) = if from <= to { (from, to) } else { (to, from) }
+  let m = mark.length()
+  if a >= m && b + m <= text.length() && text.slice(a - m, a) == mark && text.slice(b, b + m) == mark {
+    let t = text.slice(0, a - m) + text.slice(a, b) + text.slice(b + m, text.length())
+    return Formatted::{ text: t, from: a - m, to: b - m }
+  }
+  // The selection itself starts and ends with the mark: unwrap it.
+  if b - a >= 2 * m && text.slice(a, a + m) == mark && text.slice(b - m, b) == mark {
+    let t = text.slice(0, a) + text.slice(a + m, b - m) + text.slice(b, text.length())
+    return Formatted::{ text: t, from: a, to: b - 2 * m }
+  }
+  let t = text.slice(0, a) + mark + text.slice(a, b) + mark + text.slice(b, text.length())
+  Formatted::{ text: t, from: a + m, to: b + m }
+}
+
+///| ⌘K: the selection becomes a link's words, with `url` selected after it to be typed over.
+pub fn make_link(text : String, from : Int, to : Int) -> Formatted {
+  let (a, b) = if from <= to { (from, to) } else { (to, from) }
+  let words = text.slice(a, b)
+  let t = text.slice(0, a) + "[" + words + "](url)" + text.slice(b, text.length())
+  let url_at = a + 1 + words.length() + 2
+  Formatted::{ text: t, from: url_at, to: url_at + 3 }
+}
+
+// --- UTF-16 offsets (what fields count in) -----------------------------------
+
+///| The UTF-16 offset of byte `byte` of `s`.
+pub fn utf16_of_byte(s : String, byte : Int) -> Int {
+  let mut u = 0
+  let mut i = 0
+  let end = if byte > s.length() { s.length() } else { byte }
+  while i < end {
+    let c = s.code_unit_at(i)
+    let (len, units) = if c < 0x80 {
+      (1, 1)
+    } else if c < 0xE0 {
+      (2, 1)
+    } else if c < 0xF0 {
+      (3, 1)
+    } else {
+      (4, 2)
+    }
+    i += len
+    u += units
+  }
+  u
+}
+
+///| The byte offset of UTF-16 offset `unit` of `s` (a unit inside a character: that character's start).
+pub fn byte_of_utf16(s : String, unit : Int) -> Int {
+  let mut u = 0
+  let mut i = 0
+  while i < s.length() {
+    let c = s.code_unit_at(i)
+    let (len, units) = if c < 0x80 {
+      (1, 1)
+    } else if c < 0xE0 {
+      (2, 1)
+    } else if c < 0xF0 {
+      (3, 1)
+    } else {
+      (4, 2)
+    }
+    if u + units > unit {
+      return i
+    }
+    i += len
+    u += units
+  }
+  s.length()
+}
+
+///| Words in `text` for a count: CJK characters one each, other runs of letters or digits one each.
+pub fn word_count(text : String) -> Int {
+  let mut n = 0
+  let mut in_word = false
+  let mut i = 0
+  while i < text.length() {
+    let c = text.code_unit_at(i)
+    if c >= 0xE0 && c < 0xF0 {
+      // A three-byte character: CJK ideographs, kana and Hangul count one each; punctuation does not.
+      let cp = ((c & 0x0F) << 12) | ((text.code_unit_at(i + 1) & 0x3F) << 6) | (text.code_unit_at(i + 2) & 0x3F)
+      if (cp >= 0x3040 && cp <= 0x30FF) || (cp >= 0x3400 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7AF) {
+        n += 1
+      }
+      in_word = false
+      i += 3
+      continue
+    }
+    let word = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 39 || c >= 0xC0
+    if word && !in_word {
+      n += 1
+    }
+    in_word = word
+    i += if c >= 0xF0 { 4 } else if c >= 0xC0 { 2 } else { 1 }
+  }
+  n
+}
