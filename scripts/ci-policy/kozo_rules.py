@@ -5,6 +5,7 @@ import re
 import sys
 
 CI = ".github/workflows/ci.yml"
+RELEASE = ".github/workflows/release.yml"
 LANES = "scripts/ci-lanes.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
@@ -12,7 +13,7 @@ PION = "scripts/pion-env.sh"
 UI = "ui/pion.toml"
 WEB = "ui/packages/kozo_web/pion.toml"
 AGENTS = "AGENTS.md"
-FILES = [CI, LANES, BEAMC, BUILD, PION, UI, WEB, AGENTS]
+FILES = [CI, RELEASE, LANES, BEAMC, BUILD, PION, UI, WEB, AGENTS]
 
 LANE_COMMANDS = [
     "gleam format --check src test",
@@ -40,7 +41,12 @@ def check(files):
 
     ci, lanes = files[CI], files[LANES]
     workflows = [f for f in files if f.startswith(".github/workflows/")]
-    need(workflows == [CI], f"{CI} must be the only workflow, found {workflows}")
+    need(sorted(workflows) == [CI, RELEASE], f"the workflows must be {CI} and {RELEASE}, found {workflows}")
+    # The release workflow never runs for a branch or a pull request: PR CI is ci.yml alone.
+    release_on = files[RELEASE].split("\non:\n", 1)[-1].split("\n\n", 1)[0]
+    need(re.findall(r"^  ([\w-]+):", release_on, re.M) == ["push", "workflow_dispatch"]
+         and re.findall(r"^    ([\w-]+):", release_on, re.M) == ["tags", "inputs"],
+         f"{RELEASE} must trigger only on tags and workflow_dispatch")
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
     need(jobs == ["ci"], f"ci.yml must have the single job `ci`, found {jobs}")
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
@@ -88,6 +94,8 @@ def load(root):
 def self_test(files):
     mutations = [
         ("second job", CI, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("release on pull requests", RELEASE, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
+        ("release on branches", RELEASE, '    tags: ["', '    branches: [main]\n    tags: ["'),
         ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
         ("longer timeout", CI, "timeout-minutes: 3", "timeout-minutes: 5"),
         ("one lane only", CI, "run: bash scripts/ci-lanes.sh\n", "run: bash scripts/ci-lanes.sh ui\n"),

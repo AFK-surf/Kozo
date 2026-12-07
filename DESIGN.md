@@ -11,7 +11,9 @@ Kozo is a minimalist, distraction-free, multi-tenant, agent-first writing app:
 
 ## 2. Repository Layout
 ```text
-server/                 # Gleam + OTP 29 backend (compiled to native exe via beamc v2026.12.7)
+server/                 # Gleam + OTP 29 backend (compiled to one native file via beamc v2026.12.7)
+  native/               # kozo_boot (entry: boots OTP from compiled-in app specs), static NIF registration
+  release.escript       # app specs + beamc inputs; scripts/gen_web_assets.escript: web build -> kozo_web_assets
   src/kozo/
     ops.gleam           # Single source of truth for REST, OpenAPI, MCP
     store/              # control plane: `.kozo/*.json` entities on the instance Storage (no local state)
@@ -32,8 +34,11 @@ spec/
   markdown-golden/      # Shared Markdown <-> block-tree JSON corpus verified by both Gleam and Pion
 scripts/
   fetch-beamc.sh        # Downloads & SHA256-verifies AFK-surf/beamc v2026.12.7 release binary + runtimes
-  build-server-beamc.sh # Gleam + OTP -> server/build/native (beamc-linked release, no Erlang VM)
-  smoke-beamc.sh        # HTTP, crypto, ssh_sftp and ssl checks inside that executable
+  build-server-beamc.sh # Gleam + OTP + static crypto/asn1 NIFs + web app -> ONE file server/build/native/kozo
+  build-static-nifs.sh  # OTP's crypto/asn1rt_nif C sources -> static NIF objects (fetch-otp-src.sh pins the source)
+  smoke-beamc.sh        # copies that file alone into an empty dir: smoke, HTTP, then e2e-single-file.py
+  e2e-single-file.py    # web app + fonts, sign-in, docs, Range media, share, PAT + MCP over local:// and ssh://
+  build-release.sh      # one release binary per target (OpenBSD cross: openbsd-sysroot.sh + openbsd-cc.sh)
   fetch-pion.sh         # Installs the pinned pionc and invar
   fetch-fonts.sh        # Fetches the self-hosted font presets (pinned, SHA-256 checked) + fonts-css.py
   build-web.sh          # wasm32 web app + kozo.js page bridge + fonts
@@ -53,7 +58,7 @@ scripts/
 - **D9 Instance Storage**: `KOZO_STORAGE=local:///path` or `ssh://user@host[:port]/path` (`/~/path` = relative to the login directory) is chosen per deployment, not per workspace; workspaces are namespaces `workspaces/<ws_id>/` of it (`port.scoped`, which refuses `..`, absolute paths and empty segments). `OtpSsh` logs in with the operator's key (`KOZO_SSH_KEY_FILE` or `KOZO_SSH_KEY`, OpenSSH/PEM, Ed25519/ECDSA/RSA) and requires the pinned host key `KOZO_SSH_HOST_KEY_FP` (start fails on mismatch; `kozo ssh-fingerprint` prints the server's). The server never connects to user-supplied addresses, so it needs no SSRF guard. Deleting a workspace removes its record; its files stay for the operator.
 - **D10 SFTP Atomicity**: OTP 29 `ssh_sftp:rename/3` natively uses `posix-rename@openssh.com` when advertised (atomic overwrite). Fallback for servers without it: `write .tmp -> delete -> rename` with crash recovery completing dangling `.tmp`.
 - **D11 Bounded Concurrency, Zero Server Disk Cache**: Single SSH connection per instance with bounded concurrent SFTP channel semaphore (default 4; callers queue). Large uploads stream through `open_temp_write` (write chunks, hash as they arrive, `commit` to the content address) in constant memory. Media Range streaming passes directly through `pread` with `Cache-Control: public, max-age=31536000, immutable`. No ffmpeg/transcoding; image dimensions are read from the file's first bytes when asked for. A download without `Range` of a file over 8 MiB is sent in 1 MiB pieces; one `Range` answer carries at most 8 MiB.
-- **D12 Public Share SSR**: `/s/<token>` renders minimal static HTML + inline CSS using the document's font preset, plus `/s/<token>.md` (and `Accept: text/markdown`) for raw Markdown. `/s/<token>/assets/<hash>` strictly whitelists hashes referenced by that document. Live-bound + one-click revoke in v1.
+- **D12 Public Share SSR**: `/s/<token>` renders minimal static HTML + inline CSS using the document's font preset (the self-hosted faces from the embedded `/fonts/kozo-fonts.css`, no CDN), plus `/s/<token>.md` (and `Accept: text/markdown`) for raw Markdown. `/s/<token>/assets/<hash>` strictly whitelists hashes referenced by that document. Live-bound + one-click revoke in v1.
 - **D13 Agent Editing & Safety**: String-anchored `doc.edit { edits: [{ old_text, new_text }] }` (unique match required) + `doc.write` with `base_rev` (409 + latest body on conflict). Deletions move to `.trash/`. Large media uploads via Bearer HTTP `PUT` streamed into `open_temp_write` (no server-side URL import). Human editor receives SSE `doc.changed` and preserves cursor or merges with `pion-packages/diff` (conflict copy fallback, never silent loss).
 - **D14 Mechanical Parity**: Web UI calls only `ops.gleam` endpoints + SSE; CI asserts no stray business routes. MCP v1 exposes tools projected from `ops.gleam`.
 

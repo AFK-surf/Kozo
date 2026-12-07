@@ -1,0 +1,97 @@
+//// The web app and its fonts, served from memory: `kozo_web_assets` is
+//// compiled from the web build into the executable
+//// (server/scripts/gen_web_assets.escript), so the server needs no web
+//// directory.  A path that is not a file of the build is a page of the app,
+//// answered with its `index.html`.
+
+import gleam/bytes_tree
+import gleam/http/request
+import gleam/list
+import gleam/string
+import wisp.{type Request, type Response}
+
+/// The stylesheet of the self-hosted fonts (also linked by public shares).
+pub const fonts_css = "/fonts/kozo-fonts.css"
+
+/// A file of the web build.
+pub type Asset {
+  Asset(
+    content_type: String,
+    etag: String,
+    cache_control: String,
+    bytes: BitArray,
+  )
+}
+
+/// The file served at `path` (`/`, `/index.html`, `/kozo_web.wasm`,
+/// `/fonts/kozo-fonts.css`, ...).
+pub fn lookup(path: String) -> Result(Asset, Nil) {
+  case path {
+    "/" -> lookup_asset("/index.html")
+    _ -> lookup_asset(path)
+  }
+  |> result_to_asset
+}
+
+fn result_to_asset(
+  found: Result(#(String, String, String, BitArray), Nil),
+) -> Result(Asset, Nil) {
+  case found {
+    Ok(#(content_type, etag, cache_control, bytes)) ->
+      Ok(Asset(content_type:, etag:, cache_control:, bytes:))
+    Error(Nil) -> Error(Nil)
+  }
+}
+
+@external(erlang, "kozo_ffi", "web_asset")
+fn lookup_asset(
+  path: String,
+) -> Result(#(String, String, String, BitArray), Nil)
+
+/// What a `GET` of `path` answers: the file, else (for a path that does not
+/// name a file) the app's page, which reads its route from the location.
+pub fn serve(req: Request, path: String) -> Response {
+  case lookup(path) {
+    Ok(asset) -> respond(req, asset)
+    Error(Nil) ->
+      case names_a_file(path) {
+        True -> wisp.not_found()
+        False ->
+          case lookup("/index.html") {
+            Ok(index) -> respond(req, index)
+            Error(Nil) -> wisp.not_found()
+          }
+      }
+  }
+}
+
+/// Fonts and files with an extension the build makes are never app pages:
+/// a missing one is a 404, not the page.
+fn names_a_file(path: String) -> Bool {
+  string.starts_with(path, "/fonts/")
+  || list.any(
+    [".js", ".mjs", ".wasm", ".css", ".woff2", ".map", ".ico", ".png", ".json"],
+    string.ends_with(path, _),
+  )
+}
+
+fn respond(req: Request, asset: Asset) -> Response {
+  let not_modified = case request.get_header(req, "if-none-match") {
+    Ok(tags) ->
+      string.split(tags, ",")
+      |> list.map(string.trim)
+      |> list.any(fn(tag) { tag == asset.etag || tag == "*" })
+    Error(Nil) -> False
+  }
+  let resp = case not_modified {
+    True -> wisp.response(304)
+    False ->
+      wisp.response(200)
+      |> wisp.set_header("content-type", asset.content_type)
+      |> wisp.set_body(wisp.Bytes(bytes_tree.from_bit_array(asset.bytes)))
+  }
+  resp
+  |> wisp.set_header("etag", asset.etag)
+  |> wisp.set_header("cache-control", asset.cache_control)
+  |> wisp.set_header("x-content-type-options", "nosniff")
+}

@@ -641,14 +641,17 @@ pub fn description(doc: Document, limit: Int) -> String {
   }
 }
 
+/// `mbface<N>` is the face of the self-hosted fonts (`fonts_href`, the web
+/// build's `kozo-fonts.css`: Latin and CJK slices of the same preset); the
+/// installed families follow for a page without them.
 fn font_stack(font: Font) -> String {
   case font {
     markdown.Sans ->
-      "\"Inter\",\"PingFang SC\",\"Noto Sans SC\",\"Hiragino Sans GB\",\"Microsoft YaHei\",system-ui,-apple-system,\"Segoe UI\",sans-serif"
+      "mbface1,\"Inter\",\"PingFang SC\",\"Noto Sans SC\",\"Hiragino Sans GB\",\"Microsoft YaHei\",system-ui,-apple-system,\"Segoe UI\",sans-serif"
     markdown.Serif ->
-      "\"Source Serif 4\",\"Noto Serif SC\",\"Source Han Serif SC\",\"Songti SC\",\"STSong\",Georgia,\"Times New Roman\",serif"
+      "mbface8,\"Source Serif 4\",\"Noto Serif SC\",\"Source Han Serif SC\",\"Songti SC\",\"STSong\",Georgia,\"Times New Roman\",serif"
     markdown.Mono ->
-      "\"JetBrains Mono\",\"Noto Sans SC\",\"PingFang SC\",ui-monospace,\"SF Mono\",Menlo,Consolas,monospace"
+      "mbface3,\"JetBrains Mono\",\"Noto Sans SC\",\"PingFang SC\",ui-monospace,\"SF Mono\",Menlo,Consolas,monospace"
   }
 }
 
@@ -681,7 +684,7 @@ li.task{list-style:none;margin-left:-1.5em}
 li.task input{margin:0 .5em 0 0;accent-color:var(--accent);vertical-align:-.05em}
 blockquote{padding-left:1.1em;border-left:2px solid var(--rule);color:var(--soft)}
 blockquote>:last-child{margin-bottom:0}
-code,pre{font-family:\"JetBrains Mono\",ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;font-size:.86em}
+code,pre{font-family:mbface3,\"JetBrains Mono\",ui-monospace,\"SF Mono\",Menlo,Consolas,monospace;font-size:.86em}
 code{background:var(--wash);border-radius:4px;padding:.12em .36em}
 pre{background:var(--wash);border-radius:10px;padding:1em 1.15em;line-height:1.6;overflow-x:auto;tab-size:2}
 pre code{background:none;padding:0;font-size:1em}

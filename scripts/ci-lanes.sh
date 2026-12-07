@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The two CI lanes, in parallel on one runner, fail-fast:
 #
-#   server: gleam format, build, test; native beamc build; smoke of the native executable
+#   server: gleam format, build, test; the single-file executable (beamc, static crypto NIFs,
+#           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
 #   ui:     pionc fmt, check, test; golden corpus; wasm32 web build with fonts; zero `Glass::liquid`
 #
 # Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
@@ -21,12 +22,22 @@ server_lane() {
   cd "$ROOT"
   step scripts/fetch-beamc.sh &
   local beamc=$!
+  step scripts/fetch-otp-src.sh &
+  local otp_src=$!
   cd server
   step gleam format --check src test
   step gleam build --warnings-as-errors
   step gleam test
   wait "$beamc"
+  wait "$otp_src"
   cd "$ROOT"
+  # With both lanes, the executable embeds the ui lane's web build (KOZO_LANE_WEB), once
+  # that lane has finished it; alone, build-server-beamc.sh builds its own.
+  if [ -n "${KOZO_LANE_WEB:-}" ]; then
+    echo "[${SECONDS}s] waiting for the ui lane's web build"
+    until [ -f "$KOZO_LANE_WEB.ready" ]; do sleep 0.2; done
+    export KOZO_WEB_DIR="$KOZO_LANE_WEB"
+  fi
   step scripts/build-server-beamc.sh
   step scripts/smoke-beamc.sh
 }
@@ -51,7 +62,7 @@ ui_lane() {
   done
   step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
   wait "$fonts"
-  step scripts/build-web.sh "$LANE_DIR/web" &
+  (step scripts/build-web.sh "$LANE_DIR/web" && touch "$LANE_DIR/web.ready") &
   local web=$!
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
@@ -172,4 +183,5 @@ esac
 server=true ui=true
 if [ "$only" = ui ]; then server=false; fi
 if [ "$only" = server ]; then ui=false; fi
+if [ "$server" = true ] && [ "$ui" = true ]; then export KOZO_LANE_WEB="$LANE_DIR/web"; fi
 run_lanes server server_lane "$server" ui ui_lane "$ui"

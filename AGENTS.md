@@ -44,6 +44,8 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
 
 7. **Toolchain & CI Hard Limits**:
    - **`beamc`**: ALWAYS use prebuilt release binary **`AFK-surf/beamc` `v2026.12.7`** (`scripts/fetch-beamc.sh`). NEVER build `beamc` from Rust source locally or in CI. `scripts/smoke-beamc.sh` must pass in the native executable; never substitute stock `erl`. OTP's `zstd` module is unavailable (its NIF is not in `beamrt`): server code must not use it.
+   - **One file**: `kozo` is a single executable that reads nothing beside itself: entry `kozo_boot:main/1` boots OTP from the app specs compiled into `kozo_release` (no `.boot`/`.app`/`.beam`), crypto + asn1rt_nif are static NIFs from the pinned OTP source (`scripts/build-static-nifs.sh`) with libcrypto linked in, names resolve in Erlang (no `inet_gethost`), the web app and fonts are the module `kozo_web_assets`. Never ship a sidecar file, launcher script or self-extracting wrapper; `scripts/smoke-beamc.sh` runs the file alone in an empty directory.
+   - **Releases**: `.github/workflows/release.yml` (tags `vX.Y.Z` and manual runs only, never branches or PRs) builds the five platforms with `scripts/build-release.sh`; PR CI stays `ci.yml` alone.
    - **CI `< 3 minutes` hard cap**: Single job in `.github/workflows/ci.yml` (`timeout-minutes: 3`, warn if `> 60s`). NEVER split jobs or add matrix shards to bypass the timeout; parallelize orthogonal lanes inside the single job and cache toolchains (`beamc v2026.12.7`, `pion`, `gleam`, `otp`, `apt`).
    - **Pinned baseline**: `invar` `7ede783448ad7564eece8f5752a4d32d3aad6011`, `pion` `e5eaa5e0c82ea9c66d0163b7a7ed7a66022477f0`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.7`.
 

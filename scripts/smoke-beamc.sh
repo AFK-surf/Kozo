@@ -1,14 +1,21 @@
 #!/usr/bin/env bash
-# Run the executable built by scripts/build-server-beamc.sh and prove that HTTP, crypto,
-# ssh_sftp and ssl work in it.
+# Copy the one file scripts/build-server-beamc.sh built ALONE into an empty directory and
+# prove that HTTP, the embedded web app, crypto, ssh_sftp and ssl work in it, then run the
+# end-to-end walk (scripts/e2e-single-file.py) over local:// and ssh://.
 #
 # It runs with an empty environment and a PATH without Erlang, and the engine it reports
-# (/proc/self/exe) must be kozo.exe: stock `erl` can never stand in for a beamc failure.
+# (/proc/self/exe) must be that copy: stock `erl` can never stand in for a beamc failure.
+#
+#   scripts/smoke-beamc.sh [EXECUTABLE]     # default server/build/native/kozo
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="$ROOT/server/build/native"
+BUILT="${1:-$ROOT/server/build/native/kozo}"
 WORK="$(mktemp -d)"
+ISOLATED="$WORK/kozo-isolated-test"
+mkdir "$ISOLATED"
+cp "$BUILT" "$ISOLATED/kozo"
+EXE="$ISOLATED/kozo"
 server_pid=""
 cleanup() {
   if [ -n "$server_pid" ]; then kill -KILL "$server_pid" 2> /dev/null || true; fi
@@ -25,18 +32,26 @@ fail() {
 # An array, not a function: `fn &` would put a subshell between $! and the server.
 native=(env -i HOME="$WORK" TMPDIR="$WORK" PATH=/usr/bin:/bin)
 
-if [ -n "$(find "$OUT" -name 'beam.smp*')" ]; then fail "the release contains an Erlang VM"; fi
+if [ "$(ls -A "$ISOLATED")" != kozo ]; then fail "the directory holds more than the executable"; fi
+if grep -q 'beam\.smp' "$EXE"; then fail "the executable embeds an Erlang VM"; fi
+case "$(uname -s)" in
+  Linux) deps="$(ldd "$EXE" | awk '{print $1}' | sed 's/\.so.*//' | sort | tr '\n' ' ')" ;;
+  Darwin) deps="$(otool -L "$EXE" | tail -n +2 | awk '{print $1}' | tr '\n' ' ')" ;;
+  *) deps="" ;;
+esac
+echo "dynamic libraries: $deps"
+case "$deps" in *crypto* | *ssl*) fail "libcrypto is not linked in: $deps" ;; esac
 
 # crypto, ssh_sftp, ssl, the stateless control plane and documents over OtpSsh
-"${native[@]}" timeout 60 "$OUT/kozo" smoke | tee "$WORK/smoke.log"
-if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$OUT/kozo.exe")" "$WORK/smoke.log"; then
-  fail "the checks did not run in kozo.exe"
+(cd "$ISOLATED" && "${native[@]}" timeout 60 ./kozo smoke) | tee "$WORK/smoke.log"
+if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$EXE")" "$WORK/smoke.log"; then
+  fail "the checks did not run in the isolated executable"
 fi
 if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 5 ]; then fail "expected 5 passing checks"; fi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
-"${native[@]}" KOZO_PORT="$port" KOZO_GITHUB_CLIENT_ID=smoke-cid "$OUT/kozo" serve > "$WORK/server.log" 2>&1 &
+(cd "$ISOLATED" && exec "${native[@]}" KOZO_PORT="$port" KOZO_GITHUB_CLIENT_ID=smoke-cid ./kozo serve) > "$WORK/server.log" 2>&1 &
 server_pid=$!
 base="http://127.0.0.1:$port"
 for _ in $(seq 1 100); do
@@ -99,3 +114,8 @@ done
 if kill -0 "$server_pid" 2> /dev/null; then fail "the server ignored SIGTERM for 5 s"; fi
 if wait "$server_pid"; then server_pid=""; else fail "SIGTERM exit status $?"; fi
 echo "PASS http SIGTERM stops the server with status 0"
+if [ "$(ls -A "$ISOLATED")" != kozo ]; then fail "the server wrote beside itself: $(ls -A "$ISOLATED")"; fi
+
+# The whole walk, from another empty directory: web app and fonts, sign-in, documents,
+# streamed media with Range, a share, a PAT and MCP, over local:// and ssh://.
+python3 -I "$ROOT/scripts/e2e-single-file.py" "$EXE"

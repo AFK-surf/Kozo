@@ -1,50 +1,61 @@
 #!/usr/bin/env escript
-%% Assemble an OTP release directory from `gleam export erlang-shipment`:
+%% Collect what beamc compiles into the single-file `kozo` executable, from
+%% `gleam export erlang-shipment`:
 %%
-%%   release.escript SHIPMENT_DIR OUT_DIR
+%%   release.escript SHIPMENT_DIR OVERRIDE_DIR OUT_DIR
 %%
-%%   OUT_DIR/lib/<app>-<vsn>/{ebin,priv}   every application kozo transitively needs
-%%   OUT_DIR/erts/bin                      ERTS helper programs (name lookup, port spawning)
-%%   OUT_DIR/releases/kozo.boot            embedded-mode boot script starting them all
+%%   OUT_DIR/kozo_release.beam   every application's spec, in load and start order
+%%   OUT_DIR/kozo_boot.beam      the entry (server/native/kozo_boot.erl)
+%%   OUT_DIR/inputs.txt          the .beam files for beamc, kozo_boot's first (its
+%%                               on_load must run before every other one)
+%%   OUT_DIR/keep.txt            the modules beamc keeps when it tree-shakes
 %%
-%% No Erlang VM is copied: the code runs from the executable beamc links.
-main([Shipment, Out]) ->
+%% A module in OVERRIDE_DIR/*.beam replaces the application's own (OTP's crypto and
+%% asn1rt_nif built to find their static NIF, the real kozo_web_assets).
+%% Nothing is read from this release at run time: no .boot, .app or .beam file.
+-mode(compile).
+
+main([Shipment, OverrideDir, Out]) ->
     code:add_pathsz(filelib:wildcard(filename:join(Shipment, "*/ebin"))),
     Apps = closure([kernel, stdlib, kozo], []),
-    Lib = filename:join(Out, "lib"),
-    Dirs = [copy_app(App, Lib) || App <- Apps],
-    ErtsBin = filename:join(Out, "erts/bin"),
-    ok = filelib:ensure_path(ErtsBin),
-    [copy_file(filename:join(os:getenv("BINDIR"), Program), filename:join(ErtsBin, Program))
-     || Program <- ["erl_child_setup", "inet_gethost"]],
-    Releases = filename:join(Out, "releases"),
-    ok = filelib:ensure_path(Releases),
-    Name = filename:join(Releases, "kozo"),
-    Rel = {release, {"kozo", vsn(kozo)}, {erts, erlang:system_info(version)},
-           [{App, vsn(App)} || App <- Apps]},
-    ok = file:write_file(Name ++ ".rel", io_lib:format("~p.~n", [Rel])),
-    {ok, _, []} = systools:make_script(Name, [
-        silent, no_warn_sasl, no_module_tests,
-        {path, [filename:join(D, "ebin") || D <- Dirs]}
+    Specs = [spec(App) || App <- Apps],
+    ok = filelib:ensure_path(Out),
+    Overrides = maps:from_list(
+        [{list_to_atom(filename:basename(F, ".beam")), F}
+         || F <- filelib:wildcard(filename:join(OverrideDir, "*.beam"))]),
+    [KernelSpec | Rest] = Specs,
+    kernel = element(2, KernelSpec),
+    ok = compile_forms(Out, [
+        {attribute, 1, module, kozo_release},
+        {attribute, 1, export, [{kernel, 0}, {applications, 0}, {start_order, 0}]},
+        function(kernel, KernelSpec),
+        function(applications, Rest),
+        function(start_order, Apps)
     ]),
-    ok = drop_zstd(Name).
+    Native = filename:join(filename:dirname(escript:script_name()), "native"),
+    {ok, kozo_boot} = compile:file(filename:join(Native, "kozo_boot.erl"),
+                                   [{outdir, Out}, report, warnings_as_errors]),
+    %% stdlib's zstd needs a NIF beamrt does not have; nothing in kozo may use it.
+    Modules = [M || {application, _, Keys} <- Specs, M <- proplists:get_value(modules, Keys),
+                    M =/= zstd],
+    Beams = [maps:get(M, Overrides, beam(M)) || M <- Modules],
+    Preloaded = filelib:wildcard(filename:join(code:lib_dir(erts), "ebin/*.beam")),
+    Inputs = [filename:join(Out, "kozo_boot.beam"), filename:join(Out, "kozo_release.beam")]
+        ++ Preloaded ++ Beams,
+    ok = file:write_file(filename:join(Out, "inputs.txt"), lists:join("\n", Inputs)),
+    Keep = [kozo_boot, kozo_release | Modules],
+    ok = file:write_file(filename:join(Out, "keep.txt"),
+                         lists:join(",", [atom_to_list(M) || M <- Keep])),
+    [io:format(standard_error, "release: ~ts not overridden: no such module~n", [M])
+     || M <- maps:keys(Overrides), not lists:member(M, Modules)],
+    io:format("release: ~b applications, ~b modules, overrides ~p~n",
+              [length(Apps), length(Modules), lists:sort(maps:keys(Overrides))]).
 
-%% GAP in beamc v2026.12.7: stdlib's `zstd` is backed by a NIF that stock OTP links into
-%% beam.smp itself and beamrt does not have, so its on_load fails and takes the kernel
-%% application down. Leave it out of the boot script, as beamc's own release test does.
-%% Nothing in the release may use it; smoke-beamc.sh runs without it.
-drop_zstd(Name) ->
-    {ok, [{script, Id, Commands}]} = file:consult(Name ++ ".script"),
-    Kept = [case Command of
-                {primLoad, Modules} -> {primLoad, lists:delete(zstd, Modules)};
-                _ -> Command
-            end || Command <- Commands],
-    file:write_file(Name ++ ".boot", term_to_binary({script, Id, Kept})).
-
-closure([], Seen) -> lists:reverse(Seen);
-closure([App | Rest], Seen) ->
-    case lists:member(App, Seen) of
-        true -> closure(Rest, Seen);
+%% Every application App needs, dependencies before dependents: the load and start order.
+closure([], Order) -> Order;
+closure([App | Rest], Order) ->
+    case lists:member(App, Order) of
+        true -> closure(Rest, Order);
         false ->
             case application:load(App) of
                 ok -> ok;
@@ -52,34 +63,24 @@ closure([App | Rest], Seen) ->
             end,
             {ok, Deps} = application:get_key(App, applications),
             {ok, Included} = application:get_key(App, included_applications),
-            closure(Rest ++ Deps ++ Included, [App | Seen])
+            closure(Rest, closure(Deps ++ Included, Order) ++ [App])
     end.
 
-vsn(App) ->
-    {ok, Vsn} = application:get_key(App, vsn),
-    Vsn.
+%% The spec exactly as the .app file has it (what systools puts in a boot script).
+spec(App) ->
+    {ok, [{application, App, Keys}]} =
+        file:consult(filename:join(code:lib_dir(App), "ebin/" ++ atom_to_list(App) ++ ".app")),
+    {application, App, Keys}.
 
-copy_app(App, Lib) ->
-    Source = code:lib_dir(App),
-    Target = filename:join(Lib, atom_to_list(App) ++ "-" ++ vsn(App)),
-    [copy_tree(filename:join(Source, Sub), filename:join(Target, Sub))
-     || Sub <- ["ebin", "priv"], filelib:is_dir(filename:join(Source, Sub))],
-    Target.
+beam(Module) ->
+    case code:which(Module) of
+        Path when is_list(Path) -> Path;
+        Other -> error({no_beam, Module, Other})
+    end.
 
-copy_tree(Source, Target) ->
-    ok = filelib:ensure_path(Target),
-    {ok, Names} = file:list_dir(Source),
-    lists:foreach(
-        fun(Name) ->
-            From = filename:join(Source, Name),
-            To = filename:join(Target, Name),
-            case filelib:is_dir(From) of
-                true -> copy_tree(From, To);
-                false -> copy_file(From, To)
-            end
-        end, Names).
+function(Name, Value) ->
+    {function, 1, Name, 0, [{clause, 1, [], [], [erl_parse:abstract(Value)]}]}.
 
-copy_file(From, To) ->
-    {ok, _} = file:copy(From, To),
-    {ok, Info} = file:read_file_info(From),
-    ok = file:change_mode(To, element(8, Info)).
+compile_forms(Out, Forms) ->
+    {ok, Module, Beam} = compile:forms(Forms, [binary, report, warnings_as_errors]),
+    file:write_file(filename:join(Out, atom_to_list(Module) ++ ".beam"), Beam).
