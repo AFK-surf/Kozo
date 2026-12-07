@@ -170,6 +170,7 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
         </lg::Button>
         typography_button(g, root, app)
         share_button(g, root, app)
+        document_button(g, root, app)
       }))
     }, at_once=true)
   })
@@ -332,6 +333,52 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
     placement=headless::Placement::BelowEnd,
     width=340.0,
     radius=26.0,
+  ))
+}
+
+///| The open document's own actions where they are seen: renamed or moved (its path is its name), or put in the trash.
+fn document_button(group : view::View, root : view::View, app : App) -> Unit {
+  ignore(lg::liquid_popover_button_node(
+    group,
+    root,
+    fn() { app.doc_menu.get() },
+    fn(on : Bool) { app.doc_menu.set(on) },
+    fn() { "Document" },
+    fn(c : view::View) -> Unit {
+      ignore(lg::liquid_list_node(
+        c,
+        fn() {
+          let open = app.meta.get() is Some(_)
+          [
+            lg::LiquidListRow::new(title="Rename or move…", icon=icon("folder"), disabled=!open, on_press=fn() {
+              app.doc_menu.set(false)
+              app.open_sheet(SheetKind::Move)
+            }),
+            lg::LiquidListRow::new(title="Move to trash", icon=icon("trash"), destructive=true, disabled=!open, on_press=fn() {
+              app.doc_menu.set(false)
+              app.trash_doc()
+            }),
+          ]
+        },
+        header=fn() {
+          match app.meta.get() {
+            Some(m) => m.path
+            None => "Not saved yet"
+          }
+        },
+        flat=true,
+      ))
+    },
+    icon=fn(v : view::View, ink : () -> Int64) { ignore(icons::icon_node(v, "more-horizontal", size=16.0, ink~)) },
+    show_label=false,
+    flat=true,
+    ghost=true,
+    height=30.0,
+    pad_x=7.0,
+    content_label=fn() { "Document actions" },
+    placement=headless::Placement::BelowEnd,
+    width=280.0,
+    radius=24.0,
   ))
 }
 

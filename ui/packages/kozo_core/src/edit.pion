@@ -1007,11 +1007,52 @@ pub fn EditDoc::title(self : EditDoc) -> String {
   }
   for b in self.blocks {
     match b.block {
-      Block::Heading(_, t) => return t
+      Block::Heading(_, t) => if t != "" { return t }
+      _ => ()
+    }
+  }
+  // Else its first line of words, as a reader sees them (the server names it so too: `markdown.name_of`).
+  for b in self.blocks {
+    match b.block {
+      Block::Paragraph(t) => {
+        let words = first_line_words(t)
+        if words != "" {
+          return words
+        }
+      }
       _ => ()
     }
   }
   ""
+}
+
+///| The longest a title taken from a document's first words is, in characters.
+let title_words_max : Int = 60
+
+///| A paragraph's first line without its inline marks (a link its words), cut at `title_words_max` characters.
+fn first_line_words(text : String) -> String {
+  let nl = text.index_of("\n")
+  let line = trim(if nl >= 0 { text.slice(0, nl) } else { text })
+  let sb = StringBuilder::new()
+  for sp in inline_spans(line) {
+    if !sp.mark {
+      sb.write_string(line.slice(sp.from, sp.to))
+    }
+  }
+  let words = trim(sb.to_string())
+  // Cut by characters, never inside one (UTF-8 continuation bytes are 0b10xxxxxx).
+  let mut n = 0
+  let mut i = 0
+  while i < words.length() {
+    if (words.code_unit_at(i) & 0xC0) != 0x80 {
+      if n == title_words_max {
+        return trim(words.slice(0, i)) + "…"
+      }
+      n += 1
+    }
+    i += 1
+  }
+  words
 }
 
 pub fn EditDoc::font(self : EditDoc) -> Option[FontPreset] {

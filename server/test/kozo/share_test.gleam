@@ -249,7 +249,10 @@ pub fn the_page_is_typeset_static_html_test() {
   let assert Ok(plain) =
     share.create(w.shares, w.ws, "ws1", "Plain Note.md", "u")
   let page = text(get(w, "/s/" <> plain.token, None))
-  assert string.contains(page, "<h1>Plain Note</h1>\n<p>just text</p>")
+  // Named by its own first words: they are its title, not set again above it.
+  assert string.contains(page, "<title>just text</title>")
+  assert string.contains(page, "<main>\n<p>just text</p>")
+  assert !string.contains(page, "<h1>")
   assert string.contains(page, ":root{--font:mbface1,\"Inter\",\"PingFang SC\"")
   assert string.contains(
     page,

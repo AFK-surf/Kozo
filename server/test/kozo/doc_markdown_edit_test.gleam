@@ -139,7 +139,24 @@ pub fn title_comes_from_frontmatter_then_first_heading_test() {
     == Some("F")
   assert markdown.title_of(markdown.parse("intro\n\n## two\n\n# H\n"))
     == Some("H")
+  assert markdown.title_of(markdown.parse("intro\n\n## two\n")) == None
   assert markdown.title_of(markdown.parse("just text\n")) == None
+}
+
+pub fn a_document_is_named_by_its_title_else_heading_else_first_words_test() {
+  assert markdown.name_of(markdown.parse("---\ntitle: F\n---\n## H\n"))
+    == Some("F")
+  assert markdown.name_of(markdown.parse("intro\n\n## two\n")) == Some("two")
+  assert markdown.name_of(markdown.parse("just text\n")) == Some("just text")
+  assert markdown.name_of(markdown.parse(
+      "**Bold** start with [a link](https://x.example) and `code`\nsecond line\n",
+    ))
+    == Some("Bold start with a link and code")
+  let long = string.repeat("字", 80)
+  assert markdown.name_of(markdown.parse(long <> "\n"))
+    == Some(string.repeat("字", 60) <> "…")
+  assert markdown.name_of(markdown.parse("---\n\n- item\n")) == None
+  assert markdown.name_of(markdown.parse("")) == None
 }
 
 pub fn asset_refs_are_exactly_the_content_addressed_ones_test() {

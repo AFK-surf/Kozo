@@ -209,3 +209,65 @@ test "⌘K in a block with nothing selected opens the palette" {
   debug_assert(app.palette.untracked(), "the palette is open")
   t.dispose()
 }
+
+test "the open document's menu renames, moves and trashes it where it is seen" {
+  for size in [(1440.0, 900.0), (390.0, 844.0)] {
+    let (app, _) = mock_app()
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=size.0, h=size.1, theme=lg::ui_theme)
+    t.frames(20)
+    let path = match app.meta.untracked() {
+      Some(m) => m.path
+      None => ""
+    }
+    debug_assert(path != "", "a document is open")
+    let opener = t.all(view::Role::Button, label="Document")
+    debug_assert(opener.length() == 1, "one Document button: \{opener.length()}")
+    t.click(view::Role::Button, label="Document")
+    t.frames(30)
+    debug_assert(app.doc_menu.untracked(), "its menu opened")
+    lg::assert_apple_ui(t, label="kozo_document_menu", allow_large_overlay=true)
+    let rename = t.all(view::Role::Button, has="Rename or move")
+    debug_assert(rename.length() == 1, "Rename or move: \{rename.length()}")
+    t.click(view::Role::Button, has="Rename or move")
+    t.frames(30)
+    debug_assert(app.sheet.untracked() == SheetKind::Move && !app.doc_menu.untracked(), "the move sheet")
+    app.sheet.set(SheetKind::NoSheet)
+    t.frames(20)
+    t.click(view::Role::Button, label="Document")
+    t.frames(30)
+    t.click(view::Role::Button, has="Move to trash")
+    t.frames(30)
+    let gone = match app.meta.untracked() {
+      Some(m) => m.path != path
+      None => true
+    }
+    debug_assert(gone, "trashed: another one is open")
+    debug_assert(app.trash.untracked().length() >= 0, "trash")
+    t.dispose()
+  }
+}
+
+test "a new document's first words name it in the list once saved" {
+  let (t, app) = writing("")
+  app.new_doc()
+  t.frames(20)
+  let path = match app.meta.untracked() {
+    Some(m) => m.path
+    None => ""
+  }
+  app.doc.set_caret(0, 0)
+  app.settle()
+  t.frames(3)
+  t.type_text("Morning notes on paper")
+  t.frames(2)
+  app.flush()
+  t.frames(20)
+  let mut named = ""
+  for d in app.docs.untracked() {
+    if d.path == path {
+      named = d.title
+    }
+  }
+  debug_assert(named == "Morning notes on paper", "listed as: \{named} (\{path})")
+  t.dispose()
+}

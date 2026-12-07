@@ -295,3 +295,15 @@ test "pasted Markdown of several blocks becomes those blocks" {
   soft.type_text(0, "a\n", 2)
   debug_assert(soft.blocks.length() == 1, "one block")
 }
+
+test "a document is named by its title, else its first heading, else its first words" {
+  debug_assert(EditDoc::open("## Second level\n\nwords\n").title() == "Second level", "any heading")
+  debug_assert(EditDoc::open("**Bold** start with [a link](https://x.example) and `code`\nmore\n").title() == "Bold start with a link and code", EditDoc::open("**Bold** start with [a link](https://x.example) and `code`\nmore\n").title())
+  let long = StringBuilder::new()
+  for _ in 0..<80 {
+    long.write_string("字")
+  }
+  let cut = EditDoc::open(long.to_string() + "\n").title()
+  debug_assert(cut.ends_with("…") && cut.length() == 60 * 3 + "…".length(), cut)
+  debug_assert(EditDoc::open("---\n\n- item\n").title() == "", "nothing to name it by")
+}

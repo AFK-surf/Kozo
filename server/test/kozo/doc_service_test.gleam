@@ -149,7 +149,7 @@ pub fn external_files_are_documents_and_reading_never_writes_test() {
   assert list.map(detailed, fn(s) { #(s.path, s.title, s.font, s.tags) })
     == [
       #("Inbox/My Note.md", "From outside", None, []),
-      #("plain.md", "plain", None, []),
+      #("plain.md", "no heading", None, []),
       #("tagged.md", "Titled", Some(markdown.Mono), ["x"]),
     ]
 
@@ -454,7 +454,11 @@ pub fn search_matches_substrings_in_any_script_test() {
   // ASCII letters match in either case; the title counts and comes first.
   let assert Ok([hit]) = service.search(w.ws, "quick BROWN", 10)
   assert hit.path == "en.md" && hit.count == 1
-  mem_storage.plant(w.tree, "mentions.md", "about writing, writing, writing\n")
+  mem_storage.plant(
+    w.tree,
+    "mentions.md",
+    "# Notes\n\nabout writing, writing, writing\n",
+  )
   let assert Ok([first, second]) = service.search(w.ws, "writing", 10)
   assert first.path == "en.md" && first.title_match
   assert second.path == "mentions.md" && second.count == 3
