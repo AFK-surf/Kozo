@@ -1,0 +1,52 @@
+# AGENTS.md — `AFK-surf/Kozo` Engineering & Architecture Rules
+
+Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this file concise (rules only, no progress logs).
+
+## 1. Non-Negotiable Architecture Invariants
+
+1. **Zero External Services**:
+   - Never add PostgreSQL, Redis, S3/MinIO, SQLite NIF, Mnesia, or DETS.
+   - Control plane (users, hashed sessions/PATs, workspaces, members, invites, encrypted SSH keys, public shares) uses pure OTP `GenServer` + `ETS` + checksummed `datasync` WAL + atomic snapshot. Audit log is a separate rotating file.
+   - Document index and search are 100% derived from the storage directory and rebuilt on demand (`binary:match` in-memory scan).
+
+2. **Open Files as Source of Truth**:
+   - Workspace layout is identical across Local FS and SSH: `<folder>/<slug>.md`, `assets/<sha256[0..2]>/<sha256>.<ext>`, `.trash/`.
+   - Document `rev` (ETag) is `sha256(file_bytes)`; `updated_at` is `stat.mtime`. Never persist mutable revision counters inside Markdown files.
+   - Listing or reading external `.md` files without a frontmatter `id` MUST NOT mutate them; derive a deterministic read-only ID from path and only write a ULID on first mutation or public share.
+
+3. **Unified 8-Primitive `Storage` & OTP `ssh_sftp` Only**:
+   - All storage I/O goes through one minimal interface (`list`, `stat`, `read_range`, `read_all`, `write_atomic`, `delete`, `mkdir_p`, `test_connection`) with two implementations: `LocalFs` and `OtpSsh`.
+   - `OtpSsh` uses OTP `:ssh` + `:ssh_sftp` strictly (never assume remote shell/bash — must work on `rsync.net`).
+   - Prefer OTP 29's native `posix-rename@openssh.com` atomic rename; keep `write .tmp -> delete -> rename` + crash recovery only as fallback for servers without `posix-rename`.
+   - Deploy-key only (server-generated Ed25519 per workspace, encrypted at rest with master key via OTP `:crypto` AES-256-GCM, host key TOFU-pinned, key rotation supported). Never accept user passwords or user-pasted private keys.
+   - SSRF protection shared by `OtpSsh` and `asset.import_url`: resolve DNS once, reject RFC1918/loopback/link-local/metadata IPs, connect directly to the resolved IP.
+   - One SSH connection per workspace with bounded concurrent SFTP channels (semaphore).
+
+4. **Agent-First Mechanical Parity (`ops.gleam`)**:
+   - Every user-facing capability MUST be declared once in `server/src/kozo/ops.gleam`, which projects REST (`/api/v1/*`), OpenAPI 3.1 (`/api/v1/openapi.json`), and MCP Streamable HTTP (`/mcp` tools).
+   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, GitHub OAuth callbacks, `/s/<token>` public share, and raw media byte streaming).
+   - Web UI calls only registered ops + SSE (`/api/v1/workspaces/:ws/events`).
+
+5. **Closed 11-Block Markdown & Lossless Preservation**:
+   - Document block set is strictly closed: `Paragraph`, `Heading(1..6)`, `BulletItem`, `OrderedItem`, `CheckItem`, `Blockquote`, `CodeBlock`, `Divider`, `Image`, `Video` (`![](assets/….<video-ext>)`), and `RawBlock`.
+   - Unknown Markdown constructs stay in `RawBlock` verbatim. Unedited blocks keep their original source slice (`serialize(parse(md)) == md`).
+   - Gleam (backend/share SSR) and Pion (frontend) Markdown parsers MUST pass the shared golden corpus in `spec/markdown-golden/` in CI.
+
+6. **Invar Top-Tier Minimalist UI & Apple Two-Layer Craft**:
+   - Content canvas is 100% solid paper (`lg::surface()`, Light/Dark/Sepia) — NEVER put Liquid Glass on prose/editor/cards/sidebar content.
+   - All floating chrome (vanishing top bar, `Cmd+K` palette, drawer, menus, dialogs) MUST use `invar/packages/lg` components. Zero hand-rolled `paint::Glass::liquid` outside `invar` (enforced by static audit).
+   - Never run blocking IO on the render thread (`ui::Worker` + `#render_thread`).
+   - Every UI test suite MUST run `lg::assert_apple_ui(t, label=...)`.
+   - Three self-hosted font presets (`sans`, `serif`, `mono`) with sliced CJK WOFF2 and Invar `setCjkFace` (`pwid` + weight compensation). No external font CDN.
+   - Every visible UI change MUST include offscreen PNG evidence (`film::picture` / `invar shot`) verified visually before merge.
+
+7. **Toolchain & CI Hard Limits**:
+   - **`beamc`**: ALWAYS use prebuilt release binary **`AFK-surf/beamc` `v2026.12.7`** (`scripts/fetch-beamc.sh`). NEVER build `beamc` from Rust source locally or in CI.
+   - **CI `< 3 minutes` hard cap**: Single job in `.github/workflows/ci.yml` (`timeout-minutes: 3`, warn if `> 60s`). NEVER split jobs or add matrix shards to bypass the timeout; parallelize orthogonal lanes inside the single job and cache toolchains (`beamc v2026.12.7`, `pion`, `gleam`, `otp`, `apt`).
+   - **Pinned baseline**: `invar` `7ede783448ad7564eece8f5752a4d32d3aad6011`, `pion` `e5eaa5e0c82ea9c66d0163b7a7ed7a66022477f0`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.7`.
+
+## 2. PR & Git Hygiene
+- Branch off `origin/main` (`feat/<track>-<topic>`), open a PR, and wait for Architect review + green CI before merge. Never push directly to `main`.
+- Commit author: use `--author="He Yang <6104981+losfair@users.noreply.github.com>"` (never bot identity).
+- Never include real internal emails, tokens, or secrets in code, tests, fixtures, or PR comments (use `lin@example.com`).
+- Inner-loop tests MUST target the single affected test file/package (10–30s); run full workspace checks once before push.

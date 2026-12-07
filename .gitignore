@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+_build/
+dist/
+out/
+.pion/
+.beamc-cache/
+.cache/
+*.beam
+*.o
+*.wasm
+
+# Local runtime & secrets
+data/
+.env
+.env.*
+*.key
+*.pem
+
+# OS & editor
+.DS_Store
+*.swp
+*~
