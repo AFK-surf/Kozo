@@ -62,9 +62,15 @@ fi
 crypto_libs=("$libcrypto")
 if [ -z "${KOZO_LIBCRYPTO:-}" ]; then
   undefined="$(nm -u "$libcrypto" 2> /dev/null || true)"
-  for pair in ZSTD_:zstd deflate:z BrotliEncoder:brotlienc BrotliDecoder:brotlidec Brotli:brotlicommon; do
+  for pair in ZSTD_:zstd deflate:z BrotliEncoder:brotlienc BrotliDecoder:brotlidec Brotli:brotlicommon \
+    jent_:jitterentropy; do
     if grep -q " U ${pair%%:*}" <<< "$undefined"; then
-      crypto_libs+=("$(${CC:-cc} ${KOZO_NIF_CFLAGS:-} -print-file-name="lib${pair#*:}.a")")
+      lib="$(${CC:-cc} ${KOZO_NIF_CFLAGS:-} -print-file-name="lib${pair#*:}.a")"
+      if [ ! -f "$lib" ]; then
+        echo "build-server-beamc: $libcrypto needs lib${pair#*:}.a, which is not installed" >&2
+        exit 1
+      fi
+      crypto_libs+=("$lib")
     fi
   done
 fi
