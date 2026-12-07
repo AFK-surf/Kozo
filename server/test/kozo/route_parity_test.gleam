@@ -24,8 +24,8 @@ const allowed_infra = [
   // (`router.server_prefixes`) is one of its files or its page
   "GET /",
   // sign-in providers' web flow (`kozo/auth/provider`) and the web session
-  "GET /auth/{provider}", "GET /auth/{provider}/callback", "POST /auth/refresh",
-  "POST /auth/logout",
+  "GET /auth/{provider}", "GET /auth/{provider}/callback", "POST /auth/password",
+  "POST /auth/refresh", "POST /auth/logout",
   // public share (`/s/{token}` also answers `/s/<token>.md`)
   "GET /s/{token}", "GET /s/{token}/assets/{hash}",
   // raw media bytes, streamed: upload and Range download

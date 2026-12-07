@@ -323,7 +323,7 @@ def walk(port, label, image_side=700):
     c = Client(port)
     web_app(c, label)
     providers = c.json("GET", "/api/v1/auth/providers")
-    if providers != {"providers": [{"id": "github", "label": "GitHub", "login_url": "/auth/github"}]}:
+    if providers != {"providers": [{"id": "github", "label": "GitHub", "kind": "oauth", "login_url": "/auth/github"}]}:
         fail(f"{label} auth.providers: {providers}")
     # GitHub sign-in: the redirect carries a state, the callback trades the code.
     status, h, _ = c.request("GET", "/auth/github?return_to=/")
@@ -382,7 +382,33 @@ def walk(port, label, image_side=700):
     ok(f"{label} PAT + MCP doc_list / doc_get")
 
 
-def serve(work, env, label, image_side=700):
+def password_walk(port, label, storage_dir):
+    """Zero configuration: no provider and no KOZO_PASSWORD, so the first start made
+    `.kozo/password` (plain text) and password sign-in is the way in."""
+    with open(os.path.join(storage_dir, ".kozo", "password"), "rb") as f:
+        stored = f.read()
+    secret = stored.decode().rstrip("\r\n")
+    if not stored.endswith(b"\n") or len(secret) < 16 or re.search(r"[\s{}\"]", secret):
+        fail(f"{label} .kozo/password is not one plain password line: {stored!r}")
+    c = Client(port)
+    providers = c.json("GET", "/api/v1/auth/providers")
+    if providers != {"providers": [{"id": "password", "label": "Password", "kind": "password",
+                                    "login_url": "/auth/password"}]}:
+        fail(f"{label} auth.providers: {providers}")
+    c.json("POST", "/auth/password", {"password": secret + "x"}, want=401)
+    if "kozo_access" in c.cookies:
+        fail(f"{label} a wrong password set cookies")
+    user = c.json("POST", "/auth/password", {"password": secret})["user"]
+    if "kozo_access" not in c.cookies or "kozo_refresh" not in c.cookies:
+        fail(f"{label} password sign-in set no cookie pair: {c.cookies}")
+    me = c.json("GET", "/api/v1/auth/me")["user"]
+    if me["id"] != user["id"] or [i["provider"] for i in me["identities"]] != ["password"]:
+        fail(f"{label} auth.me after password sign-in: {me}")
+    ok(f"{label} zero config: .kozo/password generated, wrong password 401, "
+       f"right one signs {me['id'][:8]}… in, auth.me 200")
+
+
+def serve(work, env, label, image_side=700, walker=None):
     port = free_port()
     env = dict(env, KOZO_PORT=str(port))
     log = open(os.path.join(os.path.dirname(work), label.rstrip(":/") + ".log"), "wb")
@@ -399,7 +425,7 @@ def serve(work, env, label, image_side=700):
         if proc.poll() is not None:
             log.close()
             fail(f"{label} kozo serve exited: {open(log.name, 'rb').read()[-2000:]!r}")
-        walk(port, label, image_side)
+        (walker or walk)(port, label, image_side)
         proc.terminate()
         if proc.wait(10) != 0:
             fail(f"{label} SIGTERM exit status {proc.returncode}")
@@ -472,6 +498,11 @@ def main():
     daemon = None
     try:
         print(f"e2e: {exe} alone in {work}", flush=True)
+        zero = f"{top}/zero-config-storage"
+        zero_env = {"HOME": home, "PATH": "/usr/bin:/bin", "KOZO_STORAGE": f"local://{zero}"}
+        serve(work, zero_env, "zero-config", walker=lambda port, label, _: password_walk(port, label, zero))
+        if "generated a password in" not in open(f"{top}/zero-config.log", errors="replace").read():
+            fail("zero-config: no notice of the generated .kozo/password")
         for storage in storages:
             if storage == "local":
                 serve(work, dict(base_env, KOZO_STORAGE=f"local://{top}/local-storage"), "local://")

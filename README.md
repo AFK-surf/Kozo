@@ -4,7 +4,7 @@ Kozo（楮纸）是一款极简、沉浸式、Agent-First 的多租户写作应�
 - **前端**：Pion + Invar（Web `wasm32` + WebGL2，实色纸面 + 悬浮液态玻璃岛，中英文顶级排版）
 - **后端**：Gleam + `beamc`（单原生可执行文件，零外部数据库/缓存，无状态进程）
 - **存储**：本地文件系统、OTP 原生 `ssh_sftp`（兼容普通 Linux/macOS 与 `rsync.net`）或 S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO；纯 Gleam SigV4，无 SDK），开放 Markdown + 内容寻址媒体目录即真相源
-- **认证与多租户**：GitHub OAuth + 多 Workspace（`owner` / `admin` / `member`）
+- **认证与多租户**：零配置实例密码登录 / GitHub OAuth + 多 Workspace（`owner` / `admin` / `member`）
 - **Agent-First**：`ops.gleam` 单一操作注册表自动投影 REST / OpenAPI / MCP，人类与 Agent 100% 能力对等
 
 详见 [`DESIGN.md`](DESIGN.md) 与 [`AGENTS.md`](AGENTS.md)。
@@ -20,13 +20,22 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 chmod +x kozo-linux-amd64 && mv kozo-linux-amd64 /usr/local/bin/kozo
 ```
 
+**Zero configuration**
+
+```sh
+kozo serve        # storage local://$HOME/.kozo; sign in at http://127.0.0.1:8080 with the password in
+cat ~/.kozo/.kozo/password     # generated on the first start (stderr says where)
+```
+
+With no other sign-in provider configured, Kozo signs in with one instance password: `KOZO_PASSWORD` if set, else the plain-text file `.kozo/password` of the storage (created with a random password on the first start; edit it to change the password, no restart needed). It signs in one account, the instance owner.
+
 **Local disk**
 
 ```sh
 KOZO_STORAGE=local:///var/lib/kozo \
 KOZO_PUBLIC_URL=https://kozo.example.com \
-KOZO_GITHUB_CLIENT_ID=... KOZO_GITHUB_CLIENT_SECRET=... \
-kozo serve
+KOZO_PASSWORD='a long passphrase' \
+kozo serve        # or KOZO_GITHUB_CLIENT_ID=... KOZO_GITHUB_CLIENT_SECRET=... for GitHub sign-in
 ```
 
 **SSH / SFTP** (any OpenSSH server or `rsync.net`; only SFTP is used, never a shell)
@@ -65,6 +74,7 @@ Any number of `kozo serve` replicas may share one storage. `kozo smoke` checks t
 | `KOZO_STORAGE` | `local://$HOME/.kozo` | `local:///path`, `ssh://user@host[:port]/path` or `s3://bucket[/prefix]` |
 | `KOZO_BIND` / `KOZO_PORT` | `127.0.0.1` / `8080` | where it listens (put TLS in front: a reverse proxy) |
 | `KOZO_PUBLIC_URL` | `http://<bind>:<port>` | the URL browsers use; OAuth callbacks and share links are built from it |
+| `KOZO_PASSWORD` | — | the instance password, used as it is; without it, password sign-in is on only when no other provider is configured, with `.kozo/password` of the storage |
 | `KOZO_GITHUB_CLIENT_ID` / `KOZO_GITHUB_CLIENT_SECRET` | — | GitHub sign-in; off without them |
 | `KOZO_SSH_KEY_FILE` or `KOZO_SSH_KEY` | — | the operator's key for `ssh://` (file, or the key text) |
 | `KOZO_SSH_HOST_KEY_FP` | — | required for `ssh://`: the server's `SHA256:` fingerprint |

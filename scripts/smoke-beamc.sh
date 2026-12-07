@@ -101,7 +101,7 @@ status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$base/api/v1/auth/me")"
 if [ "$status" != 401 ]; then fail "anonymous GET /api/v1/auth/me: HTTP $status, expected 401"; fi
 echo "PASS http anonymous GET /api/v1/auth/me is 401"
 check "GET /api/v1/auth/providers" \
-  'json.loads(body) == {"providers": [{"id": "github", "label": "GitHub", "login_url": "/auth/github"}]}' \
+  'json.loads(body) == {"providers": [{"id": "github", "label": "GitHub", "kind": "oauth", "login_url": "/auth/github"}]}' \
   "$base/api/v1/auth/providers"
 location="$(curl -sS -m 10 -o /dev/null -w '%{http_code} %{redirect_url}' "$base/auth/github")" || fail "/auth/github: no answer"
 case "$location" in

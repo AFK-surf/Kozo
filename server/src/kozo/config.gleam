@@ -42,6 +42,10 @@ pub type Config {
     github_authorize_url: Option(String),
     github_token_url: Option(String),
     github_api_url: Option(String),
+    /// `KOZO_PASSWORD`: the instance password, used as it is.  Without it,
+    /// password sign-in is on only when no other provider is configured,
+    /// with the password in `.kozo/password` of the storage.
+    password: Option(String),
   )
 }
 
@@ -79,6 +83,7 @@ pub fn load() -> Config {
     github_authorize_url: optional("KOZO_GITHUB_AUTHORIZE_URL"),
     github_token_url: optional("KOZO_GITHUB_TOKEN_URL"),
     github_api_url: optional("KOZO_GITHUB_API_URL"),
+    password: optional("KOZO_PASSWORD"),
   )
 }
 

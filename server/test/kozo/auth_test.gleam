@@ -545,6 +545,8 @@ pub fn providers_are_listed_test() {
       decode.list({
         use id <- decode.field("id", decode.string)
         use label <- decode.field("label", decode.string)
+        use kind <- decode.field("kind", decode.string)
+        assert kind == "oauth"
         use url <- decode.field("login_url", decode.string)
         decode.success(#(id, label, url))
       }),
