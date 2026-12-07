@@ -97,13 +97,31 @@ pub fn ensure(index: Index, ws: Workspace) -> Result(Bool, index.IndexError) {
         ])
       {
         Ok(redis.Simple(_)) -> {
-          process.spawn_unlinked(fn() { run(index, ws) })
+          process.spawn_unlinked(fn() { build(index, ws) })
           Nil
         }
         _ -> Nil
       }
   }
   ready
+}
+
+/// The first build, unless another one finished while this one was being
+/// started (it saw the state before that build set it): then nothing is
+/// walked again.
+fn build(
+  index: Index,
+  ws: Workspace,
+) -> Result(Option(Outcome), ReconcileError) {
+  locked(index, ws, fn(lock, token) {
+    case index.ready(index, ws.key) {
+      Ok(True) -> {
+        let _ = redis.command(index.client, ["DEL", index.cooldown_key(ws.key)])
+        Ok(None)
+      }
+      _ -> reconcile(index, ws, lock, token) |> result.map(Some)
+    }
+  })
 }
 
 /// Build or reconcile the workspace's index from its storage, holding the
