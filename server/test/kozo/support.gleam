@@ -1,0 +1,101 @@
+//// Helpers shared by the tests.
+
+import gleam/int
+import gleam/list
+import gleam/option.{Some}
+import kozo/app
+import kozo/auth/context
+import kozo/auth/github
+import kozo/auth/session
+import kozo/auth/users
+import kozo/config
+import kozo/storage/local_fs
+import kozo/storage/port.{type Storage}
+
+@external(erlang, "kozo_test_ffi", "tmp_dir")
+pub fn tmp_dir() -> String
+
+@external(erlang, "kozo_test_ffi", "unique")
+pub fn unique() -> String
+
+@external(erlang, "kozo_test_ffi", "append")
+pub fn append(path: String, bytes: BitArray) -> Nil
+
+@external(erlang, "kozo_test_ffi", "write_bytes")
+pub fn write_bytes(path: String, bytes: BitArray) -> Nil
+
+@external(erlang, "kozo_test_ffi", "read_bytes")
+pub fn read_bytes(path: String) -> BitArray
+
+@external(erlang, "kozo_test_ffi", "size")
+pub fn file_size(path: String) -> Int
+
+@external(erlang, "kozo_test_ffi", "symlink")
+pub fn symlink(target: String, link: String) -> Nil
+
+@external(erlang, "kozo_test_ffi", "sleep")
+pub fn sleep(ms: Int) -> Nil
+
+/// `[from, from + 1, ..., to]`.
+pub fn seq(from: Int, to: Int) -> List(Int) {
+  int.range(from: to, to: from - 1, with: [], run: list.prepend)
+}
+
+/// Fresh services on a temporary local storage, with GitHub at
+/// `github_url`.
+pub fn services_with(github_url: String) -> context.Services {
+  let assert Ok(storage) = local_fs.open(tmp_dir())
+  services_on(storage, github_url)
+}
+
+/// Services on an existing storage, as a (re)started server builds them.
+pub fn services_on(storage: Storage, github_url: String) -> context.Services {
+  let assert Ok(services) =
+    app.services(
+      storage,
+      config.Config(
+        ..config.load(),
+        public_url: "https://kozo.test",
+        github_client_id: "cid",
+        github_client_secret: "csecret",
+        github_authorize_url: Some(github_url <> "/login/oauth/authorize"),
+        github_token_url: Some(github_url <> "/login/oauth/access_token"),
+        github_api_url: Some(github_url <> "/api"),
+      ),
+    )
+  services
+}
+
+pub fn services() -> context.Services {
+  services_with("http://127.0.0.1:9")
+}
+
+/// Sign a GitHub profile in directly (no OAuth round trip).
+pub fn sign_in(
+  services: context.Services,
+  github_id: Int,
+  login: String,
+) -> session.Pair {
+  let assert Ok(#(_, pair)) =
+    github.sign_in(
+      services,
+      github.Profile(github_id, login, login, login <> "@example.com", ""),
+    )
+  pair
+}
+
+/// The context a web request with this sign-in gets, without HTTP.
+pub fn ctx(
+  services: context.Services,
+  pair: session.Pair,
+) -> context.AuthContext {
+  let anon = context.anonymous(services)
+  let assert Ok(access) = session.check_access(services.keys, pair.access)
+  let assert Ok(user) = users.get(services.control, access.user_id)
+  context.AuthContext(
+    ..anon,
+    user: Some(user),
+    via: context.WebSession(access.sid),
+    token_scopes: context.all_scopes,
+  )
+}

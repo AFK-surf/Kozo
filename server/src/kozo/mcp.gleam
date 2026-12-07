@@ -9,6 +9,7 @@ import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import kozo/auth/context.{type AuthContext}
 import kozo/ops
 import kozo/version
 
@@ -20,11 +21,11 @@ type Message {
 }
 
 /// Answer one message: the HTTP status and the JSON body, if any.
-pub fn handle(body: String) -> #(Int, Option(Json)) {
+pub fn handle(body: String, ctx: AuthContext) -> #(Int, Option(Json)) {
   case json.parse(body, message_decoder()) {
     Ok(Message(id: None, ..)) -> #(202, None)
     Ok(Message(id: Some(id), method:, params:)) ->
-      case call(method, params) {
+      case call(method, params, ctx) {
         Ok(result) -> #(200, Some(reply(id, "result", result)))
         Error(#(code, text)) -> #(200, Some(failure(id, code, text)))
       }
@@ -51,12 +52,16 @@ fn message_decoder() -> decode.Decoder(Message) {
   decode.success(Message(id:, method:, params:))
 }
 
-fn call(method: String, params: Dynamic) -> Result(Json, #(Int, String)) {
+fn call(
+  method: String,
+  params: Dynamic,
+  ctx: AuthContext,
+) -> Result(Json, #(Int, String)) {
   case method {
     "initialize" -> Ok(initialize(params))
     "ping" -> Ok(json.object([]))
     "tools/list" -> Ok(json.object([#("tools", json.array(ops.all(), tool))]))
-    "tools/call" -> call_tool(params)
+    "tools/call" -> call_tool(params, ctx)
     _ -> Error(#(-32_601, "method not found: " <> method))
   }
 }
@@ -96,7 +101,10 @@ fn tool(op: ops.Op) -> Json {
   ])
 }
 
-fn call_tool(params: Dynamic) -> Result(Json, #(Int, String)) {
+fn call_tool(
+  params: Dynamic,
+  ctx: AuthContext,
+) -> Result(Json, #(Int, String)) {
   let decoder = {
     use name <- decode.field("name", decode.string)
     use args <- decode.optional_field(
@@ -114,18 +122,20 @@ fn call_tool(params: Dynamic) -> Result(Json, #(Int, String)) {
     ops.find_tool(name)
     |> result.replace_error(#(-32_602, "unknown tool: " <> name)),
   )
-  case op.run(args) {
+  case ops.execute(op, ctx, args) {
     Ok(value) ->
       json.object([
         #("content", text_content(json.to_string(value))),
         #("structuredContent", value),
         #("isError", json.bool(False)),
       ])
-    Error(ops.InvalidArgument(message)) ->
+    Error(failure) -> {
+      let #(_, code, message) = ops.failure_status(failure)
       json.object([
-        #("content", text_content(message)),
+        #("content", text_content(code <> ": " <> message)),
         #("isError", json.bool(True)),
       ])
+    }
   }
 }
 

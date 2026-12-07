@@ -27,12 +27,12 @@ native=(env -i HOME="$WORK" TMPDIR="$WORK" PATH=/usr/bin:/bin)
 
 if [ -n "$(find "$OUT" -name 'beam.smp*')" ]; then fail "the release contains an Erlang VM"; fi
 
-# crypto, ssh_sftp, ssl
+# crypto, ssh_sftp, ssl, and the stateless control plane over OtpSsh
 "${native[@]}" timeout 60 "$OUT/kozo" smoke | tee "$WORK/smoke.log"
 if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$OUT/kozo.exe")" "$WORK/smoke.log"; then
   fail "the checks did not run in kozo.exe"
 fi
-if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 3 ]; then fail "expected 3 passing checks"; fi
+if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 4 ]; then fail "expected 4 passing checks"; fi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
@@ -65,6 +65,13 @@ check "POST /mcp tools/list" \
   '[t["name"] for t in json.loads(body)["result"]["tools"]].count("system_health") == 1' \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$base/mcp"
+
+status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$base/api/v1/auth/me")" || fail "auth.me: no answer"
+if [ "$status" != 401 ]; then fail "anonymous GET /api/v1/auth/me: HTTP $status, expected 401"; fi
+echo "PASS http anonymous GET /api/v1/auth/me is 401"
+# Stateless: the only state is the instance storage (default local://$HOME/.kozo).
+if [ ! -s "$WORK/.kozo/.kozo/signing_key.json" ]; then fail "no signing key in the instance storage"; fi
+echo "PASS storage signing key created in KOZO_STORAGE"
 
 kill -TERM "$server_pid"
 for _ in $(seq 1 50); do

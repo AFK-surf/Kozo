@@ -1,9 +1,9 @@
 %% The checks behind `kozo smoke`.  Each one asserts by matching, so any
 %% deviation crashes the check's process and is reported with its stack.
 -module(kozo_smoke).
--export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0]).
+-export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0, sftp_server/0, stop_sftp_server/1]).
 
-%% ssh key callbacks: keys stay in memory, as the workspace deploy keys will.
+%% ssh key callbacks: keys stay in memory, as the instance SSH key does.
 -behaviour(ssh_server_key_api).
 -behaviour(ssh_client_key_api).
 -export([host_key/2, is_auth_key/3, user_key/2, is_host_key/5, add_host_key/4]).
@@ -109,6 +109,27 @@ ssh_sftp(Root) ->
     ok = ssh:close(Conn),
     ok = ssh:stop_daemon(Daemon),
     {ok, <<"ed25519 auth, host pinning, write/pread/rename/list/delete over ssh:daemon">>}.
+
+%% An SFTP server for the control-plane check: {Server, Port, HostFingerprint,
+%% ClientPrivateKey}.
+sftp_server() ->
+    ok = logger:set_primary_config(level, warning),
+    {ok, _} = application:ensure_all_started(ssh),
+    Root = scratch_dir(),
+    [HostKey, UserKey] = [public_key:generate_key({namedCurve, ed25519}) || _ <- [1, 2]],
+    {ok, Daemon} = ssh:daemon(?LOOPBACK, 0, [
+        {key_cb, {?MODULE, [{host, HostKey}, {authorized, public(UserKey)}]}},
+        {auth_methods, "publickey"},
+        {subsystems, [ssh_sftpd:subsystem_spec([{root, Root}])]}
+    ]),
+    {ok, Info} = ssh:daemon_info(Daemon),
+    Fp = list_to_binary(ssh:hostkey_fingerprint(sha256, public(HostKey))),
+    {{Daemon, Root}, proplists:get_value(port, Info), Fp, UserKey}.
+
+stop_sftp_server({Daemon, Root}) ->
+    ok = ssh:stop_daemon(Daemon),
+    _ = file:del_dir_r(Root),
+    nil.
 
 ssl() ->
     {ok, _} = application:ensure_all_started(ssl),
