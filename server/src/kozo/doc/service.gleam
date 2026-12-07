@@ -30,7 +30,41 @@ pub type Workspace {
     /// shares) can follow them.
     moved: fn(List(#(String, String))) -> Nil,
     now_ms: fn() -> Int,
+    /// Told of every change to the documents and folders, after the storage
+    /// took it (`kozo/index`); `no_index` when there is no index.
+    index: Indexer,
   )
+}
+
+/// What keeps a derived index (`kozo/index`, Redis) in step with the
+/// storage.  The storage is the only source of truth: every hook runs after
+/// the storage took the change, must not block, and cannot fail the change.
+pub type Indexer {
+  Indexer(
+    /// False for `no_index`: nothing extra is read for it.
+    enabled: Bool,
+    /// This document was written (or moved or restored here).
+    put: fn(Doc) -> Nil,
+    /// These documents are gone.
+    drop: fn(List(String)) -> Nil,
+    /// These folders exist (with their parents).
+    folders: fn(List(String)) -> Nil,
+    /// These folders are gone.
+    drop_folders: fn(List(String)) -> Nil,
+  )
+}
+
+pub const no_index =
+  Indexer(
+    enabled: False,
+    put: ignore,
+    drop: ignore,
+    folders: ignore,
+    drop_folders: ignore,
+  )
+
+fn ignore(_: a) -> Nil {
+  Nil
 }
 
 /// A workspace on the system clock.
@@ -40,7 +74,14 @@ pub fn workspace(
   notify: fn(Event) -> Nil,
   moved: fn(List(#(String, String))) -> Nil,
 ) -> Workspace {
-  Workspace(key:, storage:, notify:, moved:, now_ms: system_now_ms)
+  Workspace(
+    key:,
+    storage:,
+    notify:,
+    moved:,
+    now_ms: system_now_ms,
+    index: no_index,
+  )
 }
 
 /// A file as a directory listing shows it: nothing was read.
@@ -157,14 +198,19 @@ fn checked(at: String) -> Result(String, DocError) {
 
 // --- reading -----------------------------------------------------------------
 
-/// Every document in `folder` and below (`""` for all), by path: one
-/// directory listing per folder, no file is read.
-pub fn list(ws: Workspace, folder: String) -> Result(List(Entry), DocError) {
-  use folder <- result.try(
-    path.check_folder(folder) |> result.map_error(Invalid),
+/// Every folder and document of the workspace, by path: one directory
+/// listing per folder, no file is read.  Linear in the whole workspace, so
+/// never on a request's path (AGENTS.md §1.1): only the index's build and
+/// reconciliation (`kozo/index/reconcile`) and the whole-workspace export
+/// call it (`scripts/ci-policy/kozo_rules.py` checks).
+pub fn scan_all(
+  ws: Workspace,
+) -> Result(#(List(Folder), List(Entry)), DocError) {
+  use #(folders, docs) <- result.map(walk(ws.storage, "", 0))
+  #(
+    list.sort(folders, fn(a, b) { string.compare(a.path, b.path) }),
+    list.sort(docs, by_path),
   )
-  use #(_, found) <- result.map(walk(ws.storage, folder, 0))
-  list.sort(found, by_path)
 }
 
 fn by_path(a: Entry, b: Entry) -> order.Order {
@@ -196,16 +242,15 @@ pub const max_page = 500
 /// are the storages' own (in-flight writes), so it is not one of those.
 pub const folder_marker = ".keep"
 
-/// A page of `folder`: with `recursive` the whole tree below it (one
-/// listing per folder), otherwise only its own folders and documents, from
-/// one directory listing (on S3 one `delimiter=/` listing, never the keys
-/// below).  Folders come before documents, each by path; `limit` (1 to
-/// `max_page`) items after `cursor` (the `next_cursor` of the page before),
-/// or all of them without a limit.  No file is read.
+/// A page of `folder`'s own folders and documents, from one directory
+/// listing (on S3 one `delimiter=/` listing, never the keys below); the
+/// folders below it are never listed (the whole tree is the index's,
+/// `kozo/index`).  Folders come before documents, each by path; `limit` (1
+/// to `max_page`) items after `cursor` (the `next_cursor` of the page
+/// before), or all of them without a limit.  No file is read.
 pub fn list_page(
   ws: Workspace,
   folder folder: String,
-  recursive recursive: Bool,
   limit limit: Option(Int),
   cursor cursor: Option(String),
 ) -> Result(Page, DocError) {
@@ -213,15 +258,8 @@ pub fn list_page(
     path.check_folder(folder) |> result.map_error(Invalid),
   )
   use after <- result.try(parse_cursor(cursor))
-  use limit <- result.try(case limit {
-    Some(n) if n < 1 || n > max_page ->
-      Error(Invalid("`limit` must be 1 to " <> int.to_string(max_page)))
-    _ -> Ok(limit)
-  })
-  use #(folders, docs) <- result.map(case recursive {
-    True -> walk(ws.storage, folder, 0)
-    False -> children(ws.storage, folder)
-  })
+  use limit <- result.try(check_limit(limit))
+  use #(folders, docs) <- result.map(children(ws.storage, folder))
   let items =
     list.append(
       list.sort(folders, fn(a, b) { string.compare(a.path, b.path) })
@@ -264,6 +302,15 @@ pub fn list_page(
   )
 }
 
+/// `limit` as `list_page` takes it.
+pub fn check_limit(limit: Option(Int)) -> Result(Option(Int), DocError) {
+  case limit {
+    Some(n) if n < 1 || n > max_page ->
+      Error(Invalid("`limit` must be 1 to " <> int.to_string(max_page)))
+    _ -> Ok(limit)
+  }
+}
+
 type Item {
   FolderItem(Folder)
   DocItem(Entry)
@@ -281,14 +328,15 @@ fn compare_key(a: #(Int, String), b: #(Int, String)) -> order.Order {
   int.compare(a.0, b.0) |> order.break_tie(string.compare(a.1, b.1))
 }
 
-fn cursor_of(key: #(Int, String)) -> String {
+pub fn cursor_of(key: #(Int, String)) -> String {
   case key.0 {
     0 -> "f:" <> key.1
     _ -> "d:" <> key.1
   }
 }
 
-fn parse_cursor(
+/// A `next_cursor`: `#(0, folder)` or `#(1, document)`.
+pub fn parse_cursor(
   cursor: Option(String),
 ) -> Result(Option(#(Int, String)), DocError) {
   case cursor {
@@ -300,7 +348,7 @@ fn parse_cursor(
 }
 
 /// Not a document or a folder of documents: hidden, or the media store.
-fn hidden(dir: String, name: String) -> Bool {
+pub fn hidden(dir: String, name: String) -> Bool {
   string.starts_with(name, ".") || { dir == "" && name == path.assets }
 }
 
@@ -349,16 +397,6 @@ fn walk(
         #(list.append(fs, acc.0), list.append(ds, acc.1))
       })
   }
-}
-
-/// The listing with titles, fonts and tags, at the cost of reading the first
-/// 4 KiB of each file.
-pub fn list_detailed(
-  ws: Workspace,
-  folder: String,
-) -> Result(List(Summary), DocError) {
-  use entries <- result.map(list(ws, folder))
-  list.map(entries, summarize(ws, _))
 }
 
 /// An entry as a summary without reading it: known by its file name.
@@ -465,33 +503,28 @@ fn ascii_lower(text: String) -> String
 @external(erlang, "kozo_doc_ffi", "utf8_slice")
 fn utf8_slice(text: String, from: Int, length: Int) -> #(Int, String)
 
-/// Substring search with `binary:match` over every document, read from
-/// storage for this query: exact bytes, except that ASCII letters match in
-/// either case.  Title matches first, then by number of occurrences.
-pub fn search(
-  ws: Workspace,
-  query: String,
-  limit: Int,
-) -> Result(List(Hit), DocError) {
-  case string.trim(query) {
-    "" -> Error(Invalid("the query is empty"))
-    _ -> {
-      use entries <- result.map(list(ws, ""))
-      list.filter_map(entries, fn(entry) {
-        read(ws, entry.path)
-        |> result.replace_error(Nil)
-        |> result.try(match(_, query))
-      })
-      |> list.sort(fn(a, b) {
-        case a.title_match, b.title_match {
-          True, False -> order.Lt
-          False, True -> order.Gt
-          _, _ ->
-            int.compare(b.count, a.count)
-            |> order.break_tie(string.compare(a.path, b.path))
-        }
-      })
-      |> list.take(int.clamp(limit, 1, 200))
+/// Where `query` occurs in `text` (the start of the file at `at`, titled
+/// `title`), for a hit the index found: like `match`, but a document the
+/// index matched by its words, not by the exact text, is still a hit (with
+/// no occurrence and the start of the file as its snippet).
+pub fn hit_of(at: String, title: String, text: String, query: String) -> Hit {
+  let doc =
+    Doc(
+      path: at,
+      content: text,
+      rev: "",
+      size: 0,
+      mtime_ms: 0,
+      title:,
+      font: None,
+      tags: [],
+      assets: [],
+    )
+  case match(doc, query) {
+    Ok(hit) -> hit
+    Error(_) -> {
+      let #(_, snippet) = utf8_slice(text, 0, 160)
+      Hit(at, title, False, 0, [], one_line(snippet), None)
     }
   }
 }
@@ -543,8 +576,23 @@ fn store(ws: Workspace, at: String, content: String) -> Result(Doc, DocError) {
       use _ <- result.try(make_folder(ws, path.split(at).0))
       use _ <- result.try(io(ws.storage.write_atomic(at, bytes)))
       use stat <- result.try(io(ws.storage.stat(at)))
-      doc_of(at, bytes, stat.mtime_ms)
+      use doc <- result.map(doc_of(at, bytes, stat.mtime_ms))
+      ws.index.put(doc)
+      doc
     }
+  }
+}
+
+/// Tell the index about the document now at `at` (read back only when there
+/// is an index).
+fn reindex(ws: Workspace, at: String) -> Nil {
+  case ws.index.enabled {
+    False -> Nil
+    True ->
+      case read(ws, at) {
+        Ok(doc) -> ws.index.put(doc)
+        Error(_) -> Nil
+      }
   }
 }
 
@@ -802,6 +850,8 @@ pub fn move(
       use _ <- result.try(make_folder(ws, folder))
       use _ <- result.try(io(ws.storage.write_atomic(dest, bytes)))
       use _ <- result.map(io(ws.storage.delete(from)))
+      ws.index.drop([from])
+      reindex(ws, dest)
       ws.moved([#(from, dest)])
       ws.notify(event.DocMoved(from, dest, rev_of(bytes), actor, ws.now_ms()))
       announce(ws, "doc.moved", actor)
@@ -886,6 +936,7 @@ pub fn create_folder(
       use _ <- result.try(
         io(ws.storage.write_atomic(path.join(at, folder_marker), <<>>)),
       )
+      ws.index.folders([at])
       announce(ws, "folder.created", actor)
       Ok(Folder(at, path.split(at).1))
     }
@@ -1044,6 +1095,10 @@ pub fn move_folder(
             }),
           )
           remove_dirs(ws, [from, ..dirs])
+          ws.index.drop(list.map(moved, fn(m) { m.0 }))
+          ws.index.drop_folders([from, ..dirs])
+          ws.index.folders([dest, ..list.map(dirs, rebase(_, from, dest))])
+          list.each(moved, fn(m) { reindex(ws, m.1) })
           ws.notify(event.FolderMoved(from, dest, actor, ws.now_ms()))
           announce(ws, "folder.moved", actor)
           Ok(FolderMoved(from, dest, list.length(moved)))
@@ -1083,6 +1138,7 @@ pub fn delete_folder(
       Nil
     })
     remove_dirs(ws, [at, ..dirs])
+    ws.index.drop_folders([at, ..dirs])
   }
   case recursive, docs, others, dirs {
     False, [], [], [] -> {
@@ -1167,6 +1223,7 @@ fn trash_file(ws: Workspace, at: String) -> Result(Trashed, DocError) {
     io(ws.storage.write_atomic(origin_path(name), <<at:utf8>>)),
   )
   use _ <- result.map(io(ws.storage.delete(at)))
+  ws.index.drop([at])
   Trashed(name, Some(at), bit_array.byte_size(bytes), ws.now_ms())
 }
 
@@ -1239,6 +1296,7 @@ pub fn trash_restore(
   use _ <- result.try(io(ws.storage.write_atomic(at, bytes)))
   use _ <- result.try(drop_trashed(ws, name))
   use doc <- result.map(read(ws, at))
+  ws.index.put(doc)
   changed(ws, doc, actor)
   announce(ws, "doc.restored", actor)
   doc

@@ -357,7 +357,8 @@ pub fn export_doc_zip(ws: Workspace, ref: String) -> Result(File, DocError) {
 /// Every document at its path, and every asset any of them mentions.
 /// `.trash/` is not part of an export.
 pub fn export_workspace_zip(ws: Workspace) -> Result(File, DocError) {
-  use entries <- result.try(service.list(ws, ""))
+  // The export is the whole workspace: it reads every document anyway.
+  use #(_, entries) <- result.try(service.scan_all(ws))
   let documents =
     list.filter_map(entries, fn(e) {
       ws.storage.read_all(e.path) |> result.map(fn(bytes) { #(e.path, bytes) })

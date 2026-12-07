@@ -122,7 +122,7 @@ fn documents_on(root: Storage) -> Result(String, String) {
     Some(3), Some(2), "png" -> Ok(Nil)
     _, _, _ -> Error("asset: " <> string.inspect(image))
   })
-  // Create, edit by unique text, find by a Chinese substring.
+  // Create, edit by unique text, find a Chinese substring in it.
   use doc <- result.try(
     service.create(
       ws,
@@ -151,10 +151,9 @@ fn documents_on(root: Storage) -> Result(String, String) {
       other -> Error("stale write: " <> string.inspect(other))
     },
   )
-  use hits <- result.try(service.search(ws, "夜间", 10) |> describe)
-  use _ <- result.try(case hits {
-    [service.Hit(count: 1, ..)] -> Ok(Nil)
-    _ -> Error("search: " <> string.inspect(hits))
+  use _ <- result.try(case service.match(edited, "夜间") {
+    Ok(service.Hit(count: 1, ..)) -> Ok(Nil)
+    other -> Error("match: " <> string.inspect(other))
   })
   // Out as a ZIP, back in through the bounded reader.
   use archive <- result.try(transfer.export_workspace_zip(ws) |> describe)

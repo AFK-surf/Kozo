@@ -15,7 +15,15 @@ UI = "ui/pion.toml"
 WEB = "ui/packages/kozo_web/pion.toml"
 ANDROID = "ui/packages/kozo_android/pion.toml"
 AGENTS = "AGENTS.md"
-FILES = [CI, RELEASE, DEPLOY, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, AGENTS]
+OPS = "server/src/kozo/ops.gleam"
+SERVICE = "server/src/kozo/doc/service.gleam"
+FILES = [CI, RELEASE, DEPLOY, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, AGENTS, OPS, SERVICE]
+# The only server modules that may walk a whole workspace (`service.scan_all`): its
+# definition, the index's build/reconciliation, and the whole-workspace export.
+SCAN_ALLOWED = {SERVICE, "server/src/kozo/index/reconcile.gleam", "server/src/kozo/media/transfer.gleam"}
+# What a request's search must never do to the storage.
+STORAGE_SCANS = ["scan_all(", "service.list_page(", "storage.list(", ".list(\"\")", "read_all(",
+                 "service.get(", "walk("]
 
 LANE_COMMANDS = [
     "gleam format --check src test",
@@ -95,7 +103,29 @@ def check(files):
     pinned(PION, r"INVAR_REV=(\w+)", "invar")
     for manifest in (UI, WEB, ANDROID):
         pinned(manifest, r'invar\.git", rev = "(\w+)"', "invar")
+
+    # No request scans the storage (AGENTS.md §1.1): search is the Redis index's alone,
+    # a folder's page is one listing, and only reconciliation and export walk a workspace.
+    search = block(files[OPS], 'name: "doc.search"', "\n    Op(")
+    need("index.search(" in search, "doc.search must search the Redis index (index.search)")
+    for scan in STORAGE_SCANS:
+        need(scan not in search, f"doc.search must never scan the storage: found `{scan}`")
+    need(not re.search(r"pub fn search\(", files[SERVICE]), f"{SERVICE}: no storage-scanning search")
+    need("walk(" not in block(files[SERVICE], "pub fn list_page(", "\n}\n"),
+         f"{SERVICE}: list_page lists one folder, never the tree below it")
+    for name, text in files.items():
+        if name.startswith("server/src/") and name not in SCAN_ALLOWED:
+            need("scan_all(" not in text, f"{name}: only the index's reconciliation and the export walk a workspace (scan_all)")
     return errors
+
+
+def block(text, start, end):
+    """The text from `start` up to the next `end` after it ("" without `start`)."""
+    at = text.find(start)
+    if at < 0:
+        return ""
+    stop = text.find(end, at + len(start))
+    return text[at:] if stop < 0 else text[at:stop]
 
 
 def strip_kills(text):
@@ -107,6 +137,8 @@ def load(root):
     files = {name: (root / name).read_text(encoding="utf-8") for name in FILES}
     for path in sorted((root / ".github/workflows").iterdir()):
         files.setdefault(f".github/workflows/{path.name}", path.read_text(encoding="utf-8"))
+    for path in sorted((root / "server/src").rglob("*.gleam")):
+        files.setdefault(path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
     return files
 
 
@@ -130,6 +162,17 @@ def self_test(files):
         ("beamc drift", BEAMC, "\nVERSION=v", "\nVERSION=v9"),
         ("pion drift", PION, "PION_REV=", "PION_REV=0"),
         ("invar drift", WEB, 'rev = "', 'rev = "0'),
+        ("search scans the storage", OPS, "use idx <- arg(ready_index(ctx, ws))",
+         "use _ <- docs(service.scan_all(ws))\n        use idx <- arg(ready_index(ctx, ws))"),
+        ("search falls back to a listing", OPS, "use idx <- arg(ready_index(ctx, ws))",
+         "let _ = ws.storage.list(\"\")\n        use idx <- arg(ready_index(ctx, ws))"),
+        ("search reads documents", OPS, "use idx <- arg(ready_index(ctx, ws))",
+         "let _ = service.get(ws, q)\n        use idx <- arg(ready_index(ctx, ws))"),
+        ("search without the index", OPS, "use hits <- indexed(index.search(", "use hits <- indexed(other.find("),
+        ("a storage search in the service", SERVICE, None, "\npub fn search(ws) { scan_all(ws) }\n"),
+        ("list_page walks the tree", SERVICE, "result.map(children(ws.storage, folder))",
+         "result.map(walk(ws.storage, folder, 0))"),
+        ("a request walks the workspace", OPS, None, "\nfn every(ws) { service.scan_all(ws) }\n"),
     ] + [(f"no `{c}`", LANES, c, "true") for c in LANE_COMMANDS]
     failed = 0
     for label, name, old, new in mutations:
