@@ -1,26 +1,44 @@
 ///| What the server's JSON answers to each command mean as `ApiEvent`s (the web transport's other half; `route` is the
-///| request). Shapes, by operation (every object may carry more fields; they are ignored):
+///| request). Shapes, by operation, field for field as `server/src/kozo/ops.gleam` answers them (every object may carry
+///| more fields; they are ignored):
 ///|
-///|   auth.me                      { login, name }
-///|   workspace.list               { workspaces: [Workspace] }
-///|   workspace.create             { workspace: Workspace, deploy_key: DeployKey | null }
-///|   workspace.ssh_key / rotate   DeployKey = { public_key, fingerprint, created }
-///|   workspace.test_ssh           { ok: true, host_key: HostKey } | { ok: false, error }
-///|   workspace.trust_host         HostKey = { algorithm, fingerprint, pinned }
-///|   doc.list / doc.trash_list    { docs: [DocMeta] }
-///|   doc.restore                  { docs: [DocMeta] } (the trash left)
-///|   doc.read                     { doc: DocMeta, markdown, assets: [{ src, width, height }] }
-///|   doc.write                    200 { doc: DocMeta } | 409 { doc: DocMeta, markdown }
-///|   doc.create                   { doc: DocMeta }
-///|   doc.search                   { hits: [{ doc: DocMeta, snippet }] }
-///|   asset.upload                 { src, width, height }
-///|   doc.import                   { docs: [DocMeta] }
-///|   share.get / share.set        { doc_id, enabled, token }
-///|   any failure (4xx/5xx)        { error: { message } }
+///|   auth.providers (public)          { providers: [{ id, label, login_url }] }
+///|   auth.me                          { user: User, scopes: [String], token_kind }
+///|   token.list                       { tokens: [Token] }
+///|   token.create                     { token: Token, secret }
+///|   token.revoke, workspace.delete,
+///|   workspace.members.remove,
+///|   workspace.invites.revoke         { ok: true }
+///|   workspace.list                   { workspaces: [Workspace] }
+///|   workspace.create / get / update,
+///|   workspace.invites.accept         { workspace: Workspace }
+///|   workspace.members.list           { members: [Member] }
+///|   workspace.members.update_role    { role }
+///|   workspace.invites.list           { invites: [Invite] }
+///|   workspace.invites.create         { invite: Invite, secret }
+///|   any failure (4xx/5xx)            { code, message }
 ///|
-///| Workspace = { id, name, kind: "personal" | "team", storage: { kind: "local" } | { kind: "ssh", host, port, user,
-///| base_path }, role }; DocMeta = { id, path, title, folder, updated, rev }. SSE `doc.changed` data is
-///| { type: "doc.changed", workspace, doc_id, rev }.
+///|   User      = { id, name, email, avatar_url, identities: [{ provider }] }    (no unique user name; other fields ignored)
+///|   Token     = { id, name, prefix, scopes: [String], created_at, expires_at }     (ms; expires_at 0: never)
+///|   Workspace = { id, name, role, created_at }
+///|   Member    = { user_id, login, name, avatar_url, role, joined_at }
+///|   Invite    = { id, workspace_id, role, created_by, created_at, expires_at }
+///|
+///| Documents are named by their readable path (`notes/paper-and-ink.md`); there is no other id:
+///|
+///|   doc.list / doc.trash.list        { docs: [DocMeta] }
+///|   doc.restore                      { docs: [DocMeta] } (the trash left)
+///|   doc.read                         { doc: DocMeta, markdown, assets: [{ src, width, height }] }
+///|   doc.write                        200 { doc: DocMeta } | 409 { doc: DocMeta, markdown }
+///|   doc.create / doc.move            { doc: DocMeta }
+///|   doc.delete                       { ok: true }
+///|   doc.search                       { hits: [{ doc: DocMeta, snippet }] }
+///|   asset.upload                     { src, width, height }
+///|   doc.import                       { docs: [DocMeta] }
+///|   share.get / share.set            { share: { path, enabled, token } }
+///|
+///|   DocMeta = { path, title, rev, updated_at }. SSE `doc.changed` data is
+///|   { type: "doc.changed", workspace_id, path, rev }.
 
 import "json"
 
@@ -38,6 +56,13 @@ fn n(v : json::Json, key : String) -> Int {
   }
 }
 
+fn n64(v : json::Json, key : String) -> Int64 {
+  match v.get_i64(key) {
+    Some(x) => x
+    None => 0L
+  }
+}
+
 fn b(v : json::Json, key : String) -> Bool {
   match v.get_bool(key) {
     Some(x) => x
@@ -52,6 +77,17 @@ fn items(v : json::Json, key : String) -> Array[json::Json] {
   }
 }
 
+fn strs(v : json::Json, key : String) -> Array[String] {
+  let out : Array[String] = []
+  for x in items(v, key) {
+    match x.as_str() {
+      Some(t) => out.push(t)
+      None => ()
+    }
+  }
+  out
+}
+
 fn obj(v : json::Json, key : String) -> Option[json::Json] {
   match v.get(key) {
     Some(o) => if o.is_null() { None } else { Some(o) }
@@ -59,15 +95,58 @@ fn obj(v : json::Json, key : String) -> Option[json::Json] {
   }
 }
 
-pub fn doc_meta_of(v : json::Json) -> DocMeta {
-  DocMeta::{
-    id: s(v, "id"),
-    path: s(v, "path"),
-    title: s(v, "title"),
-    folder: s(v, "folder"),
-    updated: s(v, "updated"),
-    rev: s(v, "rev"),
+pub fn user_of(v : json::Json) -> User {
+  let ids : Array[Identity] = []
+  for i in items(v, "identities") {
+    ids.push(Identity::{ provider: s(i, "provider") })
   }
+  User::{
+    id: s(v, "id"),
+    name: s(v, "name"),
+    email: s(v, "email"),
+    avatar_url: s(v, "avatar_url"),
+    identities: ids,
+  }
+}
+
+pub fn token_of(v : json::Json) -> Token {
+  Token::{
+    id: s(v, "id"),
+    name: s(v, "name"),
+    prefix: s(v, "prefix"),
+    scopes: strs(v, "scopes"),
+    created_at: n64(v, "created_at"),
+    expires_at: n64(v, "expires_at"),
+  }
+}
+
+pub fn workspace_of(v : json::Json) -> Workspace {
+  Workspace::{ id: s(v, "id"), name: s(v, "name"), role: s(v, "role"), created_at: n64(v, "created_at") }
+}
+
+pub fn member_of(v : json::Json) -> Member {
+  Member::{
+    user_id: s(v, "user_id"),
+    name: if s(v, "name") == "" { s(v, "login") } else { s(v, "name") },
+    avatar_url: s(v, "avatar_url"),
+    role: s(v, "role"),
+    joined_at: n64(v, "joined_at"),
+  }
+}
+
+pub fn invite_of(v : json::Json) -> Invite {
+  Invite::{
+    id: s(v, "id"),
+    workspace_id: s(v, "workspace_id"),
+    role: s(v, "role"),
+    created_by: s(v, "created_by"),
+    created_at: n64(v, "created_at"),
+    expires_at: n64(v, "expires_at"),
+  }
+}
+
+pub fn doc_meta_of(v : json::Json) -> DocMeta {
+  DocMeta::{ path: s(v, "path"), title: s(v, "title"), rev: s(v, "rev"), updated_at: n64(v, "updated_at") }
 }
 
 fn metas(v : json::Json) -> Array[DocMeta] {
@@ -78,39 +157,23 @@ fn metas(v : json::Json) -> Array[DocMeta] {
   out
 }
 
-pub fn workspace_of(v : json::Json) -> Workspace {
-  let storage = match obj(v, "storage") {
-    Some(st) =>
-    if s(st, "kind") == "ssh" {
-      Storage::Ssh(SshTarget::{ host: s(st, "host"), port: n(st, "port"), user: s(st, "user"), base_path: s(st, "base_path") })
-    } else {
-      Storage::Local
-    }
-    None => Storage::Local
-  }
-  Workspace::{
-    id: s(v, "id"),
-    name: s(v, "name"),
-    kind: if s(v, "kind") == "team" { WorkspaceKind::Team } else { WorkspaceKind::Personal },
-    storage,
-    role: s(v, "role"),
-  }
-}
-
-fn deploy_key_of(v : json::Json) -> DeployKey {
-  DeployKey::{ public_key: s(v, "public_key"), fingerprint: s(v, "fingerprint"), created: s(v, "created") }
-}
-
-fn host_key_of(v : json::Json) -> HostKey {
-  HostKey::{ algorithm: s(v, "algorithm"), fingerprint: s(v, "fingerprint"), pinned: b(v, "pinned") }
-}
-
 fn share_of(v : json::Json) -> Share {
-  Share::{ doc_id: s(v, "doc_id"), enabled: b(v, "enabled"), token: s(v, "token") }
+  Share::{ path: s(v, "path"), enabled: b(v, "enabled"), token: s(v, "token") }
+}
+
+fn with_obj(cmd : ApiCmd, v : json::Json, key : String, make : (json::Json) -> ApiEvent) -> Array[ApiEvent] {
+  match obj(v, key) {
+    Some(o) => [make(o)]
+    None => [ApiEvent::Failed(cmd.name(), "No \{key} in the answer.")]
+  }
 }
 
 ///| The events a command's answer (`status`, JSON `body`) brings.
 pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEvent] {
+  // Signed out (or the session could not be renewed by the page): the sign-in page, whatever was asked.
+  if status == 401 {
+    return [ApiEvent::Unauthenticated]
+  }
   let v = match json::parse(body) {
     Ok(v) => v
     Err(_) =>
@@ -131,15 +194,32 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
   }
   if status < 200 || status >= 300 {
-    let why = match obj(v, "error") {
-      Some(e) => s(e, "message")
-      None => ""
-    }
+    let why = s(v, "message")
     return [ApiEvent::Failed(cmd.name(), if why == "" { "HTTP \{status}" } else { why })]
   }
   match cmd {
-    ApiCmd::Me => [ApiEvent::SignedIn(User::{ login: s(v, "login"), name: s(v, "name") })]
+    ApiCmd::Providers => {
+      let out : Array[Provider] = []
+      for p in items(v, "providers") {
+        out.push(Provider::{ id: s(p, "id"), label: s(p, "label"), login_url: s(p, "login_url") })
+      }
+      [ApiEvent::Providers(out)]
+    }
+    ApiCmd::Me =>
+    match obj(v, "user") {
+      Some(u) => [ApiEvent::SignedIn(user_of(u), strs(v, "scopes"))]
+      None => [ApiEvent::Unauthenticated]
+    }
     ApiCmd::SignOut => [ApiEvent::SignedOut]
+    ApiCmd::ListTokens => {
+      let out : Array[Token] = []
+      for t in items(v, "tokens") {
+        out.push(token_of(t))
+      }
+      [ApiEvent::Tokens(out)]
+    }
+    ApiCmd::CreateToken(_, _) => with_obj(cmd, v, "token", fn(t) { ApiEvent::TokenCreated(token_of(t), s(v, "secret")) })
+    ApiCmd::RevokeToken(id) => [ApiEvent::TokenRevoked(id)]
     ApiCmd::ListWorkspaces => {
       let out : Array[Workspace] = []
       for w in items(v, "workspaces") {
@@ -147,52 +227,41 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::Workspaces(out)]
     }
-    ApiCmd::CreateWorkspace(_, _, _) =>
-    match obj(v, "workspace") {
-      Some(w) => {
-        let key = match obj(v, "deploy_key") {
-          Some(k) => Some(deploy_key_of(k))
-          None => None
-        }
-        [ApiEvent::WorkspaceCreated(workspace_of(w), key)]
+    ApiCmd::CreateWorkspace(_) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::WorkspaceCreated(workspace_of(w)) })
+    ApiCmd::RenameWorkspace(_, _) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::WorkspaceUpdated(workspace_of(w)) })
+    ApiCmd::AcceptInvite(_) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::Joined(workspace_of(w)) })
+    ApiCmd::ListMembers(ws) => {
+      let out : Array[Member] = []
+      for m in items(v, "members") {
+        out.push(member_of(m))
       }
-      None => [ApiEvent::Failed(cmd.name(), "No workspace in the answer.")]
+      [ApiEvent::Members(ws, out)]
     }
-    ApiCmd::DeployKeyOf(ws) | ApiCmd::RotateDeployKey(ws) => [ApiEvent::DeployKeyIs(ws, deploy_key_of(v))]
-    ApiCmd::TestSsh(ws, _) =>
-    if b(v, "ok") {
-      match obj(v, "host_key") {
-        Some(h) => [ApiEvent::SshReached(ws, host_key_of(h))]
-        None => [ApiEvent::SshFailed(ws, "The server did not say its host key.")]
+    ApiCmd::SetRole(ws, user, _) => [ApiEvent::RoleSet(ws, user, s(v, "role"))]
+    ApiCmd::RemoveMember(ws, user) => [ApiEvent::MemberRemoved(ws, user)]
+    ApiCmd::ListInvites(ws) => {
+      let out : Array[Invite] = []
+      for i in items(v, "invites") {
+        out.push(invite_of(i))
       }
-    } else {
-      [ApiEvent::SshFailed(ws, s(v, "error"))]
+      [ApiEvent::Invites(ws, out)]
     }
-    ApiCmd::TrustHost(ws, _) => [ApiEvent::HostTrusted(ws, host_key_of(v))]
+    ApiCmd::CreateInvite(_, _) => with_obj(cmd, v, "invite", fn(i) { ApiEvent::InviteCreated(invite_of(i), s(v, "secret")) })
+    ApiCmd::RevokeInvite(ws, id) => [ApiEvent::InviteRevoked(ws, id)]
     ApiCmd::ListDocs(ws) => [ApiEvent::Docs(ws, metas(v))]
     ApiCmd::ListTrash(ws) | ApiCmd::RestoreDoc(ws, _) => [ApiEvent::Trash(ws, metas(v))]
     ApiCmd::OpenDoc(_, _) =>
-    match obj(v, "doc") {
-      Some(d) => {
-        let assets : Array[Asset] = []
-        for a in items(v, "assets") {
-          assets.push(Asset::{ src: s(a, "src"), width: n(a, "width"), height: n(a, "height") })
-        }
-        [ApiEvent::DocOpened(doc_meta_of(d), s(v, "markdown"), assets)]
+    with_obj(cmd, v, "doc", fn(d) {
+      let assets : Array[Asset] = []
+      for a in items(v, "assets") {
+        assets.push(Asset::{ src: s(a, "src"), width: n(a, "width"), height: n(a, "height") })
       }
-      None => [ApiEvent::Failed(cmd.name(), "No document in the answer.")]
-    }
-    ApiCmd::WriteDoc(_, _, _, _) =>
-    match obj(v, "doc") {
-      Some(d) => [ApiEvent::DocSaved(doc_meta_of(d))]
-      None => [ApiEvent::Failed(cmd.name(), "No document in the answer.")]
-    }
-    ApiCmd::CreateDoc(_, _, _) =>
-    match obj(v, "doc") {
-      Some(d) => [ApiEvent::DocCreated(doc_meta_of(d))]
-      None => [ApiEvent::Failed(cmd.name(), "No document in the answer.")]
-    }
-    ApiCmd::TrashDoc(_, id) => [ApiEvent::DocTrashed(id)]
+      ApiEvent::DocOpened(doc_meta_of(d), s(v, "markdown"), assets)
+    })
+    ApiCmd::WriteDoc(_, _, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d)) })
+    ApiCmd::CreateDoc(_, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(doc_meta_of(d)) })
+    ApiCmd::MoveDoc(_, from, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocMoved(from, doc_meta_of(d)) })
+    ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
     ApiCmd::Search(_, query) => {
       let hits : Array[SearchHit] = []
       for h in items(v, "hits") {
@@ -207,16 +276,29 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     [ApiEvent::AssetUploaded(name, Asset::{ src: s(v, "src"), width: n(v, "width"), height: n(v, "height") })]
     ApiCmd::Import(_, _, _) => [ApiEvent::Imported(metas(v))]
     ApiCmd::Export(_, _, _) => decode_empty(cmd)
-    ApiCmd::ShareOf(_, _) | ApiCmd::SetShare(_, _, _) => [ApiEvent::ShareIs(share_of(v))]
+    ApiCmd::ShareOf(_, _) | ApiCmd::SetShare(_, _, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareIs(share_of(sh)) })
     ApiCmd::Subscribe(_) => []
   }
+}
+
+///| The file name an export of `path` downloads as.
+pub fn export_name(path : String, f : ExportFormat) -> String {
+  let mut base = path
+  let slash = folder_of(path).length()
+  if slash > 0 {
+    base = path.slice(slash + 1, path.length())
+  }
+  if base.ends_with(".md") {
+    base = base.slice(0, base.length() - 3)
+  }
+  if f == ExportFormat::Zip { "\{base}.zip" } else { "\{base}.md" }
 }
 
 fn decode_empty(cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::SignOut => [ApiEvent::SignedOut]
-    ApiCmd::TrashDoc(_, id) => [ApiEvent::DocTrashed(id)]
-    ApiCmd::Export(_, d, f) => [ApiEvent::Exported(if f == ExportFormat::Zip { "\{d}.zip" } else { "\{d}.md" }, cmd.route().path)]
+    ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
+    ApiCmd::Export(_, p, f) => [ApiEvent::Exported(export_name(p, f), cmd.route().path)]
     _ => []
   }
 }
@@ -226,7 +308,7 @@ pub fn decode_sse(data : String) -> Option[ApiEvent] {
   match json::parse(data) {
     Ok(v) =>
     if s(v, "type") == "doc.changed" {
-      Some(ApiEvent::DocChanged(s(v, "workspace"), s(v, "doc_id"), s(v, "rev")))
+      Some(ApiEvent::DocChanged(s(v, "workspace_id"), s(v, "path"), s(v, "rev")))
     } else {
       None
     }

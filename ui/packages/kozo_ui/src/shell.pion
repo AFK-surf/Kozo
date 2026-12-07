@@ -17,7 +17,20 @@ let header : Double = 44.0
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
-  root.on_key(fn(k : view::Key) -> Bool { app_key(app, k) })
+  root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && app_key(app, k) })
+  // Signed in: the writing app. Signed out: the sign-in page. Not yet known: the bare paper (no flash of either).
+  root.pick(fn() { app.auth.get() }, fn(v : view::View, auth : AuthState) -> Unit {
+    v.fill()
+    match auth {
+      AuthState::SignedIn => build_writing(v, root, app)
+      AuthState::SignedOut => build_sign_in(v, app)
+      AuthState::Checking => ()
+    }
+  }, at_once=true)
+}
+
+///| `host`: the window's root, where popovers are placed.
+fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   // A strip along the top edge, taking no presses: the pointer coming into it brings the chrome back.
   root.box(fn(strip : view::View) -> Unit {
     strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 24.0).points(false)
@@ -47,16 +60,20 @@ pub fn build_app(root : view::View, app : App) -> Unit {
     in={root}
     header_height={header}
     top_inset={0.0}
-    leading={fn(bar : view::View) -> Unit { leading_island(bar, root, app) }}
-    trailing={fn(bar : view::View) -> Unit { trailing_island(bar, root, app) }}
+    leading={fn(bar : view::View) -> Unit { leading_island(bar, host, app) }}
+    trailing={fn(bar : view::View) -> Unit { trailing_island(bar, host, app) }}
   >
     <Page app={app} />
   </lg::PageShell>
   status_corner(root, app)
   build_drawer(root, app)
   build_palette(root, app)
-  build_ssh_sheet(root, app)
   build_new_workspace_sheet(root, app)
+  build_members_sheet(root, app)
+  build_tokens_sheet(root, app)
+  build_issued_sheet(root, app)
+  build_invite_sheet(root, app)
+  build_move_sheet(root, app)
   <lg::Toast
     in={root}
     visible_by=>{app.notice.get() != ""}
@@ -97,11 +114,7 @@ fn app_key(app : App, k : view::Key) -> Bool {
   }
   if k.code == ui::key_escape {
     if app.any_overlay() {
-      app.palette.set(false)
-      app.drawer.set(false)
-      app.typography.set(false)
-      app.sharing.set(false)
-      app.sheet.set(SheetKind::NoSheet)
+      app.close_overlays()
     }
     app.reveal()
     return true
@@ -341,7 +354,7 @@ fn share_content(c : view::View, app : App) -> Unit {
     })
     <lg::Toggle in={row} on_by=>{shared(app)} on_change={fn(on : Bool) -> Unit {
       match app.meta.get() {
-        Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.id, on))
+        Some(m) => app.send(kozo_core::ApiCmd::SetShare(app.workspace.get(), m.path, on))
         None => ()
       }
     }} label="Public link" />
@@ -370,7 +383,7 @@ fn share_content(c : view::View, app : App) -> Unit {
 
 fn export(app : App, f : kozo_core::ExportFormat) -> Unit {
   match app.meta.get() {
-    Some(m) => app.send(kozo_core::ApiCmd::Export(app.workspace.get(), m.id, f))
+    Some(m) => app.send(kozo_core::ApiCmd::Export(app.workspace.get(), m.path, f))
     None => ()
   }
 }

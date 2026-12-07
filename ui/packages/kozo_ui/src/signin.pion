@@ -1,0 +1,81 @@
+// The sign-in page: nothing but the paper, the word Kozo set in the serif, one line under it, and one quiet button
+// for each way the server offers to sign in (`auth.providers`: GitHub today; another needs no change here). No glass
+// (there is no chrome to float yet), no illustration, no form.
+
+import "kozo_core"
+import "lg"
+import "signals"
+import "text"
+import "view"
+
+pub fn build_sign_in(root : view::View, app : App) -> Unit {
+  root.box(fn(page : view::View) -> Unit {
+    page
+    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .align_items(view::Along::Middle)
+    .justify(view::Lies::Middle)
+    .padding((28.0, 0.0, 28.0, 0.0))
+    page.box(fn(col : view::View) -> Unit {
+      col.width(fn() { Some(if col.window_w() < 480.0 { col.window_w() - 56.0 } else { 360.0 }) }).align_items(view::Along::Middle)
+      // The word mark: the serif preset's face, large and light, a little tracked in.
+      col.box(fn(w : view::View) -> Unit {
+        w
+        .words_runs([text::span("Kozo", serif=true, face=Some(serif_face))], look=view::WordsLook::of(56.0, weight=500, line=64.0, wrap=false))
+        .ink(fn() { paper_of(app.theme.get()).ink })
+      })
+      col.box(fn(gap : view::View) -> Unit { gap.height(10.0) })
+      col.box(fn(w : view::View) -> Unit {
+        w
+        .words_runs([text::span("A quiet sheet of paper, shared with your agents.", serif=true, face=Some(serif_face))], look=view::WordsLook::of(
+          17.0,
+          line=26.0,
+        ))
+        .ink(fn() { paper_of(app.theme.get()).soft })
+      })
+      col.box(fn(gap : view::View) -> Unit { gap.height(44.0) })
+      // One button a way; the first is the prominent one. Room for one is kept while they are asked for.
+      col.box(fn(ways : view::View) -> Unit {
+        ways.gap(10.0).min_height(44.0).align_items(view::Along::Middle)
+        ways.each(
+          fn() { app.providers.get() },
+          fn(p : kozo_core::Provider) -> String { p.id },
+          fn(slot : view::View, p : signals::Signal[kozo_core::Provider]) -> Unit {
+            let way = p.untracked()
+            let all = app.providers.untracked()
+            let first = all.length() == 0 || all[0].id == way.id
+            // Ink, not the system blue: the one solid mark on the page, in the paper's own darkest tone.
+            slot.pick(fn() { app.theme.get() }, fn(b : view::View, theme : kozo_core::PaperTheme) -> Unit {
+              <lg::Button in={b} flat prominent={first} tint={if first { button_ink(theme) } else { lg::clear }} height={44.0} pad_x={26.0} label="Continue with \{way.label}" on_press=>{
+                (app.sign_in.v)(way.login_url)
+              } />
+            }, at_once=true)
+          },
+          at_once=true,
+        )
+      })
+      col.box(fn(gap : view::View) -> Unit { gap.height(16.0) })
+      col.box(fn(w : view::View) -> Unit {
+        w
+        .words("Kozo keeps your name and picture, nothing else.", look=view::WordsLook::of(12.5, line=18.0))
+        .ink(fn() { paper_of(app.theme.get()).faint })
+      })
+    })
+  })
+  // At the foot of the page, the promise, in the faintest ink.
+  root.box(fn(foot : view::View) -> Unit {
+    foot.over(true, edges=(Some(0.0), None, Some(0.0), Some(28.0))).align_items(view::Along::Middle).points(false)
+    foot.box(fn(w : view::View) -> Unit {
+      w
+      .words_runs([text::span("Every page is a plain Markdown file.", tabular=Some(true))], look=view::WordsLook::of(12.0, line=16.0))
+      .ink(fn() { paper_of(app.theme.get()).faint })
+    })
+  })
+}
+
+///| The sign-in button's fill: the paper's ink on Light and Sepia; on Dark a lifted charcoal (white words on it).
+fn button_ink(theme : kozo_core::PaperTheme) -> Int64 {
+  match theme {
+    kozo_core::PaperTheme::Dark => 0x3A3631FFL
+    _ => paper_of(theme).ink
+  }
+}

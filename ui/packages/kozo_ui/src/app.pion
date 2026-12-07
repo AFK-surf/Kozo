@@ -18,8 +18,25 @@ pub enum SaveState {
 #derive(Eq)
 pub enum SheetKind {
   NoSheet
-  Ssh
   NewWorkspace
+  ///| The workspace's members and invites.
+  Members
+  ///| Personal access tokens for agents (MCP).
+  Tokens
+  ///| Move or rename the open document (its path).
+  Move
+  ///| The token just issued: its secret, once.
+  TokenIssued
+  ///| The invite link just made, once.
+  InviteLink
+}
+
+///| Whether anyone is signed in: not yet known (the first `auth.me` is out), no (the sign-in page), yes.
+#derive(Eq)
+pub enum AuthState {
+  Checking
+  SignedOut
+  SignedIn
 }
 
 pub struct App {
@@ -44,7 +61,21 @@ pub struct App {
   pub sharing : signals::Signal[Bool]
   pub sheet : signals::Signal[SheetKind]
   // the server's
+  pub auth : signals::Signal[AuthState]
+  ///| The ways to sign in the server offers (`auth.providers`).
+  pub providers : signals::Signal[Array[kozo_core::Provider]]
   pub user : signals::Signal[Option[kozo_core::User]]
+  ///| The scopes of the credential in use (a web session has them all).
+  pub scopes : signals::Signal[Array[String]]
+  pub tokens : signals::Signal[Array[kozo_core::Token]]
+  ///| The token just issued and its secret: shown once, until the sheet closes.
+  pub issued : signals::Signal[Option[(kozo_core::Token, String)]]
+  pub members : signals::Signal[Array[kozo_core::Member]]
+  pub invites : signals::Signal[Array[kozo_core::Invite]]
+  ///| The invite link just made (its secret is in it): shown once.
+  pub invite_link : signals::Signal[String]
+  ///| An invite secret the page was opened with, accepted once signed in.
+  pub pending_invite : signals::Ref[String]
   pub workspaces : signals::Signal[Array[kozo_core::Workspace]]
   pub workspace : signals::Signal[String]
   pub docs : signals::Signal[Array[kozo_core::DocMeta]]
@@ -53,9 +84,6 @@ pub struct App {
   pub query : ui::Field
   pub hits : signals::Signal[Array[kozo_core::SearchHit]]
   pub share : signals::Signal[Option[kozo_core::Share]]
-  pub deploy_key : signals::Signal[Option[kozo_core::DeployKey]]
-  pub host_key : signals::Signal[Option[kozo_core::HostKey]]
-  pub ssh_status : signals::Signal[String]
   pub notice : signals::Signal[String]
   // the open document
   pub doc : kozo_core::EditDoc
@@ -76,15 +104,17 @@ pub struct App {
   ///| `OpenDoc` sent because the file changed elsewhere (merge rather than replace).
   remote_reload : signals::Ref[Bool]
   // forms
-  pub ssh_host : ui::Field
-  pub ssh_port : ui::Field
-  pub ssh_user : ui::Field
-  pub ssh_path : ui::Field
   pub new_ws_name : ui::Field
-  pub new_ws_team : signals::Signal[Bool]
-  pub new_ws_ssh : signals::Signal[Bool]
+  pub token_name : ui::Field
+  ///| The role the next invite joins with.
+  pub invite_role : signals::Signal[String]
+  ///| The scopes picked for the next token.
+  pub token_scopes : signals::Signal[Array[String]]
+  pub move_path : ui::Field
   ///| Opens the host's picker for images and videos to upload (the web page's; elsewhere: a hint to drop files).
   pub pick_media : signals::Ref[() -> Unit]
+  ///| Goes to a provider's sign-in, its `login_url` (the web page navigates there; elsewhere: nothing to go to).
+  pub sign_in : signals::Ref[(String) -> Unit]
   pub palette_query : ui::Field
   pub palette_at : signals::Signal[Int]
 }
@@ -109,7 +139,16 @@ pub fn App::new(
     typography: signals::signal(false),
     sharing: signals::signal(false),
     sheet: signals::signal(SheetKind::NoSheet),
+    auth: signals::signal(AuthState::Checking),
+    providers: signals::signal([]),
     user: signals::signal(None),
+    scopes: signals::signal([]),
+    tokens: signals::signal([]),
+    issued: signals::signal(None),
+    members: signals::signal([]),
+    invites: signals::signal([]),
+    invite_link: signals::signal(""),
+    pending_invite: signals::ref_new(""),
     workspaces: signals::signal([]),
     workspace: signals::signal(""),
     docs: signals::signal([]),
@@ -118,9 +157,6 @@ pub fn App::new(
     query: ui::Field::new(),
     hits: signals::signal([]),
     share: signals::signal(None),
-    deploy_key: signals::signal(None),
-    host_key: signals::signal(None),
-    ssh_status: signals::signal(""),
     notice: signals::signal(""),
     doc: kozo_core::EditDoc::open(""),
     meta: signals::signal(None),
@@ -133,14 +169,13 @@ pub fn App::new(
     focus_next: signals::ref_new((-1, 0)),
     pending: signals::ref_new(None),
     remote_reload: signals::ref_new(false),
-    ssh_host: ui::Field::new(),
-    ssh_port: ui::Field::new(text="22"),
-    ssh_user: ui::Field::new(),
-    ssh_path: ui::Field::new(),
     new_ws_name: ui::Field::new(),
-    new_ws_team: signals::signal(false),
-    new_ws_ssh: signals::signal(false),
+    token_name: ui::Field::new(),
+    invite_role: signals::signal("member"),
+    token_scopes: signals::signal(["read", "write"]),
+    move_path: ui::Field::new(),
     pick_media: signals::ref_new(fn() { () }),
+    sign_in: signals::ref_new(fn(_url : String) { () }),
     palette_query: ui::Field::new(),
     palette_at: signals::signal(0),
   }
@@ -150,10 +185,90 @@ pub fn App::new(
   app
 }
 
-///| Starts the session: who is signed in, their workspaces.
+///| Starts the session: who is signed in (then their workspaces, or the sign-in page).
 pub fn App::start(self : App) -> Unit {
+  self.send(kozo_core::ApiCmd::Providers)
   self.send(kozo_core::ApiCmd::Me)
-  self.send(kozo_core::ApiCmd::ListWorkspaces)
+}
+
+///| Ends the web session; the sign-in page follows.
+pub fn App::sign_out(self : App) -> Unit {
+  self.flush()
+  self.send(kozo_core::ApiCmd::SignOut)
+}
+
+///| Back to nothing: what is shown once no one is signed in.
+fn App::forget(self : App) -> Unit {
+  self.auth.set(AuthState::SignedOut)
+  self.user.set(None)
+  self.scopes.set([])
+  self.tokens.set([])
+  self.issued.set(None)
+  self.members.set([])
+  self.invites.set([])
+  self.invite_link.set("")
+  self.workspaces.set([])
+  self.workspace.set("")
+  self.docs.set([])
+  self.trash.set([])
+  self.hits.set([])
+  self.share.set(None)
+  self.meta.set(None)
+  self.doc.load("")
+  self.fields.clear()
+  self.pending.v = None
+  self.save.set(SaveState::Saved)
+  self.close_overlays()
+  self.sync()
+}
+
+pub fn App::close_overlays(self : App) -> Unit {
+  self.palette.set(false)
+  self.drawer.set(false)
+  self.typography.set(false)
+  self.sharing.set(false)
+  self.sheet.set(SheetKind::NoSheet)
+}
+
+///| Opens a sheet, asking for what it shows.
+pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
+  self.drawer.set(false)
+  self.palette.set(false)
+  match kind {
+    SheetKind::Members => {
+      self.send(kozo_core::ApiCmd::ListMembers(self.workspace.get()))
+      if self.can_admin() {
+        self.send(kozo_core::ApiCmd::ListInvites(self.workspace.get()))
+      } else {
+        self.invites.set([])
+      }
+    }
+    SheetKind::Tokens => {
+      self.token_name.set("")
+      self.send(kozo_core::ApiCmd::ListTokens)
+    }
+    SheetKind::Move =>
+    match self.meta.get() {
+      Some(m) => self.move_path.set(m.path)
+      None => return
+    }
+    SheetKind::NewWorkspace => self.new_ws_name.set("")
+    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink => ()
+  }
+  self.sheet.set(kind)
+}
+
+///| Whether the caller is an owner or admin of the open workspace.
+pub fn App::can_admin(self : App) -> Bool {
+  match self.current_workspace() {
+    Some(w) => w.role == "owner" || w.role == "admin"
+    None => false
+  }
+}
+
+///| The link that joins the open workspace with an invite's secret.
+pub fn App::invite_url(self : App, secret : String) -> String {
+  "\{self.origin}/?invite=\{kozo_core::url_encode(secret)}"
 }
 
 pub fn App::send(self : App, cmd : kozo_core::ApiCmd) -> Unit {
@@ -243,9 +358,9 @@ pub fn App::reveal(self : App) -> Unit {
 
 // --- documents -----------------------------------------------------------------
 
-pub fn App::open_doc(self : App, id : String) -> Unit {
+pub fn App::open_doc(self : App, path : String) -> Unit {
   self.flush()
-  self.send(kozo_core::ApiCmd::OpenDoc(self.workspace.get(), id))
+  self.send(kozo_core::ApiCmd::OpenDoc(self.workspace.get(), path))
 }
 
 ///| Saves now if anything is unsaved and nothing is in flight.
@@ -257,7 +372,7 @@ pub fn App::flush(self : App) -> Unit {
     Some(m) => {
       self.pending.v = Some((self.doc.version, self.doc.block_sources()))
       self.save.set(SaveState::Saving)
-      self.send(kozo_core::ApiCmd::WriteDoc(self.workspace.get(), m.id, self.doc.to_markdown(), m.rev))
+      self.send(kozo_core::ApiCmd::WriteDoc(self.workspace.get(), m.path, self.doc.to_markdown(), m.rev))
     }
     None => ()
   }
@@ -275,7 +390,10 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   self.workspace.set(id)
   self.meta.set(None)
   self.share.set(None)
+  self.members.set([])
+  self.invites.set([])
   self.send(kozo_core::ApiCmd::ListDocs(id))
+  self.send(kozo_core::ApiCmd::ListMembers(id))
   self.send(kozo_core::ApiCmd::Subscribe(id))
 }
 
@@ -300,40 +418,120 @@ pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
 
 pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   match ev {
-    kozo_core::ApiEvent::SignedIn(u) => self.user.set(Some(u))
-    kozo_core::ApiEvent::SignedOut => self.user.set(None)
+    kozo_core::ApiEvent::SignedIn(u, scopes) => {
+      let first = self.auth.get() != AuthState::SignedIn
+      self.user.set(Some(u))
+      self.scopes.set(scopes)
+      self.auth.set(AuthState::SignedIn)
+      if first {
+        let invite = self.pending_invite.v
+        if invite != "" {
+          self.pending_invite.v = ""
+          self.send(kozo_core::ApiCmd::AcceptInvite(invite))
+        }
+        self.send(kozo_core::ApiCmd::ListWorkspaces)
+        // Ready before its sheet is opened (which asks again), so the sheet never grows as it comes up.
+        self.send(kozo_core::ApiCmd::ListTokens)
+      }
+    }
+    kozo_core::ApiEvent::Providers(list) => self.providers.set(list)
+    kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated => self.forget()
+    // The same answer again changes nothing (no row is made anew under an open sheet).
+    kozo_core::ApiEvent::Tokens(list) => if list != self.tokens.get() { self.tokens.set(list) }
+    kozo_core::ApiEvent::TokenCreated(t, secret) => {
+      // The list is asked for again as its sheet comes back (not grown under the sheet as it goes).
+      self.issued.set(Some((t, secret)))
+      self.token_name.set("")
+      self.sheet.set(SheetKind::TokenIssued)
+    }
+    kozo_core::ApiEvent::TokenRevoked(id) => {
+      let list : Array[kozo_core::Token] = []
+      for t in self.tokens.get() {
+        if t.id != id {
+          list.push(t)
+        }
+      }
+      self.tokens.set(list)
+      match self.issued.get() {
+        Some((t, _)) => if t.id == id { self.issued.set(None) }
+        None => ()
+      }
+    }
     kozo_core::ApiEvent::Workspaces(list) => {
       self.workspaces.set(list)
       if self.workspace.get() == "" && list.length() > 0 {
         self.switch_workspace(list[0].id)
       }
     }
-    kozo_core::ApiEvent::WorkspaceCreated(w, key) => {
+    kozo_core::ApiEvent::WorkspaceCreated(w) | kozo_core::ApiEvent::Joined(w) => {
       let list = self.workspaces.get().copy()
       list.push(w)
       self.workspaces.set(list)
-      self.deploy_key.set(key)
       self.switch_workspace(w.id)
-      self.sheet.set(if key is Some(_) { SheetKind::Ssh } else { SheetKind::NoSheet })
+      self.sheet.set(SheetKind::NoSheet)
+      self.new_ws_name.set("")
     }
-    kozo_core::ApiEvent::DeployKeyIs(_, k) => self.deploy_key.set(Some(k))
-    kozo_core::ApiEvent::SshReached(_, h) => {
-      self.host_key.set(Some(h))
-      self.ssh_status.set("Connected. Check the host's fingerprint before trusting it.")
+    kozo_core::ApiEvent::WorkspaceUpdated(w) => {
+      let list : Array[kozo_core::Workspace] = []
+      for x in self.workspaces.get() {
+        list.push(if x.id == w.id { w } else { x })
+      }
+      self.workspaces.set(list)
     }
-    kozo_core::ApiEvent::SshFailed(_, why) => {
-      self.host_key.set(None)
-      self.ssh_status.set(why)
+    kozo_core::ApiEvent::Members(ws, list) => if ws == self.workspace.get() && list != self.members.get() { self.members.set(list) }
+    kozo_core::ApiEvent::RoleSet(ws, _, _) => if ws == self.workspace.get() { self.send(kozo_core::ApiCmd::ListMembers(ws)) }
+    kozo_core::ApiEvent::MemberRemoved(ws, user) => {
+      let me = match self.user.get() {
+        Some(u) => u.id
+        None => ""
+      }
+      if user == me {
+        // Left it: it is gone from the list, and the next one opens.
+        let list : Array[kozo_core::Workspace] = []
+        for w in self.workspaces.get() {
+          if w.id != ws {
+            list.push(w)
+          }
+        }
+        self.workspaces.set(list)
+        self.sheet.set(SheetKind::NoSheet)
+        if self.workspace.get() == ws {
+          self.workspace.set("")
+          self.docs.set([])
+          self.meta.set(None)
+          self.doc.load("")
+          self.fields.clear()
+          self.sync()
+          if list.length() > 0 {
+            self.switch_workspace(list[0].id)
+          }
+        }
+      } else if ws == self.workspace.get() {
+        self.send(kozo_core::ApiCmd::ListMembers(ws))
+      }
     }
-    kozo_core::ApiEvent::HostTrusted(_, h) => {
-      self.host_key.set(Some(h))
-      self.ssh_status.set("Host trusted. Kozo will refuse any other key for it.")
+    kozo_core::ApiEvent::Invites(ws, list) => if ws == self.workspace.get() && list != self.invites.get() { self.invites.set(list) }
+    kozo_core::ApiEvent::InviteCreated(_, secret) => {
+      // As a token's: the pending list is asked for again as the members sheet comes back.
+      self.invite_link.set(self.invite_url(secret))
+      self.sheet.set(SheetKind::InviteLink)
+    }
+    kozo_core::ApiEvent::InviteRevoked(ws, id) => {
+      let list : Array[kozo_core::Invite] = []
+      for i in self.invites.get() {
+        if i.id != id {
+          list.push(i)
+        }
+      }
+      if ws == self.workspace.get() {
+        self.invites.set(list)
+      }
     }
     kozo_core::ApiEvent::Docs(ws, list) =>
     if ws == self.workspace.get() {
       self.docs.set(list)
       if self.meta.get() is None && list.length() > 0 {
-        self.open_doc(list[0].id)
+        self.open_doc(list[0].path)
       }
     }
     kozo_core::ApiEvent::Trash(ws, list) => if ws == self.workspace.get() { self.trash.set(list) }
@@ -343,7 +541,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         sizes.set(a.src, (a.width, a.height))
       }
       let same = match self.meta.get() {
-        Some(cur) => cur.id == m.id
+        Some(cur) => cur.path == m.path
         None => false
       }
       if same && self.remote_reload.v {
@@ -367,7 +565,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         None => ()
       }
       self.sync()
-      self.send(kozo_core::ApiCmd::ShareOf(self.workspace.get(), m.id))
+      self.send(kozo_core::ApiCmd::ShareOf(self.workspace.get(), m.path))
     }
     kozo_core::ApiEvent::DocSaved(m) => {
       match self.pending.v {
@@ -382,7 +580,7 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.pending.v = None
       self.meta.set(Some(m))
       self.save.set(if self.doc.dirty() { SaveState::Unsaved } else { SaveState::Saved })
-      self.update_meta(m)
+      self.update_meta(m.path, m)
     }
     kozo_core::ApiEvent::DocConflict(m, body) => {
       // Our write was based on an old revision: merge theirs in and write again.
@@ -404,16 +602,42 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.docs.set(list)
       self.drawer.set(false)
       self.palette.set(false)
-      self.open_doc(m.id)
+      self.open_doc(m.path)
     }
-    kozo_core::ApiEvent::DocTrashed(id) => {
+    kozo_core::ApiEvent::DocMoved(from, m) => {
+      match self.meta.get() {
+        Some(cur) => if cur.path == from { self.meta.set(Some(m)) }
+        None => ()
+      }
+      self.update_meta(from, m)
+      if self.sheet.get() == SheetKind::Move {
+        self.sheet.set(SheetKind::NoSheet)
+      }
+      self.notice.set("Moved to \{m.path}.")
+    }
+    kozo_core::ApiEvent::DocTrashed(path) => {
       let list : Array[kozo_core::DocMeta] = []
       for d in self.docs.get() {
-        if d.id != id {
+        if d.path != path {
           list.push(d)
         }
       }
       self.docs.set(list)
+      match self.meta.get() {
+        Some(cur) =>
+        if cur.path == path {
+          self.meta.set(None)
+          self.doc.load("")
+          self.fields.clear()
+          self.pending.v = None
+          self.save.set(SaveState::Saved)
+          self.sync()
+          if list.length() > 0 {
+            self.open_doc(list[0].path)
+          }
+        }
+        None => ()
+      }
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
     kozo_core::ApiEvent::Found(_, hits) => self.hits.set(hits)
@@ -432,16 +656,16 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::Exported(name, _) => self.notice.set("Exported \{name}.")
     kozo_core::ApiEvent::ShareIs(s) => {
       match self.meta.get() {
-        Some(m) => if m.id == s.doc_id { self.share.set(Some(s)) }
+        Some(m) => if m.path == s.path { self.share.set(Some(s)) }
         None => ()
       }
     }
-    kozo_core::ApiEvent::DocChanged(ws, id, rev) => {
+    kozo_core::ApiEvent::DocChanged(ws, path, rev) => {
       match self.meta.get() {
         Some(m) =>
-        if ws == self.workspace.get() && m.id == id && m.rev != rev && self.pending.v is None {
+        if ws == self.workspace.get() && m.path == path && m.rev != rev && self.pending.v is None {
           self.remote_reload.v = true
-          self.send(kozo_core::ApiCmd::OpenDoc(ws, id))
+          self.send(kozo_core::ApiCmd::OpenDoc(ws, path))
         }
         None => ()
       }
@@ -456,10 +680,11 @@ pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   }
 }
 
-fn App::update_meta(self : App, m : kozo_core::DocMeta) -> Unit {
+///| `m` in the document list where `path` was.
+fn App::update_meta(self : App, path : String, m : kozo_core::DocMeta) -> Unit {
   let list : Array[kozo_core::DocMeta] = []
   for d in self.docs.get() {
-    list.push(if d.id == m.id { m } else { d })
+    list.push(if d.path == path { m } else { d })
   }
   self.docs.set(list)
 }
@@ -470,14 +695,23 @@ pub fn App::media_size(self : App, src : String) -> Option[(Int, Int)] {
 }
 
 ///| An app over the in-memory server (tests, offscreen shots, a server-less preview).
-pub fn mock_app(origin~ : String = "https://kozo.example", media_root~ : String = "") -> (App, kozo_core::MockServer) {
-  let server = kozo_core::MockServer::new()
+pub fn mock_app(
+  origin~ : String = "https://kozo.example",
+  media_root~ : String = "",
+  signed_in~ : Bool = true,
+) -> (App, kozo_core::MockServer) {
+  let server = kozo_core::MockServer::new(signed_in~)
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
     for ev in server.handle(cmd) {
       emit(ev)
     }
   })
   let app = App::new(worker, origin~, media_root~)
+  // Signing in, here, is the mock's session coming back.
+  app.sign_in.v = fn(_url : String) {
+    server.set_signed_in(true)
+    app.start()
+  }
   app.start()
   (app, server)
 }

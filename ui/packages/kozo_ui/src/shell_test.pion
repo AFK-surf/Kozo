@@ -45,8 +45,18 @@ test "every overlay passes the Apple UI gate" {
       ("drawer", fn() { app.drawer.set(true) }, fn() { app.drawer.set(false) }),
       ("typography", fn() { app.typography.set(true) }, fn() { app.typography.set(false) }),
       ("share", fn() { app.sharing.set(true) }, fn() { app.sharing.set(false) }),
-      ("ssh", fn() { app.sheet.set(SheetKind::Ssh) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
-      ("new_workspace", fn() { app.sheet.set(SheetKind::NewWorkspace) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
+      ("new_workspace", fn() { app.open_sheet(SheetKind::NewWorkspace) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
+      ("members", fn() { app.open_sheet(SheetKind::Members) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
+      ("tokens", fn() { app.open_sheet(SheetKind::Tokens) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
+      (
+        "token_issued",
+        fn() {
+          app.open_sheet(SheetKind::Tokens)
+          app.send(kozo_core::ApiCmd::CreateToken("Claude Code", ["read", "write", "share"]))
+        },
+        fn() { app.sheet.set(SheetKind::NoSheet) },
+      ),
+      ("move", fn() { app.open_sheet(SheetKind::Move) }, fn() { app.sheet.set(SheetKind::NoSheet) }),
     ]
     for o in opens {
       let (name, open, close) = o
@@ -95,5 +105,137 @@ test "typing in a block edits the document, hides the chrome after a moment, and
   app.reveal()
   t.frames(100, ms=16.0)
   debug_assert(app.save.untracked() == SaveState::Saved, "saved after the pause: \{app.doc.dirty()}")
+  t.dispose()
+}
+
+test "signed out: the sign-in page alone, on solid paper, at every size and paper" {
+  for size in [(1440.0, 900.0), (390.0, 844.0)] {
+    let (app, _) = mock_app(signed_in=false)
+    let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=size.0, h=size.1, theme=lg::ui_theme)
+    t.frames(20)
+    debug_assert(app.auth.untracked() == AuthState::SignedOut, "the sign-in page")
+    debug_assert(app.workspaces.untracked().length() == 0 && app.meta.untracked() is None, "nothing of anyone's")
+    debug_assert(lg::count_liquid_glass(t) == 0, "no glass on the sign-in page: \{lg::count_liquid_glass(t)}")
+    for p in kozo_core::paper_themes {
+      app.theme.set(p)
+      t.frames(10)
+      lg::assert_apple_ui(t, label="kozo_sign_in_\{theme_label(p)}")
+    }
+    t.dispose()
+  }
+}
+
+test "signing in opens the writing app; signing out goes back to the sign-in page and forgets everything" {
+  let (app, _) = mock_app(signed_in=false)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(20)
+  debug_assert(app.providers.untracked().length() == 1 && app.providers.untracked()[0].login_url == "/auth/github", "providers")
+  (app.sign_in.v)(app.providers.untracked()[0].login_url)
+  t.frames(20)
+  debug_assert(app.auth.untracked() == AuthState::SignedIn, "signed in")
+  debug_assert(app.workspaces.untracked().length() == 2, "workspaces")
+  match app.meta.untracked() {
+    Some(m) => debug_assert(m.path == "notes/paper-and-ink.md", m.path)
+    None => debug_assert(false, "the first document opened")
+  }
+  debug_assert(lg::count_liquid_glass(t) == 2, "the chrome is back")
+  app.drawer.set(true)
+  t.frames(10)
+  app.sign_out()
+  t.frames(20)
+  debug_assert(app.auth.untracked() == AuthState::SignedOut, "signed out")
+  debug_assert(!app.drawer.untracked() && app.workspaces.untracked().length() == 0 && app.doc.blocks.length() <= 1, "forgotten")
+  lg::assert_apple_ui(t, label="kozo_signed_out")
+  t.dispose()
+}
+
+test "a token is issued once, listed by its prefix, and revoked" {
+  let (t, app) = tester(1440.0, 900.0)
+  app.open_sheet(SheetKind::Tokens)
+  t.frames(20)
+  debug_assert(app.tokens.untracked().length() == 1, "the existing token")
+  app.token_name.set("Claude Desktop")
+  app.token_scopes.set(["read", "write", "share"])
+  app.send(kozo_core::ApiCmd::CreateToken("Claude Desktop", app.token_scopes.untracked()))
+  t.frames(20)
+  let (tok, secret) = match app.issued.untracked() {
+    Some(p) => p
+    None => return debug_assert(false, "issued")
+  }
+  debug_assert(secret.starts_with(tok.prefix) && secret.length() > tok.prefix.length(), secret)
+  debug_assert(app.token_name.text() == "", "the form is cleared")
+  debug_assert(app.sheet.untracked() == SheetKind::TokenIssued, "on a sheet of its own")
+  lg::assert_apple_ui(t, label="kozo_token_issued", allow_large_overlay=true)
+  // Closing the sheet forgets the secret for good.
+  t.key(ui::key_escape)
+  t.frames(60)
+  debug_assert(app.issued.untracked() is None && app.sheet.untracked() == SheetKind::NoSheet, "gone")
+  app.open_sheet(SheetKind::Tokens)
+  t.frames(20)
+  debug_assert(app.tokens.untracked().length() == 2 && app.tokens.untracked()[0].id == tok.id, "listed first")
+  app.sheet.set(SheetKind::NoSheet)
+  t.frames(20)
+  app.send(kozo_core::ApiCmd::RevokeToken(tok.id))
+  t.frames(5)
+  debug_assert(app.tokens.untracked().length() == 1, "revoked")
+  t.dispose()
+}
+
+test "a new workspace needs only a name" {
+  let (t, app) = tester(1440.0, 900.0)
+  app.open_sheet(SheetKind::NewWorkspace)
+  t.frames(20)
+  t.type_text("Drafts")
+  t.frames(2)
+  t.key(ui::key_enter)
+  t.frames(20)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "closed")
+  match app.current_workspace() {
+    Some(w) => debug_assert(w.name == "Drafts" && w.role == "owner", w.name)
+    None => debug_assert(false, "switched to it")
+  }
+  t.dispose()
+}
+
+test "members and invites: an admin makes a link that is shown once" {
+  let (t, app) = tester(1440.0, 900.0)
+  app.switch_workspace("ws_team")
+  t.frames(10)
+  app.open_sheet(SheetKind::Members)
+  t.frames(20)
+  debug_assert(app.members.untracked().length() == 3 && app.invites.untracked().length() == 1, "members and invites")
+  app.send(kozo_core::ApiCmd::CreateInvite("ws_team", "member"))
+  t.frames(10)
+  debug_assert(app.invite_link.untracked().starts_with("https://kozo.example/?invite=kozo_inv_"), app.invite_link.untracked())
+  debug_assert(app.sheet.untracked() == SheetKind::InviteLink, "on a sheet of its own")
+  lg::assert_apple_ui(t, label="kozo_invite_link", allow_large_overlay=true)
+  app.open_sheet(SheetKind::Members)
+  t.frames(60)
+  debug_assert(app.invites.untracked().length() == 2 && app.invite_link.untracked() == "", "pending, and the link forgotten")
+  lg::assert_apple_ui(t, label="kozo_members", allow_large_overlay=true)
+  t.dispose()
+}
+
+test "documents are opened, moved and trashed by their path" {
+  let (t, app) = tester(1440.0, 900.0)
+  app.open_doc("journal/kyoto.md")
+  t.frames(10)
+  app.open_sheet(SheetKind::Move)
+  t.frames(10)
+  debug_assert(app.move_path.text() == "journal/kyoto.md", app.move_path.text())
+  app.move_path.set("travel/kyoto-rain.md")
+  app.send(kozo_core::ApiCmd::MoveDoc(app.workspace.untracked(), "journal/kyoto.md", "travel/kyoto-rain.md"))
+  t.frames(10)
+  match app.meta.untracked() {
+    Some(m) => debug_assert(m.path == "travel/kyoto-rain.md", m.path)
+    None => debug_assert(false, "still open")
+  }
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "closed")
+  app.send(kozo_core::ApiCmd::TrashDoc(app.workspace.untracked(), "travel/kyoto-rain.md"))
+  t.frames(10)
+  for d in app.docs.untracked() {
+    debug_assert(d.path != "travel/kyoto-rain.md", "trashed")
+  }
+  debug_assert(app.trash.untracked().length() == 2, "in the trash")
   t.dispose()
 }

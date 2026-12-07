@@ -1,6 +1,6 @@
-// The floating layers, every one an lg component: the documents drawer, the ⌘K command palette, the SSH storage
-// sheet (deploy key and host check) and the new-workspace sheet. Inside them every control is the flat, solid kind
-// (one layer of glass, never glass on glass).
+// The floating layers, every one an lg component: the documents drawer, the ⌘K command palette, and the sheets for a
+// new workspace, its members and invites, API tokens for agents, and moving a document. Inside them every control is
+// the flat, solid kind (one layer of glass, never glass on glass). Storage is the instance's, never shown here.
 
 import "icons"
 import "kozo_core"
@@ -42,7 +42,7 @@ fn build_drawer(root : view::View, app : App) -> Unit {
     }
     subtitle_by=>{
       match app.current_workspace() {
-        Some(w) => storage_label(w)
+        Some(w) => role_label(w.role)
         None => ""
       }
     }
@@ -57,14 +57,12 @@ fn build_drawer(root : view::View, app : App) -> Unit {
   </lg::Drawer>
 }
 
-fn storage_label(w : kozo_core::Workspace) -> String {
-  let kind = match w.kind {
-    kozo_core::WorkspaceKind::Personal => "Personal"
-    kozo_core::WorkspaceKind::Team => "Team"
-  }
-  match w.storage {
-    kozo_core::Storage::Local => "\{kind} · on this server"
-    kozo_core::Storage::Ssh(t) => "\{kind} · \{t.user}@\{t.host}"
+pub fn role_label(role : String) -> String {
+  match role {
+    "owner" => "Owner"
+    "admin" => "Admin"
+    "member" => "Member"
+    _ => role
   }
 }
 
@@ -78,20 +76,12 @@ fn DrawerBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
         let rows : Array[lg::LiquidListRow] = []
         for w in app.workspaces.get() {
           let id = w.id
-          rows.push(lg::LiquidListRow::new(
-            title=w.name,
-            icon=icon(if w.kind == kozo_core::WorkspaceKind::Team { "users" } else { "user" }),
-            active=id == app.workspace.get(),
-            value=match w.storage {
-              kozo_core::Storage::Ssh(_) => "SSH"
-              kozo_core::Storage::Local => ""
-            },
-            on_press=fn() { app.switch_workspace(id) },
-          ))
+          rows.push(lg::LiquidListRow::new(title=w.name, icon=icon("layers"), active=id == app.workspace.get(), on_press=fn() {
+            app.switch_workspace(id)
+          }))
         }
         rows.push(lg::LiquidListRow::new(title="New workspace", icon=icon("plus"), on_press=fn() {
-          app.drawer.set(false)
-          app.sheet.set(SheetKind::NewWorkspace)
+          app.open_sheet(SheetKind::NewWorkspace)
         }))
         rows
       },
@@ -106,10 +96,10 @@ fn DrawerBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
           ignore(lg::liquid_list_node(v, fn() {
             let rows : Array[lg::LiquidListRow] = []
             for h in app.hits.get() {
-              let id = h.doc.id
+              let path = h.doc.path
               rows.push(lg::LiquidListRow::new(title=h.doc.title, subtitle=h.snippet, on_press=fn() {
                 app.drawer.set(false)
-                app.open_doc(id)
+                app.open_doc(path)
               }))
             }
             rows
@@ -136,15 +126,15 @@ fn doc_tree(v : view::View, app : App) -> Unit {
         fn() {
           let rows : Array[lg::LiquidListRow] = []
           for d in app.docs.get() {
-            if d.folder == name {
-              let id = d.id
+            if d.folder() == name {
+              let path = d.path
               let open = match app.meta.get() {
-                Some(m) => m.id == id
+                Some(m) => m.path == path
                 None => false
               }
               rows.push(lg::LiquidListRow::new(title=d.title, icon=icon("file-text"), active=open, on_press=fn() {
                 app.drawer.set(false)
-                app.open_doc(id)
+                app.open_doc(path)
               }))
             }
           }
@@ -170,9 +160,9 @@ fn doc_tree(v : view::View, app : App) -> Unit {
       ]
       if app.show_trash.get() {
         for d in app.trash.get() {
-          let id = d.id
+          let path = d.path
           rows.push(lg::LiquidListRow::new(title=d.title, subtitle="Restore", on_press=fn() {
-            app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.get(), id))
+            app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.get(), path))
             app.send(kozo_core::ApiCmd::ListDocs(app.workspace.get()))
           }))
         }
@@ -181,33 +171,34 @@ fn doc_tree(v : view::View, app : App) -> Unit {
     },
     flat=true,
   ))
-  match app.current_workspace() {
-    Some(_) => ()
-    None => ()
-  }
-  v.show(fn() {
-    match app.current_workspace() {
-      Some(w) => w.storage != kozo_core::Storage::Local
-      None => false
-    }
-  }, fn(s : view::View) -> Unit {
-    ignore(lg::liquid_list_node(s, fn() {
+  // The workspace's people, the agents' tokens, and the way out.
+  ignore(lg::liquid_list_node(
+    v,
+    fn() {
       [
-        lg::LiquidListRow::new(title="SSH storage", icon=icon("key"), chevron=true, on_press=fn() {
-          app.drawer.set(false)
-          app.send(kozo_core::ApiCmd::DeployKeyOf(app.workspace.get()))
-          app.sheet.set(SheetKind::Ssh)
+        lg::LiquidListRow::new(title="Members", icon=icon("users"), value=fn() {
+          let n = app.members.get().length()
+          if n == 0 { "" } else { n.to_string() }
+        }(), chevron=true, on_press=fn() { app.open_sheet(SheetKind::Members) }),
+        lg::LiquidListRow::new(title="API tokens", icon=icon("terminal"), value="MCP", chevron=true, on_press=fn() {
+          app.open_sheet(SheetKind::Tokens)
         }),
+        lg::LiquidListRow::new(title="Sign out", icon=icon("user"), value=match app.user.get() {
+          Some(u) => u.display()
+          None => ""
+        }, on_press=fn() { app.sign_out() }),
       ]
-    }, flat=true))
-  }, at_once=true)
+    },
+    header=fn() { "ACCOUNT" },
+    flat=true,
+  ))
 }
 
 fn folders_of(docs : Array[kozo_core::DocMeta]) -> Array[String] {
   let out : Array[String] = []
   for d in docs {
-    if !out.contains(d.folder) {
-      out.push(d.folder)
+    if !out.contains(d.folder()) {
+      out.push(d.folder())
     }
   }
   // Loose documents first, then folders by name.
@@ -228,8 +219,8 @@ struct Command {
 fn commands(app : App) -> Array[Command] {
   let out : Array[Command] = []
   for d in app.docs.get() {
-    let id = d.id
-    out.push(Command::{ title: d.title, detail: d.path, icon: "file-text", run: fn() { app.open_doc(id) } })
+    let path = d.path
+    out.push(Command::{ title: d.title, detail: path, icon: "file-text", run: fn() { app.open_doc(path) } })
   }
   out.push(Command::{ title: "New document", detail: "⌘N", icon: "compose", run: fn() { app.new_doc() } })
   for f in kozo_core::font_presets {
@@ -257,11 +248,17 @@ fn commands(app : App) -> Array[Command] {
   out.push(Command::{ title: "Import Markdown or ZIP", detail: "Drop a file", icon: "upload", run: fn() {
     app.notice.set("Drop a .md or .zip file on the page to import it.")
   } })
-  out.push(Command::{ title: "New workspace", detail: "Local or SSH", icon: "folder-plus", run: fn() { app.sheet.set(SheetKind::NewWorkspace) } })
-  out.push(Command::{ title: "SSH storage and deploy key", detail: "Workspace", icon: "key", run: fn() {
-    app.send(kozo_core::ApiCmd::DeployKeyOf(app.workspace.get()))
-    app.sheet.set(SheetKind::Ssh)
+  out.push(Command::{ title: "Move or rename…", detail: "Path", icon: "folder", run: fn() { app.open_sheet(SheetKind::Move) } })
+  out.push(Command::{ title: "Move to trash", detail: "Document", icon: "trash", run: fn() {
+    match app.meta.get() {
+      Some(m) => app.send(kozo_core::ApiCmd::TrashDoc(app.workspace.get(), m.path))
+      None => ()
+    }
   } })
+  out.push(Command::{ title: "New workspace", detail: "Workspace", icon: "folder-plus", run: fn() { app.open_sheet(SheetKind::NewWorkspace) } })
+  out.push(Command::{ title: "Members and invites", detail: "Workspace", icon: "users", run: fn() { app.open_sheet(SheetKind::Members) } })
+  out.push(Command::{ title: "API tokens", detail: "MCP and agents", icon: "terminal", run: fn() { app.open_sheet(SheetKind::Tokens) } })
+  out.push(Command::{ title: "Sign out", detail: "Account", icon: "user", run: fn() { app.sign_out() } })
   out
 }
 
@@ -374,221 +371,416 @@ fn PaletteBody(
   })
 }
 
-// --- SSH storage --------------------------------------------------------------------------
+fn text_mono(s : String) -> text::Run {
+  text::span(s, mono=true, tabular=Some(true))
+}
 
-fn ssh_target(app : App) -> kozo_core::SshTarget {
-  kozo_core::SshTarget::{
-    host: kozo_core::trim(app.ssh_host.text()),
-    port: match kozo_core::trim(app.ssh_port.text()).to_int() {
-      Some(p) => p
-      None => 22
-    },
-    user: kozo_core::trim(app.ssh_user.text()),
-    base_path: kozo_core::trim(app.ssh_path.text()),
+///| A solid well holding a value to copy, set in mono and wrapped (never cut off, whatever the width), with its copy
+///| button in the corner.
+fn copy_card(parent : view::View, app : App, value : () -> String, what : String, size~ : Double = 13.0) -> Unit {
+  parent.box(fn(card : view::View) -> Unit {
+    card
+    .padding((14.0, 10.0, 6.0, 10.0))
+    .radius(14.0)
+    .row(true)
+    .align_items(view::Along::Start)
+    .gap(8.0)
+    .ground(fn() { lg::alpha(lg::colors_in(card).content, 0.06) })
+    card.box(fn(w : view::View) -> Unit {
+      w
+      .grow(1.0)
+      .shrink(1.0)
+      .basis(0.0)
+      .min_width(0.0)
+      .padding((0.0, 4.0, 0.0, 4.0))
+      .words_runs(fn() { [text_mono(value())] }, look=view::WordsLook::of(size, line=size * 1.5))
+      .ink(fn() { lg::colors_in(w).content })
+    })
+    <lg::Button in={card} flat ghost height={30.0} pad_x={8.0} label="Copy \{what}" on_press=>{
+      ui::clipboard_set(value())
+      app.notice.set("\{what} copied.")
+    }>
+    <lg::Icon kind={.Copy} size={15.0} />
+    </lg::Button>
+  })
+}
+
+///| A solid row: words on the left, an action on the right.
+fn item_row(
+  parent : view::View,
+  title : String,
+  detail : String,
+  action~ : String = "",
+  on_action~ : () -> Unit = fn() { () },
+) -> Unit {
+  parent.box(fn(row : view::View) -> Unit {
+    row
+    .row(true)
+    .align_items(view::Along::Middle)
+    .gap(8.0)
+    .padding((14.0, 9.0, 8.0, 9.0))
+    .radius(14.0)
+    .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
+    row.box(fn(words : view::View) -> Unit {
+      words.grow(1.0).shrink(1.0).basis(0.0).min_width(0.0).gap(2.0)
+      words.box(fn(w : view::View) -> Unit {
+        w.words(title, look=lg::words_at(14.0, weight=600, wrap=true)).ink(fn() { lg::colors_in(w).content })
+      })
+      words.box(fn(w : view::View) -> Unit {
+        w
+        .words_runs([text::span(detail, tabular=Some(true))], look=lg::words_at(12.0, wrap=true))
+        .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.58) })
+      })
+    })
+    if action != "" {
+      <lg::Button in={row} flat height={28.0} label={action} on_press={on_action} />
+    }
+  })
+}
+
+///| Every scope a token can carry, each as a chip that is on or off.
+fn scope_chips(parent : view::View, app : App) -> Unit {
+  parent.box(fn(row : view::View) -> Unit {
+    // Clear of the field above: a chip's hit area reaches past its pill.
+    row.row(true).gap(8.0).padding((0.0, 6.0, 0.0, 2.0))
+    for each in kozo_core::token_scopes {
+      let name = each
+      <lg::Chip in={row} label={name} selected_by=>{app.token_scopes.get().contains(name)} flat on_press=>{
+        let now = app.token_scopes.get()
+        let next : Array[String] = []
+        // Kept in the scopes' own order, weakest first.
+        for s in kozo_core::token_scopes {
+          let on = if s == name { !now.contains(s) } else { now.contains(s) }
+          if on {
+            next.push(s)
+          }
+        }
+        app.token_scopes.set(next)
+      } />
+    }
+  })
+}
+
+fn scope_note(scopes : Array[String]) -> String {
+  if scopes.contains("admin") {
+    "admin can also issue and revoke tokens and manage members."
+  } else if scopes.contains("share") {
+    "share can also publish public links."
+  } else if scopes.contains("write") {
+    "write can create, edit, move and delete documents."
+  } else if scopes.contains("read") {
+    "read can list, open, search and export."
+  } else {
+    "Pick at least one scope."
   }
 }
 
-fn build_ssh_sheet(root : view::View, app : App) -> Unit {
-  // As tall as the window allows (a phone's whole height less a margin), so its steps never scroll out of reach.
+fn expiry_label(t : kozo_core::Token) -> String {
+  if t.expires_at == 0L { "never expires" } else { "expires \{kozo_core::day_of_ms(t.expires_at)}" }
+}
+
+fn join(items : Array[String], sep : String) -> String {
+  let sb = StringBuilder::new()
+  for i in 0..<items.length() {
+    if i > 0 {
+      sb.write_string(sep)
+    }
+    sb.write_string(items[i])
+  }
+  sb.to_string()
+}
+
+// --- API tokens (MCP) ---------------------------------------------------------------------
+
+fn build_tokens_sheet(root : view::View, app : App) -> Unit {
+  // As tall as the window allows, so the one-time secret and its configuration never scroll out of reach.
   root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) -> Unit {
     <lg::Sheet
       in={slot}
-      open_by=>{app.sheet.get() == SheetKind::Ssh}
-      on_close=>{app.sheet.set(SheetKind::NoSheet)}
-      title="SSH storage"
+      open_by=>{app.sheet.get() == SheetKind::Tokens}
+      on_close=>{ app.sheet.set(SheetKind::NoSheet) }
+      title="API tokens"
+      subtitle="For agents, over MCP and the REST API"
+      width={560.0}
+      max_height={most}
+    >
+      <TokensBody app={app} />
+    </lg::Sheet>
+  }, at_once=true)
+}
+
+fn create_token(app : App) -> Unit {
+  let name = kozo_core::trim(app.token_name.text())
+  let scopes = app.token_scopes.get()
+  if name == "" {
+    app.notice.set("Name the token first: what will use it?")
+  } else if scopes.length() == 0 {
+    app.notice.set("Pick at least one scope.")
+  } else {
+    app.send(kozo_core::ApiCmd::CreateToken(name, scopes.copy()))
+  }
+}
+
+fn TokensBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(16.0).padding((0.0, 0.0, 0.0, 24.0))
+    body.box(fn(top : view::View) -> Unit {
+      top.gap(10.0)
+      caption(top, fn() { "New token" })
+      <lg::TextField in={top} field={app.token_name} placeholder="What will use it, e.g. Claude Code" flat />
+      scope_chips(top, app)
+      caption(top, fn() { scope_note(app.token_scopes.get()) }, size=12.0, weight=450, alpha=0.55)
+      top.box(fn(row : view::View) -> Unit {
+        row.row(true).gap(8.0)
+        <lg::Button in={row} flat prominent label="Create token" disabled_by=>{
+          kozo_core::trim(app.token_name.text()) == "" || app.token_scopes.get().length() == 0
+        } on_press=>{ create_token(app) } />
+      })
+    })
+    body.box(fn(sec : view::View) -> Unit {
+      sec.gap(8.0)
+      caption(sec, fn() { if app.tokens.get().length() == 0 { "No tokens yet" } else { "Your tokens" } })
+      sec.each(
+        fn() { app.tokens.get() },
+        fn(t : kozo_core::Token) -> String { t.id },
+        fn(slot : view::View, t : signals::Signal[kozo_core::Token]) -> Unit {
+          let tok = t.untracked()
+          item_row(
+            slot,
+            tok.name,
+            "\{tok.prefix}…  ·  \{join(tok.scopes, ", ")}  ·  \{expiry_label(tok)}",
+            action="Revoke",
+            on_action=fn() { app.send(kozo_core::ApiCmd::RevokeToken(tok.id)) },
+          )
+        },
+        at_once=true,
+      )
+    })
+  })
+}
+
+// --- members and invites ------------------------------------------------------------------
+
+fn build_members_sheet(root : view::View, app : App) -> Unit {
+  root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) -> Unit {
+    <lg::Sheet
+      in={slot}
+      open_by=>{app.sheet.get() == SheetKind::Members}
+      on_close=>{ app.sheet.set(SheetKind::NoSheet) }
+      title="Members"
       subtitle_by=>{
         match app.current_workspace() {
           Some(w) => w.name
           None => ""
         }
       }
-      width={560.0}
+      width={520.0}
       max_height={most}
     >
-      <SshBody app={app} />
+      <MembersBody app={app} />
     </lg::Sheet>
   }, at_once=true)
 }
 
-fn SshBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+fn me(app : App) -> String {
+  match app.user.get() {
+    Some(u) => u.id
+    None => ""
+  }
+}
+
+fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(body : view::View) -> Unit {
-    // Room under the last card, clear of the sheet's round bottom corners.
     body.gap(16.0).padding((0.0, 0.0, 0.0, 24.0))
-    // 1. The deploy key to add to the server's authorized_keys.
     body.box(fn(sec : view::View) -> Unit {
       sec.gap(8.0)
-      caption(sec, fn() { "1  Add this deploy key to ~/.ssh/authorized_keys on the server" })
-      sec.box(fn(card : view::View) -> Unit {
-        card
-        .padding((14.0, 12.0, 8.0, 12.0))
-        .radius(14.0)
-        .row(true)
-        .align_items(view::Along::Middle)
-        .gap(10.0)
-        .ground(fn() { lg::alpha(lg::colors_in(card).content, 0.06) })
-        card.box(fn(w : view::View) -> Unit {
-          w
-          .grow(1.0)
-          .shrink(1.0)
-          .basis(0.0)
-          .min_width(0.0)
-          .min_height(54.0)
-          .words_runs(fn() {
-            let k = match app.deploy_key.get() {
-              Some(k) => k.public_key
-              None => "Generating…"
-            }
-            [text_mono(k)]
-          }, look=view::WordsLook::of(12.0, line=18.0))
-          .ink(fn() { lg::colors_in(w).content })
-        })
-        <lg::Button in={card} flat ghost height={30.0} pad_x={8.0} label="Copy deploy key" on_press=>{
-          match app.deploy_key.get() {
-            Some(k) => {
-              ui::clipboard_set(k.public_key)
-              app.notice.set("Deploy key copied.")
-            }
-            None => ()
+      sec.each(
+        fn() { app.members.get() },
+        fn(m : kozo_core::Member) -> String { m.user_id + ":" + m.role },
+        fn(slot : view::View, m : signals::Signal[kozo_core::Member]) -> Unit {
+          let mem = m.untracked()
+          let mine = mem.user_id == me(app)
+          let name = mem.name
+          let detail = "\{role_label(mem.role)}  ·  joined \{kozo_core::day_of_ms(mem.joined_at)}\{if mine { "  ·  you" } else { "" }}"
+          // Admins remove members (owners stay: only an owner changes an owner); anyone but an owner may leave.
+          if mine && mem.role != "owner" {
+            item_row(slot, name, detail, action="Leave", on_action=fn() {
+              app.send(kozo_core::ApiCmd::RemoveMember(app.workspace.get(), mem.user_id))
+            })
+          } else if !mine && app.can_admin() && mem.role != "owner" {
+            item_row(slot, name, detail, action="Remove", on_action=fn() {
+              app.send(kozo_core::ApiCmd::RemoveMember(app.workspace.get(), mem.user_id))
+            })
+          } else {
+            item_row(slot, name, detail)
           }
-        }>
-        <lg::Icon kind={.Copy} size={15.0} />
-        </lg::Button>
-      })
-      sec.box(fn(fp : view::View) -> Unit {
-        fp.min_height(16.0)
-        caption(fp, fn() {
-          match app.deploy_key.get() {
-            Some(k) => "\{k.fingerprint}   created \{k.created}"
-            None => ""
-          }
-        }, size=11.5, weight=500, alpha=0.5)
-      })
+        },
+        at_once=true,
+      )
     })
-    // 2. Where.
-    body.box(fn(sec : view::View) -> Unit {
-      sec.gap(14.0)
-      caption(sec, fn() { "2  Server" })
-      sec.box(fn(row : view::View) -> Unit {
-        row.row(true).gap(8.0)
-        row.box(fn(c : view::View) -> Unit {
-          c.grow(3.0).basis(0.0)
-          <lg::TextField in={c} field={app.ssh_host} placeholder="host.example.com" label="Host" flat />
-        })
-        row.box(fn(c : view::View) -> Unit {
-          c.grow(1.0).basis(0.0)
-          <lg::TextField in={c} field={app.ssh_port} placeholder="22" label="Port" flat />
-        })
-      })
-      sec.box(fn(row : view::View) -> Unit {
-        row.row(true).gap(8.0)
-        row.box(fn(c : view::View) -> Unit {
-          c.grow(1.0).basis(0.0)
-          <lg::TextField in={c} field={app.ssh_user} placeholder="user" label="User" flat />
-        })
-        row.box(fn(c : view::View) -> Unit {
-          c.grow(2.0).basis(0.0)
-          <lg::TextField in={c} field={app.ssh_path} placeholder="/home/user/notes" label="Folder" flat />
-        })
-      })
-      sec.box(fn(row : view::View) -> Unit {
-        row.row(true).gap(8.0).align_items(view::Along::Middle)
-        <lg::Button in={row} flat prominent label="Test connection" on_press=>{
-          app.ssh_status.set("Connecting…")
-          app.send(kozo_core::ApiCmd::TestSsh(app.workspace.get(), ssh_target(app)))
-        } />
-        <lg::Button in={row} flat label="Rotate key" on_press=>{
-          app.send(kozo_core::ApiCmd::RotateDeployKey(app.workspace.get()))
-          app.notice.set("A new deploy key was made: add it to the server, then remove the old one.")
-        } />
-      })
-      sec.box(fn(st : view::View) -> Unit {
-        st.min_height(34.0)
-        caption(st, fn() { app.ssh_status.get() }, size=12.0, weight=500, alpha=0.62)
-      })
-    })
-    // 3. The host's key, checked by the person once (TOFU), large and monospaced.
-    // Always there (its words change, not its size), so the sheet never jumps as answers arrive.
-    body.box(fn(sec : view::View) -> Unit {
-      sec.gap(8.0)
+    body.show(fn() { app.can_admin() }, fn(sec : view::View) -> Unit {
+      sec.gap(10.0)
+      caption(sec, fn() { "Invite someone" })
       sec.box(fn(row : view::View) -> Unit {
         row.row(true).gap(8.0).align_items(view::Along::Middle)
         row.box(fn(c : view::View) -> Unit {
-          c.grow(1.0)
-          caption(c, fn() { "3  Check the server's host key" })
+          c.grow(1.0).basis(0.0).min_width(0.0)
+          <lg::Segmented in={c} labels={["Member", "Admin"]} selected_by=>{if app.invite_role.get() == "admin" { 1 } else { 0 }} on_select={fn(
+            i : Int,
+          ) {
+            app.invite_role.set(if i == 1 { "admin" } else { "member" })
+          }} flat />
         })
-        <lg::Button in={row} flat prominent label="Trust this host" disabled_by=>{
-          match app.host_key.get() {
-            Some(h) => h.pinned
-            None => true
-          }
-        } on_press=>{
-          match app.host_key.get() {
-            Some(h) => app.send(kozo_core::ApiCmd::TrustHost(app.workspace.get(), h.fingerprint))
-            None => ()
-          }
+        <lg::Button in={row} flat prominent label="Create link" on_press=>{
+          app.send(kozo_core::ApiCmd::CreateInvite(app.workspace.get(), app.invite_role.get()))
         } />
       })
-      sec.box(fn(card : view::View) -> Unit {
-        card
-        .padding((16.0, 14.0, 16.0, 14.0))
-        .radius(16.0)
-        .gap(6.0)
-        .ground(fn() { lg::alpha(lg::colors_in(card).content, 0.06) })
-        caption(card, fn() {
-          match app.host_key.get() {
-            Some(h) => h.algorithm
-            None => ""
-          }
-        }, size=11.5, weight=600, alpha=0.5)
-        card.box(fn(w : view::View) -> Unit {
-          w
-          .words_runs(fn() {
-            match app.host_key.get() {
-              Some(h) => [text_mono(h.fingerprint)]
-              None => [text_mono("SHA256:  —")]
-            }
-          }, look=view::WordsLook::of(15.0, weight=500, line=22.0, wrap=false))
-          .ink(fn() { lg::colors_in(w).content })
-        })
-        card.box(fn(note : view::View) -> Unit {
-          note.min_height(34.0)
-          caption(note, fn() {
-            match app.host_key.get() {
-              Some(h) => if h.pinned {
-                "Pinned. A different key from this host will be refused."
-              } else {
-                "Compare with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server."
-              }
-              None => "Test the connection to see the key the server presents."
-            }
-          }, size=12.0, weight=450, alpha=0.62)
-        })
-      })
-      caption(sec, fn() { "Kozo never asks for a password or your own private key." }, size=11.5, weight=450, alpha=0.45)
-    })
+      sec.show(fn() { app.invites.get().length() > 0 }, fn(list : view::View) -> Unit {
+        list.gap(8.0)
+        caption(list, fn() { "Pending invites" })
+        list.each(
+          fn() { app.invites.get() },
+          fn(i : kozo_core::Invite) -> String { i.id },
+          fn(slot : view::View, i : signals::Signal[kozo_core::Invite]) -> Unit {
+            let inv = i.untracked()
+            item_row(
+              slot,
+              "\{role_label(inv.role)} invite",
+              "made \{kozo_core::day_of_ms(inv.created_at)}  ·  expires \{kozo_core::day_of_ms(inv.expires_at)}",
+              action="Revoke",
+              on_action=fn() { app.send(kozo_core::ApiCmd::RevokeInvite(inv.workspace_id, inv.id)) },
+            )
+          },
+          at_once=true,
+        )
+      }, at_once=true)
+    }, at_once=true)
   })
 }
 
-fn text_mono(s : String) -> text::Run {
-  text::span(s, mono=true, tabular=Some(true))
+// --- the one-time secrets ------------------------------------------------------------------
+
+///| How long a closing sheet is still drawn.
+let sheet_gone_ms : Double = 600.0
+
+///| Once a sheet showing a secret has closed (and is no longer drawn: its words never change under it as it goes), the
+///| secret is forgotten.
+fn forget_once_gone(root : view::View, open : () -> Bool, forget : () -> Unit) -> Unit {
+  root.reacts(open, fn(on : Bool) -> Unit {
+    if !on {
+      ignore(ui::after(root, sheet_gone_ms, fn() {
+        if !open() {
+          forget()
+        }
+      }))
+    }
+  }, at_start=false)
+}
+
+///| The token just issued, on a sheet of its own: its secret, once, and the MCP configuration that uses it. Closing
+///| it forgets the secret for good.
+fn build_issued_sheet(root : view::View, app : App) -> Unit {
+  forget_once_gone(root, fn() { app.sheet.get() == SheetKind::TokenIssued }, fn() { app.issued.set(None) })
+  let done = fn() { app.open_sheet(SheetKind::Tokens) }
+  root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) -> Unit {
+    <lg::Sheet
+      in={slot}
+      open_by=>{app.sheet.get() == SheetKind::TokenIssued}
+      on_close=>{ app.sheet.set(SheetKind::NoSheet) }
+      title="Token created"
+      subtitle_by=>{
+        match app.issued.get() {
+          Some((t, _)) => "\{t.name} · \{join(t.scopes, ", ")} · \{expiry_label(t)}"
+          None => ""
+        }
+      }
+      width={560.0}
+      max_height={most}
+      footer={fn(f : view::View) -> Unit {
+        f.row(true).gap(8.0)
+        <lg::Button in={f} height={footer_h(f)} flat prominent label="Done" on_press={done} />
+      }}
+    >
+      <IssuedBody app={app} />
+    </lg::Sheet>
+  }, at_once=true)
+}
+
+fn IssuedBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(10.0)
+    let secret = fn() -> String {
+      match app.issued.get() {
+        Some((_, s)) => s
+        None => ""
+      }
+    }
+    caption(body, fn() { "Bearer token" })
+    copy_card(body, app, secret, "Token", size=14.0)
+    caption(body, fn() { "Copy it now: Kozo keeps only its hash and will not show it again." }, size=12.0, weight=450, alpha=0.62)
+    body.box(fn(gap : view::View) -> Unit { gap.height(6.0) })
+    caption(body, fn() { "MCP configuration" })
+    copy_card(body, app, fn() { kozo_core::mcp_config(app.origin, secret()) }, "MCP config", size=12.0)
+  })
+}
+
+///| The invite link just made, on a sheet of its own (its secret is in it, shown once).
+fn build_invite_sheet(root : view::View, app : App) -> Unit {
+  forget_once_gone(root, fn() { app.sheet.get() == SheetKind::InviteLink }, fn() { app.invite_link.set("") })
+  let done = fn() { app.open_sheet(SheetKind::Members) }
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::InviteLink}
+    on_close=>{ app.sheet.set(SheetKind::NoSheet) }
+    title="Invite link"
+    subtitle_by=>{
+      match app.current_workspace() {
+        Some(w) => w.name
+        None => ""
+      }
+    }
+    width={520.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Done" on_press={done} />
+    }}
+  >
+    <InviteBody app={app} />
+  </lg::Sheet>
+}
+
+fn InviteBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(10.0)
+    copy_card(body, app, fn() { app.invite_link.get() }, "Invite link", size=12.5)
+    caption(body, fn() { "It works once, for 7 days. Whoever opens it signs in with GitHub and joins as \{if app.invite_role.get() == "admin" { "an admin" } else { "a member" }}." }, size=12.0, weight=450, alpha=0.55)
+  })
 }
 
 // --- new workspace ------------------------------------------------------------------------
 
+fn create_workspace(app : App) -> Unit {
+  let name = kozo_core::trim(app.new_ws_name.text())
+  if name == "" {
+    app.notice.set("A workspace needs a name.")
+  } else {
+    app.send(kozo_core::ApiCmd::CreateWorkspace(name))
+  }
+}
+
+///| A name, and nothing else: where its files live is the server's business.
 fn build_new_workspace_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
     open_by=>{app.sheet.get() == SheetKind::NewWorkspace}
     on_close=>{app.sheet.set(SheetKind::NoSheet)}
     title="New workspace"
-    width={480.0}
+    width={440.0}
     footer={fn(f : view::View) -> Unit {
       f.row(true).gap(8.0)
       <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.sheet.set(SheetKind::NoSheet) } />
-      <lg::Button in={f} height={footer_h(f)} flat prominent label="Create" on_press=>{
-        let kind = if app.new_ws_team.get() { kozo_core::WorkspaceKind::Team } else { kozo_core::WorkspaceKind::Personal }
-        let storage = if app.new_ws_ssh.get() { kozo_core::Storage::Ssh(ssh_target(app)) } else { kozo_core::Storage::Local }
-        app.send(kozo_core::ApiCmd::CreateWorkspace(kozo_core::trim(app.new_ws_name.text()), kind, storage))
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Create" disabled_by=>{kozo_core::trim(app.new_ws_name.text()) == ""} on_press=>{
+        create_workspace(app)
       } />
     }}
   >
@@ -598,23 +790,65 @@ fn build_new_workspace_sheet(root : view::View, app : App) -> Unit {
 
 fn NewWorkspaceBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(body : view::View) -> Unit {
-    body.gap(14.0)
-    <lg::TextField in={body} field={app.new_ws_name} placeholder="Name" label="Workspace name" flat />
-    caption(body, fn() { "Who it is for" })
-    <lg::Segmented in={body} labels={["Personal", "Team"]} selected_by=>{if app.new_ws_team.get() { 1 } else { 0 }} on_select={fn(i : Int) {
-      app.new_ws_team.set(i == 1)
-    }} flat />
-    caption(body, fn() { "Where its files live" })
-    <lg::Segmented in={body} labels={["This server", "SSH server"]} selected_by=>{if app.new_ws_ssh.get() { 1 } else { 0 }} on_select={fn(i : Int) {
-      app.new_ws_ssh.set(i == 1)
-    }} flat />
-    caption(body, fn() {
-      if app.new_ws_ssh.get() {
-        "Kozo makes a deploy key for it; you add the key to the server next. No passwords."
+    let input = <lg::TextField in={body} field={app.new_ws_name} placeholder="Name" flat />
+    ignore(ui::after(body, 16.0, fn() { app.new_ws_name.focus() }))
+    input.on_focused_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_enter {
+        create_workspace(app)
+        true
       } else {
-        "Plain Markdown files in a folder on this server."
+        false
       }
-    }, size=12.0, weight=450, alpha=0.55)
+    })
+  })
+}
+
+// --- move a document ----------------------------------------------------------------------
+
+fn move_doc(app : App) -> Unit {
+  match app.meta.get() {
+    Some(m) => {
+      let to = kozo_core::trim(app.move_path.text())
+      if to == m.path {
+        app.sheet.set(SheetKind::NoSheet)
+      } else {
+        app.send(kozo_core::ApiCmd::MoveDoc(app.workspace.get(), m.path, to))
+      }
+    }
+    None => ()
+  }
+}
+
+fn build_move_sheet(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::Move}
+    on_close=>{app.sheet.set(SheetKind::NoSheet)}
+    title="Move document"
+    width={480.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.sheet.set(SheetKind::NoSheet) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Move" on_press=>{ move_doc(app) } />
+    }}
+  >
+    <MoveBody app={app} />
+  </lg::Sheet>
+}
+
+fn MoveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) -> Unit {
+    body.gap(10.0)
+    let input = <lg::TextField in={body} field={app.move_path} placeholder="folder/name.md" label="Path" flat />
+    input.on_focused_key_first(fn(k : view::Key) -> Bool {
+      if k.code == ui::key_enter {
+        move_doc(app)
+        true
+      } else {
+        false
+      }
+    })
+    caption(body, fn() { "Its file in the workspace, e.g. notes/paper-and-ink.md. Links shared from it keep working." }, size=12.0, weight=450, alpha=0.55)
   })
 }
 
