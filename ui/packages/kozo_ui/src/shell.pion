@@ -80,6 +80,7 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_issued_sheet(root, app)
   build_invite_sheet(root, app)
   build_move_sheet(root, app)
+  build_folder_sheets(root, app)
   <lg::Toast
     in={root}
     visible_by=>{app.notice.get() != ""}

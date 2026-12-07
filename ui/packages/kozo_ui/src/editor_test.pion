@@ -263,7 +263,7 @@ test "a new document's first words name it in the list once saved" {
   app.flush()
   t.frames(20)
   let mut named = ""
-  for d in app.docs.untracked() {
+  for d in app.tree.docs() {
     if d.path == path {
       named = d.title
     }

@@ -41,6 +41,7 @@ fn rig() -> Rig {
     }
   })
   let app = App::new(worker, origin="https://kozo.example")
+  app.open_first.v = "notes/paper-and-ink.md"
   app.start()
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
   t.frames(20)
@@ -200,7 +201,7 @@ test "a document list arriving never replaces words typed on an empty page" {
   let r = rig()
   let ws = r.empty_workspace()
   r.type_in(0, "Draft words")
-  r.app.on_event(kozo_core::ApiEvent::Docs(ws, [kozo_core::DocMeta::{ path: "other.md", title: "Other", rev: "r", updated_at: 0L }]))
+  r.app.on_event(kozo_core::ApiEvent::FolderPage(ws, "", "", [], [kozo_core::DocMeta::{ path: "other.md", title: "Other", rev: "r", updated_at: 0L }], "", false))
   r.t.frames(5)
   debug_assert(r.app.doc.to_markdown() == "Draft words\n", r.app.doc.to_markdown())
   r.t.dispose()

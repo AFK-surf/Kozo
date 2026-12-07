@@ -233,7 +233,7 @@ test "documents are opened, moved and trashed by their path" {
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "closed")
   app.send(kozo_core::ApiCmd::TrashDoc(app.workspace.untracked(), "travel/kyoto-rain.md"))
   t.frames(10)
-  for d in app.docs.untracked() {
+  for d in app.tree.docs() {
     debug_assert(d.path != "travel/kyoto-rain.md", "trashed")
   }
   debug_assert(app.trash.untracked().length() == 2, "in the trash")
@@ -276,7 +276,7 @@ test "media sizes, public links and the trash follow the server's answers" {
   app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.untracked(), entry))
   t.frames(10)
   let mut back = false
-  for d in app.docs.untracked() {
+  for d in app.tree.docs() {
     back = back || d.path == "ideas.md"
   }
   debug_assert(back, "restored")
