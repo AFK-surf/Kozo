@@ -463,9 +463,9 @@ pub fn folders_test() {
     )
   assert list.length(moved) == 10
   let assert Error(port.NotFound) = ws.storage.stat("f1")
-  let assert Ok(0) =
+  let assert Ok(#(_, 0)) =
     service.delete_folder(ws, at: "inbox", recursive: False, actor: "t")
-  let assert Ok(10) =
+  let assert Ok(#(_, 10)) =
     service.delete_folder(ws, at: "archive", recursive: True, actor: "t")
   let assert Ok(after) =
     service.list_page(

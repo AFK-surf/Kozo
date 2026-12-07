@@ -1353,7 +1353,7 @@ fn documents() -> List(Op) {
         use at <- arg(str(args, "path"))
         use recursive <- arg(opt_bool(args, "recursive"))
         use ws <- arg(workspace_docs(ctx, ws_id))
-        use trashed <- docs(service.delete_folder(
+        use #(at, trashed) <- docs(service.delete_folder(
           ws,
           at:,
           recursive: option.unwrap(recursive, False),

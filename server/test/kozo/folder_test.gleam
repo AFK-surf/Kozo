@@ -424,7 +424,7 @@ pub fn deleting_folders_test() {
   let assert Error(service.NotEmpty("nested", 1)) =
     service.delete_folder(w.ws, at: "nested", recursive: False, actor: "t")
   let _ = drain(w.events)
-  let assert Ok(0) =
+  let assert Ok(#(_, 0)) =
     service.delete_folder(w.ws, at: "empty", recursive: False, actor: "lin")
   assert !exists(w, "empty")
   let assert [
@@ -432,7 +432,7 @@ pub fn deleting_folders_test() {
     event.WorkspaceChanged("folder.deleted", _, _),
   ] = drain(w.events)
   // Recursively, its documents go to the trash, never lost.
-  let assert Ok(2) =
+  let assert Ok(#(_, 2)) =
     service.delete_folder(w.ws, at: "full", recursive: True, actor: "lin")
   assert !exists(w, "full")
   let assert Ok(trash) = service.trash_list(w.ws)
@@ -616,8 +616,10 @@ pub fn rest_and_mcp_folders_and_pages_test() {
   let assert #(409, refused) = rest(Delete, "/folders?path=archive", None)
   assert string.contains(refused, "folder_not_empty")
   let assert #(200, gone) =
-    rest(Delete, "/folders?path=archive&recursive=true", None)
+    rest(Delete, "/folders?path=%2Farchive%2F&recursive=true", None)
   assert string.contains(gone, "\"trashed\":7")
+  // The folder as checked, not as it was written.
+  assert string.contains(gone, "\"path\":\"archive\"")
   let assert #(200, trash) = rest(Get, "/trash", None)
   assert string.contains(trash, "archive/old-notes/daily/day-1.md")
 }
@@ -639,4 +641,28 @@ pub fn marker_is_hidden_and_not_reserved_test() {
   assert string.starts_with(service.folder_marker, ".")
   assert !string.starts_with(service.folder_marker, ".kozo-")
   assert !path.is_doc("a/" <> service.folder_marker)
+}
+
+/// Shares follow as soon as every copy is there: an original that cannot be
+/// removed afterwards never leaves a link on a path that is gone.
+pub fn shares_follow_before_the_originals_go_test() {
+  let w = world()
+  plant(w, "a/one.md", "# one\n")
+  plant(w, "a/two.md", "# two\n")
+  let stuck =
+    Workspace(
+      ..w.ws,
+      storage: port.Storage(..w.ws.storage, delete: fn(at) {
+        case at {
+          "a/two.md" -> Error(port.IoError("refused"))
+          _ -> w.ws.storage.delete(at)
+        }
+      }),
+    )
+  let assert Error(service.Storage(_)) =
+    service.move_folder(stuck, from: "a", to: "b", actor: "t")
+  // The copies are there and the shares point at them.
+  assert exists(w, "b/one.md") && exists(w, "b/two.md")
+  assert list.sort(drain(w.moves), fn(x, y) { string.compare(x.0, y.0) })
+    == [#("a/one.md", "b/one.md"), #("a/two.md", "b/two.md")]
 }
