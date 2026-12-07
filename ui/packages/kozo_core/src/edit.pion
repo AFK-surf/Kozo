@@ -606,8 +606,9 @@ fn EditDoc::pasted_blocks(self : EditDoc, i : Int, text : String, caret : Int) -
     Block::Paragraph(_) => ()
     _ => return false
   }
-  // Only words put in at once (a paste, a drop) with a line break in them; a keystroke never splits a block.
-  if text.length() - b.text().length() < 2 || !text.contains("\n") {
+  // Only words put in at once (a paste, a drop) that bring line breaks of their own; a keystroke (a character typed
+  // into a paragraph that already has a soft break, a soft break itself) never splits a block.
+  if text.length() - b.text().length() < 2 || line_breaks(text) <= line_breaks(b.text()) {
     return false
   }
   let parsed = parse(text)
@@ -645,6 +646,16 @@ fn EditDoc::pasted_blocks(self : EditDoc, i : Int, text : String, caret : Int) -
   let after = text.length() - clamp(caret, 0, text.length())
   self.caret = Caret::{ block: last, offset: clamp(words.length() - after, 0, words.length()) }
   true
+}
+
+fn line_breaks(t : String) -> Int {
+  let mut n = 0
+  for k in 0..<t.length() {
+    if t.code_unit_at(k) == 10 {
+      n += 1
+    }
+  }
+  n
 }
 
 ///| What a paragraph (or list item) starting with Markdown becomes, and how many bytes of its text that took.
@@ -894,7 +905,8 @@ pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0)
         let joined = if p == "" { b.text() } else { p + b.text() }
         self.replace(i - 1, with_text(prev.block, joined))
         arr_remove(self.blocks, i)
-        self.caret = Caret::{ block: i - 1, offset: p.length() }
+        // At the seam, in the edited words (a heading's are after its `#` marks).
+        self.caret = Caret::{ block: i - 1, offset: prev.edit_text().length() }
       }
     }
   }, now~)
