@@ -1,0 +1,21 @@
+// Paper colours. Light and Dark are lg's content surface; lg has no sepia, so its paper and inks are given here.
+
+import "kozo_core"
+import "lg"
+
+pub struct Paper {
+  pub canvas : Int64
+  pub ink : Int64
+}
+
+pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
+  match theme {
+    kozo_core::PaperTheme::Light => paper_of_surface(lg::surface_for(false))
+    kozo_core::PaperTheme::Dark => paper_of_surface(lg::surface_for(true))
+    kozo_core::PaperTheme::Sepia => Paper::{ canvas: 0xF4ECD8FFL, ink: 0x3B2F20FFL }
+  }
+}
+
+fn paper_of_surface(s : lg::SurfacePalette) -> Paper {
+  Paper::{ canvas: s.canvas, ink: s.ink }
+}

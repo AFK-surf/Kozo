@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# The two CI lanes, in parallel on one runner, fail-fast:
+#
+#   server: gleam format, build, test; native beamc build; smoke of the native executable
+#   ui:     pionc fmt, check, test; golden corpus; wasm32 build; zero `Glass::liquid`
+#
+# Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
+# parent waits for whichever finishes first and on a failure kills the other's process tree.
+#
+#   bash scripts/ci-lanes.sh              # both; needs gleam, rebar3 and OTP 29 on PATH
+#   bash scripts/ci-lanes.sh server|ui    # one
+#   bash scripts/ci-lanes.sh --self-test
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+LANE_DIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/kozo-ci-lanes-$$"
+
+step() { echo "[${SECONDS}s] $*"; "$@"; }
+
+server_lane() {
+  cd "$ROOT"
+  step scripts/fetch-beamc.sh &
+  local beamc=$!
+  cd server
+  step gleam format --check src test
+  step gleam build --warnings-as-errors
+  step gleam test
+  wait "$beamc"
+  cd "$ROOT"
+  step scripts/build-server-beamc.sh
+  step scripts/smoke-beamc.sh
+}
+
+ui_lane() {
+  cd "$ROOT"
+  if grep -rn "Glass::liquid" ui/; then
+    echo "Glass::liquid outside invar: use an lg component (AGENTS.md §1.6)" >&2
+    return 1
+  fi
+  step scripts/fetch-pion.sh
+  source scripts/pion-env.sh
+  export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
+  local pkg
+  for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web; do
+    step "$PIONC" fmt --check "ui/packages/$pkg"
+  done
+  for pkg in kozo_core kozo_golden kozo_ui kozo_shots; do
+    step "$PIONC" check --locked "ui/packages/$pkg"
+  done
+  step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
+  step python3 "$INVAR_ROOT/scripts/invar" web build --json --title Kozo \
+    --pkg "$ROOT/ui/packages/kozo_web" --out "$LANE_DIR/web" &
+  local web=$!
+  step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
+  step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
+  step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
+  wait "$web"
+}
+
+# Terminate a process and all its descendants (children first, by parent PID).
+kill_tree() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null); do
+    kill_tree "$child"
+  done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+lane_main() {
+  SECONDS=0
+  trap 'rc=$?; echo "$rc" > "$LANE_DIR/$LANE_NAME.rc"; echo "$LANE_NAME ${SECONDS}s rc=$rc" > "$LANE_DIR/$LANE_NAME.timing"' EXIT
+  "$1"
+}
+
+# run_lanes NAME FUNCTION ENABLED [NAME FUNCTION ENABLED ...]
+# Every FUNCTION and everything it uses must be exported (export -f) for the lane's bash.
+run_lanes() {
+  export ROOT LANE_DIR
+  export -f lane_main step
+  rm -rf "$LANE_DIR"
+  mkdir -p "$LANE_DIR"
+  declare -A lane_of=()
+  local name fn enabled
+  while [ "$#" -gt 0 ]; do
+    name="$1" fn="$2" enabled="$3"
+    shift 3
+    if [ "$enabled" != "true" ]; then
+      echo "skipped" > "$LANE_DIR/$name.status"
+      continue
+    fi
+    # A fresh `bash -euo pipefail` per lane: errexit can never be switched off by
+    # the caller's context (an `if`, `||` or `&&` around this script or function).
+    LANE_NAME="$name" bash -euo pipefail -c 'lane_main "$0"' "$fn" > "$LANE_DIR/$name.log" 2>&1 &
+    lane_of[$!]="$name"
+  done
+
+  local fail=0 done_pid st rc pid
+  while [ "${#lane_of[@]}" -gt 0 ]; do
+    if wait -n -p done_pid "${!lane_of[@]}"; then st=0; else st=$?; fi
+    name="${lane_of[$done_pid]}"
+    unset "lane_of[$done_pid]"
+    rc="$(cat "$LANE_DIR/$name.rc" 2>/dev/null || echo missing)"
+    if [ "$st" -eq 0 ] && [ "$rc" = "0" ]; then
+      echo "passed" > "$LANE_DIR/$name.status"
+      continue
+    fi
+    echo "failed" > "$LANE_DIR/$name.status"
+    echo "::error title=${name} lane failed::wait status ${st}, rc file ${rc}"
+    fail=1
+    for pid in "${!lane_of[@]}"; do
+      echo "cancelled" > "$LANE_DIR/${lane_of[$pid]}.status"
+      kill_tree "$pid"
+    done
+    for pid in "${!lane_of[@]}"; do
+      wait "$pid" 2>/dev/null || true
+    done
+    lane_of=()
+  done
+
+  for f in "$LANE_DIR"/*.status; do
+    name="$(basename "$f" .status)"
+    echo "::group::${name} lane: $(cat "$f")"
+    if [ -f "$LANE_DIR/$name.log" ]; then cat "$LANE_DIR/$name.log"; fi
+    if [ -f "$LANE_DIR/$name.timing" ]; then cat "$LANE_DIR/$name.timing"; fi
+    echo "::endgroup::"
+  done
+  return "$fail"
+}
+
+self_test() {
+  local failures=0 start elapsed
+  pass_fast() { echo ok; }
+  pass_slow() { sleep 1; echo ok; }
+  fail_fast() { echo boom >&2; false; echo "unreachable"; }
+  hang() { sleep 30; }
+  fail_in_pipe() { false | cat; }
+  export -f pass_fast pass_slow fail_fast hang fail_in_pipe
+  check() {
+    local label="$1" want="$2"
+    shift 2
+    local got=0
+    if ( run_lanes "$@" ) > "$LANE_DIR.selftest.log" 2>&1; then got=0; else got=1; fi
+    if [ "$got" = "$want" ]; then echo "PASS $label"; else echo "FAIL $label (exit $got, want $want)"; cat "$LANE_DIR.selftest.log"; failures=$((failures + 1)); fi
+  }
+  check "both lanes pass" 0 server pass_fast true ui pass_slow true
+  check "skipped lanes pass" 0 server pass_fast false ui pass_fast false
+  check "set -e inside a lane fails it" 1 server fail_fast true ui pass_fast true
+  check "pipefail inside a lane fails it" 1 server pass_fast true ui fail_in_pipe true
+  start=$(date +%s)
+  check "first failure cancels a hanging lane" 1 server hang true ui fail_fast true
+  elapsed=$(( $(date +%s) - start ))
+  if [ "$elapsed" -le 10 ]; then echo "PASS fail-fast took ${elapsed}s"; else echo "FAIL fail-fast took ${elapsed}s"; failures=$((failures + 1)); fi
+  if grep -q unreachable "$LANE_DIR.selftest.log"; then echo "FAIL lane continued after an error"; failures=$((failures + 1)); fi
+  rm -rf "$LANE_DIR" "$LANE_DIR.selftest.log"
+  echo "ci-lanes self-test: $([ "$failures" -eq 0 ] && echo ok || echo FAILED)"
+  return "$failures"
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+  self_test
+  exit $?
+fi
+
+export -f server_lane ui_lane
+only="${1:-}"
+case "$only" in
+  "" | server | ui) ;;
+  *) echo "usage: ci-lanes.sh [server|ui|--self-test]" >&2; exit 2 ;;
+esac
+server=true ui=true
+if [ "$only" = ui ]; then server=false; fi
+if [ "$only" = server ]; then ui=false; fi
+run_lanes server server_lane "$server" ui ui_lane "$ui"

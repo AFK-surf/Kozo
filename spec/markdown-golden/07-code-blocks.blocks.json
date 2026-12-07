@@ -1,0 +1,29 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "code_block",
+      "lang": "gleam",
+      "text": "pub fn main() {\n  io.println(\"# not a heading\")\n}",
+      "raw": "```gleam\npub fn main() {\n  io.println(\"# not a heading\")\n}\n```\n\n"
+    },
+    {
+      "type": "code_block",
+      "lang": "",
+      "text": "```\nnested fence\n```\n\n- not a list",
+      "raw": "~~~\n```\nnested fence\n```\n\n- not a list\n~~~\n\n"
+    },
+    {
+      "type": "code_block",
+      "lang": "",
+      "text": "",
+      "raw": "```\n```\n\n"
+    },
+    {
+      "type": "code_block",
+      "lang": "sh",
+      "text": "echo unterminated\n",
+      "raw": "```sh\necho unterminated\n\n"
+    }
+  ]
+}

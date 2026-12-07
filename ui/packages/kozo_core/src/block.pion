@@ -1,0 +1,85 @@
+///| The closed block model shared with the server (spec/README.md). `raw` is the exact source of a block, so a
+///| document whose blocks are unedited serializes to the bytes it was read from.
+
+#derive(Eq)
+pub enum Block {
+  Paragraph(String)
+  ///| Level 1 to 6, text.
+  Heading(Int, String)
+  ///| Nesting depth, text.
+  BulletItem(Int, String)
+  ///| Nesting depth, number, text.
+  OrderedItem(Int, Int, String)
+  ///| Nesting depth, checked, text.
+  CheckItem(Int, Bool, String)
+  Blockquote(String)
+  ///| Language (empty for none), code.
+  CodeBlock(String, String)
+  Divider
+  ///| Alternative text, source.
+  Image(String, String)
+  ///| Alternative text, source.
+  Video(String, String)
+  RawBlock
+}
+
+///| The names of the 11 types in `.blocks.json`, in declaration order.
+pub let block_types : Array[String] = [
+  "paragraph",
+  "heading",
+  "bullet_item",
+  "ordered_item",
+  "check_item",
+  "blockquote",
+  "code_block",
+  "divider",
+  "image",
+  "video",
+  "raw_block",
+]
+
+pub fn Block::type_name(self : Block) -> String {
+  match self {
+    Block::Paragraph(_) => "paragraph"
+    Block::Heading(_, _) => "heading"
+    Block::BulletItem(_, _) => "bullet_item"
+    Block::OrderedItem(_, _, _) => "ordered_item"
+    Block::CheckItem(_, _, _) => "check_item"
+    Block::Blockquote(_) => "blockquote"
+    Block::CodeBlock(_, _) => "code_block"
+    Block::Divider => "divider"
+    Block::Image(_, _) => "image"
+    Block::Video(_, _) => "video"
+    Block::RawBlock => "raw_block"
+  }
+}
+
+pub struct SourcedBlock {
+  pub block : Block
+  pub raw : String
+}
+
+pub struct Frontmatter {
+  pub id : Option[String]
+  pub title : Option[String]
+  pub font : Option[FontPreset]
+  pub tags : Array[String]
+  pub raw : String
+}
+
+pub struct Document {
+  pub frontmatter : Option[Frontmatter]
+  pub blocks : Array[SourcedBlock]
+}
+
+pub fn Document::serialize(self : Document) -> String {
+  let out = StringBuilder::new()
+  match self.frontmatter {
+    Some(f) => out.write_string(f.raw)
+    None => ()
+  }
+  for b in self.blocks {
+    out.write_string(b.raw)
+  }
+  out.to_string()
+}

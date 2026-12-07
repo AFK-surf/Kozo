@@ -1,0 +1,15 @@
+[package]
+name = "kozo_ui"
+version = "0.1.0"
+license = "UNLICENSED"
+
+[dependencies]
+kozo_core = { path = "../kozo_core" }
+lg = { workspace = true }
+signals = { workspace = true }
+text = { workspace = true }
+ui = { workspace = true }
+view = { workspace = true }
+
+[render_thread]
+enabled = true

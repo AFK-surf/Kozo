@@ -1,0 +1,50 @@
+// Offscreen PNGs of the shell (Metal on macOS, EGL/GLES3 on Linux):
+//   KOZO_SHOTS_OUT=<dir> pionc run ui/packages/kozo_shots
+
+import "film"
+import "host"
+import "kozo_core"
+import "kozo_ui"
+import "lg"
+import "ui"
+import "view"
+
+fn shot(dir : String, f : kozo_core::FontPreset, p : kozo_core::PaperTheme, w : Double, h : Double) -> Bool {
+  let name = "\{kozo_ui::font_label(f)}-\{kozo_ui::theme_label(p)}-\{w.to_int()}"
+  let ok = film::picture(
+    fn(root : view::View) -> Unit {
+      let shell = kozo_ui::Shell::new()
+      shell.font.set(f)
+      shell.theme.set(p)
+      kozo_ui::build_shell(root, shell)
+    },
+    path="\{dir}/\{name}.png",
+    w=w,
+    h=h,
+    scale=2.0,
+    dark=p == kozo_core::PaperTheme::Dark,
+    at=600.0,
+    theme=lg::ui_theme,
+  )
+  film::say("\{name} \{if ok { "ok" } else { "FAILED" }}")
+  ok
+}
+
+fn main() -> Int {
+  host::install()
+  let dir = ui::env("KOZO_SHOTS_OUT")
+  if dir == "" {
+    film::say("KOZO_SHOTS_OUT is not set")
+    return 2
+  }
+  let mut failed = 0
+  for i in 0..<3 {
+    let (f, p) = (kozo_core::font_presets[i], kozo_core::paper_themes[i])
+    for size in [(1200.0, 800.0), (390.0, 844.0)] {
+      if !shot(dir, f, p, size.0, size.1) {
+        failed += 1
+      }
+    }
+  }
+  if failed == 0 { 0 } else { 1 }
+}

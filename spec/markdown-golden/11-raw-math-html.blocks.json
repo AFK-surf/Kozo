@@ -1,0 +1,22 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "raw_block",
+      "raw": "$$\n\\int_0^1 x^2 \\, dx = \\frac{1}{3}\n\n\\text{after a blank line}\n$$\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "<details>\n<summary>More</summary>\nBody\n</details>\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "<!-- a comment -->\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "Inline $x^2$ and <kbd>Esc</kbd> stay in the paragraph.",
+      "raw": "Inline $x^2$ and <kbd>Esc</kbd> stay in the paragraph.\n"
+    }
+  ]
+}

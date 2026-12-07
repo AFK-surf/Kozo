@@ -1,0 +1,27 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "paragraph",
+      "text": "Above.",
+      "raw": "Above.\n\n"
+    },
+    {
+      "type": "divider",
+      "raw": "---\n\n"
+    },
+    {
+      "type": "divider",
+      "raw": "***\n"
+    },
+    {
+      "type": "divider",
+      "raw": "_ _ _\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "Below, and --- inline is text.",
+      "raw": "Below, and --- inline is text.\n"
+    }
+  ]
+}

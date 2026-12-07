@@ -23,12 +23,18 @@ server/                 # Gleam + OTP 29 backend (compiled to native exe via bea
 ui/                     # Pion + Invar Web frontend (wasm32 + WebGL2)
   packages/
     kozo_core/          # Pure Pion document state, Markdown<->RichDoc bridge, diff merge, API client
+    kozo_golden/        # Runs spec/markdown-golden through kozo_core
     kozo_ui/            # Paper canvas, vanishing Liquid Glass chrome, RichDoc editor, media player
+    kozo_shots/         # Offscreen PNG evidence (film::picture)
     kozo_web/           # wasm32 entrypoint + self-hosted sliced WOFF2 fonts
 spec/
   markdown-golden/      # Shared Markdown <-> block-tree JSON corpus verified by both Gleam and Pion
 scripts/
   fetch-beamc.sh        # Downloads & SHA256-verifies AFK-surf/beamc v2026.12.7 release binary + runtimes
+  build-server-beamc.sh # Gleam + OTP -> server/build/native (beamc-linked release, no Erlang VM)
+  smoke-beamc.sh        # HTTP, crypto, ssh_sftp and ssl checks inside that executable
+  fetch-pion.sh         # Installs the pinned pionc and invar
+  ci-lanes.sh           # The two CI lanes (server, ui)
   check-ci-policy.sh    # Enforces single-job <= 3m CI policy
 ```
 

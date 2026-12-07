@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Run the executable built by scripts/build-server-beamc.sh and prove that HTTP, crypto,
+# ssh_sftp and ssl work in it.
+#
+# It runs with an empty environment and a PATH without Erlang, and the engine it reports
+# (/proc/self/exe) must be kozo.exe: stock `erl` can never stand in for a beamc failure.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OUT="$ROOT/server/build/native"
+WORK="$(mktemp -d)"
+server_pid=""
+cleanup() {
+  if [ -n "$server_pid" ]; then kill -KILL "$server_pid" 2> /dev/null || true; fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL $*" >&2
+  if [ -s "$WORK/server.log" ]; then cat "$WORK/server.log" >&2; fi
+  exit 1
+}
+
+# An array, not a function: `fn &` would put a subshell between $! and the server.
+native=(env -i HOME="$WORK" TMPDIR="$WORK" PATH=/usr/bin:/bin)
+
+if [ -n "$(find "$OUT" -name 'beam.smp*')" ]; then fail "the release contains an Erlang VM"; fi
+
+# crypto, ssh_sftp, ssl
+"${native[@]}" timeout 60 "$OUT/kozo" smoke | tee "$WORK/smoke.log"
+if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$OUT/kozo.exe")" "$WORK/smoke.log"; then
+  fail "the checks did not run in kozo.exe"
+fi
+if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 3 ]; then fail "expected 3 passing checks"; fi
+
+# HTTP
+port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+"${native[@]}" KOZO_PORT="$port" "$OUT/kozo" serve > "$WORK/server.log" 2>&1 &
+server_pid=$!
+base="http://127.0.0.1:$port"
+for _ in $(seq 1 100); do
+  if curl -fs -o /dev/null "$base/healthz"; then break; fi
+  if ! kill -0 "$server_pid" 2> /dev/null; then fail "the server exited during start"; fi
+  sleep 0.1
+done
+
+check() { # LABEL PYTHON_PREDICATE_OVER_body CURL_ARGS...
+  local label="$1" predicate="$2" status
+  shift 2
+  status="$(curl -sS -m 10 -o "$WORK/body" -w '%{http_code}' "$@")" || fail "$label: no answer"
+  if [ "$status" != 200 ]; then fail "$label: HTTP $status"; fi
+  python3 -I -c '
+import json, sys
+body = open(sys.argv[1], encoding="utf-8").read()
+sys.exit(0 if eval(sys.argv[2]) else 1)' "$WORK/body" "$predicate" \
+    || fail "$label: unexpected body: $(cat "$WORK/body")"
+  echo "PASS http $label"
+}
+check "GET /healthz" 'body == "ok"' "$base/healthz"
+check "GET /api/v1/openapi.json" \
+  '(lambda d: d["openapi"].startswith("3.1") and "/api/v1/system/health" in d["paths"])(json.loads(body))' \
+  "$base/api/v1/openapi.json"
+check "POST /mcp tools/list" \
+  '[t["name"] for t in json.loads(body)["result"]["tools"]].count("system_health") == 1' \
+  -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$base/mcp"
+
+kill -TERM "$server_pid"
+for _ in $(seq 1 50); do
+  if ! kill -0 "$server_pid" 2> /dev/null; then break; fi
+  sleep 0.1
+done
+if kill -0 "$server_pid" 2> /dev/null; then fail "the server ignored SIGTERM for 5 s"; fi
+if wait "$server_pid"; then server_pid=""; else fail "SIGTERM exit status $?"; fi
+echo "PASS http SIGTERM stops the server with status 0"

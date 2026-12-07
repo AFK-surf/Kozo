@@ -1,0 +1,20 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "blockquote",
+      "text": "One line.",
+      "raw": "> One line.\n\n"
+    },
+    {
+      "type": "blockquote",
+      "text": "Two lines,\nno space after the marker.\n\nA second paragraph.",
+      "raw": "> Two lines,\n>no space after the marker.\n>\n> A second paragraph.\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "Not quoted.",
+      "raw": "Not quoted.\n"
+    }
+  ]
+}

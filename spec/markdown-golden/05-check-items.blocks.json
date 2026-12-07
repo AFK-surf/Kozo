@@ -1,0 +1,32 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "check_item",
+      "indent": 0,
+      "checked": false,
+      "text": "写下第一段",
+      "raw": "- [ ] 写下第一段\n"
+    },
+    {
+      "type": "check_item",
+      "indent": 0,
+      "checked": true,
+      "text": "pick a font",
+      "raw": "- [x] pick a font\n"
+    },
+    {
+      "type": "check_item",
+      "indent": 1,
+      "checked": true,
+      "text": "serif",
+      "raw": "  - [X] serif\n"
+    },
+    {
+      "type": "bullet_item",
+      "indent": 0,
+      "text": "[y] is an ordinary bullet",
+      "raw": "- [y] is an ordinary bullet\n"
+    }
+  ]
+}

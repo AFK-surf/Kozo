@@ -1,0 +1,20 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "paragraph",
+      "text": "A single line.",
+      "raw": "A single line.\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "A paragraph that is\nsoft-wrapped over two lines, with **bold**, *italic*, `code` and a [link](https://example.com).",
+      "raw": "A paragraph that is\nsoft-wrapped over two lines, with **bold**, *italic*, `code` and a [link](https://example.com).\n\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "No newline at the end of the file.",
+      "raw": "No newline at the end of the file."
+    }
+  ]
+}

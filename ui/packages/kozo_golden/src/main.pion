@@ -1,0 +1,55 @@
+// Reads every case of the shared Markdown corpus with kozo_core:
+//   pionc run ui/packages/kozo_golden -- spec/markdown-golden
+// Each tree must satisfy the closed schema and serialize to its .md, and together they must use all 11 block types.
+
+import "kozo_core"
+
+fn check_case(world : World, dir : String, name : String, seen : Map[String, Bool]) -> Result[Unit, String] {
+  let source = fs_read(world, "\{dir}/\{name}.md")?
+  let tree = fs_read(world, "\{dir}/\{name}.blocks.json")?
+  let doc = kozo_core::document_of_json(tree)?
+  if doc.serialize() != source {
+    return Err("the blocks' `raw` do not add up to the .md file")
+  }
+  for b in doc.blocks {
+    seen.set(b.block.type_name(), true)
+  }
+  Ok(())
+}
+
+pub fn main(world : World) -> Int {
+  let args = args_get(world)
+  if args.length() != 2 {
+    io_eprintln(world, "usage: kozo_golden CORPUS_DIR")
+    return 2
+  }
+  let dir = args[1]
+  let seen : Map[String, Bool] = Map::new()
+  let mut cases = 0
+  let mut failed = 0
+  for file in fs_list_dir(world, dir) {
+    if file.ends_with(".md") {
+      let name = file.slice(0, file.length() - 3)
+      cases += 1
+      match check_case(world, dir, name, seen) {
+        Ok(_) => ()
+        Err(e) => {
+          failed += 1
+          io_println(world, "FAIL \{name}: \{e}")
+        }
+      }
+    }
+  }
+  for t in kozo_core::block_types {
+    if !seen.contains(t) {
+      failed += 1
+      io_println(world, "FAIL no case has a `\{t}`")
+    }
+  }
+  if cases < 10 {
+    failed += 1
+    io_println(world, "FAIL only \{cases} cases in \{dir}")
+  }
+  io_println(world, "markdown-golden: \{cases} cases, \{seen.length()} block types, \{failed} failures")
+  if failed == 0 { 0 } else { 1 }
+}
