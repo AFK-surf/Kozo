@@ -413,26 +413,39 @@ def serve(work, env, label, image_side=700, walker=None):
     env = dict(env, KOZO_PORT=str(port))
     log = open(os.path.join(os.path.dirname(work), label.rstrip(":/") + ".log"), "wb")
     proc = subprocess.Popen(["./kozo", "serve"], cwd=work, env=env, stdout=log, stderr=subprocess.STDOUT)
+    def server_log():
+        log.flush()
+        with open(log.name, "rb") as f:
+            return f.read()[-4000:].decode(errors="replace")
+
     try:
-        for _ in range(200):
-            if proc.poll() is not None:
-                break
+        # Ready means GET /healthz answers 200: a bare TCP connect only proves the
+        # listen socket exists, and closing it at once hands an acceptor an empty EOF.
+        ready = None
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and proc.poll() is None:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+                conn.request("GET", "/healthz")
+                ready = conn.getresponse().status
+                conn.close()
+                if ready == 200:
                     break
-            except OSError:
-                time.sleep(0.05)
+            except (OSError, http.client.HTTPException):
+                ready = None
+            time.sleep(0.05)
         if proc.poll() is not None:
-            log.close()
-            fail(f"{label} kozo serve exited: {open(log.name, 'rb').read()[-2000:]!r}")
+            fail(f"{label} kozo serve exited with status {proc.returncode} before /healthz answered")
+        if ready != 200:
+            fail(f"{label} GET /healthz not 200 within 15s (last: {ready})")
         (walker or walk)(port, label, image_side)
         proc.terminate()
         if proc.wait(10) != 0:
             fail(f"{label} SIGTERM exit status {proc.returncode}")
         ok(f"{label} SIGTERM stops the server with status 0")
-    except SystemExit:
-        log.close()
-        sys.stdout.write(open(log.name, "rb").read()[-3000:].decode(errors="replace"))
+    except BaseException as e:
+        why = "" if isinstance(e, SystemExit) else f" after {type(e).__name__}: {e}"
+        print(f"--- {label} kozo log tail{why} (kozo status {proc.poll()}) ---\n{server_log()}", flush=True)
         raise
     finally:
         if proc.poll() is None:
