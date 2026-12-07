@@ -13,7 +13,7 @@ Kozo (楮, the mulberry fibre of Japanese paper) is a self-hosted, multi-tenant 
 - **Quiet paper, vanishing glass.** The page is solid paper (Light, Sepia, Dark) set in self-hosted Sans, Serif or Mono with careful Chinese/English mixed typesetting. The only chrome is a few Liquid Glass capsules that step back while you type and return when the pointer reaches the top edge.
 - **Files you own.** A document is `<folder>/<slug>.md`; media is content-addressed under `assets/<sha256[0..2]>/<sha256>.<ext>`. Any editor, `git` or sync tool can work on the same directory. Unknown Markdown is kept verbatim, and untouched blocks are written back byte for byte.
 - **Agents are first-class.** Every capability is declared once in [`server/src/kozo/ops.gleam`](server/src/kozo/ops.gleam) and projected to REST (`/api/v1`), OpenAPI 3.1 and MCP tools. Whatever the app can do, an agent can do with a scoped token, and CI fails if a route bypasses the registry.
-- **One file, no database.** `kozo` is a single native executable (Gleam on BEAM, compiled by [`beamc`](https://github.com/AFK-surf/beamc)) with OTP, OpenSSL, the web app and its fonts inside. It keeps nothing on local disk: all state lives in one storage (local disk, SSH/SFTP or S3), so any number of replicas can share it.
+- **One file, no database.** `kozo` is a single native executable (Gleam on BEAM, compiled by [`beamc`](https://github.com/AFK-surf/beamc)) with OTP, OpenSSL, the web app and its fonts inside. The process itself is stateless — all documents and control-plane state live in a single storage backend (a local directory, SSH/SFTP, or S3/R2). Point multiple instances at the same S3 or SFTP backend to scale horizontally without a database.
 
 ## Screenshots
 
@@ -124,7 +124,7 @@ curl -H "Authorization: Bearer kozo_pat_..." https://kozo.example.com/api/v1/wor
 
 Sessions and tokens are encrypted with a key from the Android Keystore. *Change server* under the sign-in buttons switches servers. Invite links open the app as `kozo://invite?server=<origin>&invite=<secret>`, or share a server's `https://…/?invite=…` link to Kozo.
 
-Releases are signed with the project's key. Your own builds are signed with `android/kozo-selfhosted.jks`, a key that is public on purpose (password `kozo-selfhosted`): such builds install over one another, and none claims to be anyone's.
+Releases are signed with the project's key. Your own builds are signed with `android/kozo-selfhosted.jks`, a key that is public on purpose (password `kozo-selfhosted`), so self-hosted builds can upgrade one another without impersonating an official release.
 
 ## Configuration
 

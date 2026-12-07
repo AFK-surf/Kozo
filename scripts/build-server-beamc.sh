@@ -5,7 +5,8 @@
 #   scripts/build-server-beamc.sh          # -> server/build/native/kozo [serve|smoke|ssh-fingerprint|version]
 #
 # The executable is the whole release: no .boot, .app, .beam, NIF library, ERTS helper or
-# web file sits beside it, and it can be copied anywhere on its own. Needs gleam and
+# web file sits beside it (the web app is kozo's priv directory, carried inside with
+# `beamc --embed`), and it can be copied anywhere on its own. Needs gleam and
 # Erlang/OTP 29 on PATH, a C compiler and OpenSSL's static libcrypto.
 #
 # Environment:
@@ -21,7 +22,7 @@ set -euo pipefail
 # Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.7}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.8}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 WORK="$ROOT/server/build/native-work${KOZO_TARGET:+-$KOZO_TARGET}"
 OUT="${KOZO_OUT:-$ROOT/server/build/native/kozo}"
@@ -48,11 +49,9 @@ nifs_pid=$!
 (cd "$ROOT/server" && gleam export erlang-shipment > /dev/null)
 step "gleam export"
 if [ -n "$web_pid" ]; then wait "$web_pid"; fi
-mkdir -p "$WORK/override"
-escript "$ROOT/server/scripts/gen_web_assets.escript" "$web_dir" "$WORK/override"
+[ -f "$web_dir/index.html" ] || { echo "build-server-beamc: $web_dir has no index.html" >&2; exit 1; }
+escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$WORK/release"
 wait "$nifs_pid"
-cp "$WORK"/nifs/beams/*.beam "$WORK/override/"
-escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$WORK/override" "$WORK/release"
 step "release inputs"
 
 libcrypto="${KOZO_LIBCRYPTO:-$(${CC:-cc} ${KOZO_NIF_CFLAGS:-} -print-file-name=libcrypto.a)}"
@@ -86,8 +85,8 @@ inputs=()
 while IFS= read -r input || [ -n "$input" ]; do inputs+=("$input"); done < "$WORK/release/inputs.txt"
 "$BEAMC_HOME/bin/beamc" --emit exe --entry kozo_boot:main/1 ${target_args[@]+"${target_args[@]}"} \
   --tree-shake --keep-module "$(cat "$WORK/release/keep.txt")" \
-  --link-extra "$WORK/nifs/link/kozo_static_nifs.o" \
-  --link-extra "$WORK/nifs/link/libkozo_nifs.a" \
+  --embed kozo/priv="$web_dir" \
+  --link-extra "$WORK/nifs/libkozo_nifs.a" \
   "${link_extra[@]}" \
   --cache-dir "${BEAMC_OBJECT_CACHE:-$ROOT/server/build/beamc-cache}" \
   -o "$OUT" "${inputs[@]}"

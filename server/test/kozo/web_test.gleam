@@ -1,11 +1,12 @@
-//// The web app served from memory.  `gleam test` links the stand-in
-//// `kozo_web_assets` (an index page and an empty font stylesheet); the
+//// The web app served from kozo's priv directory.  `gleam test` has the
+//// stand-in server/priv (an index page and an empty font stylesheet); the
 //// native build's real assets are checked by scripts/smoke-beamc.sh.
 
 import gleam/http.{Get, Post}
 import gleam/list
 import gleam/string
 import kozo/http/router.{InfraRoute, MethodNotAllowed, NotFound}
+import kozo/http/web
 import kozo/support
 import wisp
 import wisp/simulate
@@ -60,6 +61,10 @@ pub fn fonts_are_immutable_test() {
   assert header(resp, "cache-control") == "public, max-age=31536000, immutable"
   assert get("/fonts/no-such-face.woff2").status == 404
   assert get("/no-such-script.js").status == 404
+  // Nothing outside the web app's directory is a file of it.
+  assert web.lookup("/../gleam.toml") == Error(Nil)
+  assert web.lookup("/fonts/../index.html") == Error(Nil)
+  assert web.lookup("/fonts") == Error(Nil)
 }
 
 pub fn app_pages_fall_back_to_the_index_test() {

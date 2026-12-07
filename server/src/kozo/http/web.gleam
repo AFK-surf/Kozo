@@ -1,8 +1,7 @@
-//// The web app and its fonts, served from memory: `kozo_web_assets` is
-//// compiled from the web build into the executable
-//// (server/scripts/gen_web_assets.escript), so the server needs no web
-//// directory.  A path that is not a file of the build is a page of the app,
-//// answered with its `index.html`.
+//// The web app and its fonts: the files of kozo's priv directory, which the
+//// native build carries inside the executable (`beamc --embed`), so the
+//// server needs no web directory beside it.  A path that is not a file of the
+//// build is a page of the app, answered with its `index.html`.
 
 import gleam/bytes_tree
 import gleam/http/request
