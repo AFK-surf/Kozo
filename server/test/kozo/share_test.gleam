@@ -16,38 +16,16 @@ import kozo/media_fixtures as fx
 import kozo/mem_storage.{type Tree}
 import kozo/share/html
 import kozo/share/http as share_http
-import kozo/share/share.{type Shares, Share, Shares, Site}
+import kozo/share/share.{type Shares, Site}
+import kozo/share/store
+import kozo/store/control
+import kozo/store/model.{Share}
 import mist
 
-// --- a record store in memory ---------------------------------------------------
-
-type Table
-
-@external(erlang, "kozo_share_test_ffi", "new")
-fn table_new() -> Table
-
-@external(erlang, "kozo_share_test_ffi", "put")
-fn table_put(table: Table, token: String, share: share.Share) -> Nil
-
-@external(erlang, "kozo_share_test_ffi", "get")
-fn table_get(table: Table, token: String) -> Result(share.Share, Nil)
-
-@external(erlang, "kozo_share_test_ffi", "delete")
-fn table_delete(table: Table, token: String) -> Nil
-
-@external(erlang, "kozo_share_test_ffi", "all")
-fn table_all(table: Table) -> List(share.Share)
-
+/// The real record store, on a control plane kept in memory.
 fn mem_shares() -> Shares {
-  let table = table_new()
-  Shares(
-    put: fn(s) { Ok(table_put(table, s.token, s)) },
-    get: table_get(table, _),
-    delete: fn(token) { Ok(table_delete(table, token)) },
-    of_workspace: fn(id) {
-      list.filter(table_all(table), fn(s) { s.workspace_id == id })
-    },
-  )
+  let #(_, storage) = mem_storage.new()
+  store.shares(control.new(storage))
 }
 
 type World {
@@ -78,7 +56,7 @@ const site =
 
 fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
   let segments = string.split(path, "/") |> list.filter(fn(s) { s != "" })
-  case share.route(segments, accept) {
+  case route(segments, accept) {
     Ok(route) ->
       share.respond(
         w.shares,
@@ -95,6 +73,18 @@ fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
       )
     // Not a share route at all: the router answers 404.
     Error(_) -> Reply(404, [], Bytes(<<>>))
+  }
+}
+
+/// As the router maps paths to share routes.
+fn route(
+  segments: List(String),
+  accept: option.Option(String),
+) -> Result(share.Route, Nil) {
+  case segments {
+    ["s", name] -> Ok(share.page_route(name, accept))
+    ["s", token, "assets", name] -> Ok(share.Asset(token, name))
+    _ -> Error(Nil)
   }
 }
 
@@ -148,23 +138,19 @@ pub fn a_share_is_a_token_for_a_path_test() {
 }
 
 pub fn routes_test() {
-  assert share.route(["s", "tok"], None) == Ok(share.Page("tok"))
-  assert share.route(["s", "tok.md"], None) == Ok(share.Markdown("tok"))
-  assert share.route(["s", "tok"], Some("text/markdown"))
-    == Ok(share.Markdown("tok"))
-  assert share.route(["s", "tok"], Some("text/markdown, text/plain;q=0.5"))
+  assert route(["s", "tok"], None) == Ok(share.Page("tok"))
+  assert route(["s", "tok.md"], None) == Ok(share.Markdown("tok"))
+  assert route(["s", "tok"], Some("text/markdown")) == Ok(share.Markdown("tok"))
+  assert route(["s", "tok"], Some("text/markdown, text/plain;q=0.5"))
     == Ok(share.Markdown("tok"))
   // A browser that lists both wants the page.
-  assert share.route(
-      ["s", "tok"],
-      Some("text/html,text/markdown;q=0.9,*/*;q=0.8"),
-    )
+  assert route(["s", "tok"], Some("text/html,text/markdown;q=0.9,*/*;q=0.8"))
     == Ok(share.Page("tok"))
-  assert share.route(["s", "tok", "assets", "abc"], None)
+  assert route(["s", "tok", "assets", "abc"], None)
     == Ok(share.Asset("tok", "abc"))
-  assert share.route(["s"], None) == Error(Nil)
-  assert share.route(["s", "tok", "other"], None) == Error(Nil)
-  assert share.route(["api", "v1"], None) == Error(Nil)
+  assert route(["s"], None) == Error(Nil)
+  assert route(["s", "tok", "other"], None) == Error(Nil)
+  assert route(["api", "v1"], None) == Error(Nil)
 }
 
 // --- the page --------------------------------------------------------------------
@@ -271,7 +257,7 @@ pub fn the_page_is_typeset_static_html_test() {
 
   // Conditional requests.
   let assert Ok(etag) = header(reply, "etag")
-  let assert Ok(route) = share.route(["s", token], None)
+  let assert Ok(route) = route(["s", token], None)
   let again =
     share.respond(
       w.shares,
@@ -446,8 +432,7 @@ pub fn only_assets_the_document_uses_are_served_test() {
   assert header(reply, "etag") == Ok("\"" <> used.hash <> "\"")
   assert get(w, base <> used.hash <> ".png", None).status == 200
   // Range passes through.
-  let assert Ok(route) =
-    share.route(["s", made.token, "assets", used.hash], None)
+  let assert Ok(route) = route(["s", made.token, "assets", used.hash], None)
   let part =
     share.respond(
       w.shares,
@@ -498,7 +483,7 @@ pub fn the_routes_over_http_test() {
   let port_inbox = process.new_subject()
   let assert Ok(_) =
     mist.new(fn(req) {
-      case share.route(request.path_segments(req), share_http.accept(req)) {
+      case route(request.path_segments(req), share_http.accept(req)) {
         Ok(route) ->
           share_http.handle(req, w.shares, fn(_) { Ok(w.ws) }, site, route)
         Error(_) ->

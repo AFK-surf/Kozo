@@ -27,12 +27,12 @@ native=(env -i HOME="$WORK" TMPDIR="$WORK" PATH=/usr/bin:/bin)
 
 if [ -n "$(find "$OUT" -name 'beam.smp*')" ]; then fail "the release contains an Erlang VM"; fi
 
-# crypto, ssh_sftp, ssl, and the stateless control plane over OtpSsh
+# crypto, ssh_sftp, ssl, the stateless control plane and documents over OtpSsh
 "${native[@]}" timeout 60 "$OUT/kozo" smoke | tee "$WORK/smoke.log"
 if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$OUT/kozo.exe")" "$WORK/smoke.log"; then
   fail "the checks did not run in kozo.exe"
 fi
-if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 4 ]; then fail "expected 4 passing checks"; fi
+if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 5 ]; then fail "expected 5 passing checks"; fi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
@@ -59,7 +59,7 @@ sys.exit(0 if eval(sys.argv[2]) else 1)' "$WORK/body" "$predicate" \
 }
 check "GET /healthz" 'body == "ok"' "$base/healthz"
 check "GET /api/v1/openapi.json" \
-  '(lambda d: d["openapi"].startswith("3.1") and "/api/v1/system/health" in d["paths"])(json.loads(body))' \
+  '(lambda d: d["openapi"].startswith("3.1") and "/api/v1/system/health" in d["paths"] and "/api/v1/workspaces/{workspace_id}/doc/edit" in d["paths"])(json.loads(body))' \
   "$base/api/v1/openapi.json"
 check "POST /mcp tools/list" \
   '[t["name"] for t in json.loads(body)["result"]["tools"]].count("system_health") == 1' \
@@ -69,6 +69,13 @@ check "POST /mcp tools/list" \
 status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$base/api/v1/auth/me")" || fail "auth.me: no answer"
 if [ "$status" != 401 ]; then fail "anonymous GET /api/v1/auth/me: HTTP $status, expected 401"; fi
 echo "PASS http anonymous GET /api/v1/auth/me is 401"
+# The streamed routes are answered on the connection itself, outside the op table.
+status="$(curl -sS -m 10 -o "$WORK/body" -w '%{http_code}' "$base/s/no-such-share-token-0000000000000")" || fail "share: no answer"
+if [ "$status" != 404 ] || ! grep -q "no longer shared" "$WORK/body"; then fail "GET /s/<unknown>: HTTP $status"; fi
+echo "PASS http unknown share is the 404 page"
+status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X PUT --data-binary 'x' "$base/api/v1/workspaces/ws_NONE/assets")" || fail "upload: no answer"
+if [ "$status" != 401 ]; then fail "anonymous PUT assets: HTTP $status, expected 401"; fi
+echo "PASS http anonymous asset upload is 401"
 # Stateless: the only state is the instance storage (default local://$HOME/.kozo).
 if [ ! -s "$WORK/.kozo/.kozo/signing_key.json" ]; then fail "no signing key in the instance storage"; fi
 echo "PASS storage signing key created in KOZO_STORAGE"

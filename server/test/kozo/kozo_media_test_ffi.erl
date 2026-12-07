@@ -5,9 +5,11 @@
 http(Method, Url, Headers, Body) ->
     {ok, _} = application:ensure_all_started(inets),
     H = [{binary_to_list(K), binary_to_list(V)} || {K, V} <- Headers],
+    Type = proplists:get_value("content-type", H, "application/octet-stream"),
     Request = case Method of
         get -> {binary_to_list(Url), H};
-        put -> {binary_to_list(Url), H, "application/octet-stream", Body}
+        delete when Body =:= <<>> -> {binary_to_list(Url), H};
+        _ -> {binary_to_list(Url), H, Type, Body}
     end,
     {ok, {{_, Status, _}, Answered, Answer}} =
         httpc:request(Method, Request, [{timeout, 30000}, {autoredirect, false}],

@@ -427,3 +427,50 @@ pub fn not_found() -> Reply {
     Bytes(<<"not found":utf8>>),
   )
 }
+
+// --- housekeeping ------------------------------------------------------------
+
+pub type Stored {
+  StoredAsset(hash: String, ext: String, size: Int, mtime_ms: Int)
+}
+
+/// Every stored asset, by hash: one listing per `assets/<h0..2>/` directory,
+/// no file is read.
+pub fn all(storage: Storage) -> Result(List(Stored), MediaError) {
+  case storage.list(path.assets) {
+    Error(port.NotFound) -> Ok([])
+    Error(e) -> Error(Storage(e))
+    Ok(dirs) ->
+      list.filter(dirs, fn(d) { d.is_dir })
+      |> list.try_map(fn(d) {
+        let dir = path.child(path.assets, d.path)
+        case storage.list(dir) {
+          Error(port.NotFound) -> Ok([])
+          Error(e) -> Error(Storage(e))
+          Ok(files) ->
+            Ok(
+              list.filter_map(files, fn(f) {
+                let name = path.split(path.child(dir, f.path)).1
+                case string.split_once(name, ".") {
+                  Ok(#(hash, ext)) if !f.is_dir ->
+                    case is_hash(hash) {
+                      True -> Ok(StoredAsset(hash, ext, f.size, f.mtime_ms))
+                      False -> Error(Nil)
+                    }
+                  _ -> Error(Nil)
+                }
+              }),
+            )
+        }
+      })
+      |> result.map(list.flatten)
+      |> result.map(list.sort(_, fn(a, b) { string.compare(a.hash, b.hash) }))
+  }
+}
+
+/// Delete the stored file of a hash.  Whether a document still shows it is
+/// for the caller to check first.
+pub fn delete(storage: Storage, hash: String) -> Result(Nil, MediaError) {
+  use ext <- result.try(ext_of(storage, hash))
+  storage.delete(path_of(hash, ext)) |> result.map_error(missing)
+}

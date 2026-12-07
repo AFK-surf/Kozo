@@ -13,7 +13,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
 2. **Open Files as Source of Truth**:
    - Workspace layout is identical across Local FS and SSH: `<folder>/<slug>.md`, `assets/<sha256[0..2]>/<sha256>.<ext>`, `.trash/`.
    - Document `rev` (ETag) is `sha256(file_bytes)`; `updated_at` is `stat.mtime`. Never persist mutable revision counters inside Markdown files.
-   - Listing or reading external `.md` files without a frontmatter `id` MUST NOT mutate them; derive a deterministic read-only ID from path and only write a ULID on first mutation or public share.
+   - A document's identity is its path in the workspace (`notes/paper-and-ink.md`): no id is stored in or derived for a file, and no index of documents is kept. Reads go straight to the path; listing is `storage.list`; search reads the files it searches. A `.md` file put there by any other tool is a document as it is, with or without frontmatter. Kozo writes frontmatter only when a title, font or tags are set. A move tells the public shares of that path to follow (`.kozo/shares/<token>.json` holds `{ workspace_id, path }`).
 
 3. **Unified 9-Primitive `Storage` & OTP `ssh_sftp` Only**:
    - All storage I/O goes through one minimal interface (`list`, `stat`, `read_range`, `read_all`, `write_atomic`, `delete`, `mkdir_p`, `test_connection`, `open_temp_write` → `WriteHandle(write, commit, abort)` for constant-memory streamed uploads) with two implementations: `LocalFs` and `OtpSsh`. A workspace's files are `port.scoped(root, "workspaces/<ws_id>")`; never build paths outside it.

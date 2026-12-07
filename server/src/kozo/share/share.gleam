@@ -15,16 +15,7 @@ import kozo/doc/markdown
 import kozo/doc/service.{type DocError, type Workspace}
 import kozo/media/asset.{type Reply, Bytes, Reply}
 import kozo/share/html
-
-pub type Share {
-  Share(
-    token: String,
-    workspace_id: String,
-    path: String,
-    created_by: String,
-    created_at_ms: Int,
-  )
-}
+import kozo/store/model.{type Share, Share}
 
 /// The record store, as the control plane provides it.
 pub type Shares {
@@ -70,7 +61,7 @@ pub fn create(
           workspace_id:,
           path: doc.path,
           created_by: actor,
-          created_at_ms: ws.now_ms(),
+          created_at: ws.now_ms(),
         )
       shares.put(share) |> result.map_error(Store) |> result.replace(share)
     }
@@ -127,29 +118,21 @@ pub type Route {
   Asset(token: String, name: String)
 }
 
-/// Which share route a request path is, if any.
-pub fn route(
-  segments: List(String),
-  accept: Option(String),
-) -> Result(Route, Nil) {
+/// What `/s/<name>` asks for: the Markdown when the name ends in `.md` or
+/// the client asks for Markdown and not for HTML, else the page.
+pub fn page_route(name: String, accept: Option(String)) -> Route {
   let wants_markdown = case accept {
     Some(value) -> {
-      // Only when Markdown is asked for and HTML is not.
       let lower = string.lowercase(value)
       string.contains(lower, "text/markdown")
       && !string.contains(lower, "text/html")
     }
     None -> False
   }
-  case segments {
-    ["s", name] ->
-      case string.ends_with(name, ".md"), wants_markdown {
-        True, _ -> Ok(Markdown(string.drop_end(name, 3)))
-        False, True -> Ok(Markdown(name))
-        False, False -> Ok(Page(name))
-      }
-    ["s", token, "assets", name] -> Ok(Asset(token, name))
-    _ -> Error(Nil)
+  case string.ends_with(name, ".md"), wants_markdown {
+    True, _ -> Markdown(string.drop_end(name, 3))
+    False, True -> Markdown(name)
+    False, False -> Page(name)
   }
 }
 

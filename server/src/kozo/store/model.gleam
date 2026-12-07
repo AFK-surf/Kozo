@@ -411,12 +411,13 @@ pub fn workspace_decoder() -> Decoder(Workspace) {
 
 // ---------------------------------------------------------------- shares
 
-/// A public link to one document, `.kozo/shares/<token>.json` (Track B).
+/// A public link to one document, `.kozo/shares/<token>.json`.  A document
+/// is named by its path in the workspace; a move rewrites the record.
 pub type Share {
   Share(
     token: String,
     workspace_id: String,
-    doc_id: String,
+    path: String,
     created_by: String,
     created_at: Int,
   )
@@ -426,12 +427,18 @@ pub fn share_path(token: String) -> String {
   ".kozo/shares/" <> token <> ".json"
 }
 
+/// The shares of one workspace, `.kozo/workspace_shares/<ws_id>.json`: what
+/// makes listing them, and following a moved document, one read.
+pub fn workspace_shares_path(workspace_id: String) -> String {
+  ".kozo/workspace_shares/" <> workspace_id <> ".json"
+}
+
 pub fn share_to_json(s: Share) -> Json {
   json.object([
     #("v", json.int(schema_version)),
     #("token", json.string(s.token)),
     #("workspace_id", json.string(s.workspace_id)),
-    #("doc_id", json.string(s.doc_id)),
+    #("path", json.string(s.path)),
     #("created_by", json.string(s.created_by)),
     #("created_at", json.int(s.created_at)),
   ])
@@ -440,8 +447,19 @@ pub fn share_to_json(s: Share) -> Json {
 pub fn share_decoder() -> Decoder(Share) {
   use token <- decode.field("token", decode.string)
   use workspace_id <- decode.field("workspace_id", decode.string)
-  use doc_id <- decode.field("doc_id", decode.string)
+  use path <- decode.field("path", decode.string)
   use created_by <- decode.field("created_by", decode.string)
   use created_at <- decode.field("created_at", decode.int)
-  decode.success(Share(token:, workspace_id:, doc_id:, created_by:, created_at:))
+  decode.success(Share(token:, workspace_id:, path:, created_by:, created_at:))
+}
+
+pub fn shares_to_json(shares: List(Share)) -> Json {
+  json.object([
+    #("v", json.int(schema_version)),
+    #("shares", json.array(shares, share_to_json)),
+  ])
+}
+
+pub fn shares_decoder() -> Decoder(List(Share)) {
+  decode.at(["shares"], decode.list(share_decoder()))
 }

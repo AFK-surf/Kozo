@@ -203,6 +203,18 @@ pub fn list_detailed(
   list.map(entries, summarize(ws, _))
 }
 
+/// An entry as a summary without reading it: known by its file name.
+pub fn unread(entry: Entry) -> Summary {
+  Summary(
+    path: entry.path,
+    size: entry.size,
+    mtime_ms: entry.mtime_ms,
+    title: path.stem(entry.path),
+    font: None,
+    tags: [],
+  )
+}
+
 /// What the start of a file says.  A file that cannot be read, or is not
 /// text, is known by its name.
 pub fn summarize(ws: Workspace, entry: Entry) -> Summary {
