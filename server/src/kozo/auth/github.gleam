@@ -2,6 +2,7 @@
 //// Endpoints come from `Config`, so tests and offline setups point them at
 //// a mock.
 
+import gleam/bool
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
@@ -9,17 +10,24 @@ import gleam/httpc
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
-import kozo/auth/problem
+import kozo/auth/problem.{type Problem}
 import kozo/auth/provider.{
   type AuthProvider, type ExternalProfile, AuthProvider, ExternalProfile, Start,
 }
 import kozo/auth/signing.{type Keyring}
 
 pub const provider_id = "github"
+
+pub type AllowedUser {
+  /// Lowercased GitHub login.
+  Login(String)
+  /// Canonical positive decimal GitHub numeric user id.
+  Id(String)
+}
 
 pub type Config {
   Config(
@@ -30,6 +38,9 @@ pub type Config {
     authorize_url: String,
     token_url: String,
     api_url: String,
+    /// Optional allowlist of GitHub accounts (`None` allows any account;
+    /// `Some([])` denies all accounts).
+    allowed_users: Option(List(AllowedUser)),
   )
 }
 
@@ -45,7 +56,91 @@ pub fn defaults(
     authorize_url: "https://github.com/login/oauth/authorize",
     token_url: "https://github.com/login/oauth/access_token",
     api_url: "https://api.github.com",
+    allowed_users: None,
   )
+}
+
+/// Parse `KOZO_GITHUB_ALLOWED_USERS`.  `None` leaves sign-in unrestricted;
+/// `Some(raw)` always returns `Some(rules)` so malformed/blank entries fail
+/// closed (`Some([])`) instead of opening access.
+pub fn parse_allowed_users(raw: Option(String)) -> Option(List(AllowedUser)) {
+  option.map(raw, fn(text) {
+    text
+    |> string.split(",")
+    |> list.filter_map(parse_allowed_entry)
+  })
+}
+
+fn parse_allowed_entry(raw: String) -> Result(AllowedUser, Nil) {
+  let item = string.trim(raw)
+  case item {
+    "" -> Error(Nil)
+    _ -> {
+      let lower = string.lowercase(item)
+      case string.starts_with(lower, "id:") {
+        True -> {
+          let digits = item |> string.drop_start(3) |> string.trim
+          use <- bool.guard(
+            digits == "" || !is_ascii_digits(digits),
+            Error(Nil),
+          )
+          case int.parse(digits) {
+            Ok(n) if n > 0 -> Ok(Id(int.to_string(n)))
+            _ -> Error(Nil)
+          }
+        }
+        False -> {
+          let name = case item {
+            "@" <> rest -> rest
+            _ -> item
+          }
+          case name != "" && is_login(name) {
+            True -> Ok(Login(string.lowercase(name)))
+            False -> Error(Nil)
+          }
+        }
+      }
+    }
+  }
+}
+
+fn is_ascii_digits(s: String) -> Bool {
+  string.to_utf_codepoints(s)
+  |> list.all(fn(cp) {
+    let n = string.utf_codepoint_to_int(cp)
+    n >= 48 && n <= 57
+  })
+}
+
+fn is_login(s: String) -> Bool {
+  string.to_utf_codepoints(s)
+  |> list.all(fn(cp) {
+    let n = string.utf_codepoint_to_int(cp)
+    { n >= 48 && n <= 57 }
+    || { n >= 65 && n <= 90 }
+    || { n >= 97 && n <= 122 }
+    || n == 45
+  })
+}
+
+fn is_allowed(
+  allowed_users: Option(List(AllowedUser)),
+  id: Int,
+  login: String,
+) -> Bool {
+  case allowed_users {
+    None -> True
+    Some(rules) -> {
+      let lowered_login = string.lowercase(login)
+      let canonical_id = int.to_string(id)
+      list.any(rules, fn(rule) {
+        case rule {
+          Login(want) -> want == lowered_login
+          Id(want) -> want == canonical_id
+        }
+      })
+    }
+  }
 }
 
 pub fn provider(gh: Config) -> AuthProvider {
@@ -53,29 +148,32 @@ pub fn provider(gh: Config) -> AuthProvider {
     id: provider_id,
     label: "GitHub",
     start: fn(keys, return_to) { start(gh, keys, return_to) },
-    finish: fn(code) {
-      fetch_profile(gh, code) |> result.map_error(problem.Unavailable)
-    },
+    finish: fn(code) { fetch_profile(gh, code) },
   )
 }
 
 fn start(gh: Config, keys: Keyring, return_to: String) -> provider.Start {
   let #(state, nonce) = provider.new_state(keys, provider_id, return_to)
+  let allow_signup = case gh.allowed_users {
+    Some(_) -> "false"
+    None -> "true"
+  }
   let query =
     uri.query_to_string([
       #("client_id", gh.client_id),
       #("redirect_uri", gh.redirect_uri),
       #("scope", "read:user user:email"),
       #("state", state),
-      #("allow_signup", "true"),
+      #("allow_signup", allow_signup),
     ])
   Start(url: gh.authorize_url <> "?" <> query, nonce:)
 }
 
 /// Trade the callback's `code` for an access token and read the profile.
-fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, String) {
+fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, Problem) {
   use token_req <- result.try(
-    request.to(gh.token_url) |> result.replace_error("bad token URL"),
+    request.to(gh.token_url)
+    |> result.replace_error(problem.Unavailable("bad token URL")),
   )
   let token_req =
     token_req
@@ -90,12 +188,18 @@ fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, String) {
         #("redirect_uri", gh.redirect_uri),
       ]),
     )
-  use body <- result.try(send(token_req))
+  use body <- result.try(
+    send(token_req) |> result.map_error(problem.Unavailable),
+  )
   use access <- result.try(
     json.parse(body, decode.at(["access_token"], decode.string))
-    |> result.replace_error("GitHub did not grant an access token"),
+    |> result.replace_error(problem.Unavailable(
+      "GitHub did not grant an access token",
+    )),
   )
-  use user_body <- result.try(api(gh, access, "/user"))
+  use user_body <- result.try(
+    api(gh, access, "/user") |> result.map_error(problem.Unavailable),
+  )
   let profile_decoder = {
     use id <- decode.field("id", decode.int)
     use login <- decode.field("login", decode.string)
@@ -111,20 +215,28 @@ fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, String) {
     )
     use avatar <- decode.optional_field("avatar_url", "", decode.string)
     // GitHub's numeric id is the account; the login can be renamed.
-    decode.success(ExternalProfile(
-      provider: provider_id,
-      subject: int.to_string(id),
-      name: case name {
-        "" -> login
-        n -> n
-      },
-      email:,
-      avatar_url: avatar,
+    decode.success(#(
+      id,
+      login,
+      ExternalProfile(
+        provider: provider_id,
+        subject: int.to_string(id),
+        name: case name {
+          "" -> login
+          n -> n
+        },
+        email:,
+        avatar_url: avatar,
+      ),
     ))
   }
-  use profile <- result.try(
+  use #(id, login, profile) <- result.try(
     json.parse(user_body, profile_decoder)
-    |> result.replace_error("unexpected GitHub user answer"),
+    |> result.replace_error(problem.Unavailable("unexpected GitHub user answer")),
+  )
+  use <- bool.guard(
+    !is_allowed(gh.allowed_users, id, login),
+    Error(problem.Forbidden("this GitHub account is not allowed to sign in")),
   )
   case profile.email {
     "" ->

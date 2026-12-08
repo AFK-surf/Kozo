@@ -52,6 +52,31 @@ pub fn services_with(github_url: String) -> context.Services {
   services_on(storage, github_url)
 }
 
+/// Fresh services on a temporary local storage, with GitHub at `github_url`
+/// and an explicit `KOZO_GITHUB_ALLOWED_USERS` value.
+pub fn services_with_allowlist(
+  github_url: String,
+  allowed_users: option.Option(String),
+) -> context.Services {
+  let assert Ok(storage) = local_fs.open(tmp_dir())
+  let assert Ok(services) =
+    app.services(
+      storage,
+      config.Config(
+        ..config.load(),
+        public_url: "https://kozo.test",
+        github_client_id: "cid",
+        github_client_secret: "csecret",
+        github_allowed_users: allowed_users,
+        github_authorize_url: Some(github_url <> "/login/oauth/authorize"),
+        github_token_url: Some(github_url <> "/login/oauth/access_token"),
+        github_api_url: Some(github_url <> "/api"),
+        password: None,
+      ),
+    )
+  services
+}
+
 /// Services on an existing storage, as a (re)started server builds them.
 pub fn services_on(storage: Storage, github_url: String) -> context.Services {
   let assert Ok(services) =
@@ -62,6 +87,7 @@ pub fn services_on(storage: Storage, github_url: String) -> context.Services {
         public_url: "https://kozo.test",
         github_client_id: "cid",
         github_client_secret: "csecret",
+        github_allowed_users: None,
         github_authorize_url: Some(github_url <> "/login/oauth/authorize"),
         github_token_url: Some(github_url <> "/login/oauth/access_token"),
         github_api_url: Some(github_url <> "/api"),

@@ -515,43 +515,55 @@ fn finish_sign_in(
 ) -> Response {
   let query = wisp.get_query(req)
   let nonce = cookie_of(req, provider.state_cookie) |> result.unwrap("")
-  let message = fn(e) { ops.failure_status(ops.from_problem(e)).2 }
   let outcome = {
     use code <- result.try(
       list.key_find(query, "code")
-      |> result.replace_error(p.label <> " sent no code"),
+      |> result.replace_error(auth_problem.Invalid(p.label <> " sent no code")),
     )
     use state <- result.try(
       list.key_find(query, "state")
-      |> result.replace_error(p.label <> " sent no state"),
+      |> result.replace_error(auth_problem.Invalid(p.label <> " sent no state")),
     )
-    use return_to <- result.try(provider.check_state(
-      services.keys,
-      p.id,
-      state,
-      nonce,
-    ))
-    use profile <- result.try(p.finish(code) |> result.map_error(message))
+    use return_to <- result.try(
+      provider.check_state(services.keys, p.id, state, nonce)
+      |> result.map_error(auth_problem.Invalid),
+    )
+    use profile <- result.try(p.finish(code))
     // A provider only speaks for its own accounts.
     use <- bool.guard(
       profile.provider != p.id,
-      Error(p.label <> " answered for another provider"),
+      Error(auth_problem.Invalid(p.label <> " answered for another provider")),
     )
-    use #(_, pair) <- result.map(
-      login.sign_in(services, profile) |> result.map_error(message),
-    )
+    use #(_, pair) <- result.map(login.sign_in(services, profile))
     #(return_to, pair)
   }
   case outcome {
-    Error(reason) ->
+    Error(err) -> {
+      case err {
+        auth_problem.Forbidden(msg) ->
+          control.audit(
+            services.control,
+            tokens.event("auth.denied", "", [
+              #("provider", json.string(p.id)),
+              #("reason", json.string(msg)),
+            ]),
+          )
+        _ -> Nil
+      }
+      let #(status, _, reason) = ops.failure_status(ops.from_problem(err))
       wisp.html_response(
         "<!doctype html><title>Sign-in failed</title><p>Sign-in failed: "
           <> wisp.escape_html(reason)
           <> "</p><p><a href=\""
           <> provider.login_url(p)
           <> "\">Try again</a></p>",
-        400,
+        status,
       )
+      |> response.prepend_header(
+        "set-cookie",
+        cookie(provider.state_cookie, "", "/auth", 0),
+      )
+    }
     Ok(#(return_to, pair)) ->
       wisp.redirect(return_to)
       |> with_pair(services, pair)

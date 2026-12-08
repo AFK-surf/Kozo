@@ -37,6 +37,11 @@ pub type Config {
     /// OAuth app; sign-in is off without them.
     github_client_id: String,
     github_client_secret: String,
+    /// `KOZO_GITHUB_ALLOWED_USERS`: comma-separated GitHub logins (optional
+    /// `@`, case-insensitive) or `id:<numeric_id>` entries.  Unset or empty
+    /// allows any GitHub account; any non-empty value enforces an allowlist
+    /// (fail-closed if no entry is valid).
+    github_allowed_users: Option(String),
     /// `KOZO_GITHUB_AUTHORIZE_URL`, `KOZO_GITHUB_TOKEN_URL`,
     /// `KOZO_GITHUB_API_URL`: only to point at a mock (tests, offline).
     github_authorize_url: Option(String),
@@ -89,6 +94,7 @@ pub fn load() -> Config {
       |> trim_trailing_slash,
     github_client_id: env("KOZO_GITHUB_CLIENT_ID", ""),
     github_client_secret: env("KOZO_GITHUB_CLIENT_SECRET", ""),
+    github_allowed_users: optional("KOZO_GITHUB_ALLOWED_USERS"),
     github_authorize_url: optional("KOZO_GITHUB_AUTHORIZE_URL"),
     github_token_url: optional("KOZO_GITHUB_TOKEN_URL"),
     github_api_url: optional("KOZO_GITHUB_API_URL"),

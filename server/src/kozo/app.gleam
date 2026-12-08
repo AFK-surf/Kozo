@@ -135,6 +135,7 @@ pub fn providers(cfg: Config) -> List(provider.AuthProvider) {
             ),
             token_url: option.unwrap(cfg.github_token_url, d.token_url),
             api_url: option.unwrap(cfg.github_api_url, d.api_url),
+            allowed_users: github.parse_allowed_users(cfg.github_allowed_users),
           ),
         ),
       ]

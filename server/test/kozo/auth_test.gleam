@@ -12,6 +12,7 @@ import gleam/option.{None, Some}
 import gleam/string
 import gleam/uri
 import kozo/auth/context
+import kozo/auth/github
 import kozo/auth/login
 import kozo/auth/problem
 import kozo/auth/provider
@@ -99,6 +100,7 @@ pub fn github_oauth_web_flow_test() {
   let assert Ok("cid") = list.key_find(query, "client_id")
   let assert Ok("https://kozo.test/auth/github/callback") =
     list.key_find(query, "redirect_uri")
+  let assert Ok("true") = list.key_find(query, "allow_signup")
   let assert Ok(state) = list.key_find(query, "state")
   let nonce = cookie_value(start, provider.state_cookie)
   let assert Ok(nonce_cookie) =
@@ -123,7 +125,7 @@ pub fn github_oauth_web_flow_test() {
   assert callback("good", "e30.AAAA", nonce).status == 400
   assert mock_requests(mock) == []
   // A code GitHub rejects.
-  assert callback("bad", state, nonce).status == 400
+  assert callback("bad", state, nonce).status == 503
 
   // 2. Callback: an access + refresh cookie pair, back to where the user
   // started.
@@ -697,4 +699,127 @@ pub fn sign_in_refreshes_only_given_fields_test() {
   let assert [identity] = again.identities
   assert identity.display == "Lin Wu"
   assert identity.linked_at == first.created_at
+}
+
+// ---------------------------------------------------------------- allowlist
+
+pub fn github_parse_allowed_users_test() {
+  assert github.parse_allowed_users(None) == None
+  assert github.parse_allowed_users(Some(
+      " LIN , @Octo-Cat , id:4242 , ID: 007 ",
+    ))
+    == Some([
+      github.Login("lin"),
+      github.Login("octo-cat"),
+      github.Id("4242"),
+      github.Id("7"),
+    ])
+  // Blank, punctuation-only, or malformed entries stay Some([]) (fail-closed).
+  assert github.parse_allowed_users(Some(" ,  , ")) == Some([])
+  assert github.parse_allowed_users(Some("id:abc, @, @@lin, lin wu, id:"))
+    == Some([])
+  assert github.parse_allowed_users(Some("id:0, id:-1, id:+1, id:00"))
+    == Some([])
+}
+
+fn start_github(services: context.Services) -> #(String, String, String) {
+  let start = router.handle(simulate.request(Get, "/auth/github"), services)
+  assert start.status == 303
+  let assert Ok(u) = uri.parse(header(start, "location"))
+  let assert Some(q) = u.query
+  let assert Ok(query) = uri.parse_query(q)
+  let assert Ok(state) = list.key_find(query, "state")
+  let assert Ok(allow_signup) = list.key_find(query, "allow_signup")
+  #(state, cookie_value(start, provider.state_cookie), allow_signup)
+}
+
+pub fn github_allowlist_allows_matching_login_and_id_test() {
+  // Case-insensitive login matching (both `LIN` and `@Lin`) + allow_signup=false.
+  list.each(["LIN", "@Lin", "octocat, @Lin"], fn(raw) {
+    let #(gh_url, _mock) = start_mock(profile)
+    let services = support.services_with_allowlist(gh_url, Some(raw))
+    let #(state, nonce, allow_signup) = start_github(services)
+    assert allow_signup == "false" as raw
+    let done = callback_at(services, "github", "good", state, nonce)
+    assert done.status == 303 as raw
+    let me = me_of(services, done)
+    assert me.status == 200
+    assert body_at(me, ["user", "name"], decode.string) == "Lin"
+  })
+
+  // Numeric id matching survives a GitHub login rename.
+  let renamed =
+    "{\"id\":4242,\"login\":\"lin-renamed\",\"name\":\"Lin\",\"email\":null,\"avatar_url\":\"\"}"
+  let #(gh_url, _mock) = start_mock(renamed)
+  let services = support.services_with_allowlist(gh_url, Some("id:4242"))
+  let #(state, nonce, allow_signup) = start_github(services)
+  assert allow_signup == "false"
+  let done = callback_at(services, "github", "good", state, nonce)
+  assert done.status == 303
+  assert me_of(services, done).status == 200
+}
+
+pub fn github_allowlist_numeric_login_does_not_match_id_rule_test() {
+  let numeric_login =
+    "{\"id\":4242,\"login\":\"9999\",\"name\":\"Nine\",\"email\":null,\"avatar_url\":\"\"}"
+  let #(gh_url, mock) = start_mock(numeric_login)
+  let services = support.services_with_allowlist(gh_url, Some("id:9999"))
+  let #(state, nonce, allow_signup) = start_github(services)
+  assert allow_signup == "false"
+  let denied = callback_at(services, "github", "good", state, nonce)
+  assert denied.status == 403
+  assert !list.any(mock_requests(mock), fn(r) { r.1 == "/api/user/emails" })
+  assert result_paths({ services.storage }.list(".kozo/users")) == []
+
+  // Matching by Login("9999") works.
+  let #(gh_url2, _mock2) = start_mock(numeric_login)
+  let services2 = support.services_with_allowlist(gh_url2, Some("9999"))
+  let #(state2, nonce2, _) = start_github(services2)
+  assert callback_at(services2, "github", "good", state2, nonce2).status == 303
+}
+
+pub fn github_allowlist_denies_unlisted_and_fail_closed_test() {
+  let assert_denied = fn(raw: String) {
+    let #(gh_url, mock) = start_mock(profile)
+    let services = support.services_with_allowlist(gh_url, Some(raw))
+    let #(state, nonce, allow_signup) = start_github(services)
+    assert allow_signup == "false" as raw
+    let denied = callback_at(services, "github", "good", state, nonce)
+    assert denied.status == 403 as raw
+
+    // Does not call /user/emails for a rejected user.
+    assert list.any(mock_requests(mock), fn(r) { r.1 == "/api/user" })
+    assert !list.any(mock_requests(mock), fn(r) { r.1 == "/api/user/emails" })
+
+    // Clears kozo_oauth nonce cookie and sets no session cookies.
+    let cookies = set_cookies(denied)
+    let assert Ok(state_clear) =
+      list.find(cookies, string.starts_with(_, provider.state_cookie <> "="))
+    assert string.contains(state_clear, "Max-Age=0")
+    assert cookie_value(denied, provider.state_cookie) == ""
+    assert !list.any(cookies, string.starts_with(
+      _,
+      session.access_cookie <> "=",
+    ))
+    assert !list.any(cookies, string.starts_with(
+      _,
+      session.refresh_cookie <> "=",
+    ))
+
+    // Does not leak allowlist entries in the response body.
+    let body = simulate.read_body(denied)
+    assert !string.contains(body, "octocat")
+
+    // Zero user, identity, or workspace created in storage.
+    assert result_paths({ services.storage }.list(".kozo/users")) == []
+    assert result_paths({ services.storage }.list(".kozo/identities/github"))
+      == []
+    assert result_paths({ services.storage }.list(".kozo/workspaces")) == []
+  }
+
+  // Unlisted user.
+  assert_denied("octocat, id:9999")
+  // Fail-closed: non-empty blank/invalid allowlist denies everyone.
+  assert_denied(" , ")
+  assert_denied("id:abc, id:0, id:-1, id:+1")
 }
