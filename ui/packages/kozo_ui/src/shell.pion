@@ -3,7 +3,9 @@
 // page back up, the words are let go of (the keyboard put away, a tap off them), on ⌘K or Esc. A quiet word count and
 // save state sit in the bottom corner, shown only while the chrome is.
 
+import "glass"
 import "headless"
+import "hostapi"
 import "icons"
 import "kozo_core"
 import "lg"
@@ -103,6 +105,89 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_folder_sheets(root, app)
   build_leave_sheet(root, app)
   build_notice(root, app)
+  build_edit_bar(root)
+  glass::liquid_loupe_node(
+    root,
+    fn() { ui::finger_reads() is Some(_) },
+    ui::finger_reads,
+    bg=fn() { paper_of(app.theme.get()).canvas },
+    solid=fn() { paper_of(app.theme.get()).canvas },
+  )
+}
+
+///| Single-layer Liquid Glass floating editing bar for touch selection and caret (`ui::field_menu_now()`).
+///| Renders zero nodes and zero glass while no editing menu is open.
+fn build_edit_bar(root : view::View) -> Unit {
+  ignore(ui::field_menu_bar(root))
+  root.show(fn() { ui::field_menu_now() is Some(_) }, fn(slot : view::View) -> Unit {
+    slot.over(true, edges=(Some(0.0), Some(0.0), None, None)).over_all(true)
+    ignore(ui::keeps_field_menu(slot))
+    slot.pick(
+      fn() {
+        match ui::field_menu_now() {
+          Some(fm) => fm.can
+          None => 0
+        }
+      },
+      fn(wrap : view::View, can : Int) -> Unit {
+        let items = edit_bar_items(can)
+        if items.is_empty() {
+          return
+        }
+        let est_w = items.length().to_double() * 68.0
+        let bar = lg::lg_edit_bar(wrap, items, label="Edit bar")
+        wrap.offset(fn() {
+          match ui::field_menu_now() {
+            Some(fm) => {
+              let (bw, bh) = match bar.laid_size_told() {
+                Some((w, h)) if w > 0.0 && h > 0.0 => (w, h)
+                _ => (est_w, lg::edit_bar_height)
+              }
+              let (x, y, _) = lg::lg_edit_bar_placement(
+                fm.x,
+                fm.y,
+                fm.w,
+                fm.h,
+                bw,
+                bh,
+                slot.window_w(),
+                slot.window_h(),
+                gap=16.0,
+              )
+              (x, y)
+            }
+            None => (0.0, 0.0)
+          }
+        })
+      },
+      at_once=true,
+    )
+  }, at_once=true)
+}
+
+fn edit_bar_items(can : Int) -> Array[lg::EditBarItem] {
+  let out : Array[lg::EditBarItem] = []
+  let run = fn(what : Int) -> () -> Unit {
+    fn() {
+      match ui::field_menu_now() {
+        Some(fm) => ui::field_edit_now(fm.field, what)
+        None => ()
+      }
+    }
+  }
+  if (can & hostapi::text_menu_cut) != 0 {
+    out.push(lg::edit_bar_item("Cut", run(hostapi::text_menu_cut)))
+  }
+  if (can & hostapi::text_menu_copy) != 0 {
+    out.push(lg::edit_bar_item("Copy", run(hostapi::text_menu_copy)))
+  }
+  if (can & hostapi::text_menu_paste) != 0 {
+    out.push(lg::edit_bar_item("Paste", run(hostapi::text_menu_paste)))
+  }
+  if (can & hostapi::text_menu_select_all) != 0 {
+    out.push(lg::edit_bar_item("Select All", run(hostapi::text_menu_select_all)))
+  }
+  out
 }
 
 ///| A strip along the top edge, over the page, as tall as the islands' bar and a little more (above a phone's first
@@ -113,9 +198,9 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
 fn top_edge(root : view::View, app : App) -> Unit {
   root.box(fn(strip : view::View) -> Unit {
     strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 20.0).points(false).as_ground().wheel_passes()
-    strip.presses(fn() { !app.chrome.get() && !app.any_overlay() })
+    strip.presses(fn() { !app.chrome.get() && !app.any_overlay() && ui::field_menu_now() is None && ui::finger_reads() is None })
     strip.reacts(fn() { strip.pointer_within() }, fn(within : Bool) -> Unit {
-      if within && !app.chrome.get() {
+      if within && !app.chrome.get() && ui::field_menu_now() is None && ui::finger_reads() is None {
         app.reveal()
       }
     }, at_start=false)

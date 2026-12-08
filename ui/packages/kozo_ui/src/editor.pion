@@ -424,7 +424,7 @@ fn doc_model(app : App) -> ui::DocModel {
       }
     },
     on_focus=fn(on : Bool) {
-      if !on && !app.page_scroll.in_hand() {
+      if !on && !app.page_scroll.in_hand() && ui::field_menu_now() is None && ui::finger_reads() is None {
         app.reveal_if_away()
       }
     },
