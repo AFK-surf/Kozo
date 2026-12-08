@@ -63,6 +63,7 @@ fn Desk::event(self : Desk, ev : ApiEvent) -> Unit {
       Some(e) => self.sync.reread(e, m, body, n)
       None => ()
     }
+    ApiEvent::DocMoved(ws, from, to, _) => self.sync.moved(ws, from, to)
     ApiEvent::Local(LocalEvent::Book(_, ok, docs, folders)) => self.sync.book(ok, docs, folders)
     ApiEvent::Local(l) => self.sync.store_said(l)
     _ => ()
@@ -81,7 +82,7 @@ fn Desk::run(self : Desk) -> Unit {
       match o {
         SyncOut::Send(cmd) => {
           match cmd {
-            ApiCmd::WriteDoc(_, p, _, _, _) => self.writes.push(p)
+            ApiCmd::WriteDoc(_, p, _, _, _, _) => self.writes.push(p)
             _ => ()
           }
           if self.hold.on && !(cmd is ApiCmd::Local(_)) {
@@ -301,7 +302,7 @@ test "case 3: the connection goes as the copy is sent, and the page with it: the
   d.hold.on = true
   d.push(e)
   d.release()
-  debug_assert(d.held.length() == 1 && d.held[0] is ApiCmd::WriteDoc(_, _, _, _, _), "the copy is on its way")
+  debug_assert(d.held.length() == 1 && d.held[0] is ApiCmd::WriteDoc(_, _, _, _, _, _), "the copy is on its way")
   // Nothing more from this page.
   server.net = false
   let d2 = desk(server, page="page2")
@@ -805,7 +806,7 @@ test "a server in trouble: tried again after a while; a refusal waits for a chan
 }
 
 test "an answer without the document's words is no answer, never an empty document" {
-  let write = ApiCmd::WriteDoc("w", "a.md", "x", "r", 1)
+  let write = ApiCmd::WriteDoc("w", "a.md", "x", "r", 1, false)
   let none = fn(cmd : ApiCmd, status : Int, body : String) -> Unit {
     match decode_answer(cmd, status, body)[0] {
       ApiEvent::Offline(_) => ()
@@ -1156,4 +1157,278 @@ test "hurry_one clears only the target document's refusal and hold without distu
   debug_assert(ea.stuck == "" && ea.hold == 0L, "target doc A cleared")
   debug_assert(eb.hold == hold_b && !eb.due, "other doc B hold untouched")
   debug_assert(d.sync.sending(ea) && !d.sync.sending(eb), "only doc A is in flight")
+}
+
+fn expected_auto_path(old_path : String, old_rev : String, slug : String) -> String {
+  let existing = extract_hex8_suffix(stem_of(old_path))
+  let tag = if existing != "" { existing } else { content_rev(old_path + ":" + old_rev).slice(0, 8) }
+  in_folder(folder_of(old_path), "\{slug}-\{tag}.md")
+}
+
+test "auto-rename: existing doc H1 title change atomically renames in same folder, reuses 8-hex tag, and emits Renamed" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/old.md", "# Old Title\n\nBody paragraph.\n")
+  let d = desk(server)
+  let e = d.open("notes/old.md")
+  let expected1 = expected_auto_path("notes/old.md", e.base_rev, "new-title")
+  d.typed(e, "# New Title\n\nBody paragraph.\n")
+  d.push(e)
+  debug_assert(e.path == expected1, "renamed path: \{e.path}")
+  debug_assert(e.base_title == "New Title", "base_title updated: \{e.base_title}")
+  debug_assert(!e.dirty && !d.sync.sending(e), "settled clean")
+  debug_assert(d.renamed.length() == 1 && d.renamed[0] == ("notes/old.md", expected1), "Renamed emitted")
+  is_body("on server at new path", on_server(server, expected1), "# New Title\n\nBody paragraph.\n")
+  is_body("old path gone", on_server(server, "notes/old.md"), "(none)")
+  // Second title change reuses the exact same 8-hex tag.
+  let expected2 = expected_auto_path(expected1, e.base_rev, "third-title")
+  debug_assert(extract_hex8_suffix(stem_of(expected2)) == extract_hex8_suffix(stem_of(expected1)), "reuses same 8-hex tag")
+  d.typed(e, "# Third Title\n\nBody paragraph.\n")
+  d.push(e)
+  debug_assert(e.path == expected2, "second rename reused tag: \{e.path}")
+  is_body("on server at second path", on_server(server, expected2), "# Third Title\n\nBody paragraph.\n")
+  is_body("first renamed path gone", on_server(server, expected1), "(none)")
+}
+
+test "auto-rename: CJK title change renames to Chinese slug" {
+  let server = MockServer::new()
+  server.seed(ws1, "journal/kyoto.md", "# 京都的雨\n\n旧正文。\n")
+  let d = desk(server)
+  let e = d.open("journal/kyoto.md")
+  let expected = expected_auto_path("journal/kyoto.md", e.base_rev, "春天的信")
+  d.typed(e, "# 春天的信\n\n旧正文。\n")
+  d.push(e)
+  debug_assert(e.path == expected, "cjk renamed path: \{e.path}")
+  debug_assert(e.base_title == "春天的信", "cjk base_title: \{e.base_title}")
+  is_body("cjk on server", on_server(server, expected), "# 春天的信\n\n旧正文。\n")
+}
+
+test "auto-rename: custom filename with body-only edit never renames" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/my-custom-name.md", "# Original Heading\n\nLine 1.\n")
+  let d = desk(server)
+  let e = d.open("notes/my-custom-name.md")
+  d.typed(e, "# Original Heading\n\nLine 1 edited.\n")
+  d.push(e)
+  debug_assert(e.path == "notes/my-custom-name.md", "custom filename preserved: \{e.path}")
+  debug_assert(d.renamed.length() == 0, "no rename emitted")
+  is_body("saved at custom path", on_server(server, "notes/my-custom-name.md"), "# Original Heading\n\nLine 1 edited.\n")
+}
+
+test "auto-rename: target collision gets distinct 8-hex tag and subsequent body saves never loop" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/target.md", "# Target\n\nExisting doc.\n")
+  server.seed(ws1, "notes/other.md", "# Other\n\nMine.\n")
+  let d = desk(server)
+  let e = d.open("notes/other.md")
+  let expected = expected_auto_path("notes/other.md", e.base_rev, "target")
+  d.typed(e, "# Target\n\nMine.\n")
+  d.push(e)
+  debug_assert(e.path == expected, "collision tagged: \{e.path}")
+  debug_assert(e.base_title == "Target", "base_title converged: \{e.base_title}")
+  d.renamed.clear()
+  d.typed(e, "# Target\n\nMine, updated.\n")
+  d.push(e)
+  debug_assert(e.path == expected, "stays at tagged path: \{e.path}")
+  debug_assert(d.renamed.length() == 0, "no rename loop")
+  is_body("updated at tagged path", on_server(server, expected), "# Target\n\nMine, updated.\n")
+}
+
+test "auto-rename: newly created doc saved as h.md renames to hello-world-<8hex>.md once title is completed" {
+  let server = MockServer::new()
+  let d = desk(server)
+  let e = d.sync.make(ws1, "notes", "H", "# H\n")
+  d.sync.show(e, true)
+  d.run()
+  d.push(e)
+  debug_assert(e.path == "notes/h.md" && !e.pending_create && !e.dirty, "first save landed as h.md: \{e.path}")
+  let expected = expected_auto_path("notes/h.md", e.base_rev, "hello-world")
+  d.typed(e, "# Hello World\n")
+  d.push(e)
+  debug_assert(e.path == expected && !e.dirty, "renamed to hello-world-<8hex>.md: \{e.path}")
+  is_body("hello-world on server", on_server(server, expected), "# Hello World\n")
+}
+
+test "auto-rename: offline title edit converges after reconnect" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/draft.md", "# Draft\n\nText.\n")
+  let d = desk(server)
+  let e = d.open("notes/draft.md")
+  let expected = expected_auto_path("notes/draft.md", e.base_rev, "final-essay")
+  d.offline()
+  d.typed(e, "# Final Essay\n\nText.\n")
+  debug_assert(e.path == "notes/draft.md" && e.dirty, "unchanged while offline")
+  d.online()
+  debug_assert(e.path == expected && !e.dirty, "auto-renamed on reconnect: \{e.path}")
+  is_body("final essay on server", on_server(server, expected), "# Final Essay\n\nText.\n")
+}
+
+test "auto-rename P1-1: stale base_rev triggers 409 merge and never moves someone else's replacement" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/shared.md", "# Shared\n\nParagraph 1.\n\nParagraph 2.\n")
+  let d = desk(server)
+  let e = d.open("notes/shared.md")
+  // Someone else updates paragraph 2 on the server first.
+  let peer_body = "# Shared\n\nParagraph 1.\n\nParagraph 2 by peer.\n"
+  ignore(server.write_elsewhere(ws1, "notes/shared.md", peer_body))
+  let expected = expected_auto_path("notes/shared.md", content_rev(peer_body), "renamed")
+  // Local user renames heading with stale base_rev.
+  d.hold.on = true
+  d.typed(e, "# Renamed\n\nParagraph 1.\n\nParagraph 2.\n")
+  d.push(e)
+  // First write hits 409 Conflict -> server does NOT move notes/shared.md yet; client merges cleanly and retries.
+  d.release()
+  is_body("still at old path after 409", on_server(server, "notes/shared.md"), peer_body)
+  is_body("not moved on 409", on_server(server, expected), "(none)")
+  // Second write carries merged content + latest rev -> succeeds and atomically renames.
+  d.release()
+  debug_assert(e.path == expected && !e.dirty, "merged and renamed: \{e.path}")
+  is_body("merged body at new path", on_server(server, expected), "# Renamed\n\nParagraph 1.\n\nParagraph 2 by peer.\n")
+}
+
+test "auto-rename: dropped WriteDoc(auto_rename=true) request retries with auto_rename=true on reconnect (including offline re-title)" {
+  // Part A: WriteDoc(auto_rename=true) dropped before reaching server -> reconnect retries auto_rename=true and renames alpha.md -> beta-<8hex>.md.
+  let server = MockServer::new()
+  server.seed(ws1, "notes/alpha.md", "# Alpha\n\nBody.\n")
+  let d = desk(server)
+  let e = d.open("notes/alpha.md")
+  let expected_beta = expected_auto_path("notes/alpha.md", e.base_rev, "beta")
+  d.typed(e, "# Beta\n\nBody.\n")
+  d.server.net = false
+  d.push(e)
+  debug_assert(e.dirty && e.path == "notes/alpha.md", "dropped before reaching server")
+  is_body("alpha still on server", on_server(server, "notes/alpha.md"), "# Alpha\n\nBody.\n")
+  d.online()
+  debug_assert(e.path == expected_beta && !e.dirty, "renamed on reconnect: \{e.path}")
+  is_body("beta on server", on_server(server, expected_beta), "# Beta\n\nBody.\n")
+
+  // Part B: dropped before reaching server, then offline re-title to Gamma -> reconnect renames directly to gamma-<8hex>.md.
+  let s2 = MockServer::new()
+  s2.seed(ws1, "notes/alpha.md", "# Alpha\n\nBody.\n")
+  let d2 = desk(s2)
+  let e2 = d2.open("notes/alpha.md")
+  let expected_gamma = expected_auto_path("notes/alpha.md", e2.base_rev, "gamma")
+  d2.typed(e2, "# Beta\n\nBody.\n")
+  d2.server.net = false
+  d2.push(e2)
+  d2.typed(e2, "# Gamma\n\nBody.\n")
+  d2.online()
+  debug_assert(e2.path == expected_gamma && !e2.dirty, "renamed directly to gamma: \{e2.path}")
+  is_body("gamma on server", on_server(s2, expected_gamma), "# Gamma\n\nBody.\n")
+  is_body("old alpha gone", on_server(s2, "notes/alpha.md"), "(none)")
+}
+
+test "auto-rename: lost HTTP reply WITH SSE DocMoved follows new path and continues writing with zero recovered copy" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/alpha.md", "# Alpha\n\nLine 1.\n")
+  let d = desk(server)
+  let e = d.open("notes/alpha.md")
+  let expected_beta = expected_auto_path("notes/alpha.md", e.base_rev, "beta")
+  d.typed(e, "# Beta\n\nLine 1.\n")
+  server.deaf = true
+  d.push(e)
+  server.deaf = false
+  is_body("server moved to beta", on_server(server, expected_beta), "# Beta\n\nLine 1.\n")
+  // Client receives SSE DocMoved for the atomic rename, then keeps typing and reconnects.
+  d.sync.moved(ws1, "notes/alpha.md", expected_beta)
+  d.run()
+  d.typed(e, "# Beta\n\nLine 1.\n\nLine 2.\n")
+  d.online()
+  debug_assert(e.path == expected_beta && !e.dirty, "followed beta: \{e.path}")
+  is_body("line 2 written to beta", on_server(server, expected_beta), "# Beta\n\nLine 1.\n\nLine 2.\n")
+  is_body("zero recovered copy", on_server(server, "notes/alpha-recovered.md"), "(none)")
+}
+
+test "auto-rename: lost HTTP reply WITHOUT SSE recovers losslessly and never hijacks identical-body existing file" {
+  let server = MockServer::new()
+  let identical = "# Template\n\nSame body.\n"
+  server.seed(ws1, "notes/template.md", identical)
+  server.seed(ws1, "notes/mine.md", "# Mine\n\nSame body.\n")
+  let d = desk(server)
+  let e = d.open("notes/mine.md")
+  let expected_mine = expected_auto_path("notes/mine.md", e.base_rev, "template")
+  d.typed(e, identical)
+  server.deaf = true
+  d.push(e)
+  server.deaf = false
+  is_body("ours landed at tagged template", on_server(server, expected_mine), identical)
+  is_body("peer template untouched", on_server(server, "notes/template.md"), identical)
+  // No SSE arrived; user keeps typing and reconnects -> 404 -> lossless recover, never touches template.md.
+  d.typed(e, "# Template\n\nSame body.\n\nMy private addition.\n")
+  d.online()
+  is_body("peer template.md never hijacked", on_server(server, "notes/template.md"), identical)
+  debug_assert(e.path == "notes/mine-recovered.md" && !e.dirty, "lossless recover: \{e.path}")
+  is_body("my words saved in recovered copy", on_server(server, "notes/mine-recovered.md"), "# Template\n\nSame body.\n\nMy private addition.\n")
+}
+
+test "auto-rename P2-5: legacy cached dirty record without base_title derives base_title from base_body and renames on reconnect" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/old.md", "# Old Title\n\nBody.\n")
+  let rev = content_rev("# Old Title\n\nBody.\n")
+  let expected = expected_auto_path("notes/old.md", rev, "new-title")
+  let owner = owner_of("https://kozo.example", "u_1001")
+  let key = "\{owner}/\{inner_key(ws1, "notes/old.md")}"
+  // Legacy head JSON has NO base_title field, while title was already edited offline to "New Title".
+  let legacy_head = "{\"path\":\"notes/old.md\",\"folder\":\"notes\",\"title\":\"New Title\",\"base_rev\":\{q(rev)},\"dirty\":true,\"pending_create\":false,\"local_updated_at\":1,\"auto_named\":false,\"wanted\":\"notes/old.md\",\"number\":1,\"conflict\":false}"
+  let legacy_body = "{\"base_body\":\"# Old Title\\n\\nBody.\\n\",\"local_body\":\"# New Title\\n\\nBody.\\n\",\"sent\":[]}"
+  ignore(server.store.handle("old", LocalCmd::Commit(1, [StoredDoc::{ key, seq: 0, dirty: true, updated: 1L, head: legacy_head, body: legacy_body }], [])))
+  let d = desk(server, page="restarted")
+  let e = must(d.sync.find(ws1, "notes/old.md"))
+  debug_assert(e.base_title == "Old Title", "derived base_title from base_body: \{e.base_title}")
+  d.online()
+  debug_assert(e.path == expected && !e.dirty, "legacy offline title edit renamed on reconnect: \{e.path}")
+  is_body("renamed on server", on_server(server, expected), "# New Title\n\nBody.\n")
+}
+
+test "auto-rename P2-6: deleting explicit heading while keeping body paragraph never renames file to first paragraph" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/keep-me.md", "# Keep Me\n\nBody paragraph.\n")
+  let d = desk(server)
+  let e = d.open("notes/keep-me.md")
+  d.typed(e, "Body paragraph.\n")
+  d.push(e)
+  debug_assert(e.path == "notes/keep-me.md" && !e.dirty, "kept original path: \{e.path}")
+  debug_assert(d.renamed.length() == 0, "no rename when explicit heading removed")
+  is_body("saved at keep-me.md", on_server(server, "notes/keep-me.md"), "Body paragraph.\n")
+  is_body("not renamed to body-paragraph.md", on_server(server, "notes/body-paragraph.md"), "(none)")
+}
+
+test "auto-rename R2 P2-5: another online client receiving DocMoved + DocChanged follows path and reloads new title and body" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/old.md", "# Old\n\nInitial.\n")
+  let peer = desk(server, page="peer")
+  let ep = peer.open("notes/old.md")
+  let expected = expected_auto_path("notes/old.md", ep.base_rev, "new")
+  // Client A atomically writes + renames notes/old.md -> notes/new-<8hex>.md on the server.
+  let new_body = "# New\n\nUpdated body.\n"
+  let rev = match server.handle(ApiCmd::WriteDoc(ws1, "notes/old.md", new_body, ep.base_rev, 1, true))[0] {
+    ApiEvent::DocSaved(m, _) => {
+      debug_assert(m.path == expected, m.path)
+      m.rev
+    }
+    _ => ""
+  }
+  debug_assert(rev != "", "saved rev")
+  // Peer receives SSE DocMoved followed by DocChanged(dest, rev).
+  peer.sync.moved(ws1, "notes/old.md", expected)
+  peer.sync.heard(ws1, expected, rev)
+  peer.run()
+  debug_assert(ep.path == expected, "peer followed path: \{ep.path}")
+  is_body("peer reloaded new body", ep.local_body, new_body)
+  debug_assert(ep.title == "New" && ep.base_title == "New", "peer reloaded title: \{ep.title} / \{ep.base_title}")
+}
+
+test "auto-rename R2 P2-6: 409 merge adopting remote title change updates base_title and preserves custom filename on body-only edit" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/custom.md", "# Alpha\n\nP1.\n\nP2.\n")
+  let d = desk(server)
+  let e = d.open("notes/custom.md")
+  // Remote client updates heading Alpha -> Beta via default doc.write (keeping notes/custom.md).
+  ignore(server.write_elsewhere(ws1, "notes/custom.md", "# Beta\n\nP1.\n\nP2.\n"))
+  // Local user edits only the last paragraph (did not change heading).
+  d.typed(e, "# Alpha\n\nP1.\n\nP2 local.\n")
+  d.push(e)
+  debug_assert(e.path == "notes/custom.md" && !e.dirty, "custom.md preserved after 409 merge: \{e.path}")
+  debug_assert(e.base_title == "Beta", "base_title synced to merged remote title: \{e.base_title}")
+  is_body("merged body at custom.md", on_server(server, "notes/custom.md"), "# Beta\n\nP1.\n\nP2 local.\n")
+  is_body("never renamed to beta.md", on_server(server, "notes/beta.md"), "(none)")
 }

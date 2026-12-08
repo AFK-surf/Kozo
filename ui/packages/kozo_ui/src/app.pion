@@ -73,8 +73,9 @@ struct PendingSave {
   all : Bool
   ws : String
   entry : Option[kozo_core::Entry]
+  entry_birth : Int
   expected_path : String
-  then : () -> Unit
+  then : (String) -> Unit
   if_not : () -> Unit
 }
 
@@ -1573,6 +1574,12 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
           if e.pending_create {
             pane.share.set(None)
             pane.share_want.set(None)
+          } else {
+            match pane.share.untracked() {
+              Some(sh) if sh.path == from =>
+              pane.share.set(Some(kozo_core::Share::{ token: sh.token, path: to, url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }))
+              _ => ()
+            }
           }
           if pane.index == self.active_pane.untracked() {
             self.tree.active = to
@@ -1743,7 +1750,7 @@ pub fn App::when_saved(self : App, then : () -> Unit, all~ : Bool = false, if_no
     let pane = self.active_untracked()
     (pane.entry.v, pane.open_path_untracked())
   }
-  self.when_saved_bound(all, ws, entry, expected_path, then, if_not?=if_not)
+  self.when_saved_bound(all, ws, entry, expected_path, fn(_) { then() }, if_not?=if_not)
 }
 
 fn App::when_saved_bound(
@@ -1752,13 +1759,18 @@ fn App::when_saved_bound(
   ws : String,
   entry : Option[kozo_core::Entry],
   expected_path : String,
-  then : () -> Unit,
+  then : (String) -> Unit,
   if_not? : () -> Unit,
 ) -> Unit {
+  let entry_birth = match entry {
+    Some(e) => e.birth
+    None => 0
+  }
   self.after_save.v = Some(PendingSave::{
     all,
     ws,
     entry,
+    entry_birth,
     expected_path,
     then,
     if_not: match if_not {
@@ -1795,22 +1807,25 @@ fn App::saved_then(self : App) -> Unit {
         if p.ws != "" && self.workspace.untracked() != p.ws {
           return
         }
+        let mut current_path = p.expected_path
         if !p.all && p.expected_path != "" {
           let still_valid = match p.entry {
-            Some(e) =>
-            e.ws == p.ws &&
-            e.path == p.expected_path &&
-            (match self.sync.v.find(p.ws, p.expected_path) {
-              Some(cur) => cur.id == e.id
-              None => false
-            })
+            Some(e) => {
+              current_path = e.path
+              e.ws == p.ws &&
+              e.birth == p.entry_birth &&
+              (match self.sync.v.find(p.ws, e.path) {
+                Some(cur) => cur.id == e.id
+                None => false
+              })
+            }
             None => self.left.open_path_untracked() == p.expected_path || (self.split.untracked() && self.right.open_path_untracked() == p.expected_path)
           }
           if !still_valid {
             return
           }
         }
-        (p.then)()
+        (p.then)(current_path)
       } else if hopeless || self.offline.untracked() {
         self.after_save.v = None
         (p.if_not)()
@@ -2444,7 +2459,7 @@ pub fn App::rename_folder(self : App) -> Unit {
   let req_n = self.next_action_seq()
   self.active_sheet_req.v = req_n
   self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
 }
 
 ///| Moves `folder_target` into `move_folder_selected` (visual folder picker).
@@ -2469,7 +2484,7 @@ pub fn App::move_folder_to_selected(self : App) -> Unit {
   let req_n = self.next_action_seq()
   self.active_sheet_req.v = req_n
   self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
 }
 
 ///| The folder the sheet is for, to the path it names: its documents' words written first (a write in flight would
@@ -2489,7 +2504,7 @@ pub fn App::move_folder(self : App) -> Unit {
   let req_n = self.next_action_seq()
   self.active_sheet_req.v = req_n
   self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
 }
 
 ///| The folder the sheet is for, deleted: its documents to the trash (each restored from there to its folder).
@@ -2501,7 +2516,7 @@ pub fn App::delete_folder(self : App) -> Unit {
   }
   let at = self.folder_target.get()
   self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::DeleteFolder(ws, at, true)) })
+  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::DeleteFolder(ws, at, true)) })
 }
 
 ///| Moves the active document to the trash, bound to its originating workspace and entry.
@@ -2524,8 +2539,8 @@ pub fn App::trash_doc_at(self : App, path : String) -> Unit {
       continue
     }
     if pane.open_path_untracked() == path {
-      self.when_saved_bound(false, ws, pane.entry.v, path, fn() {
-        self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
+      self.when_saved_bound(false, ws, pane.entry.v, path, fn(cur_path) {
+        self.send(kozo_core::ApiCmd::TrashDoc(ws, cur_path))
       })
       return
     }
@@ -2533,8 +2548,8 @@ pub fn App::trash_doc_at(self : App, path : String) -> Unit {
   match self.sync.v.find(ws, path) {
     Some(e) if e.dirty => {
       self.sync.v.push(e)
-      self.when_saved_bound(false, ws, Some(e), path, fn() {
-        self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
+      self.when_saved_bound(false, ws, Some(e), path, fn(cur_path) {
+        self.send(kozo_core::ApiCmd::TrashDoc(ws, cur_path))
       })
     }
     _ => self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
@@ -2580,8 +2595,8 @@ pub fn App::move_doc(self : App, to : String) -> Unit {
     Some(m) => {
       let path = m.path
       let req_n = self.next_action_seq()
-      self.when_saved_bound(false, ws, pane.entry.v, path, fn() {
-        self.send(kozo_core::ApiCmd::MoveDoc(ws, path, to, req_n))
+      self.when_saved_bound(false, ws, pane.entry.v, path, fn(cur_path) {
+        self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_path, to, req_n))
       })
     }
     None => ()
@@ -2599,18 +2614,23 @@ pub fn App::submit_move(self : App) -> Unit {
         return
       }
       let mut found_entry : Option[kozo_core::Entry] = None
+      let mut cur_from = from_path
       let mut alive = false
       for pane in [self.left, self.right] {
         if pane.index == 1 && !self.split.untracked() {
           continue
         }
         let matches = match pane.entry.v {
-          Some(e) => (eid < 0 || e.id == eid) && e.path == from_path
+          Some(e) => if eid >= 0 { e.id == eid } else { e.path == from_path }
           None => eid < 0 && pane.open_path_untracked() == from_path
         }
         if matches {
           alive = true
           found_entry = pane.entry.v
+          match pane.entry.v {
+            Some(e) => cur_from = e.path
+            None => ()
+          }
           break
         }
       }
@@ -2619,25 +2639,25 @@ pub fn App::submit_move(self : App) -> Unit {
         self.notice.set("That document is no longer open.")
         return
       }
-      if to == from_path || to == "" {
+      if to == cur_from || to == "" {
         self.set_sheet(SheetKind::NoSheet)
         return
       }
       let req_n = self.next_action_seq()
       self.active_sheet_req.v = req_n
       if alive {
-        self.when_saved_bound(false, ws, found_entry, from_path, fn() {
-          self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to, req_n))
+        self.when_saved_bound(false, ws, found_entry, cur_from, fn(cur_path) {
+          self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_path, to, req_n))
         })
       } else {
-        match self.sync.v.find(ws, from_path) {
+        match self.sync.v.find(ws, cur_from) {
           Some(e) if e.dirty => {
             self.sync.v.push(e)
-            self.when_saved_bound(false, ws, Some(e), from_path, fn() {
-              self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to, req_n))
+            self.when_saved_bound(false, ws, Some(e), cur_from, fn(cur_path) {
+              self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_path, to, req_n))
             })
           }
-          _ => self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to, req_n))
+          _ => self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_from, to, req_n))
         }
       }
     }
@@ -3076,7 +3096,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       if (self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc) &&
       n > 0 && n == self.active_sheet_req.v {
         match self.move_target.v {
-          Some((mws, _, mpath, _)) if mws == ws && mpath == from => self.set_sheet(SheetKind::NoSheet)
+          Some((mws, _, _, _)) if mws == ws => self.set_sheet(SheetKind::NoSheet)
           _ => ()
         }
       }
@@ -3452,7 +3472,7 @@ fn App::without_server(self : App, cmd : kozo_core::ApiCmd) -> Unit {
         }
       }
     }
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, _) | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::ListWorkspaces => ()
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, _, _) | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::ListWorkspaces => ()
     kozo_core::ApiCmd::ListTokens | kozo_core::ApiCmd::ListMembers(_) | kozo_core::ApiCmd::ListInvites(_) | kozo_core::ApiCmd::ListShares(_) => ()
     kozo_core::ApiCmd::ListTrash(_) | kozo_core::ApiCmd::Search(_, _) | kozo_core::ApiCmd::Subscribe(_) | kozo_core::ApiCmd::Local(_) => ()
     _ => self.notice.set(needs_server)

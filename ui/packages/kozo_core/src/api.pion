@@ -287,8 +287,9 @@ pub enum ApiCmd {
   ///| Workspace, path, the question's number (its answer carries it).
   OpenDoc(String, String, Int)
   ///| Workspace, path, Markdown, the rev it was based on ("": only create), the write's number (its answer
-  ///| carries it: one that comes late, after the write was given up and another sent, is told from the other's).
-  WriteDoc(String, String, String, String, Int)
+  ///| carries it: one that comes late, after the write was given up and another sent, is told from the other's),
+  ///| and whether the server should atomically rename the file in its folder to match its title.
+  WriteDoc(String, String, String, String, Int, Bool)
   ///| Workspace, path, replacements, the rev it was based on ("": none).
   EditDoc(String, String, Array[Edit], String)
   ///| Workspace, folder, title.
@@ -557,8 +558,10 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::DeleteFolder(w, p, recursive) => del(ws(w) + "/folders?path=\{url_encode(p)}&recursive=\{recursive}")
     ApiCmd::ListTrash(w) => get(ws(w) + "/trash")
     ApiCmd::OpenDoc(w, p, _) => get(ws(w) + "/doc?path=\{url_encode(p)}")
-    ApiCmd::WriteDoc(w, p, md, rev, _) =>
-    Route::{ method: "PUT", path: ws(w) + "/doc", body: "{\"path\":\{q(p)},\"content\":\{q(md)}\{base_rev_field(rev)}}" }
+    ApiCmd::WriteDoc(w, p, md, rev, _, auto_rename) => {
+      let ar = if auto_rename { ",\"auto_rename\":true" } else { "" }
+      Route::{ method: "PUT", path: ws(w) + "/doc", body: "{\"path\":\{q(p)},\"content\":\{q(md)}\{base_rev_field(rev)}\{ar}}" }
+    }
     ApiCmd::EditDoc(w, p, edits, rev) =>
     post(ws(w) + "/doc/edit", "{\"path\":\{q(p)},\"edits\":\{edits_array(edits)}\{base_rev_field(rev)}}")
     ApiCmd::CreateDoc(w, folder, title, _) => post(ws(w) + "/docs", "{\"folder\":\{q(folder)},\"title\":\{q(title)}}")
@@ -616,7 +619,7 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::DeleteFolder(_, _, _) => "folder.delete"
     ApiCmd::ListTrash(_) => "doc.trash.list"
     ApiCmd::OpenDoc(_, _, _) => "doc.get"
-    ApiCmd::WriteDoc(_, _, _, _, _) => "doc.write"
+    ApiCmd::WriteDoc(_, _, _, _, _, _) => "doc.write"
     ApiCmd::EditDoc(_, _, _, _) => "doc.edit"
     ApiCmd::CreateDoc(_, _, _, _) => "doc.create"
     ApiCmd::MoveDoc(_, _, _, _) => "doc.move"

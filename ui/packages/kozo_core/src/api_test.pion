@@ -42,8 +42,9 @@ test "commands map onto their ops.gleam routes, method, query and body" {
   route_is(ApiCmd::DeleteFolder("w", "a b", true), "DELETE", "/api/v1/workspaces/w/folders?path=a%20b&recursive=true", "")
   debug_assert(ApiCmd::ListFolder("w", "", "", 1).name() == "doc.list" && ApiCmd::DeleteFolder("w", "a", false).name() == "folder.delete", "names")
   route_is(ApiCmd::OpenDoc("w", "notes/paper-and-ink.md", 0), "GET", "/api/v1/workspaces/w/doc?path=notes%2Fpaper-and-ink.md", "")
-  route_is(ApiCmd::WriteDoc("ws 1", "notes/a b.md", "a\"b\n", "r0", 0), "PUT", "/api/v1/workspaces/ws%201/doc", "{\"path\":\"notes/a b.md\",\"content\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}")
-  route_is(ApiCmd::WriteDoc("w", "new.md", "x", "", 0), "PUT", "/api/v1/workspaces/w/doc", "{\"path\":\"new.md\",\"content\":\"x\"}")
+  route_is(ApiCmd::WriteDoc("ws 1", "notes/a b.md", "a\"b\n", "r0", 0, false), "PUT", "/api/v1/workspaces/ws%201/doc", "{\"path\":\"notes/a b.md\",\"content\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}")
+  route_is(ApiCmd::WriteDoc("w", "notes/a.md", "# New\n", "r0", 0, true), "PUT", "/api/v1/workspaces/w/doc", "{\"path\":\"notes/a.md\",\"content\":\"# New\\n\",\"base_rev\":\"r0\",\"auto_rename\":true}")
+  route_is(ApiCmd::WriteDoc("w", "new.md", "x", "", 0, false), "PUT", "/api/v1/workspaces/w/doc", "{\"path\":\"new.md\",\"content\":\"x\"}")
   route_is(
     ApiCmd::EditDoc("w", "a.md", [Edit::{ old_text: "old", new_text: "new" }], "r1"),
     "POST",
@@ -94,11 +95,11 @@ test "the mock server lists, opens, writes and refuses stale writes, by path" {
   }
   debug_assert(parse(body).serialize() == body, "showcase reads back")
   debug_assert(!body.contains("\nid:"), "no frontmatter id is needed")
-  match first(m.handle(ApiCmd::WriteDoc("ws_personal", path, body + "more\n", meta.rev, 5))) {
+  match first(m.handle(ApiCmd::WriteDoc("ws_personal", path, body + "more\n", meta.rev, 5, false))) {
     ApiEvent::DocSaved(saved, k) => debug_assert(k == 5 && saved.rev == content_rev(body + "more\n") && saved.path == path, "saved")
     _ => debug_assert(false, "write")
   }
-  match first(m.handle(ApiCmd::WriteDoc("ws_personal", path, "stale\n", meta.rev, 6))) {
+  match first(m.handle(ApiCmd::WriteDoc("ws_personal", path, "stale\n", meta.rev, 6, false))) {
     ApiEvent::DocConflict(p, rev, now, k) => debug_assert(k == 6 && p == path && rev == content_rev(now) && now == body + "more\n", "conflict carries the current body")
     _ => debug_assert(false, "stale write refused")
   }
@@ -106,13 +107,13 @@ test "the mock server lists, opens, writes and refuses stale writes, by path" {
     ApiEvent::DocMoved(_, from, to, k) => debug_assert(k == 11 && from == path && to == "essays/paper-and-ink.md", to)
     _ => debug_assert(false, "move")
   }
-  match first(m.handle(ApiCmd::MoveDoc("ws_personal", "ideas.md", "journal/kyoto.md", 12))) {
-    ApiEvent::Failed(op, _) => debug_assert(op == "doc.move", op)
-    _ => debug_assert(false, "move onto a taken path")
-  }
   match first(m.handle(ApiCmd::CreateDoc("ws_personal", "", "Ideas", 1))) {
     ApiEvent::DocCreated(_, d, _) => debug_assert(d.path == "ideas-2.md", d.path)
     _ => debug_assert(false, "create")
+  }
+  match first(m.handle(ApiCmd::MoveDoc("ws_personal", "ideas.md", "journal/kyoto.md", 12))) {
+    ApiEvent::DocMoved(_, from, to, k) => debug_assert(k == 12 && from == "ideas.md" && to == "journal/kyoto-2.md", to)
+    _ => debug_assert(false, "move onto a taken path auto-suffixes")
   }
 }
 
@@ -410,11 +411,15 @@ test "document answers decode into events" {
     }
     _ => debug_assert(false, "doc.get")
   }
-  match one(ApiCmd::WriteDoc("w", "notes/a.md", "x", "r0", 7), 200, doc_answer) {
-    ApiEvent::DocSaved(m, k) => debug_assert(k == 7 && m.rev == "9f2c", "saved")
+  match one(ApiCmd::WriteDoc("w", "notes/a.md", "x", "r0", 7, false), 200, doc_answer) {
+    ApiEvent::DocSaved(m, k) => debug_assert(k == 7 && m.rev == "9f2c" && m.path == "notes/a.md", "saved")
     _ => debug_assert(false, "doc.write")
   }
-  match one(ApiCmd::WriteDoc("w", "notes/a.md", "x", "r0", 7), 409, "{\"code\":\"conflict\",\"message\":\"the document changed\",\"details\":{\"current_rev\":\"r2\",\"current_content\":\"y\"}}") {
+  match one(ApiCmd::WriteDoc("w", "notes/old.md", "# A\n", "r0", 8, true), 200, doc_answer) {
+    ApiEvent::DocSaved(m, k) => debug_assert(k == 8 && m.path == "notes/a.md", "server doc.path wins: \{m.path}")
+    _ => debug_assert(false, "doc.write auto_rename")
+  }
+  match one(ApiCmd::WriteDoc("w", "notes/a.md", "x", "r0", 7, false), 409, "{\"code\":\"conflict\",\"message\":\"the document changed\",\"details\":{\"current_rev\":\"r2\",\"current_content\":\"y\"}}") {
     ApiEvent::DocConflict(p, rev, md, k) => debug_assert(k == 7 && p == "notes/a.md" && rev == "r2" && md == "y", "conflict")
     _ => debug_assert(false, "conflict")
   }

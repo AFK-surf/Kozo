@@ -538,5 +538,399 @@ pub fn concurrent_edits_do_not_lose_each_other_test() {
   assert list.length(string.split(final, "done-")) == 21
 }
 
+fn expected_hex8(path_str: String, rev: String) -> String {
+  service.rev_of(<<path_str:utf8, ":", rev:utf8>>) |> string.slice(0, 8)
+}
+
+pub fn write_auto_rename_atomic_conflict_collision_and_opt_out_test() {
+  let w = world()
+  // 1. auto_rename=True atomically saves + renames to <slug>-<8hex>.md in same folder,
+  //    notifies share follow & DocMoved + DocChanged.
+  let assert Ok(orig) =
+    service.write(w.ws, "notes/old.md", "# Old Title\n\nBody.\n", None, "u")
+  let tag1 = expected_hex8("notes/old.md", orig.rev)
+  let dest1 = "notes/new-title-" <> tag1 <> ".md"
+  let _ = drain(w.events)
+  let _ = drain(w.moves)
+  let assert Ok(renamed) =
+    service.write_with(
+      w.ws,
+      path: "notes/old.md",
+      content: "# New Title\n\nBody updated.\n",
+      base_rev: Some(orig.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert renamed.path == dest1
+  assert file(w, dest1) == "# New Title\n\nBody updated.\n"
+  let assert Error(port.NotFound) = w.ws.storage.stat("notes/old.md")
+  assert drain(w.moves) == [#("notes/old.md", dest1)]
+  let evs = drain(w.events)
+  assert list.any(evs, fn(ev) {
+    case ev {
+      event.DocMoved(from: "notes/old.md", to:, ..) if to == dest1 -> True
+      _ -> False
+    }
+  })
+  assert list.any(evs, fn(ev) {
+    case ev {
+      event.DocChanged(path:, rev:, ..) if path == dest1 && rev == renamed.rev ->
+        True
+      _ -> False
+    }
+  })
+
+  // 1b. Second title change on the same doc REUSES the same 8-hex tag (never stacks suffixes).
+  let dest1b = "notes/second-title-" <> tag1 <> ".md"
+  let assert Ok(renamed2) =
+    service.write_with(
+      w.ws,
+      path: dest1,
+      content: "# Second Title\n\nBody updated.\n",
+      base_rev: Some(renamed.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert renamed2.path == dest1b
+  assert file(w, dest1b) == "# Second Title\n\nBody updated.\n"
+  let assert Error(port.NotFound) = w.ws.storage.stat(dest1)
+  assert drain(w.moves) == [#(dest1, dest1b)]
+
+  // 1c. Body-only save on a tagged doc with auto_rename=True stays at the same path (zero DocMoved).
+  let _ = drain(w.events)
+  let _ = drain(w.moves)
+  let assert Ok(same_tagged) =
+    service.write_with(
+      w.ws,
+      path: dest1b,
+      content: "# Second Title\n\nBody edited only.\n",
+      base_rev: Some(renamed2.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert same_tagged.path == dest1b
+  assert drain(w.moves) == []
+  assert !list.any(drain(w.events), fn(ev) {
+    case ev {
+      event.DocMoved(..) -> True
+      _ -> False
+    }
+  })
+
+  // 1d. Body-only save on an unsuffixed matching doc (notes/paper-and-ink.md with # Paper and Ink)
+  //     with auto_rename=True stays at notes/paper-and-ink.md (zero DocMoved / zero gratuitous suffix).
+  let assert Ok(matching) =
+    service.write(
+      w.ws,
+      "notes/paper-and-ink.md",
+      "# Paper and Ink\n\nOriginal.\n",
+      None,
+      "u",
+    )
+  let _ = drain(w.events)
+  let _ = drain(w.moves)
+  let assert Ok(same_matching) =
+    service.write_with(
+      w.ws,
+      path: "notes/paper-and-ink.md",
+      content: "# Paper and Ink\n\nEdited body.\n",
+      base_rev: Some(matching.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert same_matching.path == "notes/paper-and-ink.md"
+  assert file(w, "notes/paper-and-ink.md")
+    == "# Paper and Ink\n\nEdited body.\n"
+  assert drain(w.moves) == []
+  assert !list.any(drain(w.events), fn(ev) {
+    case ev {
+      event.DocMoved(..) -> True
+      _ -> False
+    }
+  })
+
+  // 2. Stale base_rev with auto_rename=True returns Conflict and NEVER moves the file.
+  let assert Error(service.Conflict(cur_rev, _)) =
+    service.write_with(
+      w.ws,
+      path: dest1b,
+      content: "# Hijacked\n\nStale.\n",
+      base_rev: Some("stale-rev"),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert cur_rev == same_tagged.rev
+  assert file(w, dest1b) == "# Second Title\n\nBody edited only.\n"
+  assert drain(w.moves) == []
+
+  // 3. Another doc renamed to the exact same title gets its own distinct 8-hex tag (zero collision).
+  let assert Ok(other) =
+    service.write(w.ws, "notes/other.md", "# Other\n\nMine.\n", None, "u")
+  let tag2 = expected_hex8("notes/other.md", other.rev)
+  assert tag2 != tag1
+  let dest2 = "notes/second-title-" <> tag2 <> ".md"
+  let assert Ok(collided) =
+    service.write_with(
+      w.ws,
+      path: "notes/other.md",
+      content: "# Second Title\n\nMine.\n",
+      base_rev: Some(other.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert collided.path == dest2
+  assert file(w, dest2) == "# Second Title\n\nMine.\n"
+  assert file(w, dest1b) == "# Second Title\n\nBody edited only.\n"
+  let assert Error(port.NotFound) = w.ws.storage.stat("notes/other.md")
+
+  // 4. Empty title with auto_rename=True keeps original path.
+  let assert Ok(kept) =
+    service.write_with(
+      w.ws,
+      path: dest2,
+      content: "---\n",
+      base_rev: Some(collided.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert kept.path == dest2
+  assert file(w, dest2) == "---\n"
+
+  // 5. auto_rename=False preserves custom filename even when title changes.
+  let assert Ok(custom) =
+    service.write(w.ws, "notes/custom-name.md", "# First\n\nBody.\n", None, "u")
+  let assert Ok(still_custom) =
+    service.write_with(
+      w.ws,
+      path: "notes/custom-name.md",
+      content: "# Completely Different\n\nBody.\n",
+      base_rev: Some(custom.rev),
+      auto_rename: False,
+      actor: "u",
+    )
+  assert still_custom.path == "notes/custom-name.md"
+  assert file(w, "notes/custom-name.md") == "# Completely Different\n\nBody.\n"
+}
+
+pub fn write_auto_rename_stat_error_and_delete_failure_modes_test() {
+  // 1. Non-NotFound stat error on target must propagate and NEVER overwrite.
+  let w1 = world()
+  let assert Ok(src) =
+    service.write(w1.ws, "notes/old.md", "# Old\n\nBody.\n", None, "u")
+  let target1 =
+    "notes/target-" <> expected_hex8("notes/old.md", src.rev) <> ".md"
+  let base_storage = w1.ws.storage
+  let flaky_stat =
+    port.Storage(..base_storage, stat: fn(p) {
+      case p == target1 {
+        True -> Error(port.IoError("transient S3 HEAD error"))
+        False -> base_storage.stat(p)
+      }
+    })
+  let ws_stat_err = Workspace(..w1.ws, storage: flaky_stat)
+  let assert Error(service.Storage(port.IoError(_))) =
+    service.write_with(
+      ws_stat_err,
+      path: "notes/old.md",
+      content: "# Target\n\nNew.\n",
+      base_rev: Some(src.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  let assert Error(port.NotFound) = w1.ws.storage.stat(target1)
+  assert file(w1, "notes/old.md") == "# Old\n\nBody.\n"
+
+  // 2. Delete fails BEFORE deleting source -> keeps dest (no delete(dest)),
+  //    retry on healthy storage computes the EXACT SAME <slug>-<8hex>.md,
+  //    idempotently overwrites and deletes source -> ONLY 1 file left, zero duplicates.
+  let w2 = world()
+  let assert Ok(src2) =
+    service.write(w2.ws, "notes/old.md", "# Old\n\nBody.\n", None, "u")
+  let dest2 = "notes/beta-" <> expected_hex8("notes/old.md", src2.rev) <> ".md"
+  let _ = drain(w2.moves)
+  let base2 = w2.ws.storage
+  let fail_before_del =
+    port.Storage(..base2, delete: fn(p) {
+      case p == "notes/old.md" {
+        True -> Error(port.IoError("transient delete error"))
+        False -> base2.delete(p)
+      }
+    })
+  let ws_fail_before = Workspace(..w2.ws, storage: fail_before_del)
+  let assert Error(service.Storage(port.IoError(_))) =
+    service.write_with(
+      ws_fail_before,
+      path: "notes/old.md",
+      content: "# Beta\n\nUpdated.\n",
+      base_rev: Some(src2.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert file(w2, "notes/old.md") == "# Old\n\nBody.\n"
+  assert file(w2, dest2) == "# Beta\n\nUpdated.\n"
+  assert drain(w2.moves) == []
+  // Retry on healthy storage lands on the EXACT same dest2 with zero duplicate files.
+  let assert Ok(retried) =
+    service.write_with(
+      w2.ws,
+      path: "notes/old.md",
+      content: "# Beta\n\nUpdated.\n",
+      base_rev: Some(src2.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert retried.path == dest2
+  assert file(w2, dest2) == "# Beta\n\nUpdated.\n"
+  let assert Error(port.NotFound) = w2.ws.storage.stat("notes/old.md")
+  let assert Ok(entries) = w2.ws.storage.list("notes")
+  assert list.map(entries, fn(e) { e.path }) == [dest2]
+  assert drain(w2.moves) == [#("notes/old.md", dest2)]
+
+  // 3. Delete actually removes source, THEN returns IoError timeout -> stat confirms source gone,
+  //    keeps dest, migrates shares (ws.moved), and returns Ok(doc).
+  let w3 = world()
+  let assert Ok(src3) =
+    service.write(w3.ws, "notes/old.md", "# Old\n\nBody.\n", None, "u")
+  let dest3 = "notes/beta-" <> expected_hex8("notes/old.md", src3.rev) <> ".md"
+  let _ = drain(w3.moves)
+  let base3 = w3.ws.storage
+  let delete_then_timeout =
+    port.Storage(..base3, delete: fn(p) {
+      case p == "notes/old.md" {
+        True -> {
+          let _ = base3.delete(p)
+          Error(port.IoError("S3 DELETE timeout after removal"))
+        }
+        False -> base3.delete(p)
+      }
+    })
+  let ws_del_timeout = Workspace(..w3.ws, storage: delete_then_timeout)
+  let assert Ok(recovered_doc) =
+    service.write_with(
+      ws_del_timeout,
+      path: "notes/old.md",
+      content: "# Beta\n\nUpdated.\n",
+      base_rev: Some(src3.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert recovered_doc.path == dest3
+  assert file(w3, dest3) == "# Beta\n\nUpdated.\n"
+  let assert Error(port.NotFound) = w3.ws.storage.stat("notes/old.md")
+  assert drain(w3.moves) == [#("notes/old.md", dest3)]
+
+  // 4. Delete returns NotFound -> returns Error(NotFound) and keeps dest (never deletes dest).
+  let w4 = world()
+  let assert Ok(src4) =
+    service.write(w4.ws, "notes/old.md", "# Old\n\nBody.\n", None, "u")
+  let dest4 = "notes/beta-" <> expected_hex8("notes/old.md", src4.rev) <> ".md"
+  let _ = drain(w4.moves)
+  let base4 = w4.ws.storage
+  let delete_not_found =
+    port.Storage(..base4, delete: fn(p) {
+      case p == "notes/old.md" {
+        True -> Error(port.NotFound)
+        False -> base4.delete(p)
+      }
+    })
+  let ws_del_nf = Workspace(..w4.ws, storage: delete_not_found)
+  let assert Error(service.NotFound) =
+    service.write_with(
+      ws_del_nf,
+      path: "notes/old.md",
+      content: "# Beta\n\nUpdated.\n",
+      base_rev: Some(src4.rev),
+      auto_rename: True,
+      actor: "u",
+    )
+  assert file(w4, dest4) == "# Beta\n\nUpdated.\n"
+  assert drain(w4.moves) == []
+}
+
+pub fn write_auto_rename_multi_replica_same_title_race_test() {
+  // Two independent replicas (distinct Workspace keys bypassing single-node lock)
+  // sharing the same Storage concurrently rename doc A and doc B to "# Same Title".
+  let #(tree, storage) = mem_storage.new()
+  let moves_a = process.new_subject()
+  let moves_b = process.new_subject()
+  let ws_a =
+    Workspace(
+      key: "replica-a-" <> int.to_string(unique()),
+      storage:,
+      notify: fn(_) { Nil },
+      moved: list.each(_, process.send(moves_a, _)),
+      now_ms: fn() { now },
+      index: service.no_index,
+    )
+  let ws_b =
+    Workspace(
+      key: "replica-b-" <> int.to_string(unique()),
+      storage:,
+      notify: fn(_) { Nil },
+      moved: list.each(_, process.send(moves_b, _)),
+      now_ms: fn() { now },
+      index: service.no_index,
+    )
+  let assert Ok(doc_a) =
+    service.write(ws_a, "notes/a.md", "# Doc A\n\nAlpha body.\n", None, "u")
+  let assert Ok(doc_b) =
+    service.write(ws_b, "notes/b.md", "# Doc B\n\nBeta body.\n", None, "u")
+  let dest_a =
+    "notes/same-title-" <> expected_hex8("notes/a.md", doc_a.rev) <> ".md"
+  let dest_b =
+    "notes/same-title-" <> expected_hex8("notes/b.md", doc_b.rev) <> ".md"
+  assert dest_a != dest_b
+  let _ = drain(moves_a)
+  let _ = drain(moves_b)
+
+  let results = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let r =
+        service.write_with(
+          ws_a,
+          path: "notes/a.md",
+          content: "# Same Title\n\nAlpha body.\n",
+          base_rev: Some(doc_a.rev),
+          auto_rename: True,
+          actor: "u",
+        )
+      process.send(results, #("a", r))
+    })
+  let _ =
+    process.spawn(fn() {
+      let r =
+        service.write_with(
+          ws_b,
+          path: "notes/b.md",
+          content: "# Same Title\n\nBeta body.\n",
+          base_rev: Some(doc_b.rev),
+          auto_rename: True,
+          actor: "u",
+        )
+      process.send(results, #("b", r))
+    })
+
+  let assert Ok(#(k1, Ok(res1))) = process.receive(results, 5000)
+  let assert Ok(#(k2, Ok(res2))) = process.receive(results, 5000)
+  assert k1 != k2
+  let paths = list.sort([res1.path, res2.path], string.compare)
+  assert paths == list.sort([dest_a, dest_b], string.compare)
+  // Both bodies survive intact, zero overwrite, both old paths removed.
+  let assert Ok(raw_a) = storage.read_all(dest_a)
+  let assert Ok(raw_b) = storage.read_all(dest_b)
+  assert raw_a == <<"# Same Title\n\nAlpha body.\n":utf8>>
+  assert raw_b == <<"# Same Title\n\nBeta body.\n":utf8>>
+  let assert Error(port.NotFound) = storage.stat("notes/a.md")
+  let assert Error(port.NotFound) = storage.stat("notes/b.md")
+  let all_moves = list.append(drain(moves_a), drain(moves_b))
+  assert list.length(all_moves) == 2
+  assert list.sort(list.map(all_moves, fn(m) { m.0 }), string.compare)
+    == ["notes/a.md", "notes/b.md"]
+  assert list.sort(list.map(all_moves, fn(m) { m.1 }), string.compare)
+    == list.sort([dest_a, dest_b], string.compare)
+  let _ = tree
+}
+
 @external(erlang, "binary", "part")
 fn slice_bytes(text: String, at: Int, length: Int) -> String

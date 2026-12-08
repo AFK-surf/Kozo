@@ -250,7 +250,7 @@ test "split_view: right-pane Failed retry only hurries right pane; narrow window
   r.app.flush()
   r.t.frames(4)
   let write_n = match r.net_q[r.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   r.net_q.clear()
@@ -265,7 +265,7 @@ test "split_view: right-pane Failed retry only hurries right pane; narrow window
   r.t.frames(4)
   debug_assert(r.net_q.length() == 1, "only right pane write re-enqueued: \{r.net_q.length()}")
   let retried_path = match r.net_q[0].0 {
-    kozo_core::ApiCmd::WriteDoc(_, p, _, _, _) => p
+    kozo_core::ApiCmd::WriteDoc(_, p, _, _, _, _) => p
     _ => ""
   }
   debug_assert(retried_path == "notes/second-draft.md", "retried right doc: \{retried_path}")
@@ -463,7 +463,7 @@ test "split_view: P1/P2 regressions — undo & caret preserved across swap/promo
   let mut flushed_left = false
   for item in r.net_q {
     match item.0 {
-      kozo_core::ApiCmd::WriteDoc(_, p, _, _, _) =>
+      kozo_core::ApiCmd::WriteDoc(_, p, _, _, _, _) =>
       if p == "folderA/doc-a.md" {
         flushed_right = true
       } else if p == "folderB/doc-b.md" {
@@ -618,5 +618,36 @@ test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, 
     "multi-select batch on blank page inserted both images into the newly created doc",
   )
 
+  r.t.dispose()
+}
+
+test "split_view: editing right-pane heading auto-renames only right pane and updates route_path with zero interference on left pane" {
+  let r = split_rig(1440.0, 900.0)
+  r.app.open_split(path="notes/second-draft.md")
+  r.t.frames(20)
+  let left_before = r.app.left.open_path_untracked()
+  let left_body_before = r.app.left.doc.to_markdown()
+  debug_assert(left_before == "notes/paper-and-ink.md", left_before)
+  debug_assert(r.app.right.open_path_untracked() == "notes/second-draft.md", r.app.right.open_path_untracked())
+  debug_assert(r.app.active_pane.untracked() == 1, "right pane active")
+
+  focus_pane_block(r.t, r.app, r.app.right, 0)
+  r.t.type_text(" Final")
+  r.t.frames(4)
+  r.app.flush()
+  r.t.frames(20)
+
+  let expected_right = r.app.right.open_path_untracked()
+  debug_assert(
+    expected_right.starts_with("notes/second-draft-final-") && expected_right.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(expected_right)) != "",
+    "right pane renamed: \{expected_right}",
+  )
+  debug_assert(r.app.route_path() == "/w/ws_personal/\{expected_right}", "URL updated for active right pane: \{r.app.route_path()}")
+  debug_assert(r.app.left.open_path_untracked() == left_before, "left pane path untouched: \{r.app.left.open_path_untracked()}")
+  debug_assert(r.app.left.doc.to_markdown() == left_body_before, "left pane content untouched")
+  debug_assert(r.app.notice.untracked() == "", "silent auto-rename in split view: \{r.app.notice.untracked()}")
+  debug_assert(server_body(r.server, "ws_personal", expected_right).contains("# Second Draft Final"), "server has renamed right doc")
+  debug_assert(server_body(r.server, "ws_personal", "notes/second-draft.md") == "", "old right path gone on server")
+  lg::assert_apple_ui(r.t, label="kozo_split_auto_rename")
   r.t.dispose()
 }

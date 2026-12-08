@@ -301,6 +301,8 @@ test "pasted Markdown of several blocks becomes those blocks" {
 }
 
 test "a document is named by its title, else its first heading, else its first words" {
+  debug_assert(EditDoc::open("---\ntitle: \"\"\n---\n\n# From H1\n").title() == "From H1", "empty frontmatter title falls through to H1")
+  debug_assert(EditDoc::open("## Earlier H2\n\n# Later H1\n").title() == "Later H1", "H1 takes precedence over earlier H2")
   debug_assert(EditDoc::open("## Second level\n\nwords\n").title() == "Second level", "any heading")
   debug_assert(EditDoc::open("**Bold** start with [a link](https://x.example) and `code`\nmore\n").title() == "Bold start with a link and code", EditDoc::open("**Bold** start with [a link](https://x.example) and `code`\nmore\n").title())
   let long = StringBuilder::new()

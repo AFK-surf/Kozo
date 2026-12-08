@@ -285,13 +285,18 @@ test "a new document's first words name it in the list once saved" {
   t.frames(2)
   app.flush()
   t.frames(20)
+  let cur_path = app.open_path()
+  debug_assert(
+    cur_path.starts_with("morning-notes-on-paper-") && cur_path.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(cur_path)) != "",
+    "auto-renamed: \{cur_path} (was \{path})",
+  )
   let mut named = ""
   for d in app.tree.docs() {
-    if d.path == path {
+    if d.path == cur_path {
       named = d.title
     }
   }
-  debug_assert(named == "Morning notes on paper", "listed as: \{named} (\{path})")
+  debug_assert(named == "Morning notes on paper", "listed as: \{named} (\{cur_path})")
   t.dispose()
 }
 

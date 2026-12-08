@@ -1209,6 +1209,13 @@ fn documents() -> List(Op) {
         body_path,
         Param("content", Body, Str, True, "The whole Markdown file."),
         base_rev,
+        Param(
+          "auto_rename",
+          Body,
+          Bool,
+          False,
+          "Rename the file in its folder to match the document's title when saving.",
+        ),
       ],
       returns: object_schema([#("doc", doc_schema())]),
       run: fn(ctx, args) {
@@ -1216,12 +1223,14 @@ fn documents() -> List(Op) {
         use path <- arg(str(args, "path"))
         use content <- arg(str(args, "content"))
         use base_rev <- arg(opt_str(args, "base_rev"))
+        use auto_rename <- arg(opt_bool(args, "auto_rename"))
         use ws <- arg(workspace_docs(ctx, ws_id))
-        use doc <- docs(service.write(
+        use doc <- docs(service.write_with(
           ws,
           path:,
           content:,
           base_rev:,
+          auto_rename: option.unwrap(auto_rename, False),
           actor: actor(ctx),
         ))
         doc_answer(doc)
