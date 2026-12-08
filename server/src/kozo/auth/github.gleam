@@ -120,6 +120,7 @@ fn is_login(s: String) -> Bool {
     || { n >= 65 && n <= 90 }
     || { n >= 97 && n <= 122 }
     || n == 45
+    || n == 95
   })
 }
 
@@ -192,10 +193,16 @@ fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, Problem) {
     send(token_req) |> result.map_error(problem.Unavailable),
   )
   use access <- result.try(
-    json.parse(body, decode.at(["access_token"], decode.string))
-    |> result.replace_error(problem.Unavailable(
-      "GitHub did not grant an access token",
-    )),
+    case json.parse(body, decode.at(["access_token"], decode.string)) {
+      Ok(token) -> Ok(token)
+      Error(_) ->
+        case json.parse(body, decode.at(["error"], decode.string)) {
+          Ok("bad_verification_code") ->
+            Error(problem.Invalid("GitHub did not grant an access token"))
+          _ ->
+            Error(problem.Unavailable("GitHub did not grant an access token"))
+        }
+    },
   )
   use user_body <- result.try(
     api(gh, access, "/user") |> result.map_error(problem.Unavailable),
