@@ -31,7 +31,7 @@ pub fn EditBlock::text(self : EditBlock) -> String {
 
 ///| The words as the person edits them in the block's field: a heading's with its `#` marks and the space after them
 ///| (`## Title`), as inline marks are kept beside the words they set; every other block's are its `text()`. The caret's
-///| offsets (`Caret`) are bytes of these words.
+///| offsets (`Caret`) are bytes of these words, after a rule's or a media frame's own place (`EditBlock::lead`).
 pub fn EditBlock::edit_text(self : EditBlock) -> String {
   match self.block {
     Block::Heading(level, t) => heading_marks(level) + t
@@ -111,19 +111,64 @@ fn with_indent(block : Block, indent : Int) -> Block {
   }
 }
 
-///| Where the caret is: a block and a byte offset in its `text()`.
+///| Where the caret is: a block and an offset in it. A block's offsets are the bytes of its `edit_text()`, after the one
+///| place the atomic thing it opens with takes (`lead`): a rule is 0 (before it) or 1 (after it); a media block is 0
+///| (before its frame), then 1 + a byte of its caption. Every other block's are its words' bytes alone.
 #derive(Eq)
 pub struct Caret {
   pub block : Int
   pub offset : Int
 }
 
-///| One undo step: the blocks and caret before it, and after it.
+///| Whether `a` comes before `b`, or is where `b` is.
+pub fn Caret::at_or_before(self : Caret, b : Caret) -> Bool {
+  self.block < b.block || (self.block == b.block && self.offset <= b.offset)
+}
+
+///| What is selected: from where it was started (`anchor`) to where it was taken (`head`: the caret). The same two
+///| places are the caret alone. One block or many: a selection runs across blocks as the person drags it.
+#derive(Eq)
+pub struct Selection {
+  pub anchor : Caret
+  pub head : Caret
+}
+
+pub fn Selection::caret(at : Caret) -> Selection {
+  Selection::{ anchor: at, head: at }
+}
+
+pub fn Selection::is_collapsed(self : Selection) -> Bool {
+  self.anchor == self.head
+}
+
+///| Its two ends in the document's order: the first, then the last.
+pub fn Selection::ordered(self : Selection) -> (Caret, Caret) {
+  if self.anchor.at_or_before(self.head) { (self.anchor, self.head) } else { (self.head, self.anchor) }
+}
+
+///| The places an atomic thing a block opens with takes: one for a rule, an image's or a video's frame; none else.
+pub fn lead_of(block : Block) -> Int {
+  match block {
+    Block::Divider | Block::Image(_, _) | Block::Video(_, _) => 1
+    _ => 0
+  }
+}
+
+pub fn EditBlock::lead(self : EditBlock) -> Int {
+  lead_of(self.block)
+}
+
+///| The last offset in the block (`Caret`): its lead and its edited words.
+pub fn EditBlock::span(self : EditBlock) -> Int {
+  self.lead() + self.edit_text().length()
+}
+
+///| One undo step: the blocks and the selection before it, and after it.
 struct Step {
   before : Array[EditBlock]
-  before_caret : Caret
+  before_sel : Selection
   after : Array[EditBlock]
-  after_caret : Caret
+  after_sel : Selection
   ///| The block typed in, for coalescing (-1: not typing).
   typing : Int
   at : Double
@@ -134,7 +179,10 @@ pub let coalesce_ms : Double = 1000.0
 pub struct EditDoc {
   pub mut frontmatter : Option[Frontmatter]
   pub mut blocks : Array[EditBlock]
+  ///| The caret: always the selection's `head` (set together, by `put` and `select`).
   pub mut caret : Caret
+  ///| What is selected: the one truth of the selection, its head the caret.
+  pub mut selection : Selection
   pub mut next_id : Int
   undo_steps : Array[Step]
   redo_steps : Array[Step]
@@ -149,6 +197,7 @@ pub fn EditDoc::open(source : String) -> EditDoc {
     frontmatter: None,
     blocks: [],
     caret: Caret::{ block: 0, offset: 0 },
+    selection: Selection::caret(Caret::{ block: 0, offset: 0 }),
     next_id: 1,
     undo_steps: [],
     redo_steps: [],
@@ -173,7 +222,7 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
   }
   self.undo_steps.clear()
   self.redo_steps.clear()
-  self.caret = Caret::{ block: 0, offset: 0 }
+  self.put(Caret::{ block: 0, offset: 0 })
   self.version += 1
   self.saved_version = self.version
 }
@@ -412,9 +461,9 @@ fn list_item(columns : Array[Int], depth : Int, marker : String, t : String) -> 
 ///| `coalesce_ms` of each other merge into one.
 pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, now~ : Double = 0.0) -> Unit {
   let before = self.blocks.copy()
-  let before_caret = self.caret
+  let before_sel = self.sel()
   change()
-  if blocks_equal(before, self.blocks) && before_caret == self.caret {
+  if blocks_equal(before, self.blocks) && before_sel == self.sel() {
     return
   }
   self.redo_steps.clear()
@@ -427,18 +476,18 @@ pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, n
     let last = self.undo_steps[n - 1]
     self.undo_steps[n - 1] = Step::{
       before: last.before,
-      before_caret: last.before_caret,
+      before_sel: last.before_sel,
       after: self.blocks.copy(),
-      after_caret: self.caret,
+      after_sel: self.sel(),
       typing,
       at: now,
     }
   } else {
     self.undo_steps.push(Step::{
       before,
-      before_caret,
+      before_sel,
       after: self.blocks.copy(),
-      after_caret: self.caret,
+      after_sel: self.sel(),
       typing,
       at: now,
     })
@@ -465,7 +514,7 @@ pub fn EditDoc::undo(self : EditDoc) -> Bool {
   match self.undo_steps.pop() {
     Some(step) => {
       self.blocks = step.before.copy()
-      self.caret = step.before_caret
+      self.restore(step.before_sel)
       self.redo_steps.push(step)
       self.version += 1
       true
@@ -478,12 +527,12 @@ pub fn EditDoc::redo(self : EditDoc) -> Bool {
   match self.redo_steps.pop() {
     Some(step) => {
       self.blocks = step.after.copy()
-      self.caret = step.after_caret
+      self.restore(step.after_sel)
       self.undo_steps.push(Step::{
         before: step.before,
-        before_caret: step.before_caret,
+        before_sel: step.before_sel,
         after: step.after,
-        after_caret: step.after_caret,
+        after_sel: step.after_sel,
         typing: -1,
         at: step.at,
       })
@@ -501,9 +550,9 @@ pub fn EditDoc::break_undo(self : EditDoc) -> Unit {
     let last = self.undo_steps[n - 1]
     self.undo_steps[n - 1] = Step::{
       before: last.before,
-      before_caret: last.before_caret,
+      before_sel: last.before_sel,
       after: last.after,
-      after_caret: last.after_caret,
+      after_sel: last.after_sel,
       typing: -1,
       at: last.at,
     }
@@ -543,43 +592,59 @@ pub fn EditDoc::type_text(self : EditDoc, i : Int, text : String, caret : Int, n
   if i < 0 || i >= self.blocks.length() {
     return
   }
-  self.apply(
-    fn() {
-      self.set_words(i, text)
-      self.caret = Caret::{ block: i, offset: clamp(caret, 0, self.blocks[i].edit_text().length()) }
-      match shortcut(self.blocks[i].block) {
-        Some((block, _)) => {
-          self.replace(i, block)
-          // What the shortcut took from the front of the words, the caret moves back by.
-          let taken = text.length() - self.blocks[i].edit_text().length()
-          self.caret = Caret::{ block: i, offset: clamp(caret - taken, 0, self.blocks[i].edit_text().length()) }
-          if block == Block::Divider {
-            // `---` leaves a rule and a fresh paragraph after it to go on typing in.
-            arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph("")))
-            self.caret = Caret::{ block: i + 1, offset: 0 }
-          }
-        }
-        None => ()
+  self.apply(fn() { self.type_in(i, text, caret) }, typing=i, now~)
+}
+
+///| `type_text`'s change, within a step of the caller's.
+fn EditDoc::type_in(self : EditDoc, i : Int, text : String, caret : Int) -> Unit {
+  self.set_words(i, text)
+  let lead = self.blocks[i].lead()
+  self.put(Caret::{ block: i, offset: lead + clamp(caret, 0, self.blocks[i].edit_text().length()) })
+  match shortcut(self.blocks[i].block) {
+    Some((block, _)) => {
+      self.replace(i, block)
+      // What the shortcut took from the front of the words, the caret moves back by.
+      let taken = text.length() - self.blocks[i].edit_text().length()
+      self.put(Caret::{ block: i, offset: self.blocks[i].lead() + clamp(caret - taken, 0, self.blocks[i].edit_text().length()) })
+      if block == Block::Divider {
+        // `---` leaves a rule and a fresh paragraph after it to go on typing in.
+        arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph("")))
+        self.put(Caret::{ block: i + 1, offset: 0 })
       }
-    },
-    typing=i,
-    now~,
-  )
+    }
+    None => ()
+  }
 }
 
 ///| Block `i`'s edited words set to `text`: a paragraph or heading is the heading its `#` marks name (one more or less
 ///| changes its level), else a paragraph.
 fn EditDoc::set_words(self : EditDoc, i : Int, text : String) -> Unit {
-  let b = self.blocks[i]
-  match b.block {
-    Block::RawBlock => self.replace_raw(i, text)
-    Block::Divider => ()
+  self.blocks[i] = with_words(self.blocks[i], text)
+}
+
+///| Block `b` with its edited words `text` (as `set_words` reads them); `b` itself when that changes nothing. A caption
+///| is one line.
+fn with_words(b : EditBlock, text : String) -> EditBlock {
+  let block = match b.block {
+    Block::RawBlock =>
+    return if b.raw_text == text {
+      b
+    } else {
+      EditBlock::{ id: b.id, block: Block::RawBlock, raw_text: text, source: None }
+    }
+    Block::Divider => return b
     Block::Paragraph(_) | Block::Heading(_, _) =>
     match heading_of(text) {
-      Some((level, words)) => self.replace(i, Block::Heading(level, words))
-      None => self.replace(i, Block::Paragraph(text))
+      Some((level, words)) => Block::Heading(level, words)
+      None => Block::Paragraph(text)
     }
-    _ => self.replace(i, with_text(b.block, text))
+    Block::Image(_, _) | Block::Video(_, _) => with_text(b.block, normal_breaks(text).replace("\n", " "))
+    _ => with_text(b.block, text)
+  }
+  if block == b.block {
+    b
+  } else {
+    EditBlock::{ id: b.id, block, raw_text: b.raw_text, source: None }
   }
 }
 
@@ -605,6 +670,17 @@ pub fn EditDoc::paste(self : EditDoc, i : Int, lo : Int, hi : Int, pasted : Stri
   if i < 0 || i >= self.blocks.length() {
     return false
   }
+  // (whether it took the paste: `paste_in` changes nothing when it does not)
+  let took = [false]
+  self.apply(fn() { took[0] = self.paste_in(i, lo, hi, pasted) }, now~)
+  took[0]
+}
+
+///| `paste`'s change, within a step of the caller's: whether it took the paste (nothing changed when not).
+fn EditDoc::paste_in(self : EditDoc, i : Int, lo : Int, hi : Int, pasted : String) -> Bool {
+  if i < 0 || i >= self.blocks.length() {
+    return false
+  }
   let b = self.blocks[i]
   let words = b.edit_text()
   let lo = clamp(lo, 0, words.length())
@@ -613,11 +689,11 @@ pub fn EditDoc::paste(self : EditDoc, i : Int, lo : Int, hi : Int, pasted : Stri
   match b.block {
     Block::Divider => return false
     Block::CodeBlock(_, _) | Block::RawBlock => {
-      self.apply(fn() { self.put_words(i, words, lo, hi, lines) }, now~)
+      self.put_words(i, words, lo, hi, lines)
       return true
     }
     Block::Image(_, _) | Block::Video(_, _) => {
-      self.apply(fn() { self.put_words(i, words, lo, hi, lines.replace("\n", " ")) }, now~)
+      self.put_words(i, words, lo, hi, lines.replace("\n", " "))
       return true
     }
     _ => ()
@@ -691,32 +767,28 @@ pub fn EditDoc::paste(self : EditDoc, i : Int, lo : Int, hi : Int, pasted : Stri
       }
     }
   }
-  self.apply(
-    fn() {
-      arr_remove(self.blocks, i)
-      for k in 0..<made.length() {
-        let (block, raw_text) = made[k]
-        let id = if k == own {
-          b.id
-        } else {
-          let n = self.next_id
-          self.next_id += 1
-          n
-        }
-        arr_insert(self.blocks, i + k, EditBlock::{ id, block, raw_text, source: None })
-      }
-      let end = self.blocks[i + at].edit_text().length()
-      self.caret = Caret::{ block: i + at, offset: clamp(end - back, 0, end) }
-    },
-    now~,
-  )
+  arr_remove(self.blocks, i)
+  for k in 0..<made.length() {
+    let (block, raw_text) = made[k]
+    let id = if k == own {
+      b.id
+    } else {
+      let n = self.next_id
+      self.next_id += 1
+      n
+    }
+    arr_insert(self.blocks, i + k, EditBlock::{ id, block, raw_text, source: None })
+  }
+  let end = self.blocks[i + at].span()
+  self.put(Caret::{ block: i + at, offset: clamp(end - back, 0, end) })
   true
 }
 
 ///| Bytes `lo..hi` of block `i`'s edited words `words` replaced by `put`, the caret after it.
 fn EditDoc::put_words(self : EditDoc, i : Int, words : String, lo : Int, hi : Int, put : String) -> Unit {
   self.set_words(i, words.slice(0, lo) + put + words.slice(hi, words.length()))
-  self.caret = Caret::{ block: i, offset: clamp(lo + put.length(), 0, self.blocks[i].edit_text().length()) }
+  let lead = self.blocks[i].lead()
+  self.put(Caret::{ block: i, offset: lead + clamp(lo + put.length(), 0, self.blocks[i].edit_text().length()) })
 }
 
 ///| The spaces and tabs `s` starts with (`start`) or ends with on its first or last line.
@@ -905,7 +977,12 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
   if i < 0 || i >= self.blocks.length() {
     return
   }
-  self.apply(fn() {
+  self.apply(fn() { self.enter_in(i, offset, anchor) }, now~)
+}
+
+///| `enter`'s change, within a step of the caller's.
+fn EditDoc::enter_in(self : EditDoc, i : Int, offset : Int, anchor : Int) -> Unit {
+  {
     let mut at = clamp(offset, 0, self.blocks[i].edit_text().length())
     if anchor >= 0 {
       let words = self.blocks[i].edit_text()
@@ -923,13 +1000,13 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
         let marks = level + 1
         if at < marks {
           arr_insert(self.blocks, i, self.fresh(Block::Paragraph("")))
-          self.caret = Caret::{ block: i + 1, offset: at }
+          self.put(Caret::{ block: i + 1, offset: at })
           return
         }
         let k = at - marks
         self.replace(i, Block::Heading(level, t.slice(0, k)))
         arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph(t.slice(k, t.length()))))
-        self.caret = Caret::{ block: i + 1, offset: 0 }
+        self.put(Caret::{ block: i + 1, offset: 0 })
         return
       }
       Block::Paragraph(t) =>
@@ -938,7 +1015,7 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
           let rest = t.slice(at, t.length())
           let code = if rest.starts_with("\n") { rest.slice(1, rest.length()) } else { rest }
           self.replace(i, Block::CodeBlock(lang, code))
-          self.caret = Caret::{ block: i, offset: 0 }
+          self.put(Caret::{ block: i, offset: 0 })
           return
         }
         None => ()
@@ -953,7 +1030,7 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
           Block::RawBlock => self.replace_raw(i, t)
           _ => self.replace(i, with_text(b.block, t))
         }
-        self.caret = Caret::{ block: i, offset: at + 1 }
+        self.put(Caret::{ block: i, offset: at + 1 })
         return
       }
       _ => ()
@@ -965,13 +1042,13 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
           match list_indent(b.block) {
             Some(d) => if d > 0 {
               self.replace(i, with_indent(b.block, d - 1))
-              self.caret = Caret::{ block: i, offset: 0 }
+              self.put(Caret::{ block: i, offset: 0 })
               return
             }
             None => ()
           }
           self.replace(i, Block::Paragraph(""))
-          self.caret = Caret::{ block: i, offset: 0 }
+          self.put(Caret::{ block: i, offset: 0 })
           return
         }
         _ => ()
@@ -992,8 +1069,8 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
       _ => self.replace(i, with_text(b.block, head))
     }
     arr_insert(self.blocks, i + 1, self.fresh(next_kind))
-    self.caret = Caret::{ block: i + 1, offset: 0 }
-  }, now~)
+    self.put(Caret::{ block: i + 1, offset: 0 })
+  }
 }
 
 ///| ⌘Enter (Ctrl+Enter elsewhere) in a code or raw block: out of it into a new paragraph after it, an empty last line
@@ -1017,7 +1094,7 @@ pub fn EditDoc::leave(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0
       }
     }
     arr_insert(self.blocks, i + 1, self.fresh(Block::Paragraph("")))
-    self.caret = Caret::{ block: i + 1, offset: 0 }
+    self.put(Caret::{ block: i + 1, offset: 0 })
   }, now~)
 }
 
@@ -1036,12 +1113,12 @@ pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0)
         } else {
           self.replace(i, Block::Paragraph(t))
         }
-        self.caret = Caret::{ block: i, offset: 0 }
+        self.put(Caret::{ block: i, offset: 0 })
         return
       }
       Block::Heading(_, t) | Block::Blockquote(t) => {
         self.replace(i, Block::Paragraph(t))
-        self.caret = Caret::{ block: i, offset: 0 }
+        self.put(Caret::{ block: i, offset: 0 })
         return
       }
       _ => ()
@@ -1053,13 +1130,13 @@ pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0)
     match prev.block {
       Block::Divider | Block::Image(_, _) | Block::Video(_, _) => {
         arr_remove(self.blocks, i - 1)
-        self.caret = Caret::{ block: i - 1, offset: 0 }
+        self.put(Caret::{ block: i - 1, offset: 0 })
       }
       Block::RawBlock => {
         let joined = prev.raw_text + b.text()
         self.replace_raw(i - 1, joined)
         arr_remove(self.blocks, i)
-        self.caret = Caret::{ block: i - 1, offset: prev.raw_text.length() }
+        self.put(Caret::{ block: i - 1, offset: prev.raw_text.length() })
       }
       _ => {
         let p = prev.text()
@@ -1067,7 +1144,7 @@ pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0)
         self.replace(i - 1, with_text(prev.block, joined))
         arr_remove(self.blocks, i)
         // At the seam, in the edited words (a heading's are after its `#` marks).
-        self.caret = Caret::{ block: i - 1, offset: prev.edit_text().length() }
+        self.put(Caret::{ block: i - 1, offset: prev.edit_text().length() })
       }
     }
   }, now~)
@@ -1138,14 +1215,14 @@ pub fn EditDoc::insert_media(self : EditDoc, i : Int, alt : String, src : String
       if i + 1 == self.blocks.length() {
         self.blocks.push(self.fresh(Block::Paragraph("")))
       }
-      self.caret = Caret::{ block: i + 1, offset: 0 }
+      self.put(Caret::{ block: i + 1, offset: 0 })
       return
     }
     arr_insert(self.blocks, at, self.fresh(block))
     if at + 1 == self.blocks.length() {
       self.blocks.push(self.fresh(Block::Paragraph("")))
     }
-    self.caret = Caret::{ block: at + 1, offset: 0 }
+    self.put(Caret::{ block: at + 1, offset: 0 })
   }, now~)
 }
 
@@ -1158,13 +1235,591 @@ pub fn EditDoc::remove_block(self : EditDoc, i : Int, now~ : Double = 0.0) -> Un
     if self.blocks.length() == 0 {
       self.blocks.push(self.fresh(Block::Paragraph("")))
     }
-    self.caret = Caret::{ block: clamp(i - 1, 0, self.blocks.length() - 1), offset: 0 }
+    self.put(Caret::{ block: clamp(i - 1, 0, self.blocks.length() - 1), offset: 0 })
   }, now~)
 }
 
+///| The caret put at `offset` of block `i`, nothing selected.
 pub fn EditDoc::set_caret(self : EditDoc, i : Int, offset : Int) -> Unit {
-  let i = clamp(i, 0, self.blocks.length() - 1)
-  self.caret = Caret::{ block: i, offset: clamp(offset, 0, self.blocks[i].edit_text().length()) }
+  self.put(self.placed(Caret::{ block: i, offset }))
+}
+
+// --- the selection -------------------------------------------------------------
+
+///| The caret at `at`, nothing selected: every change sets the caret through here, so the selection is always the
+///| caret's.
+fn EditDoc::put(self : EditDoc, at : Caret) -> Unit {
+  self.caret = at
+  self.selection = Selection::caret(at)
+}
+
+///| Selection `s` as it was (an undo step's), its head the caret.
+fn EditDoc::restore(self : EditDoc, s : Selection) -> Unit {
+  self.selection = s
+  self.caret = s.head
+}
+
+///| What is selected now. (A caret set by itself, not through `put`, is taken as the caret alone.)
+pub fn EditDoc::sel(self : EditDoc) -> Selection {
+  if self.selection.head == self.caret {
+    self.selection
+  } else {
+    Selection::caret(self.caret)
+  }
+}
+
+///| `at` within the document: in a block there is, at one of its offsets, never inside a character of its words.
+pub fn EditDoc::placed(self : EditDoc, at : Caret) -> Caret {
+  let i = clamp(at.block, 0, self.blocks.length() - 1)
+  let b = self.blocks[i]
+  let lead = b.lead()
+  let off = clamp(at.offset, 0, b.span())
+  if off <= lead {
+    return Caret::{ block: i, offset: off }
+  }
+  let words = b.edit_text()
+  let mut k = off - lead
+  while k > 0 && k < words.length() && (words.code_unit_at(k) & 0xC0) == 0x80 {
+    k -= 1
+  }
+  Caret::{ block: i, offset: lead + k }
+}
+
+///| Selects from `anchor` to `head` (the caret), across blocks or within one. No undo step: nothing changed.
+pub fn EditDoc::set_selection(self : EditDoc, anchor : Caret, head : Caret) -> Unit {
+  let h = self.placed(head)
+  self.selection = Selection::{ anchor: self.placed(anchor), head: h }
+  self.caret = h
+}
+
+///| Everything selected: from the first block's start to the last one's end.
+pub fn EditDoc::select_all(self : EditDoc) -> Unit {
+  let last = self.blocks.length() - 1
+  self.set_selection(Caret::{ block: 0, offset: 0 }, Caret::{ block: last, offset: self.blocks[last].span() })
+}
+
+pub fn EditDoc::has_selection(self : EditDoc) -> Bool {
+  !self.sel().is_collapsed()
+}
+
+///| The selection's ends, first then last, within the document.
+fn EditDoc::ends(self : EditDoc) -> (Caret, Caret) {
+  let (lo, hi) = self.sel().ordered()
+  (self.placed(lo), self.placed(hi))
+}
+
+///| What is selected as Kozo's Markdown, to copy: within one block its words as they are; across blocks the first one's
+///| words from the selection on (the whole block, its kind with it, when it is selected from its start), the blocks
+///| between whole, and the last one up to the selection's end in its own kind, each set apart as the document sets
+///| them, so pasting it back gives the same blocks, the same spaces between them.
+pub fn EditDoc::selected_markdown(self : EditDoc) -> String {
+  if !self.has_selection() {
+    return ""
+  }
+  let (lo, hi) = self.ends()
+  if lo.block == hi.block {
+    let b = self.blocks[lo.block]
+    let lead = b.lead()
+    if lead == 1 && lo.offset == 0 {
+      // (a rule or a frame selected: the block, its caption up to the end of the selection with it)
+      return whole_markdown(cut_words(b, 0, hi.offset - lead), [])
+    }
+    let words = b.edit_text()
+    return words.slice(clamp(lo.offset - lead, 0, words.length()), clamp(hi.offset - lead, 0, words.length()))
+  }
+  let parts : Array[(String, Option[Block])] = []
+  let columns : Array[Int] = []
+  let first = self.blocks[lo.block]
+  let lead = first.lead()
+  if lo.offset == 0 {
+    parts.push((whole_markdown(first, columns), Some(first.block)))
+  } else if lo.offset >= lead && !(first.block is Block::Divider) {
+    // (words from the middle of a block: words, to go on whatever they are pasted in)
+    let words = first.edit_text()
+    let w = words.slice(clamp(lo.offset - lead, 0, words.length()), words.length())
+    if w != "" {
+      parts.push((w, None))
+    }
+  }
+  for k in (lo.block + 1)..<hi.block {
+    let b = self.blocks[k]
+    parts.push((whole_markdown(b, columns), Some(b.block)))
+  }
+  let last = self.blocks[hi.block]
+  if hi.offset > 0 {
+    let cut = cut_words(last, 0, hi.offset - last.lead())
+    parts.push((whole_markdown(cut, columns), Some(cut.block)))
+  }
+  let sb = StringBuilder::new()
+  for k in 0..<parts.length() {
+    if k > 0 {
+      let close = match (parts[k - 1].1, parts[k].1) {
+        (Some(a), Some(b)) => !needs_blank_after(a, b)
+        _ => false
+      }
+      sb.write_string(if close { "\n" } else { "\n\n" })
+    }
+    sb.write_string(parts[k].0)
+  }
+  sb.to_string()
+}
+
+///| Block `b` with only bytes `from..to` of its edited words (`b` itself when that is all of them).
+fn cut_words(b : EditBlock, from : Int, to : Int) -> EditBlock {
+  let words = b.edit_text()
+  let a = clamp(from, 0, words.length())
+  let z = clamp(to, a, words.length())
+  if a == 0 && z == words.length() {
+    b
+  } else {
+    with_words(b, words.slice(a, z))
+  }
+}
+
+///| A whole block as Markdown, as it would be saved (an unedited one byte for byte), without the blank lines after it.
+fn whole_markdown(b : EditBlock, columns : Array[Int]) -> String {
+  let text = match b.source {
+    Some(raw) => strip_blank_tail(raw)
+    None => markdown_of(b, columns)
+  }
+  track_columns(b, text, columns)
+  text
+}
+
+///| The selection taken out, as one undo step; what was around it joined (`delete_range`). Whether anything was
+///| selected.
+pub fn EditDoc::delete_selection(self : EditDoc, now~ : Double = 0.0) -> Bool {
+  if !self.has_selection() {
+    return false
+  }
+  let (lo, hi) = self.ends()
+  self.apply(fn() { self.delete_range(lo, hi) }, now~)
+  true
+}
+
+///| The selection copied as Markdown (`selected_markdown`) and taken out, as one undo step.
+pub fn EditDoc::cut_selection(self : EditDoc, now~ : Double = 0.0) -> String {
+  let md = self.selected_markdown()
+  ignore(self.delete_selection(now~))
+  md
+}
+
+///| `lo..hi` (in order, within the document) taken out. The words before `lo` and after `hi` are joined in the first
+///| block, which keeps its kind and its id; every block between goes, rules and media with them. A rule or media frame
+///| `lo` is before goes whole (the words after `hi` then stay in the last block, its kind and id kept); one `hi` is
+///| before stays. The document never has no block: an empty paragraph is left where all went.
+fn EditDoc::delete_range(self : EditDoc, lo : Caret, hi : Caret) -> Unit {
+  if lo == hi {
+    return
+  }
+  let first = self.blocks[lo.block]
+  let last = self.blocks[hi.block]
+  // What of the first block stays (its words up to `lo`): none when its atom is selected; a rule before `lo` stays whole.
+  let first_goes = first.lead() == 1 && lo.offset == 0
+  let first_takes = !first_goes && !(first.block is Block::Divider)
+  let head = if first_takes {
+    let w = first.edit_text()
+    w.slice(0, clamp(lo.offset - first.lead(), 0, w.length()))
+  } else {
+    ""
+  }
+  if lo.block == hi.block && first_takes {
+    let w = first.edit_text()
+    let tail = w.slice(clamp(hi.offset - first.lead(), 0, w.length()), w.length())
+    self.set_words(lo.block, head + tail)
+    self.put(self.placed(Caret::{ block: lo.block, offset: first.lead() + head.length() }))
+    return
+  }
+  // What of the last block stays: a rule or frame `hi` is before, whole; else its words after `hi`.
+  let last_kept = last.lead() == 1 && hi.offset == 0 && hi.block != lo.block
+  let tail = if last_kept || last.block is Block::Divider {
+    ""
+  } else {
+    let w = last.edit_text()
+    w.slice(clamp(hi.offset - last.lead(), 0, w.length()), w.length())
+  }
+  let out : Array[EditBlock] = []
+  for k in 0..<lo.block {
+    out.push(self.blocks[k])
+  }
+  let mut at = Caret::{ block: lo.block, offset: 0 }
+  let mut tail_put = false
+  if !first_goes {
+    if first_takes {
+      out.push(with_words(first, head + tail))
+      at = Caret::{ block: lo.block, offset: first.lead() + head.length() }
+      tail_put = true
+    } else {
+      // (a rule before the selection: the caret after it)
+      out.push(first)
+      at = Caret::{ block: lo.block, offset: 1 }
+    }
+  }
+  if last_kept {
+    out.push(last)
+  } else if !tail_put && hi.block != lo.block {
+    match last.block {
+      Block::Divider => ()
+      Block::Image(_, _) | Block::Video(_, _) =>
+      // (its frame selected: what is left of its caption stays as words)
+      if tail != "" {
+        out.push(EditBlock::{ id: last.id, block: Block::Paragraph(tail), raw_text: "", source: None })
+        at = Caret::{ block: out.length() - 1, offset: 0 }
+      }
+      _ => {
+        out.push(cut_words(last, hi.offset - last.lead(), last.edit_text().length()))
+        at = Caret::{ block: out.length() - 1, offset: 0 }
+      }
+    }
+  } else if !tail_put && first_goes && tail != "" {
+    // (one media block whose frame was selected: what is left of its caption stays as words)
+    out.push(EditBlock::{ id: last.id, block: Block::Paragraph(tail), raw_text: "", source: None })
+  }
+  for k in (hi.block + 1)..<self.blocks.length() {
+    out.push(self.blocks[k])
+  }
+  if out.length() == 0 {
+    out.push(self.fresh(Block::Paragraph("")))
+  }
+  self.blocks = out
+  if at.block >= out.length() {
+    at = Caret::{ block: out.length() - 1, offset: out[out.length() - 1].span() }
+  }
+  self.put(self.placed(at))
+}
+
+///| Where typing goes: the caret, or (on a rule, or before a media frame) an empty paragraph made for it there: before
+///| it (the caret before it) or after it.
+fn EditDoc::caret_in_words(self : EditDoc) -> Caret {
+  let c = self.placed(self.caret)
+  let b = self.blocks[c.block]
+  let on_atom = match b.block {
+    Block::Divider => true
+    Block::Image(_, _) | Block::Video(_, _) => c.offset == 0
+    _ => false
+  }
+  if !on_atom {
+    return c
+  }
+  let at = if c.offset == 0 { c.block } else { c.block + 1 }
+  arr_insert(self.blocks, at, self.fresh(Block::Paragraph("")))
+  let p = Caret::{ block: at, offset: 0 }
+  self.put(p)
+  p
+}
+
+///| `text` put in at the caret, within a step of the caller's.
+fn EditDoc::insert_in(self : EditDoc, text : String) -> Unit {
+  let c = self.caret_in_words()
+  let b = self.blocks[c.block]
+  let words = b.edit_text()
+  let off = c.offset - b.lead()
+  self.type_in(c.block, words.slice(0, off) + text + words.slice(off, words.length()), off + text.length())
+}
+
+///| Typing `text` at the selection: what is selected replaced by it, as one undo step; at a caret in a block's words it
+///| is typing (one undo step with the keys typed around it in that block, `type_text`), Markdown opening a paragraph
+///| making it the block it names.
+pub fn EditDoc::insert_text(self : EditDoc, text : String, now~ : Double = 0.0) -> Unit {
+  if text == "" {
+    return
+  }
+  let s = self.sel()
+  let c = self.placed(s.head)
+  let b = self.blocks[c.block]
+  let in_words = match b.block {
+    Block::Divider => false
+    Block::Image(_, _) | Block::Video(_, _) => c.offset > 0
+    _ => true
+  }
+  if s.is_collapsed() && in_words {
+    let words = b.edit_text()
+    let off = c.offset - b.lead()
+    self.type_text(c.block, words.slice(0, off) + text + words.slice(off, words.length()), off + text.length(), now~)
+    return
+  }
+  let (lo, hi) = self.ends()
+  self.apply(fn() {
+    self.delete_range(lo, hi)
+    self.insert_in(text)
+  }, now~)
+}
+
+///| `pasted` put in place of the selection as one undo step, whatever it spans: lines as the blocks they read as
+///| (`paste`), words alone as words.
+pub fn EditDoc::paste_at_selection(self : EditDoc, pasted : String, now~ : Double = 0.0) -> Unit {
+  let lines = normal_breaks(pasted)
+  if lines == "" {
+    return
+  }
+  let (lo, hi) = self.ends()
+  self.apply(fn() {
+    self.delete_range(lo, hi)
+    let c = self.caret_in_words()
+    let off = c.offset - self.blocks[c.block].lead()
+    if !self.paste_in(c.block, off, off, lines) {
+      self.insert_in(lines)
+    }
+  }, now~)
+}
+
+///| Enter at the selection, as one undo step: what is selected taken out, then the block split where it was
+///| (`enter`). On a rule, or before a media frame, an empty paragraph goes before it (the caret before it) or after it.
+pub fn EditDoc::split_at_selection(self : EditDoc, now~ : Double = 0.0) -> Unit {
+  let (lo, hi) = self.ends()
+  self.apply(fn() {
+    self.delete_range(lo, hi)
+    let c = self.placed(self.caret)
+    let b = self.blocks[c.block]
+    let on_atom = match b.block {
+      Block::Divider => true
+      Block::Image(_, _) | Block::Video(_, _) => c.offset == 0
+      _ => false
+    }
+    if on_atom {
+      if c.offset == 0 {
+        arr_insert(self.blocks, c.block, self.fresh(Block::Paragraph("")))
+        self.put(Caret::{ block: c.block + 1, offset: 0 })
+      } else {
+        arr_insert(self.blocks, c.block + 1, self.fresh(Block::Paragraph("")))
+        self.put(Caret::{ block: c.block + 1, offset: 0 })
+      }
+    } else {
+      self.enter_in(c.block, c.offset - b.lead(), -1)
+    }
+  }, now~)
+}
+
+///| What a delete key takes (`ui::DocDelete`'s kinds): the selection, or a character, a word or to the line's end on
+///| either side of the caret.
+#derive(Eq)
+pub enum Deletion {
+  Selected
+  CharBack
+  CharOn
+  WordBack
+  WordOn
+  LineBack
+  LineOn
+}
+
+///| A delete key: with something selected, it goes (`delete_selection`). Else backward at a block's start is
+///| `backspace_at_start` (after a rule or a media frame, that goes); forward at a block's end joins the next block's
+///| words on (a rule or media there goes); within the words, what `kind` names goes, never part of a character, as
+///| typing (one undo step with the keys typed around it). Whether anything changed.
+pub fn EditDoc::delete_by(self : EditDoc, kind : Deletion, now~ : Double = 0.0) -> Bool {
+  if kind == Deletion::Selected || self.has_selection() {
+    return self.delete_selection(now~)
+  }
+  let v = self.version
+  let c = self.placed(self.caret)
+  let i = c.block
+  let b = self.blocks[i]
+  let lead = b.lead()
+  let words = b.edit_text()
+  let back = match kind {
+    Deletion::CharBack | Deletion::WordBack | Deletion::LineBack => true
+    _ => false
+  }
+  if back {
+    if lead == 1 && c.offset == 0 {
+      // Before a rule or a frame: as at the end of the block before it.
+      if i == 0 {
+        return false
+      }
+      self.put(Caret::{ block: i - 1, offset: self.blocks[i - 1].span() })
+      return self.delete_by(kind, now~)
+    }
+    if lead == 1 && c.offset == 1 {
+      // Just after a rule or a frame: it goes.
+      self.apply(fn() { self.delete_range(Caret::{ block: i, offset: 0 }, Caret::{ block: i, offset: 1 }) }, now~)
+      return self.version != v
+    }
+    let off = c.offset - lead
+    if off == 0 {
+      self.backspace_at_start(i, now~)
+      return self.version != v
+    }
+    let to = match kind {
+      Deletion::WordBack => word_start_before(words, off)
+      Deletion::LineBack => line_start_before(words, off)
+      _ => char_start_before(words, off)
+    }
+    self.type_text(i, words.slice(0, to) + words.slice(off, words.length()), to, now~)
+    return self.version != v
+  }
+  if lead == 1 && c.offset == 0 {
+    // Before a rule or a frame: it goes.
+    self.apply(fn() { self.delete_range(Caret::{ block: i, offset: 0 }, Caret::{ block: i, offset: 1 }) }, now~)
+    return self.version != v
+  }
+  let off = c.offset - lead
+  if off < words.length() {
+    let to = match kind {
+      Deletion::WordOn => word_end_after(words, off)
+      Deletion::LineOn => line_end_after(words, off)
+      _ => char_end_after(words, off)
+    }
+    self.type_text(i, words.slice(0, off) + words.slice(to, words.length()), off, now~)
+    return self.version != v
+  }
+  // At the end of the block: the next one's words joined on (a rule or media there goes).
+  if i + 1 >= self.blocks.length() || b.block is Block::Divider {
+    return false
+  }
+  let next = self.blocks[i + 1]
+  if next.lead() == 1 {
+    self.apply(fn() { self.delete_range(Caret::{ block: i + 1, offset: 0 }, Caret::{ block: i + 1, offset: 1 }) }, now~)
+    return self.version != v
+  }
+  let more = match next.block {
+    Block::RawBlock => next.raw_text
+    _ => next.text()
+  }
+  self.apply(fn() {
+    self.set_words(i, words + more)
+    arr_remove(self.blocks, i + 1)
+    self.put(self.placed(Caret::{ block: i, offset: c.offset }))
+  }, now~)
+  self.version != v
+}
+
+// --- characters, words and lines in a block's words (bytes) ---------------------
+
+///| The code point starting at byte `i` of `s`.
+fn code_point_at(s : String, i : Int) -> Int {
+  let c = s.code_unit_at(i)
+  let n = s.length()
+  let cont = fn(k : Int) -> Int { if i + k < n { s.code_unit_at(i + k) & 0x3F } else { 0 } }
+  if c < 0x80 {
+    c
+  } else if c < 0xE0 {
+    ((c & 0x1F) << 6) | cont(1)
+  } else if c < 0xF0 {
+    ((c & 0x0F) << 12) | (cont(1) << 6) | cont(2)
+  } else {
+    ((c & 0x07) << 18) | (cont(1) << 12) | (cont(2) << 6) | cont(3)
+  }
+}
+
+///| Whether code point `cp` goes with the character before it (a combining mark, a variation selector, a skin tone, a
+///| keycap, a tag, the joiner of an emoji sequence).
+fn joins_before(cp : Int) -> Bool {
+  (cp >= 0x300 && cp <= 0x36F) ||
+  cp == 0x200D ||
+  (cp >= 0xFE00 && cp <= 0xFE0F) ||
+  (cp >= 0x1F3FB && cp <= 0x1F3FF) ||
+  cp == 0x20E3 ||
+  (cp >= 0xE0020 && cp <= 0xE007F)
+}
+
+fn code_point_start(s : String, i : Int) -> Int {
+  let mut k = i - 1
+  while k > 0 && (s.code_unit_at(k) & 0xC0) == 0x80 {
+    k -= 1
+  }
+  if k < 0 { 0 } else { k }
+}
+
+fn code_point_end(s : String, i : Int) -> Int {
+  let mut k = i + 1
+  while k < s.length() && (s.code_unit_at(k) & 0xC0) == 0x80 {
+    k += 1
+  }
+  if k > s.length() { s.length() } else { k }
+}
+
+///| Where the character (as a person sees one: marks and emoji sequences with it) before byte `i` of `s` starts.
+pub fn char_start_before(s : String, i : Int) -> Int {
+  if i <= 0 {
+    return 0
+  }
+  let mut k = code_point_start(s, i)
+  while k > 0 {
+    let cp = code_point_at(s, k)
+    let p = code_point_start(s, k)
+    if joins_before(cp) {
+      k = p
+    } else if code_point_at(s, p) == 0x200D {
+      // (an emoji sequence: the one before the joiner with it)
+      k = code_point_start(s, p)
+    } else {
+      break
+    }
+  }
+  k
+}
+
+///| Where the character after byte `i` of `s` ends.
+pub fn char_end_after(s : String, i : Int) -> Int {
+  let n = s.length()
+  if i >= n {
+    return n
+  }
+  let mut k = code_point_end(s, i)
+  while k < n {
+    let cp = code_point_at(s, k)
+    if !joins_before(cp) {
+      break
+    }
+    k = code_point_end(s, k)
+    if cp == 0x200D && k < n {
+      k = code_point_end(s, k)
+    }
+  }
+  k
+}
+
+fn is_word_char(s : String, i : Int) -> Bool {
+  let c = s.code_unit_at(i)
+  c >= 0x80 || (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn word_start_before(s : String, i : Int) -> Int {
+  let mut k = i
+  while k > 0 && !is_word_char(s, code_point_start(s, k)) {
+    k = code_point_start(s, k)
+  }
+  while k > 0 && is_word_char(s, code_point_start(s, k)) {
+    k = code_point_start(s, k)
+  }
+  k
+}
+
+fn word_end_after(s : String, i : Int) -> Int {
+  let n = s.length()
+  let mut k = i
+  while k < n && !is_word_char(s, k) {
+    k = code_point_end(s, k)
+  }
+  while k < n && is_word_char(s, k) {
+    k = code_point_end(s, k)
+  }
+  k
+}
+
+fn line_start_before(s : String, i : Int) -> Int {
+  let mut k = i
+  // (at a line's start already: the line break before it goes)
+  if k > 0 && s.code_unit_at(k - 1) == 10 {
+    return k - 1
+  }
+  while k > 0 && s.code_unit_at(k - 1) != 10 {
+    k -= 1
+  }
+  k
+}
+
+fn line_end_after(s : String, i : Int) -> Int {
+  let n = s.length()
+  let mut k = i
+  if k < n && s.code_unit_at(k) == 10 {
+    return k + 1
+  }
+  while k < n && s.code_unit_at(k) != 10 {
+    k += 1
+  }
+  k
 }
 
 // --- frontmatter -------------------------------------------------------------

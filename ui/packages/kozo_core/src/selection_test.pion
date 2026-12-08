@@ -1,0 +1,305 @@
+// The selection across blocks: what it copies, and what deleting, typing, pasting and Enter over it do, each one undo
+// step that gives back the blocks and the selection as they were.
+
+fn cr(block : Int, offset : Int) -> Caret {
+  Caret::{ block, offset }
+}
+
+fn kinds_of(doc : EditDoc) -> String {
+  let out : Array[String] = []
+  for b in doc.blocks {
+    out.push(b.block.type_name())
+  }
+  out.join(",")
+}
+
+let mixed : String = "# Title\n\nAlpha one\n\n- item a\n- item b\n\n---\n\n```js\nlet a = 1\n```\n\n![cap](assets/aa/aa.png)\n\nOmega end\n"
+
+test "a selection runs either way; ordered gives its ends in the document's order" {
+  let doc = EditDoc::open("one\n\ntwo\n\nthree\n")
+  doc.set_selection(cr(2, 3), cr(0, 1))
+  let s = doc.sel()
+  debug_assert(!s.is_collapsed() && doc.has_selection(), "selected")
+  debug_assert(s.anchor == cr(2, 3) && s.head == cr(0, 1), "kept as made")
+  debug_assert(doc.caret == cr(0, 1), "the caret is the head")
+  debug_assert(s.ordered() == (cr(0, 1), cr(2, 3)), "ordered")
+  // Never inside a character, never past a block's end.
+  let cjk = EditDoc::open("纸与字\n")
+  cjk.set_selection(cr(0, 1), cr(0, 100))
+  debug_assert(cjk.sel().anchor == cr(0, 0) && cjk.sel().head == cr(0, 9), "\{cjk.sel().anchor.offset} \{cjk.sel().head.offset}")
+  doc.set_caret(1, 2)
+  debug_assert(!doc.has_selection() && doc.sel() == Selection::caret(cr(1, 2)), "a caret alone")
+}
+
+test "select all spans the document, a rule or media at either end with it" {
+  let doc = EditDoc::open(mixed)
+  doc.select_all()
+  let (lo, hi) = doc.sel().ordered()
+  debug_assert(lo == cr(0, 0) && hi == cr(doc.blocks.length() - 1, "Omega end".length()), "all")
+  debug_assert(doc.selected_markdown() == mixed.slice(0, mixed.length() - 1), "all of it as it is: \{doc.selected_markdown()}")
+  let ends = EditDoc::open("***\n\nwords\n\n---\n")
+  ends.select_all()
+  debug_assert(ends.sel().head == cr(2, 1), "the last rule's end")
+  debug_assert(ends.selected_markdown() == "***\n\nwords\n\n---", ends.selected_markdown())
+}
+
+test "selected Markdown: words within a block, blocks across them in their kinds" {
+  let doc = EditDoc::open(mixed)
+  // Within a block: the words.
+  doc.set_selection(cr(1, 2), cr(1, 7))
+  debug_assert(doc.selected_markdown() == "pha o", doc.selected_markdown())
+  // A heading's marks are part of its words.
+  doc.set_selection(cr(0, 0), cr(0, 4))
+  debug_assert(doc.selected_markdown() == "# Ti", doc.selected_markdown())
+  // From inside the heading to inside the second item: words, then whole blocks, then the item's front in its kind.
+  doc.set_selection(cr(0, 4), cr(3, 2))
+  debug_assert(doc.selected_markdown() == "tle\n\nAlpha one\n\n- item a\n- it", doc.selected_markdown())
+  // Backwards gives the same.
+  doc.set_selection(cr(3, 2), cr(0, 4))
+  debug_assert(doc.selected_markdown() == "tle\n\nAlpha one\n\n- item a\n- it", "backwards")
+  // Across the rule, the code and the image, from a block's start: every kind whole.
+  doc.set_selection(cr(2, 0), cr(7, 5))
+  debug_assert(
+    doc.selected_markdown() == "- item a\n- item b\n\n---\n\n```js\nlet a = 1\n```\n\n![cap](assets/aa/aa.png)\n\nOmega",
+    doc.selected_markdown(),
+  )
+  // Ending before a rule (offset 0) leaves it out; after it takes it.
+  doc.set_selection(cr(1, 6), cr(4, 0))
+  debug_assert(doc.selected_markdown() == "one\n\n- item a\n- item b", doc.selected_markdown())
+  doc.set_selection(cr(1, 6), cr(4, 1))
+  debug_assert(doc.selected_markdown() == "one\n\n- item a\n- item b\n\n---", doc.selected_markdown())
+  // The image's frame alone; its caption alone.
+  doc.set_selection(cr(6, 0), cr(6, 1))
+  debug_assert(doc.selected_markdown() == "![](assets/aa/aa.png)", doc.selected_markdown())
+  doc.set_selection(cr(6, 1), cr(6, 4))
+  debug_assert(doc.selected_markdown() == "cap", doc.selected_markdown())
+  // Pasted back where it came from (cut), the same blocks.
+  let round = EditDoc::open(mixed)
+  round.set_selection(cr(1, 3), cr(7, 4))
+  let md = round.cut_selection(now=1.0)
+  debug_assert(kinds_of(round) == "heading,paragraph", kinds_of(round))
+  round.paste_at_selection(md, now=2.0)
+  debug_assert(round.to_markdown() == mixed, "pasted back: \{round.to_markdown()}")
+}
+
+test "deleting across blocks joins the first block's words with the last one's, keeping the first's kind and id" {
+  let doc = EditDoc::open("# Head words\n\nMiddle one\n\nMiddle two\n\nTail words here\n")
+  let id0 = doc.blocks[0].id
+  doc.set_selection(cr(0, 7), cr(3, 5))
+  debug_assert(doc.delete_selection(now=1.0), "deleted")
+  debug_assert(doc.blocks.length() == 1, kinds_of(doc))
+  debug_assert(doc.blocks[0].block == Block::Heading(1, "Head words here") && doc.blocks[0].id == id0, doc.blocks[0].edit_text())
+  debug_assert(doc.sel() == Selection::caret(cr(0, 7)), "the caret at the seam")
+  // One undo step gives back the blocks and the selection.
+  debug_assert(doc.undo(), "undo")
+  debug_assert(doc.blocks.length() == 4 && doc.blocks[3].text() == "Tail words here", kinds_of(doc))
+  debug_assert(doc.sel() == Selection::{ anchor: cr(0, 7), head: cr(3, 5) }, "the selection back")
+  debug_assert(doc.redo() && doc.blocks.length() == 1 && doc.sel() == Selection::caret(cr(0, 7)), "redo")
+  // Backwards the same.
+  let back = EditDoc::open("one two\n\nthree four\n")
+  back.set_selection(cr(1, 5), cr(0, 3))
+  ignore(back.delete_selection())
+  debug_assert(back.blocks.length() == 1 && back.blocks[0].text() == "one four", back.blocks[0].text())
+  // Within one block.
+  let one = EditDoc::open("hello world\n")
+  one.set_selection(cr(0, 5), cr(0, 11))
+  ignore(one.delete_selection())
+  debug_assert(one.blocks[0].text() == "hello" && one.caret == cr(0, 5), one.blocks[0].text())
+  // Nothing selected: nothing to delete.
+  debug_assert(!one.delete_selection(), "a caret alone")
+}
+
+test "deleting across rules, media and code: they go between; a rule the selection ends before stays" {
+  let doc = EditDoc::open(mixed)
+  // From inside "Alpha one" to inside "Omega end": the items, the rule, the code and the image go.
+  doc.set_selection(cr(1, 5), cr(7, 5))
+  ignore(doc.delete_selection(now=1.0))
+  debug_assert(kinds_of(doc) == "heading,paragraph", kinds_of(doc))
+  debug_assert(doc.blocks[1].text() == "Alpha end", doc.blocks[1].text())
+  debug_assert(doc.undo() && doc.to_markdown() == mixed, "undone whole")
+  // Ending before the rule: it stays.
+  doc.set_selection(cr(1, 5), cr(4, 0))
+  ignore(doc.delete_selection(now=2.0))
+  debug_assert(kinds_of(doc) == "heading,paragraph,divider,code_block,image,paragraph", kinds_of(doc))
+  debug_assert(doc.blocks[1].text() == "Alpha", doc.blocks[1].text())
+  ignore(doc.undo())
+  // From before the rule (its atom selected) into the code: the rule goes, the code keeps what is after the selection.
+  doc.set_selection(cr(4, 0), cr(5, 4))
+  ignore(doc.delete_selection(now=3.0))
+  debug_assert(kinds_of(doc) == "heading,paragraph,bullet_item,bullet_item,code_block,image,paragraph", kinds_of(doc))
+  debug_assert(doc.blocks[4].block == Block::CodeBlock("js", "a = 1"), doc.blocks[4].text())
+  ignore(doc.undo())
+  // The image's frame alone: it goes, its caption stays as words.
+  doc.set_selection(cr(6, 0), cr(6, 1))
+  ignore(doc.delete_selection(now=4.0))
+  debug_assert(doc.blocks[6].block == Block::Paragraph("cap"), kinds_of(doc))
+  ignore(doc.undo())
+  // A rule alone: it goes.
+  doc.set_selection(cr(4, 1), cr(4, 0))
+  ignore(doc.delete_selection(now=5.0))
+  debug_assert(kinds_of(doc) == "heading,paragraph,bullet_item,bullet_item,code_block,image,paragraph", kinds_of(doc))
+  // Everything: one empty paragraph left.
+  doc.select_all()
+  ignore(doc.delete_selection(now=6.0))
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].block == Block::Paragraph(""), kinds_of(doc))
+  debug_assert(doc.undo() && doc.blocks.length() == 7, "undone")
+  let rules = EditDoc::open("***\n\n***\n")
+  rules.select_all()
+  ignore(rules.delete_selection())
+  debug_assert(rules.blocks.length() == 1 && rules.blocks[0].block == Block::Paragraph(""), kinds_of(rules))
+}
+
+test "typing over a selection across blocks is one step; typing at a caret is a burst; shortcuts still open a paragraph" {
+  let doc = EditDoc::open("first block\n\nsecond block\n\nthird block\n")
+  doc.set_selection(cr(0, 6), cr(2, 5))
+  doc.insert_text("X", now=1.0)
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].text() == "first X block", doc.blocks[0].text())
+  doc.insert_text("Y", now=1.1)
+  doc.insert_text("Z", now=1.2)
+  debug_assert(doc.blocks[0].text() == "first XYZ block", doc.blocks[0].text())
+  // The burst is one step; the replacement another.
+  debug_assert(doc.undo() && doc.blocks[0].text() == "first X block", doc.blocks[0].text())
+  debug_assert(doc.undo() && doc.blocks.length() == 3, kinds_of(doc))
+  debug_assert(doc.sel() == Selection::{ anchor: cr(0, 6), head: cr(2, 5) }, "the selection back")
+  let md = EditDoc::open("\n")
+  md.insert_text("#", now=1.0)
+  md.insert_text(" ", now=1.1)
+  md.insert_text("T", now=1.2)
+  debug_assert(md.blocks[0].block == Block::Heading(1, "T"), md.blocks[0].edit_text())
+  for typed in ["> ", "- ", "1. ", "- [ ] ", "``` "] {
+    let d = EditDoc::open("\n")
+    d.insert_text(typed, now=1.0)
+    debug_assert(d.blocks[0].block.type_name() != "paragraph", "\{typed}: \{kinds_of(d)}")
+  }
+  let rule = EditDoc::open("\n")
+  rule.insert_text("---", now=1.0)
+  debug_assert(kinds_of(rule) == "divider,paragraph" && rule.caret == cr(1, 0), kinds_of(rule))
+  // Typing on a rule: a paragraph for the words, before it or after it.
+  let on = EditDoc::open("a\n\n---\n\nb\n")
+  on.set_caret(1, 1)
+  on.insert_text("after", now=1.0)
+  debug_assert(kinds_of(on) == "paragraph,divider,paragraph,paragraph" && on.blocks[2].text() == "after", kinds_of(on))
+  on.set_caret(1, 0)
+  on.insert_text("before", now=5.0)
+  debug_assert(on.blocks[1].text() == "before" && on.blocks[2].block == Block::Divider, kinds_of(on))
+}
+
+test "pasting over a selection across blocks is one step: lines as blocks; ⌘Z gives back the selection" {
+  let doc = EditDoc::open("Alpha first\n\nBeta second\n\nGamma third\n")
+  doc.set_selection(cr(0, 6), cr(2, 6))
+  doc.paste_at_selection("新第一段\n新第二段", now=1.0)
+  debug_assert(kinds_of(doc) == "paragraph,paragraph", kinds_of(doc))
+  debug_assert(doc.blocks[0].text() == "Alpha 新第一段" && doc.blocks[1].text() == "新第二段third", "\{doc.blocks[0].text()}|\{doc.blocks[1].text()}")
+  debug_assert(doc.caret == cr(1, "新第二段".length()), "the caret after the pasted words")
+  debug_assert(doc.undo(), "undo")
+  debug_assert(doc.blocks.length() == 3 && doc.blocks[1].text() == "Beta second", kinds_of(doc))
+  debug_assert(doc.sel() == Selection::{ anchor: cr(0, 6), head: cr(2, 6) }, "the selection back in one step")
+  // Words alone, over a selection within a block and at a caret: one step each, never merged with typing.
+  let one = EditDoc::open("hello world\n")
+  one.set_selection(cr(0, 0), cr(0, 5))
+  one.paste_at_selection("goodbye", now=1.0)
+  one.paste_at_selection("!", now=1.1)
+  debug_assert(one.blocks[0].text() == "goodbye! world", one.blocks[0].text())
+  debug_assert(one.undo() && one.blocks[0].text() == "goodbye world", one.blocks[0].text())
+  // A paste over a rule: a paragraph for it.
+  let rule = EditDoc::open("***\n")
+  rule.set_caret(0, 1)
+  rule.paste_at_selection("one\ntwo", now=1.0)
+  debug_assert(kinds_of(rule) == "divider,paragraph,paragraph", kinds_of(rule))
+}
+
+test "Enter over a selection across blocks: taken out, then split, in one step" {
+  let doc = EditDoc::open("- item one\n- item two\n\nplain three\n")
+  doc.set_selection(cr(0, 5), cr(2, 6))
+  doc.split_at_selection(now=1.0)
+  debug_assert(kinds_of(doc) == "bullet_item,bullet_item", kinds_of(doc))
+  debug_assert(doc.blocks[0].text() == "item " && doc.blocks[1].text() == "three", "\{doc.blocks[0].text()}|\{doc.blocks[1].text()}")
+  debug_assert(doc.caret == cr(1, 0), "caret in the new item")
+  debug_assert(doc.undo() && doc.blocks.length() == 3 && doc.sel() == Selection::{ anchor: cr(0, 5), head: cr(2, 6) }, "one step")
+  // On a rule: a paragraph before it, the caret staying before it; after it, one after.
+  let rule = EditDoc::open("***\n")
+  rule.set_caret(0, 0)
+  rule.split_at_selection(now=1.0)
+  debug_assert(kinds_of(rule) == "paragraph,divider" && rule.caret == cr(1, 0), kinds_of(rule))
+  rule.set_caret(1, 1)
+  rule.split_at_selection(now=2.0)
+  debug_assert(kinds_of(rule) == "paragraph,divider,paragraph" && rule.caret == cr(2, 0), kinds_of(rule))
+  // In code, a line; Enter at a caret in words, the usual split.
+  let code = EditDoc::open("```\nab\n```\n")
+  code.set_caret(0, 1)
+  code.split_at_selection(now=1.0)
+  debug_assert(code.blocks[0].block == Block::CodeBlock("", "a\nb"), code.blocks[0].text())
+}
+
+test "delete keys: characters whole, words, lines, and at a block's edges joining or taking a rule or media" {
+  let doc = EditDoc::open("ab👍🏽c é\n\nnext\n")
+  doc.set_caret(0, "ab👍🏽".length())
+  ignore(doc.delete_by(Deletion::CharBack, now=1.0))
+  debug_assert(doc.blocks[0].text() == "abc é", "the emoji and its tone went together: \{doc.blocks[0].text()}")
+  doc.set_caret(0, "abc ".length())
+  ignore(doc.delete_by(Deletion::CharOn, now=2.0))
+  debug_assert(doc.blocks[0].text() == "abc ", "the e and its accent went together: \{doc.blocks[0].text()}")
+  // Forward at the block's end joins the next block's words on.
+  doc.set_caret(0, 100)
+  ignore(doc.delete_by(Deletion::CharOn, now=3.0))
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].text() == "abc next" && doc.caret == cr(0, 4), doc.blocks[0].text())
+  // Backward at a block's start is backspace_at_start.
+  let two = EditDoc::open("# Head\n\nbody\n")
+  two.set_caret(1, 0)
+  ignore(two.delete_by(Deletion::CharBack, now=1.0))
+  debug_assert(two.blocks.length() == 1 && two.blocks[0].block == Block::Heading(1, "Headbody"), two.blocks[0].edit_text())
+  // Words and lines.
+  let words = EditDoc::open("one two three\n")
+  words.set_caret(0, 100)
+  ignore(words.delete_by(Deletion::WordBack, now=1.0))
+  debug_assert(words.blocks[0].text() == "one two ", words.blocks[0].text())
+  words.set_caret(0, 0)
+  ignore(words.delete_by(Deletion::WordOn, now=5.0))
+  debug_assert(words.blocks[0].text() == " two ", words.blocks[0].text())
+  let lines = EditDoc::open("first line\nsecond line\n")
+  lines.set_caret(0, "first line\nsecond".length())
+  ignore(lines.delete_by(Deletion::LineBack, now=1.0))
+  debug_assert(lines.blocks[0].text() == "first line\n line", lines.blocks[0].text())
+  lines.set_caret(0, 2)
+  ignore(lines.delete_by(Deletion::LineOn, now=5.0))
+  debug_assert(lines.blocks[0].text() == "fi\n line", lines.blocks[0].text())
+  // A rule: backward after it, forward before it, forward at the end of the block before it: it goes.
+  for case in [(1, 1, Deletion::CharBack), (1, 0, Deletion::CharOn), (0, 1, Deletion::CharOn)] {
+    let r = EditDoc::open("a\n\n---\n\nb\n")
+    r.set_caret(case.0, case.1)
+    ignore(r.delete_by(case.2, now=1.0))
+    debug_assert(kinds_of(r) == "paragraph,paragraph", "\{case.0} \{case.1}: \{kinds_of(r)}")
+    debug_assert(r.undo() && kinds_of(r) == "paragraph,divider,paragraph", "undone")
+  }
+  // Backward before a rule: as at the end of the block before.
+  let r = EditDoc::open("ab\n\n---\n")
+  r.set_caret(1, 0)
+  ignore(r.delete_by(Deletion::CharBack, now=1.0))
+  debug_assert(r.blocks[0].text() == "a" && kinds_of(r) == "paragraph,divider", kinds_of(r))
+  // A selection: it goes, whatever the key.
+  let s = EditDoc::open("one\n\ntwo\n")
+  s.set_selection(cr(0, 1), cr(1, 1))
+  ignore(s.delete_by(Deletion::CharOn, now=1.0))
+  debug_assert(s.blocks.length() == 1 && s.blocks[0].text() == "owo", s.blocks[0].text())
+  // Backspaces in a row are one undo step, as typing is.
+  let burst = EditDoc::open("abcdef\n")
+  burst.set_caret(0, 6)
+  for k in 0..<3 {
+    ignore(burst.delete_by(Deletion::CharBack, now=1.0 + k.to_double() * 0.1))
+  }
+  debug_assert(burst.blocks[0].text() == "abc" && burst.undo() && burst.blocks[0].text() == "abcdef", burst.blocks[0].text())
+}
+
+test "a media block's caption is words after its frame" {
+  let doc = EditDoc::open("![cap](assets/aa/aa.png)\n")
+  debug_assert(doc.blocks[0].lead() == 1 && doc.blocks[0].span() == 4, "lead and span")
+  doc.set_caret(0, 4)
+  doc.insert_text("tion", now=1.0)
+  debug_assert(doc.blocks[0].block == Block::Image("caption", "assets/aa/aa.png") && doc.caret == cr(0, 8), doc.blocks[0].text())
+  doc.paste_at_selection("a\nb", now=2.0)
+  debug_assert(doc.blocks[0].block == Block::Image("captiona b", "assets/aa/aa.png"), "a caption is one line")
+  // Backspace at the caption's start: the frame goes, the caption stays as words.
+  doc.set_caret(0, 1)
+  ignore(doc.delete_by(Deletion::CharBack, now=3.0))
+  debug_assert(doc.blocks[0].block == Block::Paragraph("captiona b"), kinds_of(doc))
+}
