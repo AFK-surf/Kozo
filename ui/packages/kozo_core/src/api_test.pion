@@ -50,14 +50,14 @@ test "commands map onto their ops.gleam routes, method, query and body" {
     "/api/v1/workspaces/w/doc/edit",
     "{\"path\":\"a.md\",\"edits\":[{\"old_text\":\"old\",\"new_text\":\"new\"}],\"base_rev\":\"r1\"}",
   )
-  route_is(ApiCmd::CreateDoc("w", "notes", "Ink"), "POST", "/api/v1/workspaces/w/docs", "{\"folder\":\"notes\",\"title\":\"Ink\"}")
+  route_is(ApiCmd::CreateDoc("w", "notes", "Ink", 0), "POST", "/api/v1/workspaces/w/docs", "{\"folder\":\"notes\",\"title\":\"Ink\"}")
   route_is(ApiCmd::MoveDoc("w", "a.md", "notes/"), "POST", "/api/v1/workspaces/w/doc/move", "{\"from\":\"a.md\",\"to\":\"notes/\"}")
   route_is(ApiCmd::TrashDoc("w", "notes/a.md"), "DELETE", "/api/v1/workspaces/w/doc?path=notes%2Fa.md", "")
   route_is(ApiCmd::ListTrash("w"), "GET", "/api/v1/workspaces/w/trash", "")
   route_is(ApiCmd::RestoreDoc("w", "a.1796637600000.md"), "POST", "/api/v1/workspaces/w/trash/restore", "{\"name\":\"a.1796637600000.md\"}")
   route_is(ApiCmd::Search("w", "纸 字"), "GET", "/api/v1/workspaces/w/search?q=%E7%BA%B8%20%E5%AD%97", "")
   // Media.
-  route_is(ApiCmd::UploadAsset("w", "a b.png", ""), "PUT", "/api/v1/workspaces/w/assets?name=a%20b.png", "")
+  route_is(ApiCmd::UploadAsset("w", 0, "", "a b.png", ""), "PUT", "/api/v1/workspaces/w/assets?name=a%20b.png", "")
   route_is(ApiCmd::AssetInfo("w", "7a3f"), "GET", "/api/v1/workspaces/w/assets/7a3f/info", "")
   route_is(ApiCmd::ListAssets("w"), "GET", "/api/v1/workspaces/w/assets", "")
   route_is(ApiCmd::DeleteAsset("w", "7a3f", false), "DELETE", "/api/v1/workspaces/w/assets/7a3f", "")
@@ -103,15 +103,15 @@ test "the mock server lists, opens, writes and refuses stale writes, by path" {
     _ => debug_assert(false, "stale write refused")
   }
   match first(m.handle(ApiCmd::MoveDoc("ws_personal", path, "essays/paper-and-ink.md"))) {
-    ApiEvent::DocMoved(from, to) => debug_assert(from == path && to == "essays/paper-and-ink.md", to)
+    ApiEvent::DocMoved(_, from, to) => debug_assert(from == path && to == "essays/paper-and-ink.md", to)
     _ => debug_assert(false, "move")
   }
   match first(m.handle(ApiCmd::MoveDoc("ws_personal", "ideas.md", "journal/kyoto.md"))) {
     ApiEvent::Failed(op, _) => debug_assert(op == "doc.move", op)
     _ => debug_assert(false, "move onto a taken path")
   }
-  match first(m.handle(ApiCmd::CreateDoc("ws_personal", "", "Ideas"))) {
-    ApiEvent::DocCreated(d) => debug_assert(d.path == "ideas-2.md", d.path)
+  match first(m.handle(ApiCmd::CreateDoc("ws_personal", "", "Ideas", 1))) {
+    ApiEvent::DocCreated(_, d, _) => debug_assert(d.path == "ideas-2.md", d.path)
     _ => debug_assert(false, "create")
   }
 }
@@ -147,7 +147,7 @@ test "search, share and trash in the mock" {
     _ => debug_assert(false, "edit_no_match")
   }
   let token = match first(m.handle(ApiCmd::CreateShare("ws_personal", "notes/paper-and-ink.md"))) {
-    ApiEvent::ShareCreated(s) => {
+    ApiEvent::ShareCreated(_, s) => {
       debug_assert(s.token != "" && s.path == "notes/paper-and-ink.md", "shared")
       debug_assert(s.page_url("https://other.example") == "https://kozo.example/s/\{s.token}", "the server's url")
       debug_assert(s.markdown_link("https://other.example").ends_with(".md"), "md url")
@@ -426,16 +426,16 @@ test "document answers decode into events" {
     ApiEvent::DocSaved(m, _) => debug_assert(m.path == "notes/a.md", "edited")
     _ => debug_assert(false, "doc.edit")
   }
-  match one(ApiCmd::CreateDoc("w", "", "A"), 200, doc_answer) {
-    ApiEvent::DocCreated(m) => debug_assert(m.path == "notes/a.md", "created")
+  match one(ApiCmd::CreateDoc("w", "", "A", 1), 200, doc_answer) {
+    ApiEvent::DocCreated(_, m, _) => debug_assert(m.path == "notes/a.md", "created")
     _ => debug_assert(false, "doc.create")
   }
   match one(ApiCmd::MoveDoc("w", "a.md", "notes/"), 200, "{\"from\":\"a.md\",\"to\":\"notes/a-2.md\"}") {
-    ApiEvent::DocMoved(from, to) => debug_assert(from == "a.md" && to == "notes/a-2.md", to)
+    ApiEvent::DocMoved(_, from, to) => debug_assert(from == "a.md" && to == "notes/a-2.md", to)
     _ => debug_assert(false, "doc.move")
   }
   match one(ApiCmd::TrashDoc("w", "notes/a.md"), 200, "{\"trashed\":{\"name\":\"a.1796637600000.md\",\"original_path\":\"notes/a.md\",\"size\":40,\"deleted_at\":1796637600000}}") {
-    ApiEvent::DocTrashed(p) => debug_assert(p == "notes/a.md", p)
+    ApiEvent::DocTrashed(_, p) => debug_assert(p == "notes/a.md", p)
     _ => debug_assert(false, "doc.delete")
   }
   match one(ApiCmd::ListTrash("w"), 200, "{\"trash\":[{\"name\":\"a.1796637600000.md\",\"original_path\":\"notes/a.md\",\"size\":40,\"deleted_at\":1796637600000},{\"name\":\"stray.md\",\"original_path\":null,\"size\":3,\"deleted_at\":1}]}") {
@@ -461,15 +461,15 @@ test "media, interchange and share answers decode into events" {
     ApiEvent::AssetSized(a) => debug_assert(a == Asset::{ src: "assets/7a/7a3f9c.jpg", width: 1600, height: 1000 }, a.src)
     _ => debug_assert(false, "asset.info")
   }
-  match one(ApiCmd::UploadAsset("w", "desk.jpg", ""), 201, info) {
-    ApiEvent::AssetUploaded(name, a) => debug_assert(name == "desk.jpg" && a.src == "assets/7a/7a3f9c.jpg" && a.width == 1600, a.src)
+  match one(ApiCmd::UploadAsset("w", 1, "", "desk.jpg", ""), 201, info) {
+    ApiEvent::AssetUploaded(_, _, _, name, a) => debug_assert(name == "desk.jpg" && a.src == "assets/7a/7a3f9c.jpg" && a.width == 1600, a.src)
     _ => debug_assert(false, "upload")
   }
-  match one(ApiCmd::UploadAsset("w", "clip.mp4", ""), 201, "{\"hash\":\"c1\",\"ext\":\"mp4\",\"path\":\"assets/c1/c1.mp4\",\"mime\":\"video/mp4\",\"size\":9,\"width\":null,\"height\":null,\"markdown\":\"\"}") {
-    ApiEvent::AssetUploaded(_, a) => debug_assert(a.src == "assets/c1/c1.mp4" && a.width == 0, "no size known")
+  match one(ApiCmd::UploadAsset("w", 2, "", "clip.mp4", ""), 201, "{\"hash\":\"c1\",\"ext\":\"mp4\",\"path\":\"assets/c1/c1.mp4\",\"mime\":\"video/mp4\",\"size\":9,\"width\":null,\"height\":null,\"markdown\":\"\"}") {
+    ApiEvent::AssetUploaded(_, _, _, _, a) => debug_assert(a.src == "assets/c1/c1.mp4" && a.width == 0, "no size known")
     _ => debug_assert(false, "upload video")
   }
-  match one(ApiCmd::UploadAsset("w", "x.exe", ""), 415, "{\"code\":\"unsupported_media\",\"message\":\"not a PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, WebM or MOV file\"}") {
+  match one(ApiCmd::UploadAsset("w", 3, "", "x.exe", ""), 415, "{\"code\":\"unsupported_media\",\"message\":\"not a PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, WebM or MOV file\"}") {
     ApiEvent::Failed(op, why) => debug_assert(op == "asset.upload" && why.starts_with("not a PNG"), why)
     _ => debug_assert(false, "refused upload")
   }
@@ -496,7 +496,7 @@ test "media, interchange and share answers decode into events" {
   }
   let share = "{\"token\":\"tk_1\",\"path\":\"notes/a.md\",\"url\":\"https://kozo.example/s/tk_1\",\"markdown_url\":\"https://kozo.example/s/tk_1.md\",\"created_by\":\"usr_1\",\"created_at\":3}"
   match one(ApiCmd::CreateShare("w", "notes/a.md"), 200, "{\"share\":\{share}}") {
-    ApiEvent::ShareCreated(s) => {
+    ApiEvent::ShareCreated(_, s) => {
       debug_assert(s.token == "tk_1" && s.path == "notes/a.md" && s.created_at == 3L, "share")
       debug_assert(s.page_url("http://localhost") == "https://kozo.example/s/tk_1" && s.markdown_link("") == "https://kozo.example/s/tk_1.md", "links")
     }
@@ -514,7 +514,7 @@ test "media, interchange and share answers decode into events" {
 
 test "an empty 2xx answer to a public link still answers its switch" {
   match one(ApiCmd::CreateShare("w", "notes/a.md"), 200, "") {
-    ApiEvent::Failed(op, msg) => debug_assert(op == "share.create" && msg == "empty response", op)
+    ApiEvent::ShareFailed(w, p, on, msg) => debug_assert(w == "w" && p == "notes/a.md" && on && msg == "empty response", msg)
     _ => debug_assert(false, "share.create empty")
   }
   match one(ApiCmd::RevokeShare("w", "tk_1"), 204, "") {
@@ -533,7 +533,7 @@ test "SSE events decode by their event name" {
     _ => debug_assert(false, "doc.moved")
   }
   match decode_sse("w", "doc.deleted", "{\"path\":\"a.md\",\"actor\":\"usr_1\",\"ts\":1}") {
-    Some(ApiEvent::DocTrashed(p)) => debug_assert(p == "a.md", p)
+    Some(ApiEvent::DocTrashed(_, p)) => debug_assert(p == "a.md", p)
     _ => debug_assert(false, "doc.deleted")
   }
   match decode_sse("w", "workspace.changed", "{\"reason\":\"import\",\"actor\":\"usr_1\",\"ts\":1}") {

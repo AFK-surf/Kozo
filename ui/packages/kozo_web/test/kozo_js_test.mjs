@@ -8,18 +8,50 @@ const src = readFileSync(new URL('../web/kozo.js', import.meta.url), 'utf8');
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
-const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSource } = {}) => {
+const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSource, pathname = '/', search = '', hash = '', sessionStore } = {}) => {
   const H = {};
   const listeners = {};
   const on = (n, f) => { (listeners[n] = listeners[n] || []).push(f); };
+  const replaced = [];
+  const assigned = [];
+  const inputs = [];
+  const location = {
+    origin: 'https://kozo.example',
+    search,
+    pathname,
+    hash,
+    href: `https://kozo.example${pathname}${search}${hash}`,
+    assign(url) { assigned.push(url); },
+  };
+  const ss = sessionStore || new Map();
+  const sessionStorage = {
+    getItem: (k) => (ss.has(k) ? ss.get(k) : null),
+    setItem: (k, v) => { ss.set(k, String(v)); },
+    removeItem: (k) => { ss.delete(k); },
+  };
   const ctx = {
     window: { __mbhost: H, addEventListener: on },
     document: {
       addEventListener: on,
-      createElement: el, head: el(), body: el(), fonts: { addEventListener() {} }, visibilityState: 'visible',
+      createElement: (tag) => {
+        const node = el();
+        if (tag === 'input') inputs.push(node);
+        return node;
+      },
+      head: el(), body: el(), fonts: { addEventListener() {} }, visibilityState: 'visible',
     },
-    location: { origin: 'https://kozo.example', search: '', pathname: '/', href: 'https://kozo.example/' },
-    history: { replaceState() {} },
+    location,
+    sessionStorage,
+    history: {
+      replaceState(_s, _t, url) {
+        replaced.push(url);
+        const u = new URL(url, location.origin);
+        location.pathname = u.pathname;
+        location.search = u.search;
+        location.hash = u.hash;
+        location.href = u.href;
+      },
+    },
     URLSearchParams, TextEncoder, AbortController, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, EventSource,
   };
   if (idb) ctx.indexedDB = idb;
@@ -40,10 +72,16 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSour
   let id = 0;
   return {
     H,
+    location,
+    replaced,
+    assigned,
+    inputs,
+    sessionStore: ss,
     heard: read,
     until,
-    fire: (n) => (listeners[n] || []).forEach((f) => f({})),
+    fire: (n, ev = {}) => (listeners[n] || []).forEach((f) => f(ev)),
     tell: (n, a) => H.appCalls.tell(n, a),
+    said: (n) => H.appCalls.said(n),
     ask: (op, rest = {}) => {
       const mine = ++id;
       H.appCalls.tell('kozo.store', JSON.stringify({ id: mine, op, ...rest }));
@@ -61,6 +99,30 @@ const check = (label, got, want = true) => {
 const doc = (key, words, more = {}) => ({ key, seq: 0, dirty: true, updated: 1, head: '{}', body: words, ...more });
 const lin = 'https%3A%2F%2Fkozo.example/usr_1';
 const mira = 'https%3A%2F%2Fkozo.example/usr_10';
+
+// --- clean path-based route ---
+{
+  const p = pageOf({ pathname: '/w/ws_1/notes/paper%20and%20ink.md', search: '?invite=abc' });
+  check('initial route parses workspace and decoded doc path', p.said('kozo.route'), 'ws_1\nnotes/paper and ink.md');
+  p.tell('kozo.route', '/w/ws_1/notes/second.md');
+  check('tell kozo.route updates pathname via replaceState preserving search', [p.location.pathname, p.location.search, p.replaced.length], ['/w/ws_1/notes/second.md', '?invite=abc', 1]);
+  p.tell('kozo.route', '/w/ws_1/notes/second.md');
+  check('identical route does not call replaceState again', p.replaced.length, 1);
+  const wsOnly = pageOf({ pathname: '/w/ws_2' });
+  check('workspace-only route parses cleanly', wsOnly.said('kozo.route'), 'ws_2\n');
+  const rootPage = pageOf({ pathname: '/' });
+  check('root pathname yields empty route', rootPage.said('kozo.route'), '');
+  // OAuth deep-link round-trip: unauthenticated visit to /w/<ws>/<doc> -> signIn -> callback lands on / -> restores route.
+  const ss = new Map();
+  const beforeOAuth = pageOf({ pathname: '/w/ws_team/notes/spec.md', sessionStore: ss });
+  beforeOAuth.tell('kozo.sign_in', '/auth/github');
+  check('signIn encodes return_to and stashes pending route in sessionStorage', [beforeOAuth.assigned[0], ss.get('kozo_pending_route')], ['/auth/github?return_to=%2Fw%2Fws_team%2Fnotes%2Fspec.md', '/w/ws_team/notes/spec.md']);
+  const afterOAuth = pageOf({ pathname: '/', sessionStore: ss });
+  check('landing on / after OAuth restores stashed workspace and doc route via replaceState', [afterOAuth.said('kozo.route'), afterOAuth.location.pathname, ss.has('kozo_pending_route')], ['ws_team\nnotes/spec.md', '/w/ws_team/notes/spec.md', false]);
+  // Empty route while loading does not clobber pathname.
+  afterOAuth.tell('kozo.route', '');
+  check('empty route tell does not clobber deep-link pathname', afterOAuth.location.pathname, '/w/ws_team/notes/spec.md');
+}
 
 // --- keepalive ---
 {
@@ -183,6 +245,31 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   const before = p.heard().length;
   source.onopen();
   check('followed again after a gap: said', [before, p.heard().map((x) => x.host)], [0, ['resumed']]);
+  // SSE carries the EventSource's originating workspace even if another subscribe happens later.
+  const firstSource = source;
+  p.tell('kozo.subscribe', 'ws_2');
+  firstSource.on['doc.deleted']({ data: '{"path":"a.md"}' });
+  const sseMsg = await p.until((x) => x.sse);
+  check('SSE carries its connection originating workspace', [sseMsg.ws, sseMsg.event], ['ws_1', 'doc.deleted']);
+
+  // Concurrent pick uploads preserve (ws, uid) independently; drop upload freezes currentRoute (ws, docPath).
+  const up = pageOf({
+    pathname: '/w/ws_1/notes/left.md',
+    fetched: async (path) => reply(201, JSON.stringify({ path })),
+  });
+  up.tell('kozo.pick', 'ws_1\n11');
+  up.tell('kozo.pick', 'ws_2\n12');
+  up.inputs[0].files = [{ name: 'a.png', type: 'image/png' }];
+  up.inputs[1].files = [{ name: 'b.png', type: 'image/png' }];
+  up.inputs[1].onchange();
+  up.inputs[0].onchange();
+  const ansB = await up.until((x) => x.upload === 'b.png');
+  const ansA = await up.until((x) => x.upload === 'a.png');
+  check('concurrent pick uploads keep distinct (ws, uid)', [[ansA.ws, ansA.uid, ansA.target_path], [ansB.ws, ansB.uid, ansB.target_path]], [['ws_1', 11, ''], ['ws_2', 12, '']]);
+  up.tell('kozo.route', '/w/ws_2/notes/right.md');
+  up.fire('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'c.png', type: 'image/png' }] } });
+  const ansC = await up.until((x) => x.upload === 'c.png');
+  check('drop upload freezes current route (ws, target_path)', [ansC.ws, ansC.uid, ansC.target_path], ['ws_2', 0, 'notes/right.md']);
 }
 
 // --- sw.js ---

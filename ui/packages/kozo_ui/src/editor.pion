@@ -50,12 +50,16 @@ fn setting_of(block : kozo_core::Block, t : Type) -> Setting {
 ///| Worked out again only as what they depend on changes (the words shown, the theme, the face, the block's kind and
 ///| its check): the block asks for them every time it is laid out or drawn.
 fn sets_of(app : App, b : signals::Signal[kozo_core::EditBlock]) -> (String) -> Array[ui::WordsSet] {
+  sets_of_pane(app, app.left, b)
+}
+
+fn sets_of_pane(app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> (String) -> Array[ui::WordsSet] {
   let last_key : signals::Ref[Int] = signals::ref_new(-1)
   let last_shown : signals::Ref[String] = signals::ref_new("")
   let last : signals::Ref[Array[ui::WordsSet]] = signals::ref_new([])
   fn(shown : String) -> Array[ui::WordsSet] {
     let theme = app.theme.get()
-    let font = app.font.get()
+    let font = pane_font(app, pane)
     let block = b.get().block
     let checked = match block {
       kozo_core::Block::CheckItem(_, true, _) => true
@@ -200,59 +204,72 @@ pub let page_bring_offset : Double = -24.0
 ///| A block's height before it is first laid out, as the page's list counts it (a paragraph of two lines and its space).
 let block_est : Double = 96.0
 
-///| The page: a full-height sheet of paper with the column of blocks centred on it, as a list windowed to what is in
-///| sight: only the blocks in sight (and a little past it) are made, so a document of 1,000 blocks opens, scrolls and
-///| changes its theme or face at what a screenful costs. Its own scroll fills the shell's (which then has nothing to
-///| scroll: the page is exactly the window's height).
+///| The page for `app.left` (legacy entry point).
 pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
+  build_page_for(parent, app, app.left, top)
+}
+
+///| One pane's full-height sheet of paper with the column of blocks centred on it.
+pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double) -> Unit {
   parent.box(fn(sheet : view::View) -> Unit {
     sheet
     .width_share(1.0)
     .height(fn() { Some(sheet.window_h()) })
     .ground(fn() { paper_of(app.theme.get()).canvas })
-    let side = fn() { if sheet.window_w() < 600.0 { 22.0 } else { 40.0 } }
-    // The sheet is the document's one editing surface: a press on words, between blocks or under the last puts the
-    // caret at the nearest words, a drag selects across blocks; only the paper beside the column (`margins`) is off the
-    // words. The words let go of (the keyboard put away, a press off them) bring the chrome back; a finger setting off
-    // to scroll is reading on (the page's scroll says so), and the caret's block scrolled out of sight keeps the focus.
-    app.doc_node.v = Some(sheet.id())
+    let side = fn() {
+      let w = sheet.window_w()
+      if is_split_shown(app, w) {
+        let r = app.split_ratio.get()
+        let pw = if pane.index == 0 { w * r } else { w * (1.0 - r) }
+        if pw < 520.0 { 24.0 } else if pw < 680.0 { 32.0 } else { 40.0 }
+      } else if w < 600.0 {
+        22.0
+      } else {
+        40.0
+      }
+    }
+    pane.doc_node.v = Some(sheet.id())
     sheet.on_leaving(fn() {
-      if app.doc_node.v == Some(sheet.id()) {
-        app.doc_node.v = None
+      if pane.doc_node.v == Some(sheet.id()) {
+        pane.doc_node.v = None
       }
     })
-    ignore(ui::doc_surface(sheet, app.doc_surface, label=fn() { "Document" }))
+    ignore(ui::doc_surface(sheet, pane.doc_surface, label=fn() {
+      if is_split_shown(app, sheet.window_w()) {
+        if pane.index == 0 { "Left document" } else { "Right document" }
+      } else {
+        "Document"
+      }
+    }))
     ignore(sheet.scrolls_window(
-      app.page_scroll,
-      fn() { app.ids.get() },
+      pane.page_scroll,
+      fn() { pane.ids.get() },
       fn(slot : view::View, id : Int) -> Unit {
         slot.padding(fn() { (side(), 0.0, side(), 0.0) }).align_items(view::Along::Middle)
-        margins(slot, app, side)
+        margins(slot, app, pane, side)
         slot.box(fn(column : view::View) -> Unit {
           column.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
-          match app.block_of.get(id) {
+          match pane.block_of.get(id) {
             Some(b) => {
-              app.rows_made.set(id, column)
-              // (let go with its line: no View of a line no longer made kept; one made again since stays)
+              pane.rows_made.set(id, column)
               column.on_leaving(fn() {
-                match app.rows_made.get(id) {
-                  Some(v) if v.id() == column.id() => app.rows_made.remove(id)
+                match pane.rows_made.get(id) {
+                  Some(v) if v.id() == column.id() => pane.rows_made.remove(id)
                   _ => ()
                 }
               })
-              block_view(column, app, b)
+              block_view(column, app, pane, b)
             }
             None => ()
           }
         })
       },
       est=block_est,
-      // (a block's measured height is counted again as the face or the measure changes it)
-      heights_version=fn() { font_key(app.font.get()) * 10 + measure_key(app.measure.get()) },
+      heights_version=fn() { font_key(pane_font(app, pane)) * 10 + measure_key(app.measure.get()) },
       slop=ui::touch_slop(),
       bar=ui::tree_scroll_bar(),
       top_covered=fn() { top },
-      place=app.page_place,
+      place=pane.page_place,
       head=fn(h : view::View) -> Unit {
         h.width_share(1.0).height(fn() { Some(top + if sheet.window_w() < 600.0 { 28.0 } else { 72.0 }) })
       },
@@ -262,15 +279,21 @@ pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
 }
 
 ///| The paper beside a line's column, on either side (its side padding): a press there is off the words, and brings back
-///| the chrome writing hid. Over the line, laid out by nothing.
-fn margins(slot : view::View, app : App, side : () -> Double) -> Unit {
+///| the chrome writing hid, and in split view activates that pane.
+fn margins(slot : view::View, app : App, pane : Pane, side : () -> Double) -> Unit {
   for left in [true, false] {
     slot.box(fn(m : view::View) -> Unit {
       m
       .over(true, edges=if left { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(0.0), Some(0.0)) })
       .width(fn() { Some(side()) })
       .as_ground()
-      .on_press(fn() { app.reveal_if_away() })
+      .on_press(fn() {
+        if app.split.untracked() && app.active_pane.untracked() != pane.index {
+          app.active_pane.set(pane.index)
+          app.sync_tree_active()
+        }
+        app.reveal_if_away()
+      })
     })
   }
 }
@@ -283,13 +306,17 @@ fn measure_key(m : Measure) -> Int {
   }
 }
 
-///| The space above a block, by what it is and what comes before it.
 fn space_before(app : App, prev : Option[kozo_core::Block], cur : kozo_core::Block) -> Double {
+  space_before_pane(app, app.left, prev, cur)
+}
+
+///| The space above a block, by what it is and what comes before it.
+fn space_before_pane(app : App, pane : Pane, prev : Option[kozo_core::Block], cur : kozo_core::Block) -> Double {
   let prev = match prev {
     Some(p) => p
     None => return 0.0
   }
-  let t = type_of(app.font.get())
+  let t = type_of(pane_font(app, pane))
   // A paragraph space: most of a line, so a new paragraph reads as one at a glance beside the leading of its lines.
   let gap = t.line * 0.85
   match (kozo_core::list_indent(prev), kozo_core::list_indent(cur)) {
@@ -308,35 +335,33 @@ fn space_before(app : App, prev : Option[kozo_core::Block], cur : kozo_core::Blo
   }
 }
 
-///| The block before block `id` as the view shows it (none for the first): read through its own signal, so a line's
-///| space follows its own block and the one before it, not the whole document.
-fn block_before(app : App, id : Int) -> Option[kozo_core::Block] {
-  // (followed: the order of the blocks; then the one before it, by its own signal)
-  ignore(app.ids.get())
-  let i = app.index_of(id)
+///| The block before block `id` as the view shows it (none for the first).
+fn block_before(pane : Pane, id : Int) -> Option[kozo_core::Block] {
+  ignore(pane.ids.get())
+  let i = pane.index_of(id)
   if i <= 0 {
     return None
   }
-  match app.block_of.get(app.doc.blocks[i - 1].id) {
+  match pane.block_of.get(pane.doc.blocks[i - 1].id) {
     Some(p) => Some(p.get().block)
     None => None
   }
 }
 
-fn block_view(slot : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn block_view(slot : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   let id = b.untracked().id
-  slot.padding(fn() { (0.0, space_before(app, block_before(app, id), b.get().block), 0.0, 0.0) })
+  slot.padding(fn() { (0.0, space_before_pane(app, pane, block_before(pane, id), b.get().block), 0.0, 0.0) })
   slot.pick(
     fn() { block_shape(b.get().block) },
     fn(v : view::View, shape : Int) -> Unit {
       match shape {
-        0 => text_block(v, app, b)
-        1 => list_block(v, app, b)
-        2 => quote_block(v, app, b)
-        3 => code_block(v, app, b)
-        4 => divider_block(v, app, id)
-        5 => media_block(v, app, b)
-        _ => raw_block(v, app, b)
+        0 => text_block(v, app, pane, b)
+        1 => list_block(v, app, pane, b)
+        2 => quote_block(v, app, pane, b)
+        3 => code_block(v, app, pane, b)
+        4 => divider_block(v, app, pane, id)
+        5 => media_block(v, app, pane, b)
+        _ => raw_block(v, app, pane, b)
       }
     },
     at_once=true,
@@ -363,19 +388,18 @@ fn is_media(block : kozo_core::Block) -> Bool {
   }
 }
 
-///| A block's words on the page's surface, under `key` (its block's, or a media block's caption's): set as the block's
-///| kind and the preset set them, their marks faint.
-fn doc_words(parent : view::View, app : App, b : signals::Signal[kozo_core::EditBlock], key : String, placeholder~ : String = "") -> Unit {
-  let sets = sets_of(app, b)
+///| A block's words on `pane`'s surface, under `key`.
+fn doc_words(parent : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock], key : String, placeholder~ : String = "") -> Unit {
+  let sets = sets_of_pane(app, pane, b)
   parent.box(fn(w : view::View) -> Unit {
     ignore(ui::doc_block(
       w,
-      app.doc_surface,
+      pane.doc_surface,
       key,
       fn() { b.get().edit_text() },
       sets=fn() { sets(b.get().edit_text()) },
-      font_size=fn() { setting_of(b.get().block, type_of(app.font.get())).size },
-      line=fn() { setting_of(b.get().block, type_of(app.font.get())).line },
+      font_size=fn() { setting_of(b.get().block, type_of(pane_font(app, pane))).size },
+      line=fn() { setting_of(b.get().block, type_of(pane_font(app, pane))).line },
       placeholder=fn() { placeholder },
       colors=fn() {
         let p = paper_of(app.theme.get())
@@ -391,46 +415,60 @@ fn doc_words(parent : view::View, app : App, b : signals::Signal[kozo_core::Edit
   })
 }
 
-///| The model the page's surface edits: the document's blocks by key, its selection, and what each edit does to it.
-fn doc_model(app : App) -> ui::DocModel {
+///| The model `pane`'s surface edits.
+fn doc_model_for(app : App, pane : Pane) -> ui::DocModel {
+  let activate = fn() {
+    if app.split.untracked() && app.active_pane.untracked() != pane.index {
+      app.active_pane.set(pane.index)
+      app.sync_tree_active()
+    }
+  }
   ui::DocModel::new(
-    block_keys=fn() { app.doc_keys.get() },
-    block_text=fn(k : String) { app.key_text(k) },
-    selection=fn() { app.doc_sel.get() },
-    on_select=fn(s : ui::DocSelection) { app.select(s) },
+    block_keys=fn() { pane.doc_keys.get() },
+    block_text=fn(k : String) { pane.key_text(k) },
+    selection=fn() { pane.doc_sel.get() },
+    on_select=fn(s : ui::DocSelection) {
+      activate()
+      pane.select(s)
+    },
     on_insert=fn(t : String) {
+      activate()
       let now = ui::clock_now()
-      app.doc.insert_text(t, now~)
-      app.edited(now)
+      pane.doc.insert_text(t, now~)
+      app.edited_pane(pane, now)
     },
     on_delete=fn(d : ui::DocDelete) {
+      activate()
       let now = ui::clock_now()
-      ignore(app.doc.delete_by(deletion_of(d), now~))
-      app.edited(now)
+      ignore(pane.doc.delete_by(deletion_of(d), now~))
+      app.edited_pane(pane, now)
     },
     on_split=fn() {
+      activate()
       let now = ui::clock_now()
-      app.doc.split_at_selection(now~)
-      app.edited(now)
+      pane.doc.split_at_selection(now~)
+      app.edited_pane(pane, now)
     },
-    // (the native host's paste and the web's alike: lines as the blocks they read as, over whatever is selected)
     on_paste=fn(text : String, _html : String, _files : Array[(String, Bytes)]) {
       if text != "" {
+        activate()
         let now = ui::clock_now()
-        app.doc.paste_at_selection(text, now~)
-        app.edited(now)
+        pane.doc.paste_at_selection(text, now~)
+        app.edited_pane(pane, now)
       }
     },
-    copy_text=fn(_s : ui::DocSelection) { (app.doc.selected_markdown(), "") },
-    on_key=fn(code : Int, mods : Int) { editor_key(app, code, mods) },
+    copy_text=fn(_s : ui::DocSelection) { (pane.doc.selected_markdown(), "") },
+    on_key=fn(code : Int, mods : Int) { editor_key_for(app, pane, code, mods) },
     on_reveal=fn(k : String) {
       match key_parts(k) {
-        Some((id, _)) => app.page_place.bring(id, offset=page_bring_offset)
+        Some((id, _)) => pane.page_place.bring(id, offset=page_bring_offset)
         None => ()
       }
     },
     on_focus=fn(on : Bool) {
-      if !on && !app.page_scroll.in_hand() && ui::field_menu_now() is None && ui::finger_reads() is None {
+      if on {
+        activate()
+      } else if !pane.page_scroll.in_hand() && ui::field_menu_now() is None && ui::finger_reads() is None {
         app.reveal_if_away()
       }
     },
@@ -467,15 +505,15 @@ fn deletion_of(d : ui::DocDelete) -> kozo_core::Deletion {
 ///| or out; never off the page to the chrome), ⌘Enter (out of code or raw Markdown; elsewhere Enter), and ⌘B / ⌘I /
 ///| ⌘E / ⇧⌘X / ⌘K on what is selected in a block (⌘A is the surface's, by the system's own chord). ⌘K with nothing
 ///| selected is the app's (shell.pion `app_shortcut`); ⌘\, Esc and the rest go on to it.
-fn editor_key(app : App, code : Int, mods : Int) -> Bool {
+fn editor_key_for(app : App, pane : Pane, code : Int, mods : Int) -> Bool {
   let cmd = (mods & ui::mod_cmd) != 0 || (mods & ui::mod_ctrl) != 0
   let shift = (mods & ui::mod_shift_key) != 0
   let now = ui::clock_now()
-  let doc = app.doc
+  let doc = pane.doc
   let c = doc.caret
   if code == ui::key_tab {
     if doc.indent(c.block, if shift { -1 } else { 1 }, now~) {
-      app.settle()
+      app.settle_pane(pane)
     }
     return true
   }
@@ -485,7 +523,7 @@ fn editor_key(app : App, code : Int, mods : Int) -> Bool {
   if code == ui::key_of_char('z') {
     let done = if shift { doc.redo() } else { doc.undo() }
     if done {
-      app.settle()
+      app.settle_pane(pane)
     }
     return true
   }
@@ -501,7 +539,7 @@ fn editor_key(app : App, code : Int, mods : Int) -> Bool {
       _ => doc.split_at_selection(now~)
     }
     app.typed(now)
-    app.settle()
+    app.settle_pane(pane)
     return true
   }
   let mark = if code == ui::key_of_char('b') && !shift {
@@ -539,17 +577,17 @@ fn editor_key(app : App, code : Int, mods : Int) -> Bool {
   doc.type_text(lo.block, f.text, f.to, now~)
   doc.break_undo()
   doc.set_selection(kozo_core::Caret::{ block: lo.block, offset: lead + f.from }, kozo_core::Caret::{ block: lo.block, offset: lead + f.to })
-  app.settle()
+  app.settle_pane(pane)
   true
 }
 
-fn text_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn text_block(v : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   let id = b.untracked().id
-  let placeholder = if app.index_of(id) == 0 && app.doc.blocks.length() == 1 { "Start writing" } else { "" }
-  doc_words(v, app, b, app.key(id), placeholder~)
+  let placeholder = if pane.index_of(id) == 0 && pane.doc.blocks.length() == 1 { "Start writing" } else { "" }
+  doc_words(v, app, pane, b, pane.key(id), placeholder~)
 }
 
-fn list_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn list_block(v : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   let id = b.untracked().id
   v.row(true).align_items(view::Along::Start)
   v.padding(fn() {
@@ -571,15 +609,15 @@ fn list_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBloc
       fn(m : view::View, kind : Int) -> Unit {
         if kind == 0 {
           // The marker set like the words beside it (same size and line), so their baselines meet.
-          m.pick(fn() { app.font.get() }, fn(mm : view::View, f : kozo_core::FontPreset) -> Unit {
+          m.pick(fn() { pane_font(app, pane) }, fn(mm : view::View, f : kozo_core::FontPreset) -> Unit {
             let t = type_of(f)
             mm
-            .words_runs(fn() { [list_marker(app, id, b.get().block)] }, look=view::WordsLook::of(t.size, line=t.line, tabular=Some(true)))
+            .words_runs(fn() { [list_marker(f, id, b.get().block)] }, look=view::WordsLook::of(t.size, line=t.line, tabular=Some(true)))
             .ink(fn() { paper_of(app.theme.get()).faint })
           }, at_once=true)
         } else {
-          m.padding(fn() { (0.0, (type_of(app.font.get()).line - 17.0) / 2.0, 0.0, 0.0) })
-          check_box(m, app, id, kind == 2)
+          m.padding(fn() { (0.0, (type_of(pane_font(app, pane)).line - 17.0) / 2.0, 0.0, 0.0) })
+          check_box(m, app, pane, id, kind == 2)
         }
       },
       at_once=true,
@@ -587,12 +625,12 @@ fn list_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBloc
   })
   v.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
-    doc_words(w, app, b, app.key(id))
+    doc_words(w, app, pane, b, pane.key(id))
   })
 }
 
-fn list_marker(app : App, id : Int, block : kozo_core::Block) -> text::Run {
-  let t = type_of(app.font.untracked())
+fn list_marker(f : kozo_core::FontPreset, id : Int, block : kozo_core::Block) -> text::Run {
+  let t = type_of(f)
   match block {
     kozo_core::Block::OrderedItem(_, n, _) => text::span("\{n}.", serif=t.serif, mono=t.mono, tabular=Some(true))
     kozo_core::Block::BulletItem(d, _) => {
@@ -603,7 +641,7 @@ fn list_marker(app : App, id : Int, block : kozo_core::Block) -> text::Run {
   }
 }
 
-fn check_box(m : view::View, app : App, id : Int, checked : Bool) -> Unit {
+fn check_box(m : view::View, app : App, pane : Pane, id : Int, checked : Bool) -> Unit {
   m.box(fn(box : view::View) -> Unit {
     box
     .width(17.0)
@@ -617,15 +655,15 @@ fn check_box(m : view::View, app : App, id : Int, checked : Bool) -> Unit {
     .align_items(view::Along::Middle)
     .lines_up(Some(view::Along::Middle))
     .says(fn() {
-      let i = app.index_of(id)
-      let words = if i >= 0 { app.doc.blocks[i].text() } else { "" }
+      let i = pane.index_of(id)
+      let words = if i >= 0 { pane.doc.blocks[i].text() } else { "" }
       Some(view::said(view::Role::Checkbox, label=if words == "" { "Task" } else { words }, check=if checked { view::Check::On } else { view::Check::Off }))
     })
     .on_press(fn() {
-      let i = app.index_of(id)
+      let i = pane.index_of(id)
       if i >= 0 {
-        app.doc.toggle_check(i, now=ui::clock_now())
-        app.refresh()
+        pane.doc.toggle_check(i, now=ui::clock_now())
+        app.refresh_pane(pane)
       }
     })
     if checked {
@@ -634,18 +672,18 @@ fn check_box(m : view::View, app : App, id : Int, checked : Bool) -> Unit {
   })
 }
 
-fn quote_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn quote_block(v : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   v.row(true)
   v.box(fn(bar : view::View) -> Unit {
     bar.width(2.5).radius(1.25).fills_across(true).ground(fn() { paper_of(app.theme.get()).rule })
   })
   v.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
-    doc_words(w, app, b, app.key(b.untracked().id))
+    doc_words(w, app, pane, b, pane.key(b.untracked().id))
   })
 }
 
-fn code_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn code_block(v : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   v
   .ground(fn() { paper_of(app.theme.get()).well })
   .radius(lg::r_block)
@@ -661,20 +699,20 @@ fn code_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBloc
     }, look=view::WordsLook::of(11.5, weight=500))
     .ink(fn() { paper_of(app.theme.get()).faint })
   })
-  doc_words(v, app, b, app.key(b.untracked().id))
+  doc_words(v, app, pane, b, pane.key(b.untracked().id))
 }
 
-fn raw_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn raw_block(v : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   v
   .ring(fn() { (1.0, 0.0, paper_of(app.theme.get()).rule) })
   .radius(lg::r_block)
   .padding((16.0, 12.0, 16.0, 12.0))
-  doc_words(v, app, b, app.key(b.untracked().id))
+  doc_words(v, app, pane, b, pane.key(b.untracked().id))
 }
 
 ///| A rule: an atom of the page's surface, selected whole.
-fn divider_block(v : view::View, app : App, id : Int) -> Unit {
-  ignore(ui::doc_atom(v, app.doc_surface, app.key(id), radius=lg::r_block))
+fn divider_block(v : view::View, app : App, pane : Pane, id : Int) -> Unit {
+  ignore(ui::doc_atom(v, pane.doc_surface, pane.key(id), radius=lg::r_block))
   v.align_items(view::Along::Middle).padding((0.0, 6.0, 0.0, 6.0))
   v.box(fn(line : view::View) -> Unit {
     line.width(96.0).height(1.0).ground(fn() { paper_of(app.theme.get()).rule })
@@ -682,13 +720,12 @@ fn divider_block(v : view::View, app : App, id : Int) -> Unit {
 }
 
 ///| An image or a video: as wide as the column at the file's own aspect (known before it loads: no jump), its alt
-///| text as an editable caption under it. Its frame is an atom of the page's surface (selected whole), its caption
-///| words of their own (`App::cap_key`).
-fn media_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+///| text as an editable caption under it.
+fn media_block(v : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   let id = b.untracked().id
   v.gap(10.0).align_items(view::Along::Middle)
   v.box(fn(frame : view::View) -> Unit {
-    ignore(ui::doc_atom(frame, app.doc_surface, app.key(id), radius=lg::r_block))
+    ignore(ui::doc_atom(frame, pane.doc_surface, pane.key(id), radius=lg::r_block))
     frame
     .width_share(1.0)
     .aspect(fn() {
@@ -722,7 +759,7 @@ fn media_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlo
   })
   v.box(fn(cap : view::View) -> Unit {
     cap.width_share(1.0)
-    doc_words(cap, app, b, app.cap_key(id), placeholder="Caption")
+    doc_words(cap, app, pane, b, pane.cap_key(id), placeholder="Caption")
   })
 }
 

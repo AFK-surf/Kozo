@@ -49,6 +49,7 @@ fn main() -> Unit {
   let told_unsaved = [false]
   // The faces the page in sight draws with, told to the page: a font slice of another face arriving measures nothing again.
   let told_faces = [""]
+  let told_route = [""]
   ignore(ui::on_before_frame(fn() {
     transport.poll()
     let faces = app.faces_in_use()
@@ -56,15 +57,33 @@ fn main() -> Unit {
       told_faces[0] = faces
       hostapi::app_tell("kozo.font", faces)
     }
+    let route = app.route_path()
+    if route != "" && route != told_route[0] {
+      told_route[0] = route
+      hostapi::app_tell("kozo.route", route)
+    }
     let unsaved = app.at_risk()
     if unsaved != told_unsaved[0] {
       told_unsaved[0] = unsaved
       hostapi::app_tell("kozo.unsaved", if unsaved { "1" } else { "" })
     }
   }))
-  app.pick_media.v = fn() { hostapi::app_tell("kozo.pick", app.workspace.untracked()) }
+  app.pick_media.v = fn() {
+    let uid = app.begin_upload()
+    hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
+  }
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.pending_invite.v = hostapi::app_said("kozo.invite")
+  let initial_route = hostapi::app_said("kozo.route")
+  if initial_route != "" {
+    let parts = initial_route.split("\n")
+    if parts.length() >= 1 && parts[0] != "" {
+      app.open_workspace.v = parts[0]
+    }
+    if parts.length() >= 2 && parts[1] != "" {
+      app.open_first.v = parts[1]
+    }
+  }
   ui::run(
     "Kozo",
     fn(root : view::View) {

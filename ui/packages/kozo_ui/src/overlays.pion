@@ -233,7 +233,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
         r.ground(fn() {
           let pal = lg::surface_in(r)
           let active = match row() {
-            Some(kozo_core::TreeRow::DocRow(_, _, open)) => open
+            Some(kozo_core::TreeRow::DocRow(d, _, open)) => open || app.is_open_in_any(d.path)
             _ => false
           }
           if active {
@@ -301,6 +301,47 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
         let reveal = headless::hover_reveal(line, more, also=[menu], always=fn() { more.window_w() < 600.0 })
         more.alpha(fn() { if reveal.shown() { 1.0 } else { 0.0 } })
       })
+    }
+    // A document's desktop quick action: open directly in the right split pane.
+    if kind == "d" {
+      let path = fn() -> String {
+        match row() {
+          Some(kozo_core::TreeRow::DocRow(d, _, _)) => d.path
+          _ => ""
+        }
+      }
+      line.show(fn() { line.window_w() >= split_min_w }, fn(sp : view::View) -> Unit {
+        sp.shrink(0.0).width(36.0).height(tree_row_in_h).align_items(view::Along::Middle).justify(view::Lies::Middle)
+        let btn = lg::Button(
+          sp,
+          label_by=fn() {
+            match row() {
+              Some(kozo_core::TreeRow::DocRow(d, _, _)) => "Open \{d.title} in split"
+              _ => "Open in split"
+            }
+          },
+          on_press=fn() {
+            let p = path()
+            if p != "" {
+              if app.available(p) {
+                app.drawer.set(false)
+                app.open_split(path=p)
+              } else {
+                app.notice.set(needs_server)
+              }
+            }
+          },
+          flat=true,
+          ghost=true,
+          height=lg::button_h,
+          pad_x=6.0,
+          children=fn(c : view::View) -> Unit {
+            ignore(icons::icon_node(c, "panel-right", size=15.0, ink=fn() { lg::colors_in(c).content }))
+          },
+        )
+        let reveal = headless::hover_reveal(line, sp, also=[btn])
+        sp.alpha(fn() { if reveal.shown() { 1.0 } else { 0.0 } })
+      }, at_once=true)
     }
     ignore(main)
   })
@@ -392,6 +433,16 @@ fn commands(app : App) -> Array[Command] {
     out.push(Command::{ title: d.title, detail: path, path: true, icon: "file-text", run: fn() { app.open_doc(path) } })
   }
   out.push(Command::{ path: false, title: "New document", detail: "⌘N", icon: "compose", run: fn() { app.new_doc() } })
+  out.push(Command::{
+    path: false,
+    title: if app.split.get() { "Close split view" } else { "Split view" },
+    detail: "⌘⇧\\",
+    icon: "panel-right",
+    run: fn() { app.toggle_split() },
+  })
+  if app.split.get() {
+    out.push(Command::{ path: false, title: "Swap panes", detail: "Split view", icon: "refresh", run: fn() { app.swap_panes() } })
+  }
   for f in kozo_core::font_presets {
     out.push(Command::{ path: false, title: "Font: \{font_label(f)}", detail: "Typography", icon: "pen", run: fn() { app.set_font(f) } })
   }
@@ -505,7 +556,7 @@ fn PaletteBody(
     })
     body.reacts(fn() { app.palette_query.text() }, fn(_q : String) -> Unit { app.palette_at.set(0) }, at_start=false)
     // As tall as a full page of results whatever matches, so the sheet holds still while the query narrows them.
-    let results = body.box(fn(r : view::View) -> Unit { r.min_height(palette_rows.to_double() * 36.6 + 12.0) })
+    let results = body.box(fn(r : view::View) -> Unit { r.min_height(palette_rows.to_double() * 42.0 + 12.0) })
     ignore(lg::liquid_list_node(
       results,
       fn() {
@@ -993,17 +1044,7 @@ fn NewWorkspaceBody(parent : view::View, app~ : App, loc~ : String = "") -> view
 // --- move a document ----------------------------------------------------------------------
 
 fn move_doc(app : App) -> Unit {
-  match app.meta.get() {
-    Some(m) => {
-      let to = kozo_core::trim(app.move_path.text())
-      if to == m.path {
-        app.sheet.set(SheetKind::NoSheet)
-      } else {
-        app.move_doc(to)
-      }
-    }
-    None => ()
-  }
+  app.submit_move()
 }
 
 fn build_move_sheet(root : view::View, app : App) -> Unit {

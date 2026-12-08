@@ -78,8 +78,20 @@
   };
 
   // --- signing in: to the provider's login_url, back to this page (with its invite, if any) ------------------
+  const PENDING_ROUTE_KEY = 'kozo_pending_route';
+  const readPendingRoute = () => {
+    try { return (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(PENDING_ROUTE_KEY)) || ''; } catch (_) { return ''; }
+  };
+  const writePendingRoute = (p) => {
+    try {
+      if (typeof sessionStorage === 'undefined') return;
+      if (p) sessionStorage.setItem(PENDING_ROUTE_KEY, p);
+      else sessionStorage.removeItem(PENDING_ROUTE_KEY);
+    } catch (_) {}
+  };
   const signIn = (url) => {
     if (!url || !url.startsWith('/')) return; // same-site paths only (auth.providers gives them)
+    if (location.pathname && location.pathname.startsWith('/w/')) writePendingRoute(location.pathname);
     const back = location.pathname + location.search;
     location.assign(`${url}${url.includes('?') ? '&' : '?'}return_to=${encodeURIComponent(back)}`);
   };
@@ -93,6 +105,41 @@
     const rest = params.toString();
     history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
   };
+  // Clean path-based URL for the open workspace and focused document: `/w/<workspace>/<doc-path>`.
+  const safeDecode = (s) => { try { return decodeURIComponent(s); } catch (_) { return s; } };
+  const parseRouteObj = (p) => {
+    const segs = (p || '/').split('/').filter(Boolean);
+    if (segs[0] !== 'w' || segs.length < 2) return { ws: '', doc: '' };
+    return { ws: safeDecode(segs[1]), doc: segs.slice(2).map(safeDecode).join('/') };
+  };
+  const parseRoute = (p) => {
+    const r = parseRouteObj(p);
+    return r.ws ? `${r.ws}\n${r.doc}` : '';
+  };
+  let currentRoute = parseRouteObj(location.pathname);
+  const initialRoute = (() => {
+    const fromPath = parseRoute(location.pathname);
+    if (fromPath) {
+      writePendingRoute('');
+      return fromPath;
+    }
+    const saved = readPendingRoute();
+    const fromSaved = parseRoute(saved);
+    if (fromSaved) {
+      writePendingRoute('');
+      currentRoute = parseRouteObj(saved);
+      history.replaceState(null, '', saved + (location.search || '') + (location.hash || ''));
+      return fromSaved;
+    }
+    return '';
+  })();
+  const setRoute = (path) => {
+    if (!path || !path.startsWith('/')) return;
+    currentRoute = parseRouteObj(path);
+    if (path === '/') writePendingRoute('');
+    if (location.pathname === path) return;
+    history.replaceState(null, '', path + (location.search || '') + (location.hash || ''));
+  };
 
   // --- the workspace's events ------------------------------------------------------------------------------
   let events = null;
@@ -102,11 +149,12 @@
     if (events) events.close();
     events = null;
     if (!ws || typeof EventSource !== 'function') return;
-    const source = new EventSource(`/api/v1/workspaces/${encodeURIComponent(ws)}/events`, { withCredentials: true });
+    const evWs = ws;
+    const source = new EventSource(`/api/v1/workspaces/${encodeURIComponent(evWs)}/events`, { withCredentials: true });
     events = source;
     // Each event by its `event:` name (server/src/kozo/events/event.gleam); its data is one JSON object.
     for (const name of ['doc.changed', 'doc.moved', 'doc.deleted', 'folder.moved', 'folder.deleted', 'workspace.changed']) {
-      source.addEventListener(name, (m) => answer({ sse: String(m.data), event: name }));
+      source.addEventListener(name, (m) => answer({ sse: String(m.data), event: name, ws: evWs }));
     }
     // Followed again after a gap: what happened in it went unheard.
     let opened = false;
@@ -143,9 +191,10 @@
     for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
     return btoa(bin);
   };
-  const send = async (f) => {
-    if (!workspace) return;
-    const base = `/api/v1/workspaces/${encodeURIComponent(workspace)}`;
+  const send = async (f, targetWs, uid = 0, targetPath = '') => {
+    const ws = targetWs || workspace;
+    if (!ws) return;
+    const base = `/api/v1/workspaces/${encodeURIComponent(ws)}`;
     const kind = isMedia(f) ? 'upload' : (isZip(f) || isMarkdown(f)) ? 'import' : '';
     if (!kind) return;
     try {
@@ -162,24 +211,29 @@
       }
       // (a large file takes as long as it takes)
       const r = await authed(path, init, (p, i) => fetch(p, { credentials: 'same-origin', ...i }));
-      answer({ [kind]: f.name, status: r.status, body: await r.text() });
+      answer({ [kind]: f.name, ws, uid, target_path: targetPath, status: r.status, body: await r.text() });
     } catch (e) {
-      answer({ [kind]: f.name, status: 0, body: offline(e) });
+      answer({ [kind]: f.name, ws, uid, target_path: targetPath, status: 0, body: offline(e) });
     }
   };
-  const pick = (ws) => {
-    workspace = ws || workspace;
+  const pick = (arg) => {
+    const parts = String(arg || '').split('\n');
+    const pickWs = parts[0] || workspace;
+    const pickUid = parts.length > 1 ? (parseInt(parts[1], 10) || 0) : 0;
+    if (pickWs) workspace = pickWs;
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
     input.accept = 'image/*,video/*,.md,.markdown,.zip';
-    input.onchange = () => { for (const f of input.files || []) send(f); };
+    input.onchange = () => { for (const f of input.files || []) send(f, pickWs, pickUid, ''); };
     input.click();
   };
   window.addEventListener('dragover', (e) => { e.preventDefault(); });
   window.addEventListener('drop', (e) => {
     e.preventDefault();
-    for (const f of (e.dataTransfer && e.dataTransfer.files) || []) send(f);
+    const dropWs = currentRoute.ws || workspace;
+    const dropDoc = currentRoute.doc || '';
+    for (const f of (e.dataTransfer && e.dataTransfer.files) || []) send(f, dropWs, 0, dropDoc);
   });
 
   const saveFile = (name, type, data) => {
@@ -382,6 +436,7 @@
       if (name === 'kozo.answers') return answers.length ? JSON.stringify(answers.splice(0)) : '';
       if (name === 'kozo.origin') return location.origin;
       if (name === 'kozo.invite') return invite;
+      if (name === 'kozo.route') return initialRoute;
       return prior.said ? prior.said(name) : '';
     },
     tell(name, arg) {
@@ -391,6 +446,7 @@
       if (name === 'kozo.pick') return pick(arg);
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken();
+      if (name === 'kozo.route') return setRoute(arg);
       if (name === 'kozo.unsaved') { unsaved = arg === '1'; return; }
       if (name === 'kozo.font') { fontFaces = new Set(String(arg).split(',').map(Number)); return; }
       if (prior.tell) prior.tell(name, arg);
@@ -404,13 +460,13 @@
   // are drawn; a narrow twin (mbface<N>n, OpenType pwid) serves CJK punctuation among Latin.
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = './fonts/kozo-fonts.css';
+  css.href = '/fonts/kozo-fonts.css';
   document.head.appendChild(css);
   // The faces the page in sight draws with (the program's `kozo.font`, App::faces_in_use): 1 sans, 8 serif, 3 mono.
   // All of them until the program first says (a slice arriving before then is measured).
   let fontFaces = new Set([1, 3, 8]);
   const latin = { 1: 'inter-latin-wght-normal.woff2', 8: 'source-serif-4-latin-wght-normal.woff2', 3: 'jetbrains-mono-latin-wght-normal.woff2' };
-  for (const [face, file] of Object.entries(latin)) H.faceAdd && H.faceAdd(+face, `./fonts/${file}`, 0);
+  for (const [face, file] of Object.entries(latin)) H.faceAdd && H.faceAdd(+face, `/fonts/${file}`, 0);
   // CJK beside a Latin 400 reads light: the system's companion is drawn one weight step heavier.
   const cjk = () => {
     if (!H.setCjkFace) return;

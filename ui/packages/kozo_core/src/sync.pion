@@ -837,6 +837,15 @@ pub fn Sync::unread(self : Sync) -> Unit {
   }
 }
 
+///| Only the specific `OpenDoc` request `n` failed: clear `asking` on that entry alone.
+pub fn Sync::unread_one(self : Sync, n : Int) -> Unit {
+  for e in self.all() {
+    if e.asking && e.question == n {
+      e.asking = false
+    }
+  }
+}
+
 ///| A document moved: its words follow it, sent or not.
 pub fn Sync::moved(self : Sync, ws : String, from : String, to : String) -> Unit {
   if from == to {

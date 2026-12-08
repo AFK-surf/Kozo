@@ -184,8 +184,8 @@ pub struct EditDoc {
   ///| What is selected: the one truth of the selection, its head the caret.
   pub mut selection : Selection
   pub mut next_id : Int
-  undo_steps : Array[Step]
-  redo_steps : Array[Step]
+  mut undo_steps : Array[Step]
+  mut redo_steps : Array[Step]
   ///| Bumped by every change (the UI's signal follows it).
   pub mut version : Int
   ///| The version last saved (or loaded): `dirty` compares with it.
@@ -225,6 +225,56 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
   self.put(Caret::{ block: 0, offset: 0 })
   self.version += 1
   self.saved_version = self.version
+}
+
+///| Swaps all document state (blocks, caret, selection, undo/redo stacks, frontmatter, versions) with `other` in place,
+///| preserving both `EditDoc` object identities.
+pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
+  let fm = self.frontmatter
+  let bl = self.blocks
+  let ca = self.caret
+  let se = self.selection
+  let ni = self.next_id
+  let un = self.undo_steps
+  let re = self.redo_steps
+  let ve = self.version
+  let sv = self.saved_version
+  self.frontmatter = other.frontmatter
+  self.blocks = other.blocks
+  self.caret = other.caret
+  self.selection = other.selection
+  self.next_id = other.next_id
+  self.undo_steps = other.undo_steps
+  self.redo_steps = other.redo_steps
+  self.version = other.version
+  self.saved_version = other.saved_version
+  other.frontmatter = fm
+  other.blocks = bl
+  other.caret = ca
+  other.selection = se
+  other.next_id = ni
+  other.undo_steps = un
+  other.redo_steps = re
+  other.version = ve
+  other.saved_version = sv
+}
+
+///| Moves all document state from `other` into `self` in place (preserving `self`'s object identity, undo/redo stacks,
+///| caret and selection) and resets `other` to an empty document without sharing any mutable arrays.
+pub fn EditDoc::take_from(self : EditDoc, other : EditDoc) -> Unit {
+  self.frontmatter = other.frontmatter
+  self.blocks = other.blocks
+  self.caret = other.caret
+  self.selection = other.selection
+  self.next_id = other.next_id
+  self.undo_steps = other.undo_steps
+  self.redo_steps = other.redo_steps
+  self.version = other.version
+  self.saved_version = other.saved_version
+  other.undo_steps = []
+  other.redo_steps = []
+  other.blocks = []
+  other.load("")
 }
 
 fn EditDoc::sourced(self : EditDoc, b : SourcedBlock) -> EditBlock {
