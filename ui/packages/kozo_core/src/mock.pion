@@ -657,7 +657,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       [ApiEvent::DocOpened(d.meta, d.body, used, k)]
     }
-    ApiCmd::WriteDoc(ws, path, md, base, k) => {
+    ApiCmd::WriteDoc(ws, path, md, base, k, auto_rename) => {
       let i = self.live_at(ws, path)
       if i < 0 {
         if base != "" || self.role_in(ws) == "" {
@@ -673,7 +673,43 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       if d.meta.rev != base {
         return [ApiEvent::DocConflict(path, d.meta.rev, d.body, k)]
       }
-      let m = DocMeta::{ path: d.meta.path, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
+      let mut dest = d.meta.path
+      if auto_rename {
+        let parsed_title = trim(EditDoc::open(md).title())
+        if parsed_title != "" {
+          let folder = folder_of(d.meta.path)
+          let slug = slugify(parsed_title)
+          if strip_hex8_suffix(stem_of(d.meta.path)) != slug {
+            let existing_tag = extract_hex8_suffix(stem_of(d.meta.path))
+            let mut tag = if existing_tag != "" {
+              existing_tag
+            } else {
+              content_rev(d.meta.path + ":" + d.meta.rev).slice(0, 8)
+            }
+            let mut candidate = in_folder(folder, "\{slug}-\{tag}.md")
+            let mut attempt = 0
+            while candidate != d.meta.path {
+              let idx = self.find(ws, candidate)
+              if idx < 0 || list[idx].body == md {
+                break
+              }
+              attempt += 1
+              tag = content_rev("\{d.meta.path}:\{d.meta.rev}:\{attempt}").slice(0, 8)
+              candidate = in_folder(folder, "\{slug}-\{tag}.md")
+            }
+            dest = candidate
+          }
+        }
+      }
+      if dest != d.meta.path {
+        for j in 0..<self.shares.length() {
+          if self.shares[j].path == d.meta.path {
+            let sh = self.shares[j]
+            self.shares[j] = Share::{ token: sh.token, path: dest, url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }
+          }
+        }
+      }
+      let m = DocMeta::{ path: dest, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
       list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
       [ApiEvent::DocSaved(m, k)]
     }
@@ -726,7 +762,18 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         return [ApiEvent::Failed(cmd.name(), "a document's path is `<folder>/<name>.md`")]
       }
       if target != from && self.find(ws, target) >= 0 {
-        return [ApiEvent::Failed(cmd.name(), "\{target} already exists")]
+        let folder = folder_of(target)
+        let slug = stem_of(target)
+        let mut k = 2
+        let mut candidate = in_folder(folder, "\{slug}-\{k}.md")
+        while candidate != from && self.find(ws, candidate) >= 0 {
+          k += 1
+          candidate = in_folder(folder, "\{slug}-\{k}.md")
+        }
+        target = candidate
+      }
+      if target == from {
+        return [ApiEvent::DocMoved(ws, from, from, n)]
       }
       let list = self.docs_of(ws)
       let d = list[i]

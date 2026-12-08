@@ -715,11 +715,25 @@ pub fn write(
   base_rev base_rev: Option(String),
   actor actor: String,
 ) -> Result(Doc, DocError) {
+  write_with(ws, path: at, content:, base_rev:, auto_rename: False, actor:)
+}
+
+/// Like `write`, optionally renaming the file in its folder to match the new
+/// document title atomically under the same workspace lock and `base_rev`
+/// check.
+pub fn write_with(
+  ws: Workspace,
+  path at: String,
+  content content: String,
+  base_rev base_rev: Option(String),
+  auto_rename auto_rename: Bool,
+  actor actor: String,
+) -> Result(Doc, DocError) {
   use <- exclusive(ws)
   use at <- result.try(checked(at))
   case read(ws, at), base_rev {
     Ok(current), Some(rev) if rev == current.rev ->
-      replace(ws, current, content, actor)
+      replace_or_rename(ws, current, content, auto_rename, actor)
     Ok(current), _ -> Error(Conflict(current.rev, current.content))
     Error(NotFound), None -> {
       use doc <- result.map(store(ws, at, content))
@@ -728,6 +742,207 @@ pub fn write(
       doc
     }
     Error(e), _ -> Error(e)
+  }
+}
+
+fn is_hex8(s: String) -> Bool {
+  let cps = string.to_utf_codepoints(s)
+  list.length(cps) == 8
+  && list.all(cps, fn(cp) {
+    let n = string.utf_codepoint_to_int(cp)
+    { n >= 48 && n <= 57 } || { n >= 97 && n <= 102 }
+  })
+}
+
+/// If `stem` ends with `-<8 lowercase hex>` (after a non-empty prefix), return
+/// that 8-character hex tag so subsequent auto-renames reuse it.
+fn extract_hex8_suffix(stem: String) -> Option(String) {
+  let len = string.length(stem)
+  case len > 9 {
+    False -> None
+    True ->
+      case string.slice(stem, len - 9, 9) {
+        "-" <> hex ->
+          case is_hex8(hex) {
+            True -> Some(hex)
+            False -> None
+          }
+        _ -> None
+      }
+  }
+}
+
+fn strip_hex8_suffix(stem: String) -> String {
+  case extract_hex8_suffix(stem) {
+    Some(_) -> string.slice(stem, 0, string.length(stem) - 9)
+    None -> stem
+  }
+}
+
+fn hex8(seed: String) -> String {
+  rev_of(<<seed:utf8>>) |> string.slice(0, 8)
+}
+
+fn doc_tag(current_path: String, current_rev: String) -> String {
+  case extract_hex8_suffix(path.stem(current_path)) {
+    Some(tag) -> tag
+    None -> hex8(current_path <> ":" <> current_rev)
+  }
+}
+
+fn choose_rename_dest(
+  ws: Workspace,
+  current_path: String,
+  current_rev: String,
+  folder: String,
+  slug: String,
+  bytes: BitArray,
+) -> Result(String, DocError) {
+  choose_rename_dest_with(
+    ws,
+    current_path,
+    current_rev,
+    folder,
+    slug,
+    bytes,
+    doc_tag(current_path, current_rev),
+    0,
+  )
+}
+
+fn choose_rename_dest_with(
+  ws: Workspace,
+  current_path: String,
+  current_rev: String,
+  folder: String,
+  slug: String,
+  bytes: BitArray,
+  tag: String,
+  attempt: Int,
+) -> Result(String, DocError) {
+  let candidate = path.join(folder, slug <> "-" <> tag <> ".md")
+  case candidate == current_path {
+    True -> Ok(candidate)
+    False ->
+      case ws.storage.stat(candidate) {
+        Error(port.NotFound) -> Ok(candidate)
+        Error(e) -> Error(Storage(e))
+        Ok(_) ->
+          case ws.storage.read_all(candidate) {
+            Ok(existing) if existing == bytes -> Ok(candidate)
+            Error(port.NotFound) -> Ok(candidate)
+            Error(e) -> Error(Storage(e))
+            Ok(_) -> {
+              let next_attempt = attempt + 1
+              let next_tag =
+                hex8(
+                  current_path
+                  <> ":"
+                  <> current_rev
+                  <> ":"
+                  <> int.to_string(next_attempt),
+                )
+              choose_rename_dest_with(
+                ws,
+                current_path,
+                current_rev,
+                folder,
+                slug,
+                bytes,
+                next_tag,
+                next_attempt,
+              )
+            }
+          }
+      }
+  }
+}
+
+fn finish_rename(ws: Workspace, from: String, doc: Doc, actor: String) -> Doc {
+  ws.index.drop([from])
+  ws.index.put(doc)
+  ws.moved([#(from, doc.path)])
+  ws.notify(event.DocMoved(from, doc.path, doc.rev, actor, ws.now_ms()))
+  changed(ws, doc, actor)
+  announce(ws, "doc.moved", actor)
+  doc
+}
+
+fn replace_or_rename(
+  ws: Workspace,
+  current: Doc,
+  content: String,
+  auto_rename: Bool,
+  actor: String,
+) -> Result(Doc, DocError) {
+  case auto_rename {
+    False -> replace(ws, current, content, actor)
+    True -> {
+      let parsed = markdown.parse(content)
+      case markdown.name_of(parsed) {
+        Some(title) -> {
+          let trimmed = string.trim(title)
+          case trimmed == "" {
+            True -> replace(ws, current, content, actor)
+            False -> {
+              let slug = path.slugify(trimmed)
+              case strip_hex8_suffix(path.stem(current.path)) == slug {
+                True -> replace(ws, current, content, actor)
+                False -> {
+                  let bytes = <<content:utf8>>
+                  case bit_array.byte_size(bytes) > max_doc_bytes {
+                    True -> Error(Invalid("the document is larger than 16 MiB"))
+                    False -> {
+                      let folder = path.split(current.path).0
+                      use dest <- result.try(choose_rename_dest(
+                        ws,
+                        current.path,
+                        current.rev,
+                        folder,
+                        slug,
+                        bytes,
+                      ))
+                      case dest == current.path {
+                        True -> replace(ws, current, content, actor)
+                        False -> {
+                          use _ <- result.try(make_folder(
+                            ws,
+                            path.split(dest).0,
+                          ))
+                          use _ <- result.try(
+                            io(ws.storage.write_atomic(dest, bytes)),
+                          )
+                          use stat <- result.try(io(ws.storage.stat(dest)))
+                          use doc <- result.try(doc_of(
+                            dest,
+                            bytes,
+                            stat.mtime_ms,
+                          ))
+                          // Never delete `dest` on a source-delete error: deterministic
+                          // `<slug>-<8hex>.md` makes retries idempotent on the same path.
+                          case ws.storage.delete(current.path) {
+                            Ok(_) ->
+                              Ok(finish_rename(ws, current.path, doc, actor))
+                            Error(port.NotFound) -> Error(NotFound)
+                            Error(del_err) ->
+                              case ws.storage.stat(current.path) {
+                                Error(port.NotFound) ->
+                                  Ok(finish_rename(ws, current.path, doc, actor))
+                                _ -> Error(Storage(del_err))
+                              }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        None -> replace(ws, current, content, actor)
+      }
+    }
   }
 }
 

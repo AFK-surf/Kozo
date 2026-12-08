@@ -110,8 +110,9 @@ test "words typed in an empty workspace make exactly one document and are saved"
   debug_assert(r.app.save.untracked() == SaveState::Saved, "saved")
   r.type_in(0, ", and more")
   r.autosave()
-  debug_assert(r.docs_on_server(ws).length() == 1, "still one document")
-  debug_assert(r.body_on_server(ws, docs[0].path).contains("Hello from an empty page, and more"), "the second burst too")
+  let docs2 = r.docs_on_server(ws)
+  debug_assert(docs2.length() == 1, "still one document")
+  debug_assert(r.body_on_server(ws, docs2[0].path).contains("Hello from an empty page, and more"), "the second burst too")
   lg::assert_apple_ui(r.t, label="kozo_saved_draft")
   r.t.dispose()
 }
@@ -139,7 +140,7 @@ test "words typed while the document is being made, or written, are kept and wri
   r.type_in(0, " fourth")
   r.release()
   r.release()
-  debug_assert(r.body_on_server(ws, docs[0].path) == "First second third fourth\n", r.body_on_server(ws, docs[0].path))
+  debug_assert(r.body_on_server(ws, r.app.open_path()) == "First second third fourth\n", r.body_on_server(ws, r.app.open_path()))
   debug_assert(r.app.save.untracked() == SaveState::Saved && !r.app.doc.dirty(), "saved, truly")
   r.t.dispose()
 }
@@ -160,10 +161,15 @@ test "opening, making or switching away from a document with unsaved words saves
   r.t.frames(20)
   debug_assert(r.body_on_server("ws_personal", open).contains("OPEN-TWO"), "saved before opening another")
   debug_assert(r.app.open_path() == "ideas.md", r.app.open_path())
+  let ideas_rev = match r.app.meta.untracked() {
+    Some(m) => m.rev
+    None => ""
+  }
+  let ideas_renamed = "ideas-switch-three-\{kozo_core::content_rev("ideas.md:" + ideas_rev).slice(0, 8)}.md"
   r.type_in(0, " SWITCH-THREE")
   r.app.switch_workspace("ws_team")
   r.t.frames(20)
-  debug_assert(r.body_on_server("ws_personal", "ideas.md").contains("SWITCH-THREE"), "saved before switching")
+  debug_assert(r.body_on_server("ws_personal", ideas_renamed).contains("SWITCH-THREE"), "saved before switching")
   debug_assert(r.app.workspace.untracked() == "ws_team" && r.app.open_path() == "brief.md", r.app.open_path())
   debug_assert(r.body_on_server("ws_team", "brief.md") == "# Studio brief\n\nShared notes for the team.\n", "the other untouched")
   r.t.dispose()
@@ -289,5 +295,134 @@ test "a folder moved elsewhere while a save of its document is in flight: never 
   debug_assert(r.app.save.untracked() == SaveState::Saved, "saved at the new path")
   let body = r.body_on_server("ws_personal", "essays/paper-and-ink.md")
   debug_assert(body.contains("FIRST") && body.contains("SECOND"), body)
+  r.t.dispose()
+}
+
+test "auto-rename: editing heading updates filename, FolderTree, active meta.path and route_path silently" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "notes/old-note.md", "# Old Note\n\nBody paragraph.\n")
+  let r = rig(server~, first="notes/old-note.md")
+  debug_assert(r.app.open_path() == "notes/old-note.md", r.app.open_path())
+  debug_assert(r.app.route_path() == "/w/ws_personal/notes/old-note.md", r.app.route_path())
+  r.type_in(0, " Revised")
+  r.autosave()
+  let expected = r.app.open_path()
+  debug_assert(
+    expected.starts_with("notes/old-note-revised-") && expected.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(expected)) != "",
+    "active meta.path updated: \{expected}",
+  )
+  debug_assert(r.app.route_path() == "/w/ws_personal/\{expected}", "URL route updated: \{r.app.route_path()}")
+  debug_assert(r.app.notice.untracked() == "", "silent auto-rename shows no toast: \{r.app.notice.untracked()}")
+  let mut in_tree_new = false
+  let mut in_tree_old = false
+  for d in r.app.tree.docs() {
+    if d.path == expected {
+      in_tree_new = true
+    }
+    if d.path == "notes/old-note.md" {
+      in_tree_old = true
+    }
+  }
+  debug_assert(in_tree_new && !in_tree_old, "FolderTree updated to new path")
+  debug_assert(r.body_on_server("ws_personal", expected).contains("# Old Note Revised"), "server has renamed doc")
+  debug_assert(r.body_on_server("ws_personal", "notes/old-note.md") == "", "old path removed on server")
+  lg::assert_apple_ui(r.t, label="kozo_auto_rename_single")
+  r.t.dispose()
+}
+
+test "auto-rename P1-2: clicking Move or Move to trash while WriteDoc(auto_rename=true) is already in flight completes on the renamed path" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "notes/alpha.md", "# Alpha\n\nBody A.\n")
+  server.seed("ws_personal", "notes/beta.md", "# Beta\n\nBody B.\n")
+  let r = rig(server~, first="notes/alpha.md")
+  r.hold.v = true
+  // 1. Edit title and flush so WriteDoc(auto_rename=true) is ALREADY in flight; THEN click manual Move.
+  r.type_in(0, " Renamed")
+  r.app.flush()
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc already in flight")
+  r.app.move_doc("archive/custom-alpha.md")
+  while r.queue.length() > 0 {
+    r.release()
+  }
+  r.t.frames(10)
+  debug_assert(r.app.open_path() == "archive/custom-alpha.md", "manual Move followed renamed path: \{r.app.open_path()}")
+  debug_assert(r.app.notice.untracked() == "Moved to archive/custom-alpha.md.", "manual Move keeps toast: \{r.app.notice.untracked()}")
+  debug_assert(r.body_on_server("ws_personal", "archive/custom-alpha.md").contains("# Alpha Renamed"), "moved with edited title")
+  for d in r.docs_on_server("ws_personal") {
+    debug_assert(!d.path.starts_with("notes/alpha-renamed-"), "intermediate auto-renamed path moved cleanly: \{d.path}")
+  }
+
+  // 2. Open beta.md, edit title, flush so WriteDoc(auto_rename=true) is ALREADY in flight; THEN click Move to trash.
+  r.hold.v = false
+  r.app.open_doc("notes/beta.md")
+  r.t.frames(20)
+  debug_assert(r.app.open_path() == "notes/beta.md", r.app.open_path())
+  r.hold.v = true
+  r.type_in(0, " Trashed")
+  r.app.flush()
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc for beta already in flight")
+  r.app.trash_doc()
+  while r.queue.length() > 0 {
+    r.release()
+  }
+  r.t.frames(10)
+  debug_assert(r.body_on_server("ws_personal", "notes/beta.md") == "", "old beta.md gone")
+  for d in r.docs_on_server("ws_personal") {
+    debug_assert(!d.path.starts_with("notes/beta-trashed-"), "auto-renamed beta-trashed-<8hex>.md trashed cleanly: \{d.path}")
+  }
+  lg::assert_apple_ui(r.t, label="kozo_auto_rename_inflight_after_save")
+  r.t.dispose()
+}
+
+test "auto-rename P1-3: concurrent manual MoveDoc failure does not interfere with another doc's WriteDoc(auto_rename=true) and shows error notice" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "notes/alpha.md", "# Alpha\n\nBody A.\n")
+  let r = rig(server~, first="notes/alpha.md")
+  r.hold.v = true
+  r.type_in(0, " Next")
+  r.app.flush()
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc in flight")
+  // Simulate a failed manual MoveDoc for another document arriving while doc A's WriteDoc is in flight.
+  r.app.on_event(kozo_core::ApiEvent::Failed("doc.move", "no such document"))
+  r.t.frames(4)
+  debug_assert(r.app.notice.untracked() == "no such document", "manual MoveDoc error notice shown: \{r.app.notice.untracked()}")
+  while r.queue.length() > 0 {
+    r.release()
+  }
+  r.t.frames(10)
+  let renamed_a = r.app.open_path()
+  debug_assert(
+    renamed_a.starts_with("notes/alpha-next-") && renamed_a.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(renamed_a)) != "",
+    "doc A still renamed cleanly: \{renamed_a}",
+  )
+  debug_assert(r.body_on_server("ws_personal", renamed_a).contains("# Alpha Next"), "doc A saved at new path")
+  r.t.dispose()
+}
+
+test "auto-rename R6: Move dialog opened while WriteDoc(auto_rename=true) is in flight submits on renamed path and closes sheet" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "notes/alpha.md", "# Alpha\n\nBody A.\n")
+  server.seed("ws_personal", "archive/keep.md", "# Keep\n\nExisting.\n")
+  let r = rig(server~, first="notes/alpha.md")
+  r.hold.v = true
+  r.type_in(0, " Renamed")
+  r.app.flush()
+  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc in flight")
+  r.app.open_move_doc("notes/alpha.md")
+  r.t.frames(4)
+  debug_assert(r.app.sheet.untracked() == SheetKind::Move, "Move sheet is open")
+  r.app.move_folder_selected.set("archive")
+  r.app.submit_move()
+  while r.queue.length() > 0 {
+    r.release()
+  }
+  r.t.frames(10)
+  debug_assert(r.app.open_path() == "archive/alpha.md", "moved to target path: \{r.app.open_path()}")
+  debug_assert(r.app.sheet.untracked() == SheetKind::NoSheet, "Move sheet closed after auto-rename + move")
+  debug_assert(r.body_on_server("ws_personal", "archive/alpha.md").contains("# Alpha Renamed"), "moved with edited title")
+  for d in r.docs_on_server("ws_personal") {
+    debug_assert(!d.path.starts_with("notes/alpha-renamed-"), "intermediate auto-renamed path removed: \{d.path}")
+  }
+  lg::assert_apple_ui(r.t, label="kozo_auto_rename_move_sheet_closes")
   r.t.dispose()
 }

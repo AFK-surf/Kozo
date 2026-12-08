@@ -1918,20 +1918,35 @@ fn line_end_after(s : String, i : Int) -> Int {
 
 // --- frontmatter -------------------------------------------------------------
 
-///| The title: the frontmatter's, else the first heading's words, else "".
-pub fn EditDoc::title(self : EditDoc) -> String {
+///| The explicit title: non-empty frontmatter `title`, else the first H1, else the first heading of any level; `None` if untitled.
+pub fn EditDoc::explicit_title(self : EditDoc) -> Option[String] {
   match self.frontmatter {
     Some(f) => match f.title {
-      Some(t) => return t
+      Some(t) => if t != "" { return Some(t) }
       None => ()
     }
     None => ()
   }
   for b in self.blocks {
     match b.block {
-      Block::Heading(_, t) => if t != "" { return t }
+      Block::Heading(1, t) => if t != "" { return Some(t) }
       _ => ()
     }
+  }
+  for b in self.blocks {
+    match b.block {
+      Block::Heading(_, t) => if t != "" { return Some(t) }
+      _ => ()
+    }
+  }
+  None
+}
+
+///| The title: the frontmatter's, else the first H1's, else the first heading's words, else the first paragraph's words, else "".
+pub fn EditDoc::title(self : EditDoc) -> String {
+  match self.explicit_title() {
+    Some(t) => return t
+    None => ()
   }
   // Else its first line of words, as a reader sees them (the server names it so too: `markdown.name_of`).
   for b in self.blocks {

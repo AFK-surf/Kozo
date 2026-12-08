@@ -126,6 +126,7 @@ pub struct Entry {
   pub ws : String
   pub mut path : String
   pub mut title : String
+  pub mut base_title : String
   pub mut base_rev : String
   pub mut base_body : String
   pub mut local_body : String
@@ -203,6 +204,7 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     ws,
     path,
     title: "",
+    base_title: "",
     base_rev: "",
     base_body: "",
     local_body: "",
@@ -236,7 +238,7 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
 
 ///| The record the host keeps for it.
 pub fn Entry::stored(self : Entry, owner : String) -> StoredDoc {
-  let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_rev\":\{q(self.base_rev)}," +
+  let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_title\":\{q(self.base_title)},\"base_rev\":\{q(self.base_rev)}," +
   "\"dirty\":\{self.dirty},\"pending_create\":\{self.pending_create},\"local_updated_at\":\{self.updated_at}," +
   "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}}"
   let body = "{\"base_body\":\{q(self.base_body)},\"local_body\":\{q(self.local_body)},\"sent\":\{str_array(self.sent)}}"
@@ -265,6 +267,13 @@ fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
   e.base_rev = s(h, "base_rev")
   e.base_body = s(b, "base_body")
   e.local_body = s(b, "local_body")
+  e.base_title = match h.get_str("base_title") {
+    Some(bt) => bt
+    None => {
+      let from_body = if e.base_body != "" { EditDoc::open(e.base_body).title() } else { "" }
+      if from_body != "" { from_body } else { e.title }
+    }
+  }
   e.pending_create = h.get_bool("pending_create") == Some(true)
   e.sent = strs(b, "sent")
   // (what is not on the server is never taken for clean, whatever the record says of itself)

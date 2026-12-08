@@ -39,6 +39,7 @@ struct Flight {
   path : String
   body : String
   birth : Int
+  auto_rename : Bool
   ///| The texts sent before this one and never answered.
   before : Array[String]
 }
@@ -350,7 +351,9 @@ pub fn Sync::opened(self : Sync, ws : String, m : DocMeta, body : String) -> Ent
     None => ()
   }
   let e = self.entry(ws, m.path)
+  let body_title = EditDoc::open(body).title()
   e.title = m.title
+  e.base_title = if body_title != "" { body_title } else { m.title }
   e.base_rev = m.rev
   e.base_body = body
   e.local_body = body
@@ -399,6 +402,46 @@ fn Sync::release(self : Sync, e : Entry) -> Unit {
 
 // --- sending ------------------------------------------------------------------------
 
+///| Extracts a trailing `-<8 lowercase hex>` tag from a filename stem if present, else `""`.
+pub fn extract_hex8_suffix(stem : String) -> String {
+  let n = stem.length()
+  if n <= 9 || stem.code_unit_at(n - 9) != 45 {
+    return ""
+  }
+  for i in (n - 8)..<n {
+    let c = stem.code_unit_at(i)
+    let ok = (c >= 48 && c <= 57) || (c >= 97 && c <= 102)
+    if !ok {
+      return ""
+    }
+  }
+  stem.slice(n - 8, n)
+}
+
+///| Strips a trailing `-<8 lowercase hex>` tag from a filename stem when present.
+pub fn strip_hex8_suffix(stem : String) -> String {
+  if extract_hex8_suffix(stem) != "" {
+    stem.slice(0, stem.length() - 9)
+  } else {
+    stem
+  }
+}
+
+///| Whether saving `body` for existing document `e` should atomically rename its file in the same folder.
+fn should_auto_rename(e : Entry, body : String) -> Bool {
+  if e.pending_create || e.base_rev == "" {
+    return false
+  }
+  let next_explicit = EditDoc::open(body).explicit_title()
+  let base_explicit = EditDoc::open(e.base_body).explicit_title()
+  match (base_explicit, next_explicit) {
+    (_, Some(next)) => trim(next) != "" && slugify(next) != slugify(e.base_title)
+    (Some(_), None) => false
+    (None, None) =>
+    trim(e.title) != "" && slugify(e.title) != slugify(e.base_title) && (e.base_body == "" || strip_hex8_suffix(stem_of(e.path)) == slugify(e.base_title))
+  }
+}
+
 ///| Sends `e` now if it has unsent words and nothing is out (else it is sent after what is).
 pub fn Sync::push(self : Sync, e : Entry) -> Unit {
   if !e.dirty {
@@ -414,6 +457,8 @@ pub fn Sync::push(self : Sync, e : Entry) -> Unit {
       self.rename(e, wanted)
     }
   }
+  let want_auto = should_auto_rename(e, e.local_body)
+  let auto_rename = want_auto && strip_hex8_suffix(stem_of(e.path)) != slugify(e.title)
   let before = e.sent.copy()
   if !e.sent.contains(e.local_body) {
     e.sent.push(e.local_body)
@@ -425,10 +470,10 @@ pub fn Sync::push(self : Sync, e : Entry) -> Unit {
   e.hold = 0L
   e.due = false
   let n = self.number()
-  self.flight = Some(Flight::{ n, entry: e, path: e.path, body: e.local_body, birth: e.birth, before })
+  self.flight = Some(Flight::{ n, entry: e, path: e.path, body: e.local_body, birth: e.birth, auto_rename, before })
   // On the device first (handed over before the request is).
   self.commit()
-  self.out.push(SyncOut::Send(ApiCmd::WriteDoc(e.ws, e.path, e.local_body, e.base_rev, n)))
+  self.out.push(SyncOut::Send(ApiCmd::WriteDoc(e.ws, e.path, e.local_body, e.base_rev, n, auto_rename)))
 }
 
 ///| Sends the next document with unsent words, unless one is out. The one in the editor waits for its moment (a pause
@@ -505,7 +550,15 @@ pub fn Sync::saved(self : Sync, m : DocMeta, n : Int) -> Unit {
   // (another document by now: this one was left to what it was)
   if e.birth == f.birth {
     let made = e.pending_create
+    let body_title = EditDoc::open(f.body).title()
     self.based(e, m.rev, f.body)
+    let renamed = m.path != "" && m.path != f.path && e.path == f.path
+    if renamed {
+      self.follow(e, m.path)
+    }
+    if made || f.auto_rename || renamed || (body_title != "" && slugify(body_title) == slugify(strip_hex8_suffix(stem_of(e.path)))) {
+      e.base_title = if body_title != "" { body_title } else if m.title != "" { m.title } else { e.title }
+    }
     e.tries = 0
     self.touch(e)
     if made {
@@ -570,6 +623,10 @@ fn Sync::resolve(self : Sync, e : Entry, rev : String, remote : String, before :
   let ours = if e.pending_create { remote != "" && before.contains(remote) } else { e.sent.contains(remote) || (remote != "" && e.kin && e.kept_n >= 0 && remote == e.kept_body) }
   if ours {
     self.based(e, rev, remote)
+    let rt = EditDoc::open(remote).title()
+    if rt != "" {
+      e.base_title = rt
+    }
     return
   }
   if e.pending_create {
@@ -584,13 +641,22 @@ fn Sync::resolve(self : Sync, e : Entry, rev : String, remote : String, before :
       let changed = text != e.local_body
       e.local_body = text
       self.based(e, rev, remote)
+      let rt = EditDoc::open(remote).title()
+      if rt != "" {
+        e.base_title = rt
+      }
       if changed {
+        let mt = EditDoc::open(text).title()
+        if mt != "" {
+          e.title = mt
+        }
         self.out.push(SyncOut::Text(e))
       }
     }
     Merge3::Conflict(_, _) => {
       let o = self.entry(e.ws, e.path)
       o.title = e.title
+      o.base_title = o.title
       o.base_rev = rev
       o.base_body = remote
       o.local_body = remote
@@ -626,6 +692,7 @@ fn Sync::part(self : Sync, e : Entry, o : Entry) -> Unit {
 fn Sync::reborn(self : Sync, e : Entry) -> Unit {
   ignore(self)
   e.birth += 1
+  e.base_title = ""
   e.base_rev = ""
   e.base_body = ""
   e.sent = []
@@ -824,6 +891,10 @@ pub fn Sync::reread(self : Sync, e : Entry, m : DocMeta, body : String, n : Int)
     return
   }
   self.resolve(e, m.rev, body, e.sent)
+  if !e.pending_create {
+    let body_title = EditDoc::open(body).title()
+    e.base_title = if body_title != "" { body_title } else { m.title }
+  }
   if !e.dirty {
     e.title = m.title
   }
@@ -852,7 +923,13 @@ pub fn Sync::moved(self : Sync, ws : String, from : String, to : String) -> Unit
     return
   }
   match self.find(ws, from) {
-    Some(e) => self.follow(e, to)
+    Some(e) => {
+      self.follow(e, to)
+      if !e.dirty {
+        e.base_title = e.title
+        self.touch(e)
+      }
+    }
     None => self.uncache(ws, from)
   }
 }
@@ -1275,6 +1352,7 @@ fn Sync::base_from(self : Sync, e : Entry, t : Entry) -> Unit {
   ignore(self)
   e.base_rev = t.base_rev
   e.base_body = t.base_body
+  e.base_title = t.base_title
   e.pending_create = t.pending_create
   e.auto_named = t.auto_named
   e.wanted = t.wanted

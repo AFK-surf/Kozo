@@ -142,7 +142,7 @@ test "sync_status: desktop (1280x800) shows truthful Unsaved -> Local -> Saving 
 
   // Simulate server refusal -> Failed, then activate the Role::Button retry control to trigger immediate retry.
   let write_n = match r.net_q[r.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   r.net_q.clear()
@@ -268,7 +268,7 @@ test "sync_status: phone (390x844) renders in top safe band with zero island ove
   r.app.flush()
   r.t.frames(4)
   let write_n = match r.net_q[r.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   r.net_q.clear()
@@ -347,7 +347,7 @@ test "sync_status: P1-4 clicking retry on document A only hurries document A and
   r.t.type_text(" doc A edit")
   r.t.frames(110, ms=16.0)
   let write_n = match r.net_q[r.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, path, _, _, n) => {
+    kozo_core::ApiCmd::WriteDoc(_, path, _, _, n, _) => {
       debug_assert(path == "notes/paper-and-ink.md", "initial write is for doc A: \{path}")
       n
     }
@@ -363,7 +363,7 @@ test "sync_status: P1-4 clicking retry on document A only hurries document A and
   r.t.frames(4)
   debug_assert(r.net_q.length() == 1, "exactly one WriteDoc enqueued: \{r.net_q.length()}")
   match r.net_q[0].0 {
-    kozo_core::ApiCmd::WriteDoc(_, path, _, _, _) => debug_assert(path == "notes/paper-and-ink.md", "retried write must be doc A, not doc B: \{path}")
+    kozo_core::ApiCmd::WriteDoc(_, path, _, _, _, _) => debug_assert(path == "notes/paper-and-ink.md", "retried write must be doc A, not doc B: \{path}")
     _ => debug_assert(false, "expected WriteDoc for doc A")
   }
   debug_assert(b_entry.hold == hold_until, "doc B's cross-tab hold/backoff must remain untouched: \{b_entry.hold} vs \{hold_until}")
@@ -380,7 +380,7 @@ test "sync_status: broken device store + online 403 refusal enters FailedOnly (n
   rd.t.type_text(" unkept refused")
   rd.t.frames(110, ms=16.0)
   let wn_d = match rd.net_q[rd.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   rd.net_q.clear()
@@ -404,7 +404,7 @@ test "sync_status: broken device store + online 403 refusal enters FailedOnly (n
   rp.t.type_text(" phone unkept refused")
   rp.t.frames(110, ms=16.0)
   let wn_p = match rp.net_q[rp.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   rp.net_q.clear()

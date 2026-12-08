@@ -259,7 +259,7 @@ test "a document the server refuses never keeps anyone signed in; the words wait
   r.type_in(1, "我写的。")
   r.autosave()
   let n = match r.queue[r.queue.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   r.queue.clear()
@@ -270,7 +270,7 @@ test "a document the server refuses never keeps anyone signed in; the words wait
   r.app.sign_out()
   r.t.frames(5)
   let again = match r.queue[r.queue.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
     _ => 0
   }
   r.queue.clear()
