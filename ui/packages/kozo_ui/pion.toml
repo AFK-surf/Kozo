@@ -5,6 +5,7 @@ license = "MIT"
 
 [dependencies]
 kozo_core = { path = "../kozo_core" }
+glass = { workspace = true }
 headless = { workspace = true }
 hostapi = { workspace = true }
 icons = { workspace = true }

@@ -37,17 +37,68 @@ def parse_invar_artifacts(text: str) -> dict[tuple[str, str], str]:
     raise ValueError("ARTIFACTS tuple not found in fetch-android-compile-jars.py")
 
 
-def parse_gradle_deps(text: str) -> dict[tuple[str, str], str]:
+def strip_kotlin_comments(text: str) -> str:
+    """Strip Kotlin // line comments and /* ... */ (nested) block comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = text[i]
+                out.append(c)
+                i += 1
+                if c == '\\' and i < n:
+                    out.append(text[i])
+                    i += 1
+                elif c == '"':
+                    break
+        elif ch == '/' and i + 1 < n and text[i + 1] == '/':
+            i += 2
+            while i < n and text[i] != '\n':
+                i += 1
+        elif ch == '/' and i + 1 < n and text[i + 1] == '*':
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if text[i] == '/' and i + 1 < n and text[i + 1] == '*':
+                    depth += 1
+                    i += 2
+                elif text[i] == '*' and i + 1 < n and text[i + 1] == '/':
+                    depth -= 1
+                    i += 2
+                else:
+                    if text[i] == '\n':
+                        out.append('\n')
+                    i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def parse_gradle_deps(text: str) -> tuple[dict[tuple[str, str], str], list[str]]:
+    cleaned = strip_kotlin_comments(text)
     out: dict[tuple[str, str], str] = {}
-    for m in IMPL_RE.finditer(text):
-        out[(m.group(1), m.group(2))] = m.group(3)
-    return out
+    errors: list[str] = []
+    for m in IMPL_RE.finditer(cleaned):
+        key = (m.group(1), m.group(2))
+        ver = m.group(3)
+        if key in out:
+            errors.append(
+                f"duplicate dependency {key[0]}:{key[1]} ({out[key]} and {ver}) in android/invar/build.gradle.kts"
+            )
+        else:
+            out[key] = ver
+    return out, errors
 
 
 def check_texts(gradle_text: str, invar_text: str) -> list[str]:
     want = parse_invar_artifacts(invar_text)
-    got = parse_gradle_deps(gradle_text)
-    errors: list[str] = []
+    got, errors = parse_gradle_deps(gradle_text)
     for key, ver in sorted(want.items()):
         if key in TRANSITIVE_IN_GRADLE:
             continue
@@ -86,6 +137,27 @@ dependencies {
     missing_gradle = '\n'.join(l for l in good_gradle.splitlines() if "webkit" not in l)
     errs2 = check_texts(missing_gradle, invar_sample)
     assert any("missing androidx.webkit:webkit:1.14.0" in e for e in errs2), errs2
+    # Line-commented dependency must not satisfy required artifact.
+    line_comment_gradle = good_gradle.replace(
+        'implementation("androidx.webkit:webkit:1.14.0")',
+        '// implementation("androidx.webkit:webkit:1.14.0")',
+    )
+    errs3 = check_texts(line_comment_gradle, invar_sample)
+    assert any("missing androidx.webkit:webkit:1.14.0" in e for e in errs3), errs3
+    # Block-commented dependency must not satisfy required artifact.
+    block_comment_gradle = good_gradle.replace(
+        'implementation("androidx.webkit:webkit:1.14.0")',
+        '/* implementation("androidx.webkit:webkit:1.14.0") */',
+    )
+    errs4 = check_texts(block_comment_gradle, invar_sample)
+    assert any("missing androidx.webkit:webkit:1.14.0" in e for e in errs4), errs4
+    # Duplicate (group, artifact) declaration must be rejected instead of last-write-wins.
+    dup_gradle = good_gradle.replace(
+        'implementation("androidx.webkit:webkit:1.14.0")',
+        'implementation("androidx.webkit:webkit:1.12.1")\n    implementation("androidx.webkit:webkit:1.14.0")',
+    )
+    errs5 = check_texts(dup_gradle, invar_sample)
+    assert any("duplicate dependency androidx.webkit:webkit" in e for e in errs5), errs5
     print("check-android-deps self-test: ok")
     return 0
 

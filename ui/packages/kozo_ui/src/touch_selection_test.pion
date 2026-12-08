@@ -1,0 +1,283 @@
+// Touch selection Phase 2: dual selection handles, iOS 27 optical loupe (`ui::finger_reads`),
+// single-layer Liquid Glass floating editing bar (`lg::lg_edit_bar`), Android 45° caret teardrop,
+// cross-paragraph / cross-atom handle dragging & crossover, and zero idle glass overhead.
+
+import "hostapi"
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+///| Phone-sized touch Tester (390×844, Pointing::Finger) with `md` loaded.
+fn writing_touch(md : String, feel~ : Int = 1) -> (ui::Tester, App) {
+  let (app, _) = mock_app()
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_app(root, app) },
+    w=390.0,
+    h=844.0,
+    pointing=ui::Pointing::Finger,
+    theme=lg::ui_theme,
+  )
+  ui::feel_as(feel)
+  t.frames(20)
+  app.doc.load(md)
+  app.refresh()
+  t.frames(5)
+  (t, app)
+}
+
+test "touch_phase2: long-press selects word, loupe activates during drag and clears on release, edit bar passes glass audit and keeps vanishing chrome hidden" {
+  let (t, app) = writing_touch("Alpha beta gamma\n\nSecond paragraph words\n", feel=1)
+  // Hide top chrome first (simulating typing) so we also verify PR #29 vanishing top bar never flashes.
+  app.chrome.set(false)
+  t.frames(12)
+  debug_assert(!app.chrome.untracked(), "chrome hidden before touch")
+
+  let (x0, y0, _, h0) = rect_of_block(app, 0)
+  let lp_x = x0 + 22.0
+  let lp_y = y0 + h0 / 2.0
+  t.press_at(lp_x, lp_y)
+  t.frames(35, ms=16.0)
+
+  let (lo, hi) = sel_ends(app)
+  debug_assert(lo.block == 0 && hi.block == 0 && hi.offset > lo.offset, "long-press selected a word: \{lo.offset}..\{hi.offset}")
+  debug_assert(ui::finger_reads() is Some(_), "optical loupe active during long-press word drag")
+  debug_assert(!app.chrome.untracked(), "long-press did not flash vanishing chrome")
+
+  t.release(lp_x, lp_y)
+  t.frames(3)
+  debug_assert(ui::finger_reads() is None, "optical loupe cleared on release")
+  let fm = match ui::field_menu_now() {
+    Some(m) => m
+    None => {
+      debug_assert(false, "floating edit bar should open after long-press release")
+      return
+    }
+  }
+  debug_assert(fm.selected && (fm.can & hostapi::text_menu_copy) != 0 && (fm.can & hostapi::text_menu_cut) != 0, "edit bar exposes Cut and Copy")
+  debug_assert(t.query(view::Role::Button, label="Cut") is Some(_), "Cut button rendered")
+  debug_assert(t.query(view::Role::Button, label="Copy") is Some(_), "Copy button rendered")
+  debug_assert(t.query(view::Role::Button, label="Paste") is Some(_), "Paste button rendered")
+  debug_assert(t.query(view::Role::Button, label="Select All") is Some(_), "Select All button rendered")
+  debug_assert(!app.chrome.untracked(), "opening edit bar did not flash vanishing chrome")
+  lg::assert_no_nested_glass(t, label="kozo_touch_phase2_edit_bar")
+  lg::assert_apple_ui(t, label="kozo_touch_phase2_edit_bar")
+
+  ui::feel_as(-1)
+  t.dispose()
+}
+
+test "touch_phase2: drag handles across paragraphs and atoms (divider and image), crossover without collapse, reopen edit bar" {
+  let md = "Alpha first line\n\n---\n\n![cap](assets/aa/aa.png)\n\nOmega last line\n"
+  let (t, app) = writing_touch(md, feel=1)
+  let (x0, y0, _, h0) = rect_of_block(app, 0)
+  let (x3, y3, _, h3) = rect_of_block(app, 3)
+
+  // Long-press on "Alpha" in block 0.
+  let lp_x = x0 + 20.0
+  let lp_y = y0 + h0 / 2.0
+  t.press_at(lp_x, lp_y)
+  t.frames(35, ms=16.0)
+  t.release(lp_x, lp_y)
+  t.frames(3)
+
+  let fm0 = match ui::field_menu_now() {
+    Some(m) => m
+    None => {
+      debug_assert(false, "edit menu open after long-press")
+      return
+    }
+  }
+  // Grab iOS end handle (bottom-right of selection rect) and drag across Divider (block 1) and Image (block 2) into block 3.
+  let eh_x = fm0.x + fm0.w
+  let eh_y = fm0.y + fm0.h + 5.0
+  t.press_at(eh_x, eh_y)
+  t.frames(2)
+  debug_assert(ui::field_menu_now() is None, "edit bar dismissed while dragging handle")
+  debug_assert(ui::finger_reads() is Some(_), "optical loupe active while dragging end handle")
+
+  let drag_x = x3 + 52.0
+  let drag_y = y3 + h3 / 2.0
+  t.hold_move(drag_x, drag_y)
+  t.frames(2)
+  let (lo1, hi1) = sel_ends(app)
+  debug_assert(lo1.block == 0 && hi1.block == 3 && hi1.offset > 0, "end handle crossed divider & image into block 3: \{lo1.block}..\{hi1.block}:\{hi1.offset}")
+  debug_assert(ui::finger_reads() is Some(_), "loupe stays active while dragging across atoms")
+  lg::assert_no_nested_glass(t, label="kozo_touch_phase2_loupe_drag")
+
+  t.release(drag_x, drag_y)
+  t.frames(3)
+  debug_assert(ui::finger_reads() is None, "loupe cleared on handle release")
+  debug_assert(ui::field_menu_now() is Some(_), "edit bar reopened on handle release")
+
+  // Now grab start handle (top-left of block 0 selection) and drag past the fixed end into the tail of block 3 -> smooth crossover!
+  let sh_x = fm0.x
+  let sh_y = fm0.y - 5.0
+  t.press_at(sh_x, sh_y)
+  t.frames(2)
+  debug_assert(ui::finger_reads() is Some(_), "loupe active while dragging start handle")
+  // Drag right onto the fixed end first: must not collapse to empty.
+  t.hold_move(drag_x, drag_y)
+  t.frames(2)
+  debug_assert(app.doc.has_selection(), "dragging start handle onto fixed end never collapses selection")
+  // Drag past the fixed end toward the end of block 3 -> smooth crossover.
+  t.hold_move(x3 + 220.0, drag_y)
+  t.frames(2)
+  let (lo2, hi2) = sel_ends(app)
+  debug_assert(lo2.block == 3 && hi2.block == 3 && hi2.offset > lo2.offset, "start handle crossed over end cleanly: \{lo2.block}:\{lo2.offset}..\{hi2.block}:\{hi2.offset}")
+  t.release(x3 + 220.0, drag_y)
+  t.frames(3)
+  debug_assert(ui::field_menu_now() is Some(_), "edit bar reopened after crossover release")
+  lg::assert_apple_ui(t, label="kozo_touch_phase2_crossover")
+
+  ui::feel_as(-1)
+  t.dispose()
+}
+
+test "touch_phase2: edit bar Select All, Copy, Cut, Paste (multi-paragraph with spacing), caret tap toggle and outside dismiss" {
+  let md = "Alpha first\n\nBeta second\n\nGamma third\n"
+  let (t, app) = writing_touch(md, feel=1)
+  let (x0, y0, _, h0) = rect_of_block(app, 0)
+
+  // Long-press on block 0 to open edit bar.
+  t.press_at(x0 + 20.0, y0 + h0 / 2.0)
+  t.frames(35, ms=16.0)
+  t.release(x0 + 20.0, y0 + h0 / 2.0)
+  t.frames(3)
+  debug_assert(ui::field_menu_now() is Some(_), "edit bar open")
+
+  // 1. Select All: selects all 3 blocks and keeps selection + edit bar open.
+  t.click(view::Role::Button, label="Select All")
+  t.frames(3)
+  let (lo_all, hi_all) = sel_ends(app)
+  debug_assert(lo_all == kozo_core::Caret::{ block: 0, offset: 0 } && hi_all.block == 2, "Select All selected whole doc: \{lo_all.block}..\{hi_all.block}")
+  debug_assert(ui::field_menu_now() is Some(_), "Select All keeps edit bar open")
+
+  // 2. Copy: copies cross-block Markdown, dismisses bar, collapses caret to hi.
+  t.click(view::Role::Button, label="Copy")
+  t.frames(3)
+  debug_assert(t.clipboard() == "Alpha first\n\nBeta second\n\nGamma third", "Copy put full Markdown on clipboard: \{t.clipboard()}")
+  debug_assert(ui::field_menu_now() is None, "Copy dismissed edit bar")
+  debug_assert(!app.doc.has_selection() && app.doc.caret == hi_all, "Copy collapsed caret to hi")
+
+  // 3. Single tap on collapsed caret toggles Paste/Select All menu; tapping outside dismisses it.
+  let (cx, cy, _, ch) = match app.doc_surface.caret_rect() {
+    Some(r) => r
+    None => {
+      debug_assert(false, "caret rect available after Copy")
+      return
+    }
+  }
+  pause(t)
+  t.tap(cx, cy + ch / 2.0)
+  t.frames(3)
+  let fm_caret = match ui::field_menu_now() {
+    Some(m) => m
+    None => {
+      debug_assert(false, "tap on collapsed caret opened Paste menu")
+      return
+    }
+  }
+  debug_assert(!fm_caret.selected && (fm_caret.can & hostapi::text_menu_paste) != 0 && (fm_caret.can & hostapi::text_menu_copy) == 0, "collapsed caret menu has Paste, no Copy")
+  debug_assert(t.query(view::Role::Button, label="Paste") is Some(_), "Paste button shown")
+  debug_assert(t.query(view::Role::Button, label="Copy") is None, "Copy button hidden on collapsed caret")
+
+  // Tap outside (bottom blank paper area) dismisses edit bar.
+  pause(t)
+  t.tap(195.0, 760.0)
+  t.frames(3)
+  debug_assert(ui::field_menu_now() is None, "tapping outside dismissed edit bar")
+
+  // 4. Long-press again -> Select All -> Cut -> Paste multi-paragraph with paragraph spacing.
+  pause(t)
+  let (nx0, ny0, _, nh0) = rect_of_block(app, 0)
+  t.press_at(nx0 + 20.0, ny0 + nh0 / 2.0)
+  t.frames(35, ms=16.0)
+  t.release(nx0 + 20.0, ny0 + nh0 / 2.0)
+  t.frames(3)
+  t.click(view::Role::Button, label="Select All")
+  t.frames(3)
+  t.click(view::Role::Button, label="Cut")
+  t.frames(3)
+  debug_assert(t.clipboard() == "Alpha first\n\nBeta second\n\nGamma third", "Cut copied full Markdown")
+  debug_assert(app.doc.blocks.length() == 1 && app.doc.blocks[0].text() == "", "Cut cleared doc: \{app.doc.to_markdown()}")
+  debug_assert(ui::field_menu_now() is None, "Cut dismissed edit bar")
+
+  // Tap collapsed caret -> Paste multi-paragraph text.
+  let (cx2, cy2, _, ch2) = match app.doc_surface.caret_rect() {
+    Some(r) => r
+    None => {
+      debug_assert(false, "caret rect available after Cut")
+      return
+    }
+  }
+  pause(t)
+  t.tap(cx2 + 40.0, cy2 + ch2 / 2.0)
+  t.frames(3)
+  debug_assert(ui::field_menu_now() is Some(_), "caret tap reopened Paste menu")
+  t.clipboard_gives("First pasted\nSecond pasted")
+  t.click(view::Role::Button, label="Paste")
+  t.frames(5)
+  debug_assert(app.doc.blocks.length() == 2, "multi-paragraph paste created 2 blocks: \{app.doc.blocks.length()}")
+  debug_assert(app.doc.blocks[0].text() == "First pasted" && app.doc.blocks[1].text() == "Second pasted", "pasted text matched")
+  let r0 = rect_of_block(app, 0)
+  let r1 = rect_of_block(app, 1)
+  let line = type_of(app.font.untracked()).line
+  let gap = r1.1 - (r0.1 + r0.3)
+  debug_assert(gap >= line * 0.8, "paragraph spacing preserved after touch Paste: \{gap} < \{line * 0.8}")
+  lg::assert_apple_ui(t, label="kozo_touch_phase2_edit_actions")
+
+  ui::feel_as(-1)
+  t.dispose()
+}
+
+test "touch_phase2: Android feel (feel=2) single-caret 45-degree teardrop handle drag across paragraphs" {
+  let (t, app) = writing_touch("First line alpha\n\nSecond line beta\n", feel=2)
+  let (x0, y0, _, h0) = rect_of_block(app, 0)
+  let (x1, y1, _, h1) = rect_of_block(app, 1)
+
+  // Tap block 0 -> places collapsed caret and shows Android caret teardrop handle below caret.
+  t.tap(x0 + 30.0, y0 + h0 / 2.0)
+  t.frames(3)
+  debug_assert(!app.doc.has_selection() && app.doc.caret.block == 0, "caret placed in block 0")
+  let (cx, cy, _, ch) = match app.doc_surface.caret_rect() {
+    Some(r) => r
+    None => {
+      debug_assert(false, "caret rect present")
+      return
+    }
+  }
+  // Grab Android caret teardrop handle (below caret foot) and drag down into block 1.
+  let ch_x = cx
+  let ch_y = cy + ch + 10.0
+  t.press_at(ch_x, ch_y)
+  t.frames(2)
+  debug_assert(ui::finger_reads() is Some(_), "Android caret handle drag activates loupe")
+  t.hold_move(x1 + 55.0, y1 + h1 / 2.0 + 10.0)
+  t.frames(2)
+  debug_assert(!app.doc.has_selection() && app.doc.caret.block == 1 && app.doc.caret.offset > 0, "Android caret handle moved caret into block 1: \{app.doc.caret.block}:\{app.doc.caret.offset}")
+  t.release(x1 + 55.0, y1 + h1 / 2.0 + 10.0)
+  t.frames(3)
+  debug_assert(ui::finger_reads() is None, "Android caret handle release cleared loupe")
+  lg::assert_apple_ui(t, label="kozo_touch_phase2_android_caret")
+
+  ui::feel_as(-1)
+  t.dispose()
+}
+
+test "touch_phase2: idle state mounts zero extra glass (only the two top bar islands when chrome shown, zero when hidden)" {
+  let (t, app) = writing_touch("Quiet paper\n", feel=1)
+  debug_assert(ui::field_menu_now() is None && ui::finger_reads() is None, "idle: no edit bar, no loupe")
+  // With chrome visible on a phone: only the two top bar pill islands draw glass (2).
+  let glass_chrome = t.drawn_glass().length()
+  debug_assert(glass_chrome == 2, "idle with chrome visible has exactly 2 glass islands, got \{glass_chrome}")
+  // With chrome hidden: zero glass drawn anywhere on screen.
+  app.chrome.set(false)
+  t.frames(30)
+  let glass_hidden = t.drawn_glass().length()
+  debug_assert(glass_hidden == 0, "idle with chrome hidden has 0 glass, got \{glass_hidden}")
+  lg::assert_apple_ui(t, label="kozo_touch_phase2_idle_glass")
+
+  ui::feel_as(-1)
+  t.dispose()
+}

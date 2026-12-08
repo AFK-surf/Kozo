@@ -23,31 +23,38 @@ rev = "1810d97be2f8ab2a61c05554fd83060c594729b6"
 subdir = "packages/dmath"
 
 [[package]]
+name = "glass"
+git = "https://github.com/AFK-surf/invar.git"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+subdir = "packages/glass"
+
+[[package]]
 name = "headless"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/headless"
 
 [[package]]
 name = "host_web"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/host_web"
 
 [[package]]
 name = "hostapi"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/hostapi"
 
 [[package]]
 name = "icons"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/icons"
 
 [[package]]
@@ -67,15 +74,15 @@ subdir = "packages/json"
 [[package]]
 name = "lg"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/lg"
 
 [[package]]
 name = "motion"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/motion"
 
 [[package]]
@@ -88,8 +95,8 @@ subdir = "packages/ordered_collections"
 [[package]]
 name = "player"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/player"
 
 [[package]]
@@ -102,15 +109,15 @@ subdir = "packages/png"
 [[package]]
 name = "signals"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/signals"
 
 [[package]]
 name = "text"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/text"
 
 [[package]]
@@ -123,8 +130,8 @@ subdir = "packages/thumbhash"
 [[package]]
 name = "ui"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/ui"
 
 [[package]]
@@ -144,8 +151,8 @@ subdir = "packages/utf16"
 [[package]]
 name = "view"
 git = "https://github.com/AFK-surf/invar.git"
-ref = "rev:a64dfe91521e5170156d8a78e888fc4252dbc68c"
-rev = "a64dfe91521e5170156d8a78e888fc4252dbc68c"
+ref = "rev:2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
+rev = "2cd945cfd4c8a951eccafe1a1f37641c0a59b484"
 subdir = "packages/view"
 
 [[package]]

@@ -36,6 +36,10 @@ struct Shot {
   story : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit]
   ///| Device pixels per point.
   scale : Double
+  ///| Host platform (0: desktop, 1: iOS touch, 2: Android touch).
+  platform : Int
+  ///| Optional frame index to capture mid-script (e.g. while dragging a handle with the optical loupe active).
+  frame : Option[Int]
 }
 
 let essay : String = "notes/essays/on-quiet-tools.md"
@@ -215,8 +219,10 @@ fn shot(
   seed~ : (kozo_core::MockServer) -> Unit = no_seed,
   story~ : Array[(kozo_ui::App, kozo_core::MockServer) -> Unit] = [],
   scale~ : Double = 2.0,
+  platform~ : Int = 0,
+  frame~ : Option[Int] = None,
 ) -> Shot {
-  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed, story, scale }
+  Shot::{ name, w, h, theme, font, set, later, script, signed_out, native, origin, password, seed, story, scale, platform, frame }
 }
 
 ///| A 200-block document of mixed CJK and English (headings, lists, quotes, numbered items), the editor's
@@ -396,6 +402,27 @@ fn shots() -> Array[Shot] {
   out.push(shot("android-password-Sepia", 390.0, 844.0, sepia, serif, signed_out=true, native=true, origin="https://kozo.example.com", password=true, set=wrong_password))
   out.push(shot("phone-password-Light", 390.0, 844.0, light, serif, signed_out=true, password=true))
   out.push(shot("phone-Light", 390.0, 844.0, light, serif))
+  out.push(shot(
+    "phone-touch-edit-bar",
+    390.0,
+    844.0,
+    light,
+    serif,
+    set=writing_rhythm,
+    platform=1,
+    script="wait 400\nholdon 550 70 155 320 @88,210\nwait 180",
+  ))
+  out.push(shot(
+    "phone-touch-loupe",
+    390.0,
+    844.0,
+    light,
+    serif,
+    set=writing_rhythm,
+    platform=1,
+    script="wait 400\nholdon 550 70 155 360 @88,210\nwait 100",
+    frame=Some(76),
+  ))
   out.push(shot("phone-Dark-lower", 390.0, 844.0, dark, sans, script="wait 400\nwheel 1500\nwait 900"))
   out.push(shot("phone-palette", 390.0, 844.0, sepia, serif, script="wait 300\nkey cmd+k\nwait 900"))
   // The drawer alone at 3x, light and dark: its columns and corners (one workspace, one document).
@@ -449,8 +476,10 @@ fn take(dir : String, media : String, s : Shot) -> Bool {
     w=s.w,
     h=s.h,
     scale=s.scale,
+    platform=s.platform,
     dark=s.theme == kozo_core::PaperTheme::Dark,
     at=if s.script == "" { 900.0 } else { 0.0 },
+    frame?=s.frame,
     script=s.script,
     theme=lg::ui_theme,
   )
