@@ -601,6 +601,7 @@ fn App::store_said(self : App, k : Int, l : kozo_core::LocalEvent) -> Unit {
 
 ///| Back to nothing: what is shown once no one is signed in.
 fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
+  self.doc_gen.v = self.doc_gen.v + 1
   let was = self.auth.get() == AuthState::SignedIn
   self.after_save.v = None
   self.share_want.set(None)
