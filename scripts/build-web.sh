@@ -28,7 +28,7 @@ print(f"wasm {r['raw_bytes']} B ({r['brotli_bytes']} B brotli), {r['imports_tota
 PY
 rm -f "$OUT.build.json"
 
-cp "$ROOT/ui/packages/kozo_web/web/kozo.js" "$ROOT/ui/packages/kozo_web/web/sw.js" "$OUT/"
+cp "$ROOT/ui/packages/kozo_web/web/kozo.js" "$ROOT/ui/packages/kozo_web/web/sw.js" "$ROOT/ui/packages/kozo_web/web/favicon.svg" "$OUT/"
 rm -rf "$OUT/fonts"
 cp -R "$FONTS_DIR/fonts" "$OUT/fonts"
 # kozo.js runs right after host.js, before the program starts.
@@ -38,7 +38,7 @@ p = sys.argv[1]
 html = open(p, encoding="utf-8").read()
 if '<head>' not in html:
     sys.exit("build-web: index.html has no <head> tag")
-html = html.replace('<head>', '<head><base href="/">', 1)
+html = html.replace('<head>', '<head><base href="/"><link rel="icon" type="image/svg+xml" href="/favicon.svg">', 1)
 tag = '<script src="./host.js"></script>'
 if tag not in html:
     sys.exit("build-web: index.html has no host.js tag")

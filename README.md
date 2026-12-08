@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" width="64" height="64" alt="Kozo">
+
 # Kozo
 
 *A quiet sheet of paper, shared with your agents.*

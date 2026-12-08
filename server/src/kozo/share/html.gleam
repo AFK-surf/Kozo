@@ -745,7 +745,7 @@ pub fn page(doc: Document, page: Page) -> String {
   <> "<meta name=\"robots\" content=\"noindex\">\n"
   <> "<title>"
   <> title
-  <> "</title>\n<meta name=\"description\" content=\""
+  <> "</title>\n<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n<meta name=\"description\" content=\""
   <> summary
   <> "\">\n<meta property=\"og:type\" content=\"article\">\n<meta property=\"og:title\" content=\""
   <> title

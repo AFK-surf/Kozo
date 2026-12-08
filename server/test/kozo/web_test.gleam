@@ -61,6 +61,12 @@ pub fn fonts_are_immutable_test() {
   assert header(resp, "cache-control") == "public, max-age=31536000, immutable"
   assert get("/fonts/no-such-face.woff2").status == 404
   assert get("/no-such-script.js").status == 404
+  assert get("/no-such-icon.svg").status == 404
+  // Favicon is served as SVG and revalidated like other top-level assets.
+  let favicon = get("/favicon.svg")
+  assert favicon.status == 200
+  assert header(favicon, "content-type") == "image/svg+xml"
+  assert string.contains(simulate.read_body(favicon), "<svg")
   // Nothing outside the web app's directory is a file of it.
   assert web.lookup("/../gleam.toml") == Error(Nil)
   assert web.lookup("/fonts/../index.html") == Error(Nil)

@@ -21,6 +21,9 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
     .padding((28.0, 0.0, 28.0, 0.0))
     page.box(fn(col : view::View) -> Unit {
       col.width(fn() { Some(if col.window_w() < 480.0 { col.window_w() - 56.0 } else { 360.0 }) }).align_items(view::Along::Middle)
+      // The brand mark: Twin Sheets (48×48 pt native vector geometry, zero raster, zero glass).
+      build_logo_mark(col, app)
+      col.box(fn(gap : view::View) -> Unit { gap.height(16.0) })
       // The word mark: the serif preset's face, large and light, a little tracked in.
       col.box(fn(w : view::View) -> Unit {
         w
@@ -39,8 +42,9 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
       col.box(fn(gap : view::View) -> Unit { gap.height(44.0) })
       if app.choose_server {
         // A native app: the server first (its address), then its ways, or an API token.
+        // Hold a steady height across the three forms so the brand mark and wordmark never jump.
         col.box(fn(area : view::View) -> Unit {
-          area.width_share(1.0).align_items(view::Along::Middle)
+          area.width_share(1.0).min_height(176.0).align_items(view::Along::Middle)
           area.pick(
             fn() { (app.server.get() == "", app.sign_in_way.get()) },
             fn(v : view::View, at : (Bool, SignInWay)) -> Unit {
@@ -220,6 +224,91 @@ fn quiet_link(parent : view::View, app : App, label : String, press : () -> Unit
     .on_press(fn() { press() })
     b.box(fn(w : view::View) -> Unit {
       w.words(label, look=view::WordsLook::of(14.0, line=20.0)).ink(fn() { paper_of(app.theme.get()).soft }).points(false)
+    })
+  })
+}
+
+///| Twin Sheets brand mark: 48×48 pt rounded square (#1C1A17) with two warm-paper sheets, a warm-gold caret, and a
+///| turned top-right corner. On dark paper a subtle 1 pt rule ring separates the charcoal tile from the canvas.
+fn build_logo_mark(parent : view::View, app : App) -> Unit {
+  parent.box(fn(tile : view::View) -> Unit {
+    tile
+    .width(48.0)
+    .height(48.0)
+    .radius(lg::r_block)
+    .ground(0x1C1A17FFL)
+    .clips(true)
+    .ring(fn() {
+      let p = paper_of(app.theme.get())
+      if p.dark { (1.0, 0.0, p.rule) } else { (0.0, 0.0, 0L) }
+    })
+    .points(false)
+    // Left sheet (#FAF7F0), rounded outer corners.
+    tile.box(fn(left : view::View) -> Unit {
+      left
+      .over(true, edges=(Some(9.0), Some(12.0), None, None))
+      .width(14.5)
+      .height(24.0)
+      .corners(Some((2.0, 0.0, 0.0, 2.0)))
+      .ground(0xFAF7F0FFL)
+      .points(false)
+    })
+    // Warm-gold caret (#D9A06A) on the left sheet.
+    tile.box(fn(caret : view::View) -> Unit {
+      caret
+      .over(true, edges=(Some(12.4), Some(15.4), None, None))
+      .width(1.5)
+      .height(7.7)
+      .radius(0.5)
+      .ground(0xD9A06AFFL)
+      .points(false)
+    })
+    // Right sheet (#E9DFC9), 1 pt center spine gap, rounded bottom-right corner.
+    tile.box(fn(right : view::View) -> Unit {
+      right
+      .over(true, edges=(Some(24.5), Some(12.0), None, None))
+      .width(14.5)
+      .height(24.0)
+      .corners(Some((0.0, 0.0, 2.0, 0.0)))
+      .ground(0xE9DFC9FFL)
+      .points(false)
+    })
+    // Subtle crease shadow under the turned corner (#C9BC9F at 45% opacity).
+    tile.box(fn(shadow : view::View) -> Unit {
+      shadow
+      .over(true, edges=(Some(34.0), Some(17.0), None, None))
+      .width(5.0)
+      .height(1.0)
+      .ground(0xC9BC9F73L)
+      .points(false)
+    })
+    // Turned top-right corner (5×5 pt): #FAF7F0 flap clipped by a 45° charcoal diagonal cut.
+    // Extend the clip box 1 pt into the charcoal ground on top and right so AA never leaves a hairline fringe.
+    tile.box(fn(fold : view::View) -> Unit {
+      fold
+      .over(true, edges=(Some(34.0), Some(11.0), None, None))
+      .width(6.0)
+      .height(6.0)
+      .clips(true)
+      .points(false)
+      fold.box(fn(flap : view::View) -> Unit {
+        flap
+        .over(true, edges=(Some(0.0), Some(1.0), None, None))
+        .width(5.0)
+        .height(5.0)
+        .corners(Some((0.0, 0.0, 0.0, 1.0)))
+        .ground(0xFAF7F0FFL)
+        .points(false)
+      })
+      fold.box(fn(cut : view::View) -> Unit {
+        cut
+        .over(true, edges=(Some(1.0355), Some(-5.0355), None, None))
+        .width(10.0)
+        .height(10.0)
+        .ground(0x1C1A17FFL)
+        .turn(0.7853981633974483)
+        .points(false)
+      })
     })
   })
 }
