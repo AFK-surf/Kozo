@@ -38,7 +38,7 @@ dependencies {
     implementation("androidx.window:window:1.5.1")
     implementation("androidx.window:window-java:1.5.1")
     implementation("androidx.window:window-core:1.5.1")
-    implementation("androidx.webkit:webkit:1.12.1")
+    implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.annotation:annotation-experimental:1.4.1")
     implementation("androidx.media3:media3-common:1.8.0")
     implementation("androidx.media3:media3-datasource:1.8.0")
