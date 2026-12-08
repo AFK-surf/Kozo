@@ -282,22 +282,48 @@ test "an image's frame is an atom of the page: a click selects it whole; its cap
   t.dispose()
 }
 
-test "from a caption's start ← goes before the frame and on to the block before; ⇧← selects the frame" {
+test "from a caption's start ← goes over the frame to the block before; ⇧← selects the frame; a drag over it holds" {
   let (t, app) = writing("Before\n\n![cap](assets/aa/aa.png)\n\nAfter\n")
   pause(t)
+  let id = app.doc.blocks[1].id
   app.doc.set_caret(1, 1)
   app.settle()
   t.frames(2)
+  // ← : the frame's end, its start, then the end of the block before; never stuck.
+  t.key(ui::key_code_left)
+  debug_assert(app.doc.caret == kozo_core::Caret::{ block: 1, offset: 1 } && (match app.doc_sel.untracked() {
+    Some(ds) => ds.focus.block == app.key(id)
+    None => false
+  }), "on the frame's end")
   t.key(ui::key_code_left)
   debug_assert(app.doc.caret == kozo_core::Caret::{ block: 1, offset: 0 } && !app.doc.has_selection(), "before the frame: \{app.doc.caret.block}:\{app.doc.caret.offset}")
   t.key(ui::key_code_left)
   debug_assert(app.doc.caret == kozo_core::Caret::{ block: 0, offset: 6 }, "on to the end of the block before: \{app.doc.caret.block}:\{app.doc.caret.offset}")
+  // ⇧← from the caption's start, over the frame: it is selected.
   app.doc.set_caret(1, 1)
   app.settle()
   t.frames(2)
   t.key(ui::key_code_left, mods=ui::mod_shift_key)
+  t.key(ui::key_code_left, mods=ui::mod_shift_key)
   let (lo, hi) = sel_ends(app)
   debug_assert(lo == kozo_core::Caret::{ block: 1, offset: 0 } && hi == kozo_core::Caret::{ block: 1, offset: 1 }, "the frame selected: \{lo.offset}..\{hi.offset}")
+  // A drag from the words before into the frame's lower half, held there over many moves: the frame stays selected.
+  pause(t)
+  let (x0, y0) = into_block(app, 0, 20.0)
+  let (fx, fy, fw, fh) = match app.doc_surface.block_rect(app.key(id)) {
+    Some(r) => r
+    None => (0.0, 0.0, 0.0, 0.0)
+  }
+  t.hold_drag(x0, y0, fx + fw * 0.7, fy + fh * 0.8, steps=8)
+  let held : Array[(kozo_core::Caret, kozo_core::Caret)] = []
+  for k in 0..<7 {
+    t.hold_move(fx + fw * 0.7 + k.to_double(), fy + fh * 0.8)
+    held.push(sel_ends(app))
+  }
+  t.release(fx + fw * 0.7 + 6.0, fy + fh * 0.8)
+  for e in held {
+    debug_assert(e.0.block == 0 && e.1 == kozo_core::Caret::{ block: 1, offset: 1 }, "the frame selected at every move: \{e.1.block}:\{e.1.offset}")
+  }
   t.dispose()
 }
 

@@ -321,3 +321,17 @@ test "words merged from elsewhere keep the caret in a caption where it was" {
   doc.take("![纸与字 changed](assets/aa/aa.png)\n\nend\n")
   debug_assert(doc.caret == cr(0, 1 + "纸与".length()), "caption offset kept: \{doc.caret.offset}")
 }
+
+test "Backspace before a rule after a captioned image takes the caption's last character, not the image" {
+  let doc = EditDoc::open("![cap](assets/aa/aa.png)\n\n***\n")
+  doc.set_caret(1, 0)
+  ignore(doc.delete_by(Deletion::CharBack, now=1.0))
+  debug_assert(doc.blocks[0].block == Block::Image("ca", "assets/aa/aa.png") && kinds_of(doc) == "image,divider", kinds_of(doc))
+  debug_assert(doc.caret == cr(1, 0), "the caret stays before the rule")
+  debug_assert(doc.undo() && doc.blocks[0].block == Block::Image("cap", "assets/aa/aa.png") && doc.caret == cr(1, 0), "undone")
+  // A frame with no caption before the rule goes whole.
+  let bare = EditDoc::open("![](assets/aa/aa.png)\n\n***\n")
+  bare.set_caret(1, 0)
+  ignore(bare.delete_by(Deletion::CharBack, now=1.0))
+  debug_assert(kinds_of(bare) == "divider" && bare.caret == cr(0, 0), kinds_of(bare))
+}
