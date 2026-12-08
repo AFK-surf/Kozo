@@ -259,6 +259,8 @@ test "touch_phase2: Android feel (feel=2) single-caret 45-degree teardrop handle
   t.release(x1 + 55.0, y1 + h1 / 2.0 + 10.0)
   t.frames(3)
   debug_assert(ui::finger_reads() is None, "Android caret handle release cleared loupe")
+  // Let the loupe's spring fade-out settle (single-caret release does not open the edit bar).
+  t.frames(25)
   lg::assert_apple_ui(t, label="kozo_touch_phase2_android_caret")
 
   ui::feel_as(-1)
