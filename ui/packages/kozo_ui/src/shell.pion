@@ -302,6 +302,8 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
 ///| Bottom right: how many words, and whether they are saved. Tabular figures, nothing else. Only where there is room
 ///| beside the column: a phone has no margin for it, and no hover.
 fn status_corner(root : view::View, app : App) -> Unit {
+  // (one line: a capsule, round by its height)
+  let status_h = 26.0
   root.show(fn() { root.window_w() >= 760.0 }, fn(c : view::View) -> Unit {
     c.over(true, edges=(None, None, Some(18.0), Some(14.0)))
     let a = chrome_alpha(c, app)
@@ -310,8 +312,10 @@ fn status_corner(root : view::View, app : App) -> Unit {
     .points(false)
     .row(true)
     .gap(14.0)
-    .padding((10.0, 5.0, 10.0, 5.0))
-    .radius(10.0)
+    .align_items(view::Along::Middle)
+    .height(status_h)
+    .padding((10.0, 0.0, 10.0, 0.0))
+    .radius(status_h / 2.0)
     .ground(fn() { paper_of(app.theme.get()).canvas })
     c.box(fn(w : view::View) -> Unit {
       w
@@ -415,7 +419,6 @@ fn typography_button(group : view::View, root : view::View, app : App) -> Unit {
     content_label=fn() { "Typography and paper" },
     placement=headless::Placement::BelowEnd,
     width=300.0,
-    radius=27.0,
   ))
 }
 
@@ -491,7 +494,6 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
     content_label=fn() { "Share this document" },
     placement=headless::Placement::BelowEnd,
     width=340.0,
-    radius=26.0,
   ))
 }
 
@@ -537,7 +539,6 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
     content_label=fn() { "Document actions" },
     placement=headless::Placement::BelowEnd,
     width=280.0,
-    radius=24.0,
   ))
 }
 
@@ -600,7 +601,7 @@ fn link_row(c : view::View, app : App, name : String, url : () -> String) -> Uni
     .align_items(view::Along::Middle)
     .gap(8.0)
     .padding((12.0, 6.0, 6.0, 6.0))
-    .radius(12.0)
+    .radius(lg::r_block)
     .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
     row.box(fn(w : view::View) -> Unit {
       w.width(70.0).words(name, look=lg::words_at(12.0, weight=600)).ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })

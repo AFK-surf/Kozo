@@ -371,6 +371,8 @@ fn shots() -> Array[Shot] {
   // The drawer alone at 3x, light and dark: its columns and corners (one workspace, one document).
   out.push(shot("drawer-sidebar-light", 380.0, 760.0, light, sans, seed=seed_first_doc, later=first_doc_drawer, scale=3.0))
   out.push(shot("drawer-sidebar-dark", 380.0, 760.0, dark, sans, seed=seed_first_doc, later=first_doc_drawer, scale=3.0))
+  out.push(shot("drawer-tree-light", 390.0, 844.0, light, sans, seed=seed_folders, set=open_tree, scale=3.0))
+  out.push(shot("drawer-tree-dark", 390.0, 844.0, dark, sans, seed=seed_folders, set=open_tree, scale=3.0))
   out.push(shot("phone-drawer", 390.0, 844.0, light, sans, set=fn(app) { app.drawer.set(true) }))
   out.push(shot("phone-new-workspace", 390.0, 844.0, light, sans, set=new_workspace))
   out.push(shot("phone-tokens", 390.0, 844.0, light, serif, set=open_tokens))

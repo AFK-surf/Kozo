@@ -95,7 +95,8 @@ fn DrawerBody(parent : view::View, app~ : App, root~ : view::View, loc~ : String
       bar.row(true).align_items(view::Along::Middle).gap(4.0)
       bar.box(fn(f : view::View) -> Unit {
         f.grow(1.0).basis(0.0).min_width(0.0)
-        ignore(<lg::TextField in={f} field={app.query} placeholder="Filter or search" clearable flat />)
+        // (a search field: its magnifier, its clear button, a capsule, as a sidebar's is)
+        ignore(lg::liquid_search_bar_node(f, app.query, placeholder="Filter or search", label=fn() { "Filter or search" }, flat=true))
       })
       tool_button(bar, "folder-plus", "New folder", fn() { app.folder_sheet(SheetKind::NewFolder, "") })
       tool_button(bar, "compose", "New document", fn() { app.new_doc() })
@@ -220,7 +221,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
         }
       },
       fn(r : view::View, btn : headless::Button) -> Unit {
-        r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(lg::r_row)
+        r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(lg::row_radius)
         // (the disclosure's column comes out of the leading inset: the icon stands where a list row's does)
         r.padding(fn() {
           let depth = match row() {
@@ -546,7 +547,7 @@ fn copy_card(parent : view::View, app : App, value : () -> String, what : String
   parent.box(fn(card : view::View) -> Unit {
     card
     .padding((14.0, 10.0, 6.0, 10.0))
-    .radius(14.0)
+    .radius(lg::r_block)
     .row(true)
     .align_items(view::Along::Start)
     .gap(8.0)
@@ -587,7 +588,7 @@ fn item_row(
     .align_items(view::Along::Middle)
     .gap(8.0)
     .padding((14.0, 9.0, 8.0, 9.0))
-    .radius(14.0)
+    .radius(lg::r_block)
     .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
     row.box(fn(words : view::View) -> Unit {
       words.grow(1.0).shrink(1.0).basis(0.0).min_width(0.0).gap(2.0)

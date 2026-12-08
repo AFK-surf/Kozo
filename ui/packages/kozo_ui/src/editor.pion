@@ -609,7 +609,7 @@ fn quote_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlo
 fn code_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   v
   .ground(fn() { paper_of(app.theme.get()).well })
-  .radius(12.0)
+  .radius(lg::r_block)
   .padding((18.0, 12.0, 18.0, 14.0))
   .gap(6.0)
   v.box(fn(head : view::View) -> Unit {
@@ -628,7 +628,7 @@ fn code_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBloc
 fn raw_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   v
   .ring(fn() { (1.0, 0.0, paper_of(app.theme.get()).rule) })
-  .radius(10.0)
+  .radius(lg::r_block)
   .padding((16.0, 12.0, 16.0, 12.0))
   words_field(v, app, b)
 }
@@ -654,7 +654,7 @@ fn media_block(v : view::View, app : App, b : signals::Signal[kozo_core::EditBlo
         None => 16.0 / 9.0
       }
     })
-    .radius(12.0)
+    .radius(lg::r_block)
     .clips(true)
     .ground(fn() { paper_of(app.theme.get()).well })
     frame.pick(
