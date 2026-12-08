@@ -54,9 +54,16 @@ step "release inputs"
 
 if [ -n "$web_pid" ]; then wait "$web_pid"; fi
 if [ -n "${KOZO_WEB_READY_FILE:-}" ]; then
+  web_failed_file="${KOZO_WEB_READY_FILE%.ready}.failed"
   if [ ! -f "$KOZO_WEB_READY_FILE" ]; then
     step "waiting for web build ($KOZO_WEB_READY_FILE)"
-    until [ -f "$KOZO_WEB_READY_FILE" ]; do sleep 0.2; done
+    until [ -f "$KOZO_WEB_READY_FILE" ]; do
+      if [ -f "$web_failed_file" ]; then
+        echo "build-server-beamc: web build failed ($web_failed_file)" >&2
+        exit 1
+      fi
+      sleep 0.2
+    done
   fi
 fi
 [ -f "$web_dir/index.html" ] || { echo "build-server-beamc: $web_dir has no index.html" >&2; exit 1; }

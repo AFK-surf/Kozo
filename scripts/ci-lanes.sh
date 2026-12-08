@@ -56,10 +56,6 @@ ui_lane() {
   step scripts/fetch-pion.sh
   source scripts/pion-env.sh
   export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
-  wait "$fonts"
-  # Start the wasm32 web build immediately so the server lane never waits behind fmt/check.
-  (step scripts/build-web.sh "$LANE_DIR/web" && touch "$LANE_DIR/web.ready") &
-  local web=$!
   local pkg fmt_pids=() pid
   for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web kozo_android; do
     step "$PIONC" fmt --check "ui/packages/$pkg" &
@@ -68,27 +64,34 @@ ui_lane() {
   for pid in "${fmt_pids[@]}"; do
     wait "$pid"
   done
+  wait "$fonts"
+  # Build the wasm32 web app first with uncontended CPUs so server_lane receives web.ready
+  # right after gleam export/NIFs instead of waiting behind competing native builds, and so
+  # kozo_web check --target wasm32 never races build-web.sh on the same package/CAS.
+  if step scripts/build-web.sh "$LANE_DIR/web"; then
+    touch "$LANE_DIR/web.ready"
+  else
+    touch "$LANE_DIR/web.failed"
+    return 1
+  fi
   for pkg in kozo_core kozo_golden kozo_ui kozo_shots; do
     step "$PIONC" check --locked "ui/packages/$pkg"
   done
   step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
   step "$PIONC" check --locked --target android_arm64 ui/packages/kozo_android
-  # The editor at 200 blocks and the drawer at 10,000 documents: the least of 5 samples of each frame bench, under its
-  # budget. Its own build is most of its time: run beside the tests below, checked after them.
-  ("$PIONC" bench --json --iters 1 --samples 5 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json") &
-  local frames=$!
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
   # The folder tree at 10,000 documents: one smoke sample of each bench, under 20 ms.
   echo "[${SECONDS}s] pionc bench --filter tree ui/packages/kozo_core"
   "$PIONC" bench --json --iters 1 --samples 1 --filter tree ui/packages/kozo_core > "$LANE_DIR/tree-bench.json"
   step python3 scripts/check-tree-bench.py "$LANE_DIR/tree-bench.json" 20
+  # Run kozo_ui test before frame-bench so a cold CAS compiles native invar + kozo_ui ONCE
+  # instead of twice concurrently, and frame-bench runs without test CPU contention.
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_ui
-  echo "[${SECONDS}s] waiting for the frame bench"
-  wait "$frames"
+  echo "[${SECONDS}s] pionc bench --filter frame ui/packages/kozo_ui"
+  "$PIONC" bench --json --iters 1 --samples 5 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json"
   step python3 scripts/check-frame-bench.py "$LANE_DIR/frame-bench.json"
   step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
   step node ui/packages/kozo_web/test/kozo_js_test.mjs
-  wait "$web"
   if ! wait "$bridge"; then cat "$LANE_DIR/bridge.log"; return 1; fi
   tail -1 "$LANE_DIR/bridge.log"
 }

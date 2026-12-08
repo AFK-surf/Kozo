@@ -118,30 +118,39 @@ jobs:
         id: lanes
         run: bash scripts/ci-lanes.sh
 
-      # --- saves, only of what this run had to build (toolchain caches save even on lane failure so main never spirals cold)
+      # --- saves, only of what this run had to build
       - name: Save OTP, Gleam and rebar3
-        if: (success() || failure()) && steps.beam.outputs.cache-hit != 'true'
+        if: steps.beam.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/.setup-beam
           key: ${{ steps.beam.outputs.cache-primary-key }}
 
       - name: Save beamc
-        if: (success() || failure()) && steps.beamc.outputs.cache-hit != 'true'
+        if: steps.beamc.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/kozo/beamc-*
           key: ${{ steps.beamc.outputs.cache-primary-key }}
 
       - name: Save OTP source
-        if: (success() || failure()) && steps.otp-src.outputs.cache-hit != 'true'
+        if: steps.otp-src.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/kozo/otp-src-*
           key: ${{ steps.otp-src.outputs.cache-primary-key }}
 
+      - name: Check pionc and invar completeness before saving
+        id: pion-ready
+        if: always() && steps.pion.outputs.cache-hit != 'true'
+        run: |
+          source scripts/pion-env.sh
+          if [ -x "$PIONC" ] && [ -f "$INVAR_ROOT/scripts/invar" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Save pionc and invar
-        if: (success() || failure()) && steps.pion.outputs.cache-hit != 'true'
+        if: always() && steps.pion-ready.outputs.ok == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -150,7 +159,7 @@ jobs:
           key: ${{ steps.pion.outputs.cache-primary-key }}
 
       - name: Save web fonts
-        if: (success() || failure()) && steps.fonts.outputs.cache-hit != 'true'
+        if: steps.fonts.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/kozo/fonts-v1

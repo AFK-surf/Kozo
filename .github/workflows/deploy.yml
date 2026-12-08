@@ -112,6 +112,7 @@ jobs:
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
       - name: Restore Pion object cache
+        id: pion-cas
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/kozo/cas
@@ -146,6 +147,15 @@ jobs:
             ~/.cache/kozo/invar-*
           key: ${{ steps.pion.outputs.cache-primary-key }}
 
+      # Seed main's Pion object cache under a -web suffix so ci.yml hits it via restore-keys
+      # on cold rev bumps while still saving its own full-suite primary key.
+      - name: Save Pion object cache (web seed)
+        if: steps.pion-cas.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/cas
+          key: ${{ steps.pion-cas.outputs.cache-primary-key }}-web
+
       - name: Gate - the file alone in an empty directory
         run: |
           gate="$(mktemp -d)" work="$(mktemp -d)"
@@ -167,8 +177,7 @@ jobs:
           cp deploy/railway/Dockerfile deploy/railway/railway.toml deploy-ctx/
           ls -l deploy-ctx
 
-      - name: Restore Railway CLI
-        id: railway
+      - name: Cache Railway CLI
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.railway/bin
@@ -182,13 +191,6 @@ jobs:
           fi
           echo "$HOME/.railway/bin" >> "$GITHUB_PATH"
           "$HOME/.railway/bin/railway" --version
-
-      - name: Save Railway CLI (cache miss only)
-        if: steps.railway.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.railway/bin
-          key: ${{ steps.railway.outputs.cache-primary-key }}
 
       # --ci streams the build and exits with the deployment's verdict (SUCCESS, which
       # includes Railway's /healthz check, or FAILED/CRASHED).
