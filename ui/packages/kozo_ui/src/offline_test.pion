@@ -95,7 +95,7 @@ test "back in reach, someone changed another paragraph meanwhile: both are there
   let both = essay_body("我写的。").split("最后一段").join("他改的最后一段")
   debug_assert(r.words() == both && r.body_on_server("ws_personal", essay) == both, r.words())
   debug_assert(r.app.notice.untracked() == "" && r.app.open_path() == essay, "nothing to say")
-  // The fields on the page hold the merged words: typing in theirs keeps them.
+  // The page holds the merged words: typing in them keeps them.
   r.type_in(3, "再加。")
   r.autosave()
   debug_assert(r.body_on_server("ws_personal", essay).contains("他改的最后一段。再加。"), r.body_on_server("ws_personal", essay))

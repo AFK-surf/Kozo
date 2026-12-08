@@ -195,12 +195,20 @@ pub struct App {
   pub assets : signals::Ref[Map[String, (Int, Int)]]
   ///| Bumped as a size arrives (`asset.info`): what a media frame's aspect follows.
   pub sized : signals::Signal[Int]
-  ///| A block's field, by block id.
-  pub fields : Map[Int, ui::Field]
-  ///| The block to focus once it is built, and where (bytes; -1: its end).
-  pub focus_next : signals::Ref[(Int, Int)]
-  ///| The block whose line was let go with the focus in it (scrolled out of the page's windowed list; -1: none).
-  pub away : signals::Ref[Int]
+  ///| The page's one editing surface: every block's words, its rules and media in it, one caret, one selection across
+  ///| them, one input method (ui::DocSurface; the document's model is `doc`, its selection `doc.selection`).
+  pub mut doc_surface : ui::DocSurface
+  ///| The document's selection as the surface names it (block keys, UTF-16 offsets): `doc.selection`'s, set by
+  ///| `sync_sel` after every change.
+  pub doc_sel : signals::Signal[Option[ui::DocSelection]]
+  ///| The surface's block keys in order (`App::key`, `App::cap_key`): made again only as blocks come, go, move, or
+  ///| become media or stop being it.
+  pub doc_keys : signals::Signal[Array[String]]
+  ///| Each block's key, and each media block's caption's, by id (made once, never per frame).
+  key_of : Map[Int, String]
+  cap_key_of : Map[Int, String]
+  ///| What a key names: its block's id, and whether it is a media block's caption.
+  of_key : Map[String, (Int, Bool)]
   ///| Keeps the words between the editor, the device and the server (kozo_core::Sync): the signed-in person's.
   pub sync : signals::Ref[kozo_core::Sync]
   ///| The open document's entry in it (none on an empty page nothing was typed in).
@@ -333,14 +341,17 @@ pub fn App::new(
     rows_made: Map::new(),
     page_place: view::ListPlace::new(),
     page_scroll: view::Scroll::list(),
-    away: signals::ref_new(-1),
     words: signals::signal(0),
     rev: signals::signal(0),
     save: signals::signal(SaveState::Saved),
     assets: signals::ref_new(Map::new()),
     sized: signals::signal(0),
-    fields: Map::new(),
-    focus_next: signals::ref_new((-1, 0)),
+    doc_surface: ui::DocSurface::new(no_model()),
+    doc_sel: signals::signal(None, same=fn(a, b) { a == b }),
+    doc_keys: signals::signal([]),
+    key_of: Map::new(),
+    cap_key_of: Map::new(),
+    of_key: Map::new(),
     sync: signals::ref_new(kozo_core::Sync::new("")),
     entry: signals::ref_new(None),
     captured: signals::ref_new(0),
@@ -372,6 +383,7 @@ pub fn App::new(
     palette_at: signals::signal(0),
   }
   app.pick_media.v = fn() { app.notice.set("Drop an image or a video on the page to add it.") }
+  app.doc_surface = ui::DocSurface::new(doc_model(app))
   app.captured.v = app.doc.version
   app.refresh()
   worker.bind(fn(ev : kozo_core::ApiEvent) -> Unit { app.on_event(ev) })
@@ -654,8 +666,7 @@ fn App::close_doc(self : App) -> Unit {
   self.tree.active = ""
   self.doc.load("")
   self.captured.v = self.doc.version
-  self.fields.clear()
-  self.refresh()
+  self.settle(focus=false)
 }
 
 pub fn App::close_overlays(self : App) -> Unit {
@@ -763,6 +774,8 @@ pub fn App::refresh(self : App) -> Unit {
   let ids : Array[Int] = []
   let mut n = 0
   let mut moved = blocks.length() != self.ids.untracked().length()
+  // (a block become media, or no longer media: its caption a key of the surface's, or not)
+  let mut rekeyed = moved
   let was = self.ids.untracked()
   for i in 0..<blocks.length() {
     let b = blocks[i]
@@ -772,8 +785,19 @@ pub fn App::refresh(self : App) -> Unit {
     }
     self.at_hint.set(b.id, i)
     match self.block_of.get(b.id) {
-      Some(sig) => if sig.untracked() != b { sig.set(b) }
-      None => self.block_of.set(b.id, signals::signal(b))
+      Some(sig) => {
+        let old = sig.untracked()
+        if old != b {
+          if is_media(old.block) != is_media(b.block) {
+            rekeyed = true
+          }
+          sig.set(b)
+        }
+      }
+      None => {
+        rekeyed = true
+        self.block_of.set(b.id, signals::signal(b))
+      }
     }
     // (only the blocks whose words changed are counted again)
     let words = b.text()
@@ -800,10 +824,23 @@ pub fn App::refresh(self : App) -> Unit {
           self.word_of.remove(id)
           self.at_hint.remove(id)
           self.rows_made.remove(id)
+          match self.key_of.get(id) {
+            Some(k) => self.of_key.remove(k)
+            None => ()
+          }
+          match self.cap_key_of.get(id) {
+            Some(k) => self.of_key.remove(k)
+            None => ()
+          }
+          self.key_of.remove(id)
+          self.cap_key_of.remove(id)
         }
       }
     }
     self.ids.set(ids)
+  }
+  if moved || rekeyed {
+    self.doc_keys.set(self.keys_for(blocks))
   }
   self.words.set(n)
   self.rev.set(self.doc.version)
@@ -835,17 +872,6 @@ fn App::save_now(self : App) -> SaveState {
   }
 }
 
-pub fn App::field_of(self : App, id : Int, text : String) -> ui::Field {
-  match self.fields.get(id) {
-    Some(f) => f
-    None => {
-      let f = ui::Field::new(text~)
-      self.fields.set(id, f)
-      f
-    }
-  }
-}
-
 ///| Where block `id` is in `doc.blocks` (-1: not there): where it was last found, checked, in O(1); else found again.
 pub fn App::index_of(self : App, id : Int) -> Int {
   let blocks = self.doc.blocks
@@ -873,52 +899,39 @@ pub fn App::row_made(self : App, id : Int) -> Bool {
   }
 }
 
-///| After a change to the document's structure: every field that shows a block holds its words, and the caret's block
-///| is focused at the caret. A block whose field is not built yet (a new one) or is built again (its shape changed: a
-///| paragraph become code) takes the focus as its field is built (`focus_next`, read by `words_field`). With `focus` false
-///| the words changed by themselves, with no one writing here: nothing is focused.
+///| After a change the person did not make on the page (undo, a shortcut's, the words merged from elsewhere, another
+///| document opened): the page's selection follows the document's, the blocks shown follow theirs, the surface is told
+///| (its input method's words are no longer what they were: DocSurface::model_changed), and the caret's block is brought
+///| into sight when its line is not made (a block far off that takes the caret, an undo far down, sixty paragraphs
+///| pasted). With `focus`, the surface takes the keyboard's focus; without, the words changed by themselves, with no one
+///| writing here.
 pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
-  // (the caret put where this change leaves it: a block scrolled away with the focus is no longer where it is; a
-  // change from elsewhere that moves no focus leaves it)
-  if focus {
-    self.away.v = -1
-  }
-  for b in self.doc.blocks {
-    match self.fields.get(b.id) {
-      Some(f) => if f.text() != b.edit_text() { f.set(b.edit_text()) }
-      None => ()
-    }
-  }
-  let c = self.doc.caret
-  self.focus_next.v = (-1, 0)
-  if focus && c.block >= 0 && c.block < self.doc.blocks.length() {
-    let b = self.doc.blocks[c.block]
-    let mut rebuilt = match self.block_of.get(b.id) {
-      Some(shown) => block_shape(shown.untracked().block) != block_shape(b.block)
-      None => true
-    }
-    match self.fields.get(b.id) {
-      Some(f) => {
-        let u = kozo_core::utf16_of_byte(b.edit_text(), c.offset)
-        f.set(b.edit_text(), caret=u)
-        f.focus()
-      }
-      None => rebuilt = true
-    }
-    if rebuilt {
-      self.focus_next.v = (b.id, c.offset)
-    }
-  }
+  self.sync_sel()
   self.refresh()
-  // Its line not made and out of what the page's windowed list has in sight (a block far off that takes the caret, or
-  // new ones that run past it: sixty paragraphs pasted, an undo bringing back blocks far down): brought into sight
-  // once the blocks are what the document holds, focused as its field is made. Checked after `refresh`, as a block
-  // made by this change has no line till then.
-  if focus && c.block >= 0 && c.block < self.doc.blocks.length() {
+  self.doc_surface.model_changed()
+  if focus {
+    self.bring_caret()
+    self.doc_surface.focus()
+  }
+}
+
+///| After the person's own edit on the page (typing, a delete key, Enter, a paste: the surface's, which tells its input
+///| method itself): the chrome goes on fading, the selection and the blocks shown follow the document, and the caret's
+///| block is brought into sight if the edit put it where no line is made.
+pub fn App::edited(self : App, now : Double) -> Unit {
+  self.typed(now)
+  self.sync_sel()
+  self.refresh()
+  self.bring_caret()
+}
+
+///| The caret's block brought into sight when its line is not made and it is not among those the list is about to make.
+fn App::bring_caret(self : App) -> Unit {
+  let c = self.doc.caret
+  if c.block >= 0 && c.block < self.doc.blocks.length() {
     let id = self.doc.blocks[c.block].id
     if !self.row_made(id) && !self.in_sight(id) {
       self.page_place.bring(id, offset=page_bring_offset)
-      self.focus_next.v = (id, c.offset)
     }
   }
 }
@@ -937,68 +950,110 @@ fn App::in_sight(self : App, id : Int) -> Bool {
   }
 }
 
-///| A key with the focus's block scrolled out of sight (its line let go: `away`) and no other block's field taking the
-///| focus since: a key that writes (or moves the caret) brings the block back into sight and asks its field for the
-///| focus again, so that what is typed next goes to it; ⌘Z and ⇧⌘Z are done on the document. Other shortcuts (⌘K,
-///| Esc, …) leave the page where it is read. Whether it took the key.
-pub fn App::caret_away(self : App, k : view::Key) -> Bool {
-  let id = self.away.v
-  if id < 0 || self.any_overlay() {
-    return false
-  }
-  if self.index_of(id) < 0 || self.row_made(id) || self.other_field_focused(id) {
-    self.away.v = -1
-    return false
-  }
-  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
-  let undo = cmd && k.code == ui::key_of_char('z')
-  if (cmd && !undo) || k.code == ui::key_escape {
-    return false
-  }
-  match self.fields.get(id) {
-    Some(f) => f.focus()
-    None => ()
-  }
-  self.page_place.bring(id, offset=page_bring_offset)
-  if undo {
-    let done = if (k.mods & ui::mod_shift_key) != 0 { self.doc.redo() } else { self.doc.undo() }
-    if done {
-      self.away.v = -1
-      self.settle()
+// --- the document surface's names for the blocks ------------------------------------
+
+///| Block `id`'s key on the surface (a media block's frame's).
+pub fn App::key(self : App, id : Int) -> String {
+  match self.key_of.get(id) {
+    Some(k) => k
+    None => {
+      let k = id.to_string()
+      self.key_of.set(id, k)
+      self.of_key.set(k, (id, false))
+      k
     }
-    return true
   }
-  false
 }
 
-///| Whether the field of a block other than `id`, its line made, has the focus.
-fn App::other_field_focused(self : App, id : Int) -> Bool {
-  for other in self.fields.keys() {
-    if other != id && self.row_made(other) {
-      match self.fields.get(other) {
-        Some(f) => if f.focused() { return true }
-        None => ()
+///| Media block `id`'s caption's key on the surface.
+pub fn App::cap_key(self : App, id : Int) -> String {
+  match self.cap_key_of.get(id) {
+    Some(k) => k
+    None => {
+      let k = "\{id}:cap"
+      self.cap_key_of.set(id, k)
+      self.of_key.set(k, (id, true))
+      k
+    }
+  }
+}
+
+///| The surface's keys for `blocks`, in order: each block's, and after a media block's its caption's.
+fn App::keys_for(self : App, blocks : Array[kozo_core::EditBlock]) -> Array[String] {
+  let out : Array[String] = []
+  for b in blocks {
+    out.push(self.key(b.id))
+    match b.block {
+      kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => out.push(self.cap_key(b.id))
+      _ => ()
+    }
+  }
+  out
+}
+
+///| The words the surface shows under `key` (UTF-8, as the page holds them): a block's edited words, a caption's, none
+///| for a rule or a frame. Followed: the block's own signal.
+pub fn App::key_text(self : App, key : String) -> String {
+  match self.of_key.get(key) {
+    Some((id, cap)) =>
+    match self.block_of.get(id) {
+      Some(b) => {
+        let eb = b.get()
+        if cap || eb.lead() == 0 { eb.edit_text() } else { "" }
       }
+      None => ""
     }
+    None => ""
   }
-  false
 }
 
-///| The focus asked for block `id` by `settle`, given as its field is built.
-pub fn App::take_focus(self : App, id : Int, field : ui::Field) -> Unit {
-  let (want, offset) = self.focus_next.v
-  if want != id {
-    return
-  }
-  self.focus_next.v = (-1, 0)
+///| The document's place for the surface's `pos`, if its block is there.
+pub fn App::caret_of(self : App, pos : ui::DocPos) -> Option[kozo_core::Caret] {
+  guard self.of_key.get(pos.block) is Some((id, cap)) else { return None }
   let i = self.index_of(id)
   if i < 0 {
-    return
+    return None
   }
-  let words = self.doc.blocks[i].edit_text()
-  let at = if offset < 0 { words.length() } else { offset }
-  field.set(words, caret=kozo_core::utf16_of_byte(words, at))
-  field.focus()
+  let b = self.doc.blocks[i]
+  let offset = if cap {
+    1 + kozo_core::byte_of_utf16(b.edit_text(), pos.offset)
+  } else if b.lead() == 1 {
+    if pos.offset > 0 { 1 } else { 0 }
+  } else {
+    kozo_core::byte_of_utf16(b.edit_text(), pos.offset)
+  }
+  Some(kozo_core::Caret::{ block: i, offset })
+}
+
+///| The surface's place for the document's `c`: a rule's or frame's own (0 before it, 1 after it), a caption's offset in
+///| its words, else the offset in the block's.
+pub fn App::pos_of(self : App, c : kozo_core::Caret) -> ui::DocPos {
+  let b = self.doc.blocks[c.block]
+  match b.block {
+    kozo_core::Block::Divider => ui::DocPos::new(self.key(b.id), if c.offset > 0 { 1 } else { 0 })
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) =>
+    if c.offset == 0 {
+      ui::DocPos::new(self.key(b.id), 0)
+    } else {
+      ui::DocPos::new(self.cap_key(b.id), kozo_core::utf16_of_byte(b.edit_text(), c.offset - 1))
+    }
+    _ => ui::DocPos::new(self.key(b.id), kozo_core::utf16_of_byte(b.edit_text(), c.offset))
+  }
+}
+
+///| The surface's selection set to the document's.
+pub fn App::sync_sel(self : App) -> Unit {
+  let s = self.doc.sel()
+  self.doc_sel.set(Some(ui::DocSelection::range(self.pos_of(s.anchor), self.pos_of(s.head))))
+}
+
+///| The person selected `sel` on the surface (a click, a drag, Shift and an arrow): the document's selection.
+pub fn App::select(self : App, sel : ui::DocSelection) -> Unit {
+  match (self.caret_of(sel.anchor), self.caret_of(sel.focus)) {
+    (Some(a), Some(h)) => self.doc.set_selection(a, h)
+    _ => ()
+  }
+  self.sync_sel()
 }
 
 // --- the vanishing chrome ------------------------------------------------------
@@ -1136,14 +1191,8 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
     kozo_core::SyncOut::Send(cmd) => self.send(cmd)
     kozo_core::SyncOut::Text(e) =>
     if self.shows(e) {
-      // Every field shown holds the merged words (else the next keystroke writes its old words over theirs).
-      let mut writing = false
-      for id in self.fields.keys() {
-        match self.fields.get(id) {
-          Some(f) => writing = writing || signals::untracked(fn() { f.focused() })
-          None => ()
-        }
-      }
+      // The merged words are the page's at once (the input method told: what it holds is no longer the words).
+      let writing = signals::untracked(fn() { self.doc_surface.focused() })
       self.doc.take(e.local_body)
       self.captured.v = self.doc.version
       self.settle(focus=writing)
@@ -1234,9 +1283,8 @@ fn App::show_entry(self : App, e : kozo_core::Entry) -> Unit {
   self.opening.v = ""
   self.doc.load(e.local_body)
   self.captured.v = self.doc.version
-  self.fields.clear()
   self.meta.set(Some(e.meta()))
-  self.refresh()
+  self.settle(focus=false)
   // Its line in the drawer: its folders opened, marked, titled as it is titled, and brought into sight.
   self.tree.active = e.path
   self.bring_next.v = "d:" + e.path
