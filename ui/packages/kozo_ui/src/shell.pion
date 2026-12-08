@@ -1,6 +1,7 @@
 // The app shell: the paper scrolls under two floating lg islands that vanish while you write (800 ms after typing
-// starts) and come back when the pointer nears the top edge, on ⌘K or Esc. A quiet word count and save state sit in
-// the bottom corner, shown only while the chrome is.
+// starts) and come back when the pointer nears the top edge, a finger taps or pulls down from it, a hand scrolls the
+// page back up, the words are let go of (the keyboard put away, a tap off them), on ⌘K or Esc. A quiet word count and
+// save state sit in the bottom corner, shown only while the chrome is.
 
 import "headless"
 import "icons"
@@ -54,15 +55,6 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
     let mine = cmd && (k.mods & ui::mod_shift_key) == 0 && (k.code == ui::key_of_char('s') || k.code == ui::key_of_char('\\'))
     mine && app_key(app, k)
   })
-  // A strip along the top edge, taking no presses: the pointer coming into it brings the chrome back.
-  root.box(fn(strip : view::View) -> Unit {
-    strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 24.0).points(false)
-    strip.reacts(fn() { strip.pointer_within() }, fn(within : Bool) -> Unit {
-      if within && !app.chrome.get() {
-        app.reveal()
-      }
-    }, at_start=false)
-  })
   // Typing hides the chrome after a moment; any change is on the device a blink later, however long the typing goes on,
   // and on the server a moment after the last one.
   let keeping = signals::ref_new(false)
@@ -97,6 +89,8 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   >
     <Page app={app} />
   </lg::PageShell>
+  top_edge(root, app)
+  reveal_by_hand(root, app)
   status_corner(root, app)
   build_drawer(root, app)
   build_palette(root, app)
@@ -109,6 +103,57 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_folder_sheets(root, app)
   build_leave_sheet(root, app)
   build_notice(root, app)
+}
+
+///| A strip along the top edge, over the page, as tall as the islands' bar and a little more (above a phone's first
+///| line): the pointer coming into it brings the chrome back before any click; with the chrome away it takes a finger
+///| too (a finger points at nothing till it presses), a tap there or a pull down from it bringing the chrome back: the
+///| bar's place, a ground over what scrolls under it as the bar's glass is when shown. With the chrome there it takes
+///| no presses: they are the islands'.
+fn top_edge(root : view::View, app : App) -> Unit {
+  root.box(fn(strip : view::View) -> Unit {
+    strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 20.0).points(false).as_ground()
+    strip.presses(fn() { !app.chrome.get() && !app.any_overlay() })
+    strip.reacts(fn() { strip.pointer_within() }, fn(within : Bool) -> Unit {
+      if within && !app.chrome.get() {
+        app.reveal()
+      }
+    }, at_start=false)
+    let from = signals::ref_new((0.0, 0.0))
+    ignore(strip.on_drag(fn(d : view::Drag) -> Unit {
+      match d.kind {
+        view::DragIs::Down => from.v = (d.x, d.y)
+        view::DragIs::Moved => if d.y - from.v.1 >= 8.0 && !app.chrome.untracked() { app.reveal() }
+        view::DragIs::Up => {
+          let (x0, y0) = from.v
+          if (d.x - x0).abs() <= ui::touch_slop() && (d.y - y0).abs() <= ui::touch_slop() && !app.chrome.untracked() {
+            app.reveal()
+          }
+        }
+        view::DragIs::Off => ()
+      }
+    }))
+  })
+}
+
+///| A hand scrolling the page back up (24 pt from the furthest it took it down) with the chrome away brings it back; on
+///| down, it stays away. Followed only while a hand holds the page with the chrome away: typing, a theme, a document
+///| opened or a block brought into sight by the caret follow nothing here.
+fn reveal_by_hand(root : view::View, app : App) -> Unit {
+  let furthest : signals::Ref[Option[Double]] = signals::ref_new(None)
+  root.reacts(fn() {
+    if !app.chrome.get() && app.page_scroll.in_hand() { Some(app.page_scroll.drawn_now()) } else { None }
+  }, fn(at : Option[Double]) -> Unit {
+    match (at, furthest.v) {
+      (Some(y), Some(most)) if most - y >= 24.0 => {
+        furthest.v = None
+        app.reveal()
+      }
+      (Some(y), Some(most)) => if y > most { furthest.v = Some(y) }
+      (Some(y), None) => furthest.v = Some(y)
+      (None, _) => furthest.v = None
+    }
+  }, at_start=false)
 }
 
 ///| How long a notice stays.

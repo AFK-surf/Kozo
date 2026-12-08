@@ -186,6 +186,8 @@ pub struct App {
   pub rows_made : Map[Int, view::View]
   ///| The page's list's place: what brings a block into sight (the caret's, as it moves to one not made).
   pub page_place : view::ListPlace[Int]
+  ///| The page's scroll: a hand scrolling back up brings the chrome back (shell.pion `reveal_by_hand`).
+  pub page_scroll : view::Scroll
   pub words : signals::Signal[Int]
   ///| The document's version as the view last saw it (what autosave and the vanishing chrome follow).
   pub rev : signals::Signal[Int]
@@ -330,6 +332,7 @@ pub fn App::new(
     at_hint: Map::new(),
     rows_made: Map::new(),
     page_place: view::ListPlace::new(),
+    page_scroll: view::Scroll::list(),
     away: signals::ref_new(-1),
     words: signals::signal(0),
     rev: signals::signal(0),
@@ -1034,6 +1037,13 @@ pub fn App::any_overlay(self : App) -> Bool {
 pub fn App::reveal(self : App) -> Unit {
   self.typed_at.v = -100000.0
   self.chrome.set(true)
+}
+
+///| The chrome back where writing hid it (no overlay over the page: what is open keeps the page as it is).
+pub fn App::reveal_if_away(self : App) -> Unit {
+  if !self.chrome.untracked() && !self.any_overlay() {
+    self.reveal()
+  }
 }
 
 // --- documents -----------------------------------------------------------------

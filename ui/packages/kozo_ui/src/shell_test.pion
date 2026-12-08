@@ -532,3 +532,156 @@ test "share: taps while the answer is on its way ask nothing more" {
   debug_assert(app.share_want.untracked() is None, "forgotten with its document")
   t.dispose()
 }
+
+// --- the chrome writing hid, brought back by a finger ------------------------------
+
+///| A touch screen's finger (not a mouse: between presses it points at nothing) put down, moved or let go, now.
+fn finger(t : ui::Tester, phase : Int, x : Double, y : Double) -> Unit {
+  t.touch_raw(phase, 1, x, y, t.time())
+}
+
+fn finger_tap(t : ui::Tester, x : Double, y : Double) -> Unit {
+  finger(t, 0, x, y)
+  t.frames(2, ms=16.0)
+  finger(t, 2, x, y)
+  t.frames(4, ms=16.0)
+}
+
+///| A finger drawn from `y0` to `y1` down the column at `x`, a move a frame, then lifted where it stopped (held there a
+///| moment first: no fling after it).
+fn finger_drag(t : ui::Tester, x : Double, y0 : Double, y1 : Double) -> Unit {
+  let steps = 12
+  finger(t, 0, x, y0)
+  t.frames(1, ms=16.0)
+  for i in 1..=steps {
+    finger(t, 1, x, y0 + (y1 - y0) * i.to_double() / steps.to_double())
+    t.frames(1, ms=16.0)
+  }
+  t.frames(8, ms=16.0)
+  finger(t, 2, x, y1)
+  t.frames(4, ms=16.0)
+}
+
+///| Writing: the first paragraph's field focused, words typed into it, and the chrome gone a moment later. Its id.
+fn write_till_hidden(t : ui::Tester, app : App) -> Int {
+  let mut at = 0
+  for i in 0..<app.doc.blocks.length() {
+    match app.doc.blocks[i].block {
+      kozo_core::Block::Paragraph(_) => {
+        at = i
+        break
+      }
+      _ => ()
+    }
+  }
+  let id = app.doc.blocks[at].id
+  let field = app.field_of(id, app.doc.blocks[at].text())
+  field.focus()
+  t.frames(2)
+  t.key(ui::key_code_end)
+  t.type_text(" and more")
+  t.frames(70, ms=16.0)
+  debug_assert(field.focused(), "still writing")
+  debug_assert(!app.chrome.untracked(), "the chrome went while writing")
+  id
+}
+
+///| Where the bar's buttons are on a phone: Documents at the top left, the writing island's at the top right.
+let phone_buttons : Array[(String, Double, Double)] = [
+  ("Documents", 40.0, 32.0),
+  ("Commands", 262.0, 32.0),
+  ("Typography", 292.0, 32.0),
+  ("Share", 324.0, 32.0),
+  ("Document", 358.0, 32.0),
+]
+
+fn opened(app : App, name : String) -> Bool {
+  match name {
+    "Documents" => app.drawer.untracked()
+    "Commands" => app.palette.untracked()
+    "Typography" => app.typography.untracked()
+    "Share" => app.sharing.untracked()
+    _ => app.doc_menu.untracked()
+  }
+}
+
+test "chrome: on a phone a finger on the top edge brings back what writing hid, and the next tap opens each button" {
+  for b in phone_buttons {
+    let (name, x, y) = b
+    let (t, app) = tester(390.0, 844.0)
+    ignore(write_till_hidden(t, app))
+    lg::assert_apple_ui(t, label="kozo_writing_phone")
+    finger_tap(t, x, y)
+    debug_assert(app.chrome.untracked(), "a tap where \{name} was brings the bar back")
+    debug_assert(!app.any_overlay(), "and opens nothing: the bar was not there to tap (\{name})")
+    t.frames(30, ms=16.0)
+    lg::assert_apple_ui(t, label="kozo_chrome_back_phone")
+    finger_tap(t, x, y)
+    t.frames(30, ms=16.0)
+    debug_assert(opened(app, name), "\{name} opens at the first tap after")
+    lg::assert_apple_ui(t, label="kozo_chrome_back_\{name}", allow_large_overlay=true)
+    t.dispose()
+  }
+}
+
+test "chrome: on a phone a finger pulled down from the top edge brings it back" {
+  let (t, app) = tester(390.0, 844.0)
+  ignore(write_till_hidden(t, app))
+  finger_drag(t, 195.0, 20.0, 34.0)
+  debug_assert(app.chrome.untracked(), "pulled down 14 pt from the top")
+  t.dispose()
+}
+
+test "chrome: on a phone scrolling on down keeps it hidden; scrolling back up brings it" {
+  let (t, app) = tester(390.0, 844.0)
+  ignore(write_till_hidden(t, app))
+  let start = t.list_offset()
+  finger_drag(t, 195.0, 640.0, 340.0)
+  let down = t.list_offset()
+  debug_assert(down > start + 100.0, "the page scrolled on: \{start} → \{down}")
+  debug_assert(!app.chrome.untracked(), "reading on: still hidden")
+  finger_drag(t, 195.0, 400.0, 440.0)
+  debug_assert(t.list_offset() < down - 24.0, "scrolled back: \{down} → \{t.list_offset()}")
+  debug_assert(app.chrome.untracked(), "scrolled back over 24 pt: back (\{down} → \{t.list_offset()})")
+  t.dispose()
+}
+
+test "chrome: on a phone Enter keeps it hidden; the keyboard put away brings it back" {
+  let (t, app) = tester(390.0, 844.0)
+  ignore(write_till_hidden(t, app))
+  let n = app.doc.blocks.length()
+  t.key(ui::key_enter)
+  t.frames(10, ms=16.0)
+  t.type_text("A new line")
+  t.frames(10, ms=16.0)
+  debug_assert(app.doc.blocks.length() == n + 1, "a new block")
+  debug_assert(!app.chrome.untracked(), "writing on in the new block: still hidden")
+  t.keyboard_gone()
+  t.frames(4, ms=16.0)
+  debug_assert(app.chrome.untracked(), "the keyboard put away brings it back")
+  lg::assert_apple_ui(t, label="kozo_keyboard_gone_phone")
+  t.dispose()
+}
+
+test "chrome: on a phone a tap on other words keeps it hidden; one on the paper beside them brings it back" {
+  let (t, app) = tester(390.0, 844.0)
+  ignore(write_till_hidden(t, app))
+  finger_tap(t, 195.0, 500.0)
+  debug_assert(!app.chrome.untracked(), "a tap on other words writes on there: still hidden")
+  finger_tap(t, 8.0, 500.0)
+  debug_assert(app.chrome.untracked(), "a tap off the words brings it back")
+  t.dispose()
+}
+
+test "chrome: on a desktop the pointer near the top brings it back before the click, which lands on the button" {
+  let (t, app) = tester(1440.0, 900.0)
+  ignore(write_till_hidden(t, app))
+  t.move_to(40.0, 30.0)
+  t.frames(2, ms=16.0)
+  debug_assert(app.chrome.untracked(), "the pointer near the top brings it back")
+  t.frames(30, ms=16.0)
+  t.tap(40.0, 32.0)
+  t.frames(2, ms=16.0)
+  debug_assert(app.drawer.untracked(), "the first click opens the drawer")
+  t.dispose()
+}
