@@ -16,6 +16,10 @@ pub struct Paper {
   pub accent : Int64
   ///| A media block's poster.
   pub poster : Int64
+  ///| Semantic sync status dot colours, tuned for each paper.
+  pub dot_ok : Int64
+  pub dot_pending : Int64
+  pub dot_warn : Int64
   pub dark : Bool
 }
 
@@ -31,6 +35,9 @@ pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
       well: 0xF2EEE6FFL,
       accent: 0x9A5B34FFL,
       poster: 0x2A2723FFL,
+      dot_ok: 0x5A8A68FFL,
+      dot_pending: 0xC27D38FFL,
+      dot_warn: 0xB84A39FFL,
       dark: false,
     }
     kozo_core::PaperTheme::Dark =>
@@ -43,6 +50,9 @@ pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
       well: 0x201F1CFFL,
       accent: 0xD9A06AFFL,
       poster: 0x0F0E0DFFL,
+      dot_ok: 0x78A885FFL,
+      dot_pending: 0xD9A06AFFL,
+      dot_warn: 0xD96B5AFFL,
       dark: true,
     }
     kozo_core::PaperTheme::Sepia =>
@@ -55,6 +65,9 @@ pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
       well: 0xEDE2C7FFL,
       accent: 0x8C5A2EFFL,
       poster: 0x2E261CFFL,
+      dot_ok: 0x557E5EFFL,
+      dot_pending: 0xB06F2EFFL,
+      dot_warn: 0xAE4332FFL,
       dark: false,
     }
   }

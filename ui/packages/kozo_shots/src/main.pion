@@ -333,6 +333,19 @@ fn shots() -> Array[Shot] {
   let typing = "wait 300\ntapxy 700 252\nkey end\ntype  这一句是刚刚写下的。\nwait 1600"
   out.push(shot("focus-typing", 1440.0, 900.0, light, serif, script=typing))
   out.push(shot("focus-hover", 1440.0, 900.0, light, serif, script=typing + "\nmove 700 20\nwait 900"))
+  // Sync status indicator: always visible on desktop (chrome=false while writing) and phone (top bar between islands).
+  out.push(shot(
+    "sync-status-desktop-writing",
+    1280.0,
+    800.0,
+    light,
+    serif,
+    script="wait 300\ntapxy 640 252\nkey end\ntype  这一句是刚刚写下的。\nwait 950",
+  ))
+  out.push(shot("sync-status-phone-header", 390.0, 844.0, light, serif, set=fn(app) {
+    app.chrome.set(true)
+    app.save.set(kozo_ui::SaveState::Saved)
+  }))
   // The floating layers.
   // Consecutive paragraphs, a heading's faint marks, a list and code: the rhythm of the page as one writes it.
   out.push(shot("paragraphs-Light-Serif", 1440.0, 900.0, light, serif, set=writing_rhythm))
