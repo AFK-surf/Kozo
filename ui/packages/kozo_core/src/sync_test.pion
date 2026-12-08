@@ -1136,3 +1136,24 @@ test "400 random days: offline, lost answers, restarts, two pages, others writin
   }
   debug_assert(copies < 400 * 12, "copies, but not without end: \{copies}")
 }
+
+test "hurry_one clears only the target document's refusal and hold without disturbing another document's hold" {
+  let server = MockServer::new()
+  server.seed(ws1, "notes/a.md", "A\n")
+  server.seed(ws1, "notes/b.md", "B\n")
+  let d = desk(server)
+  let eb = d.open("notes/b.md")
+  let ea = d.open("notes/a.md")
+  d.hold.on = true
+  d.typed(eb, "B edited\n")
+  let hold_b = d.sync.now + 60000L
+  eb.hold = hold_b
+  eb.due = false
+  d.typed(ea, "A edited\n")
+  ea.stuck = "forbidden"
+  ea.hold = d.sync.now + 60000L
+  d.sync.hurry_one(ws1, "notes/a.md")
+  debug_assert(ea.stuck == "" && ea.hold == 0L, "target doc A cleared")
+  debug_assert(eb.hold == hold_b && !eb.due, "other doc B hold untouched")
+  debug_assert(d.sync.sending(ea) && !d.sync.sending(eb), "only doc A is in flight")
+}

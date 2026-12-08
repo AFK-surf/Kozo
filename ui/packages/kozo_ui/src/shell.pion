@@ -83,16 +83,17 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
       }
     }))
   }, at_start=false)
+  let mobile_retry : signals::Ref[Option[view::View]] = signals::ref_new(None)
   <lg::PageShell
     in={root}
     header_height={header}
     top_inset={0.0}
-    leading={fn(bar : view::View) -> Unit { leading_island(bar, host, app) }}
+    leading={fn(bar : view::View) -> Unit { leading_island(bar, host, app, mobile_retry) }}
     trailing={fn(bar : view::View) -> Unit { trailing_island(bar, host, app) }}
   >
     <Page app={app} />
   </lg::PageShell>
-  top_edge(root, app)
+  top_edge(root, app, mobile_retry)
   reveal_by_hand(root, app)
   status_corner(root, app)
   build_drawer(root, app)
@@ -281,7 +282,7 @@ fn doc_bar_paste(app : App, paste_seq : signals::Ref[Int]) -> Unit {
 ///| too (a finger points at nothing till it presses), a tap there or a pull down from it bringing the chrome back: the
 ///| bar's place, a ground over what scrolls under it as the bar's glass is when shown. With the chrome there it takes
 ///| no presses: they are the islands'. A wheel over it scrolls the page under it.
-fn top_edge(root : view::View, app : App) -> Unit {
+fn top_edge(root : view::View, app : App, mobile_retry : signals::Ref[Option[view::View]]) -> Unit {
   root.box(fn(strip : view::View) -> Unit {
     strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 20.0).points(false).as_ground().wheel_passes()
     strip.presses(fn() { !app.chrome.get() && !app.any_overlay() && ui::field_menu_now() is None && ui::finger_reads() is None })
@@ -298,7 +299,24 @@ fn top_edge(root : view::View, app : App) -> Unit {
         view::DragIs::Up => {
           let (x0, y0) = from.v
           if (d.x - x0).abs() <= ui::touch_slop() && (d.y - y0).abs() <= ui::touch_slop() && !app.chrome.untracked() {
-            app.reveal()
+            // On a phone with chrome hidden, a direct tap on the Failed retry pill retries immediately on the first tap
+            // rather than forcing a second tap; taps anywhere else in the top strip still reveal chrome (PR #29).
+            let hit_retry = if root.window_w() < 760.0 && app.save.untracked() == SaveState::Failed {
+              match mobile_retry.v {
+                Some(btn) => {
+                  let (bx, by, bw, bh) = btn.laid_window_now()
+                  bw > 0.0 && bh > 0.0 && d.x >= bx && d.x <= bx + bw && d.y >= by && d.y <= by + bh
+                }
+                None => false
+              }
+            } else {
+              false
+            }
+            if hit_retry {
+              retry_sync(app)
+            } else {
+              app.reveal()
+            }
           }
         }
         view::DragIs::Off => ()
@@ -436,7 +454,7 @@ fn chrome_alpha(v : view::View, app : App) -> () -> Double {
   fn() { way.shown(v) }
 }
 
-fn leading_island(bar : view::View, root : view::View, app : App) -> Unit {
+fn leading_island(bar : view::View, root : view::View, app : App, mobile_retry : signals::Ref[Option[view::View]]) -> Unit {
   ignore(root)
   bar.box(fn(v : view::View) -> Unit {
     let a = chrome_alpha(v, app)
@@ -452,7 +470,7 @@ fn leading_island(bar : view::View, root : view::View, app : App) -> Unit {
   })
   bar.show(fn() { bar.window_w() < 760.0 && !app.drawer.get() }, fn(slot : view::View) -> Unit {
     slot.points(false).row(true).align_items(view::Along::Middle)
-    sync_capsule(slot, app, compact=true)
+    sync_capsule(slot, app, compact=true, retry_view=Some(mobile_retry))
   }, at_once=true)
 }
 
@@ -490,6 +508,7 @@ fn status_corner(root : view::View, app : App) -> Unit {
   root.show(fn() { root.window_w() >= 760.0 }, fn(c : view::View) -> Unit {
     c
     .over(true, edges=(None, None, Some(18.0), Some(14.0)))
+    .height(lg::button_h)
     .points(false)
     .row(true)
     .gap(8.0)
@@ -511,11 +530,16 @@ fn status_corner(root : view::View, app : App) -> Unit {
         .ink(fn() { paper_of(app.theme.get()).faint })
       })
     })
-    sync_capsule(c, app, compact=false)
+    sync_capsule(c, app, compact=false, retry_view=None)
   }, at_once=true)
 }
 
-fn sync_capsule(parent : view::View, app : App, compact~ : Bool) -> Unit {
+fn sync_capsule(
+  parent : view::View,
+  app : App,
+  compact~ : Bool,
+  retry_view~ : Option[signals::Ref[Option[view::View]]],
+) -> Unit {
   let status_h = 26.0
   let dot_size = 6.0
   let pad_x = if compact { 9.0 } else { 10.0 }
@@ -527,24 +551,7 @@ fn sync_capsule(parent : view::View, app : App, compact~ : Bool) -> Unit {
     let s = app.save.get()
     if compact { save_label_compact(s) } else { save_label(s) }
   }
-  parent.box(fn(pill : view::View) -> Unit {
-    pill
-    .points(false)
-    .presses(can_tap)
-    .cursor(fn() { if can_tap() { Some(view::Cursor::Hand) } else { None } })
-    .on_press(fn() {
-      if can_tap() {
-        retry_sync(app)
-      }
-    })
-    .says(fn() { Some(view::said(view::Role::Status, label=text_of())) })
-    .row(true)
-    .gap(6.0)
-    .align_items(view::Along::Middle)
-    .height(status_h)
-    .padding((pad_x, 0.0, pad_x, 0.0))
-    .radius(status_h / 2.0)
-    .ground(fn() { paper_of(app.theme.get()).canvas })
+  let build_inner = fn(pill : view::View) -> Unit {
     pill.box(fn(dot : view::View) -> Unit {
       dot
       .width(dot_size)
@@ -566,22 +573,85 @@ fn sync_capsule(parent : view::View, app : App, compact~ : Bool) -> Unit {
         lg::alpha(sync_text_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
       })
     })
-  })
+  }
+  parent.pick(can_tap, fn(slot : view::View, retryable : Bool) -> Unit {
+    slot
+    .points(false)
+    .row(true)
+    .align_items(view::Along::Middle)
+    .justify(view::Lies::End)
+    .min_width(if compact { 0.0 } else { 116.0 })
+    if retryable {
+      ignore(headless::button(
+        slot,
+        fn() { "Retry sync · \{save_label(app.save.get())}" },
+        fn(_e) -> Unit { retry_sync(app) },
+        fn(r : view::View, btn : headless::Button) -> Unit {
+          match retry_view {
+            Some(holder) => {
+              holder.v = Some(r)
+              ignore(r.on_leaving(fn() {
+                match holder.v {
+                  Some(cur) if cur.id() == r.id() => holder.v = None
+                  _ => ()
+                }
+              }))
+            }
+            None => ()
+          }
+          r
+          .row(true)
+          .gap(6.0)
+          .align_items(view::Along::Middle)
+          .height(lg::button_h)
+          .padding((pad_x, 0.0, pad_x, 0.0))
+          .radius(lg::button_h / 2.0)
+          .cursor(Some(view::Cursor::Hand))
+          .ground(fn() {
+            let pal = lg::surface_in(r)
+            if btn.pressed() || btn.hovered() {
+              pal.row_hover
+            } else {
+              paper_of(app.theme.get()).canvas
+            }
+          })
+          .ring_inset_is(true)
+          .ring(fn() { if btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+          build_inner(r)
+        },
+      ))
+    } else {
+      ignore(slot.box(fn(pill : view::View) -> Unit {
+        pill
+        .points(false)
+        .presses(false)
+        .says(fn() { Some(view::said(view::Role::Status, label=save_label(app.save.get()))) })
+        .row(true)
+        .gap(6.0)
+        .align_items(view::Along::Middle)
+        .height(status_h)
+        .padding((pad_x, 0.0, pad_x, 0.0))
+        .radius(status_h / 2.0)
+        .ground(fn() { paper_of(app.theme.get()).canvas })
+        build_inner(pill)
+      }))
+    }
+  }, at_once=true)
 }
 
 fn sync_status_alpha(s : SaveState) -> Double {
   match s {
     SaveState::Saved => 0.72
-    SaveState::Unsaved | SaveState::Local | SaveState::Saving => 0.92
-    SaveState::Failed | SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Conflict => 1.0
+    SaveState::Unsaved | SaveState::Local | SaveState::Saving | SaveState::OfflineLocal => 0.92
+    SaveState::Failed | SaveState::OfflineOnly | SaveState::Conflict => 1.0
   }
 }
 
 fn sync_dot_color(p : Paper, s : SaveState) -> Int64 {
   match s {
     SaveState::Saved => p.dot_ok
-    SaveState::Unsaved | SaveState::Local | SaveState::Saving => p.dot_pending
-    SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Failed | SaveState::Conflict => p.dot_warn
+    SaveState::Unsaved | SaveState::Local | SaveState::Saving | SaveState::OfflineLocal => p.dot_pending
+    SaveState::OfflineOnly | SaveState::Failed | SaveState::Conflict => p.dot_warn
   }
 }
 
@@ -604,8 +674,15 @@ fn retry_sync(app : App) -> Unit {
   if !can_retry_sync(s) {
     return
   }
-  if s == SaveState::Failed {
-    app.sync.v.hurry()
+  app.keep()
+  match app.entry.v {
+    Some(e) => app.sync.v.hurry_one(e.ws, e.path)
+    None => {
+      let path = app.open_path()
+      if path != "" {
+        app.sync.v.hurry_one(app.workspace.untracked(), path)
+      }
+    }
   }
   if s == SaveState::Failed || s == SaveState::OfflineLocal || s == SaveState::OfflineOnly || app.offline.untracked() {
     app.probe()
@@ -646,7 +723,7 @@ fn save_label_compact(s : SaveState) -> String {
     SaveState::Saving => "Syncing…"
     SaveState::Failed => "Not synced"
     SaveState::OfflineLocal => "Offline"
-    SaveState::OfflineOnly => "Offline"
+    SaveState::OfflineOnly => "Not saved"
     SaveState::Conflict => "Conflict"
   }
 }

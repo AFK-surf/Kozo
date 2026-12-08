@@ -844,18 +844,25 @@ fn App::save_now(self : App) -> SaveState {
   let sync = self.sync.v
   let typed = self.doc.version != self.captured.v
   match self.entry.v {
-    None => if self.offline.untracked() { SaveState::OfflineLocal } else if typed { SaveState::Unsaved } else { SaveState::Saved }
+    None =>
+    if self.offline.untracked() {
+      if typed { SaveState::OfflineOnly } else { SaveState::OfflineLocal }
+    } else if typed {
+      SaveState::Unsaved
+    } else {
+      SaveState::Saved
+    }
     Some(e) => {
-      let kept = sync.keeps && e.kept_n >= 0
+      let kept_now = sync.keeps && !typed && e.kept()
       if self.offline.untracked() {
-        if kept || (!typed && !e.dirty) { SaveState::OfflineLocal } else { SaveState::OfflineOnly }
+        if kept_now || (!typed && !e.dirty) { SaveState::OfflineLocal } else { SaveState::OfflineOnly }
       } else if sync.sending(e) {
         SaveState::Saving
       } else if !typed && !e.dirty {
         if e.conflict { SaveState::Conflict } else { SaveState::Saved }
       } else if e.stuck != "" {
         SaveState::Failed
-      } else if kept {
+      } else if kept_now {
         SaveState::Local
       } else {
         SaveState::Unsaved
