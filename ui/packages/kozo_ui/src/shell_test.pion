@@ -702,3 +702,13 @@ test "palette: on a phone a document with a long name and path keeps its title r
   lg::assert_apple_ui(t, label="kozo_palette_long_path_phone", allow_large_overlay=true)
   t.dispose()
 }
+
+test "chrome: on a desktop with the bar hidden the wheel over the top edge still scrolls the page" {
+  let (t, app) = tester(1440.0, 900.0)
+  ignore(write_till_hidden(t, app))
+  let start = t.list_offset()
+  t.wheel(720.0, 30.0, 240.0)
+  t.frames(30, ms=16.0)
+  debug_assert(t.list_offset() > start + 100.0, "the page scrolled under the top edge: \{start} → \{t.list_offset()}")
+  t.dispose()
+}
