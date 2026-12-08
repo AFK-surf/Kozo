@@ -350,6 +350,7 @@ fn shots() -> Array[Shot] {
   out.push(shot("tokens-issued-Dark", 1440.0, 900.0, dark, sans, set=issue_token))
   out.push(shot("move", 1440.0, 900.0, sepia, serif, set=open_move))
   out.push(shot("share", 1440.0, 900.0, light, serif, set=open_share))
+  out.push(shot("share-3x", 1440.0, 900.0, light, serif, set=open_share, scale=3.0))
   out.push(shot("typography", 1440.0, 900.0, sepia, serif, set=fn(app) { app.typography.set(true) }))
   out.push(shot("new-workspace", 1440.0, 900.0, dark, sans, set=new_workspace))
   // Signed out: the sign-in page.

@@ -493,7 +493,7 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
     pad_x=7.0,
     content_label=fn() { "Share this document" },
     placement=headless::Placement::BelowEnd,
-    width=340.0,
+    width=360.0,
   ))
 }
 

@@ -95,8 +95,8 @@ fn DrawerBody(parent : view::View, app~ : App, root~ : view::View, loc~ : String
       bar.row(true).align_items(view::Along::Middle).gap(4.0)
       bar.box(fn(f : view::View) -> Unit {
         f.grow(1.0).basis(0.0).min_width(0.0)
-        // (a search field: its magnifier, its clear button, a capsule, as a sidebar's is)
-        ignore(lg::liquid_search_bar_node(f, app.query, placeholder="Filter or search", label=fn() { "Filter or search" }, flat=true))
+        // (a search field: its magnifier, its clear button, a capsule, as a sidebar's is; flat on the drawer's content)
+        ignore(lg::liquid_search_bar_node(f, app.query, placeholder="Filter or search", label=fn() { "Filter or search" }))
       })
       tool_button(bar, "folder-plus", "New folder", fn() { app.folder_sheet(SheetKind::NewFolder, "") })
       tool_button(bar, "compose", "New document", fn() { app.new_doc() })
@@ -144,7 +144,7 @@ fn tool_button_in(bar : view::View, name : String, label : String, press : () ->
 }
 
 ///| One line of the folder tree: its height (fixed: the list is windowed by it). The line is a row of the drawer's lists
-///| (`lg::liquid_list_node`: 40 high, 2 apart, `lg::r_row` round) so the tree and the lists above and below it read
+///| (`lg::liquid_list_node`: 40 high, 2 apart, `lg::row_radius` round) so the tree and the lists above and below it read
 ///| as one list.
 pub let tree_row_h : Double = 42.0
 
