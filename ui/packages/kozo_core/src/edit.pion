@@ -1623,13 +1623,13 @@ pub fn EditDoc::delete_by(self : EditDoc, kind : Deletion, now~ : Double = 0.0) 
   }
   if back {
     if lead == 1 && c.offset == 0 {
-      // Before a rule or a frame: what is at the end of the block before it goes (a rule or media whole, an empty
-      // block whole, else the character, word or line), the caret staying before this one.
+      // Before a rule or a frame: what is at the end of the block before it goes (a rule or a captionless frame whole,
+      // an empty block whole, else the character, word or line of its words or caption), the caret staying.
       if i == 0 {
         return false
       }
       let prev = self.blocks[i - 1]
-      if prev.lead() == 1 {
+      if prev.lead() == 1 && prev.edit_text() == "" {
         self.apply(fn() {
           self.delete_range(Caret::{ block: i - 1, offset: 0 }, Caret::{ block: i - 1, offset: 1 })
           self.put(Caret::{ block: i - 1, offset: 0 })

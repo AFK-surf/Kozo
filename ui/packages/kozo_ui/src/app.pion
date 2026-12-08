@@ -199,7 +199,7 @@ pub struct App {
   ///| them, one input method (ui::DocSurface; the document's model is `doc`, its selection `doc.selection`).
   pub mut doc_surface : ui::DocSurface
   ///| The document's selection as the surface names it (block keys, UTF-16 offsets): `doc.selection`'s, set by
-  ///| `sync_sel` after every change.
+  ///| `sync_sel` after every change of the document's, and as the surface said it on a selection made there (`select`).
   pub doc_sel : signals::Signal[Option[ui::DocSelection]]
   ///| The surface's block keys in order (`App::key`, `App::cap_key`, read back by `key_parts`): made again only as
   ///| blocks come, go, move, or become media or stop being it.
@@ -1027,28 +1027,17 @@ pub fn App::sync_sel(self : App) -> Unit {
 }
 
 ///| The person selected `sel` on the surface (a click, a drag, Shift and an arrow): the document's selection.
-///| After a media frame and at its caption's start are one place of the document's (`Caret(i, 1)`), two of the
-///| surface's: the surface moving the caret from the caption's start onto the frame's end (←, ⌥←, ⇧←) is going on
-///| left, so it lands before the frame (and ⇧← selects the frame), never back where it was.
+///| The person selected `sel` on the surface (a click, a drag, Shift and an arrow): the document's selection, and the
+///| surface's kept as it said it (after a frame and at its caption's start are one place of the document's, two of the
+///| surface's: kept as it was said, ← goes on from the frame's end to its start and a drag over the frame stays on it).
 pub fn App::select(self : App, sel : ui::DocSelection) -> Unit {
   match (self.caret_of(sel.anchor), self.caret_of(sel.focus)) {
     (Some(a), Some(h)) => {
-      let onto_frame_end = match key_parts(sel.focus.block) {
-        Some((_, false)) => sel.focus.offset > 0 && self.doc.blocks[h.block].lead() == 1 && is_media(self.doc.blocks[h.block].block)
-        _ => false
-      }
-      // (a press on the frame selects it whole: from its start to its end, not a move from its caption)
-      let frame_pressed = sel.anchor.block == sel.focus.block && sel.anchor.offset == 0
-      let head = if onto_frame_end && !frame_pressed && self.doc.caret == h {
-        kozo_core::Caret::{ block: h.block, offset: 0 }
-      } else {
-        h
-      }
-      self.doc.set_selection(if sel.is_collapsed() { head } else { a }, head)
+      self.doc.set_selection(a, h)
+      self.doc_sel.set(Some(sel))
     }
-    _ => ()
+    _ => self.sync_sel()
   }
-  self.sync_sel()
 }
 
 // --- the vanishing chrome ------------------------------------------------------
