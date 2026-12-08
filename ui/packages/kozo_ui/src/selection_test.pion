@@ -241,3 +241,43 @@ test "lines pasted over a selection across blocks: one step, the new blocks set 
   lg::assert_apple_ui(t, label="kozo_selection_paste")
   t.dispose()
 }
+
+test "an image's frame is an atom of the page: a click selects it whole; its caption is words of their own" {
+  let (t, app) = writing("Before the picture\n\n![cap](assets/aa/aa.png)\n\nAfter the picture\n")
+  pause(t)
+  let id = app.doc.blocks[1].id
+  match app.doc_surface.block_rect(app.key(id)) {
+    Some((x, y, w, h)) => t.tap(x + w / 2.0, y + h / 2.0)
+    None => debug_assert(false, "the frame on the page")
+  }
+  t.frames(2)
+  let (lo, hi) = sel_ends(app)
+  debug_assert(lo == kozo_core::Caret::{ block: 1, offset: 0 } && hi == kozo_core::Caret::{ block: 1, offset: 1 }, "the frame selected whole")
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  debug_assert(t.clipboard() == "![](assets/aa/aa.png)", "copied as the picture: \{t.clipboard()}")
+  // Its caption: words of their own, typed into as words.
+  pause(t)
+  match app.doc_surface.block_rect(app.cap_key(id)) {
+    Some((x, y, w, h)) => t.tap(x + w - 2.0, y + h / 2.0)
+    None => debug_assert(false, "the caption on the page")
+  }
+  t.frames(2)
+  debug_assert(app.doc.caret.block == 1 && app.doc.caret.offset == 4, "the caret at the caption's end: \{app.doc.caret.offset}")
+  t.type_text("tion")
+  t.frames(2)
+  debug_assert(app.doc.blocks[1].block == kozo_core::Block::Image("caption", "assets/aa/aa.png"), app.doc.blocks[1].text())
+  // A drag from the words before across the picture into the words after: the picture goes with it.
+  pause(t)
+  let (x0, y0) = into_block(app, 0, 60.0)
+  let (x2, y2) = into_block(app, 2, 30.0)
+  t.drag(x0, y0, x2, y2, steps=10)
+  t.frames(2)
+  t.key(ui::key_code_backspace)
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 1 && !app.doc.to_markdown().contains("!["), "the picture went with the selection: \{app.doc.to_markdown()}")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 3 && app.doc.blocks[1].block == kozo_core::Block::Image("caption", "assets/aa/aa.png"), "⌘Z: back")
+  lg::assert_apple_ui(t, label="kozo_selection_media")
+  t.dispose()
+}
