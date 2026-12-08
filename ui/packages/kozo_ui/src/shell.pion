@@ -1,7 +1,8 @@
 // The app shell: the paper scrolls under two floating lg islands that vanish while you write (800 ms after typing
 // starts) and come back when the pointer nears the top edge, a finger taps or pulls down from it, a hand scrolls the
-// page back up, the words are let go of (the keyboard put away, a tap off them), on ⌘K or Esc. A quiet word count and
-// save state sit in the bottom corner, shown only while the chrome is.
+// page back up, the words are let go of (the keyboard put away, a tap off them), on ⌘K or Esc. On desktop a quiet
+// word count fades with the chrome beside an always-visible sync status capsule in the bottom-right corner; on a phone
+// the compact sync status sits quietly in the top header band between the two islands.
 
 import "glass"
 import "headless"
@@ -106,13 +107,16 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_leave_sheet(root, app)
   build_notice(root, app)
   build_edit_bar(root, app)
-  glass::liquid_loupe_node(
-    root,
-    fn() { ui::finger_reads() is Some(_) },
-    ui::finger_reads,
-    bg=fn() { paper_of(app.theme.get()).canvas },
-    solid=fn() { paper_of(app.theme.get()).canvas },
-  )
+  root.show(fn() { ui::field_menu_now() is None }, fn(loupe_host : view::View) -> Unit {
+    loupe_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+    glass::liquid_loupe_node(
+      loupe_host,
+      fn() { ui::finger_reads() is Some(_) },
+      ui::finger_reads,
+      bg=fn() { paper_of(app.theme.get()).canvas },
+      solid=fn() { paper_of(app.theme.get()).canvas },
+    )
+  }, at_once=true)
 }
 
 ///| Single-layer Liquid Glass floating editing bar for touch selection and caret (`ui::field_menu_now()`).
@@ -446,6 +450,10 @@ fn leading_island(bar : view::View, root : view::View, app : App) -> Unit {
       </lg::BarPillGroup>
     }, at_once=true)
   })
+  bar.show(fn() { bar.window_w() < 760.0 && !app.drawer.get() }, fn(slot : view::View) -> Unit {
+    slot.points(false).row(true).align_items(view::Along::Middle)
+    sync_capsule(slot, app, compact=true)
+  }, at_once=true)
 }
 
 fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
@@ -471,59 +479,138 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
   })
 }
 
-///| Bottom right: how many words, and whether they are saved. Tabular figures, nothing else. Only where there is room
-///| beside the column: a phone has no margin for it, and no hover.
+///| Sync status indicator and desktop word count:
+///| - Desktop (`>= 760 pt`): bottom-right quiet capsule (`right=18, bottom=14`). Word count fades with `chrome_alpha`
+///|   to the left without shifting the always-visible sync capsule anchored on the right.
+///| - Phone (`< 760 pt`): compact always-visible sync capsule centered in the top 44 pt header band between the two
+///|   floating islands (`y = 10..54`, strictly above the first line of prose at `y = 72` and never occluded by the
+///|   soft keyboard). Zero liquid glass nodes.
 fn status_corner(root : view::View, app : App) -> Unit {
-  // (one line: a capsule, round by its height)
   let status_h = 26.0
   root.show(fn() { root.window_w() >= 760.0 }, fn(c : view::View) -> Unit {
-    c.over(true, edges=(None, None, Some(18.0), Some(14.0)))
-    let a = chrome_alpha(c, app)
     c
-    .alpha(fn() { status_shown(app, a) * 0.92 })
+    .over(true, edges=(None, None, Some(18.0), Some(14.0)))
     .points(false)
     .row(true)
-    .gap(14.0)
+    .gap(8.0)
+    .align_items(view::Along::Middle)
+    let a = chrome_alpha(c, app)
+    c.box(fn(wc : view::View) -> Unit {
+      wc
+      .alpha(fn() { a() * 0.92 })
+      .points(false)
+      .row(true)
+      .align_items(view::Along::Middle)
+      .height(status_h)
+      .padding((10.0, 0.0, 10.0, 0.0))
+      .radius(status_h / 2.0)
+      .ground(fn() { paper_of(app.theme.get()).canvas })
+      wc.box(fn(w : view::View) -> Unit {
+        w
+        .words_runs(fn() { [text::span(word_label(app.words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
+        .ink(fn() { paper_of(app.theme.get()).faint })
+      })
+    })
+    sync_capsule(c, app, compact=false)
+  }, at_once=true)
+}
+
+fn sync_capsule(parent : view::View, app : App, compact~ : Bool) -> Unit {
+  let status_h = 26.0
+  let dot_size = 6.0
+  let pad_x = if compact { 9.0 } else { 10.0 }
+  let can_tap = fn() -> Bool {
+    let s = app.save.get()
+    if compact { s == SaveState::Failed } else { can_retry_sync(s) }
+  }
+  let text_of = fn() -> String {
+    let s = app.save.get()
+    if compact { save_label_compact(s) } else { save_label(s) }
+  }
+  parent.box(fn(pill : view::View) -> Unit {
+    pill
+    .points(false)
+    .presses(can_tap)
+    .cursor(fn() { if can_tap() { Some(view::Cursor::Hand) } else { None } })
+    .on_press(fn() {
+      if can_tap() {
+        retry_sync(app)
+      }
+    })
+    .says(fn() { Some(view::said(view::Role::Status, label=text_of())) })
+    .row(true)
+    .gap(6.0)
     .align_items(view::Along::Middle)
     .height(status_h)
-    .padding((10.0, 0.0, 10.0, 0.0))
+    .padding((pad_x, 0.0, pad_x, 0.0))
     .radius(status_h / 2.0)
     .ground(fn() { paper_of(app.theme.get()).canvas })
-    c.box(fn(w : view::View) -> Unit {
-      w
-      .words_runs(fn() { [text::span(word_label(app.words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
-      .ink(fn() { paper_of(app.theme.get()).faint })
+    pill.box(fn(dot : view::View) -> Unit {
+      dot
+      .width(dot_size)
+      .height(dot_size)
+      .radius(dot_size / 2.0)
+      .shrink(0.0)
+      .points(false)
+      .ground(fn() {
+        let s = app.save.get()
+        lg::alpha(sync_dot_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
+      })
     })
-    save_words(c, app)
-  }, at_once=true)
-  // On a phone only what a person should know wherever they are (no server in reach, words that did not get there), on a
-  // foot of its own: the lines end above it, along its whole width, and come clear of it as the page is scrolled.
-  root.show(fn() { root.window_w() < 760.0 && notable(app.save.get()) }, fn(foot : view::View) -> Unit {
-    foot.over(true, edges=(Some(0.0), None, Some(0.0), Some(0.0)))
-    let a = chrome_alpha(foot, app)
-    foot
-    .alpha(fn() { status_shown(app, a) })
-    .points(false)
-    .row(true)
-    .justify(view::Lies::Middle)
-    .padding((22.0, 12.0, 22.0, 14.0))
-    .ground(fn() { paper_of(app.theme.get()).canvas })
-    save_words(foot, app)
-  }, at_once=true)
-}
-
-///| The save state goes with the chrome, but for words at risk, or just made a copy.
-fn status_shown(app : App, chrome : () -> Double) -> Double {
-  let s = app.save.get()
-  if s == SaveState::OfflineOnly || s == SaveState::Failed || s == SaveState::Conflict { 1.0 } else { chrome() }
-}
-
-fn save_words(c : view::View, app : App) -> Unit {
-  c.box(fn(w : view::View) -> Unit {
-    w
-    .words(fn() { save_label(app.save.get()) }, look=view::WordsLook::of(12.0, weight=450))
-    .ink(fn() { paper_of(app.theme.get()).faint })
+    pill.box(fn(w : view::View) -> Unit {
+      w
+      .points(false)
+      .words(text_of, look=view::WordsLook::of(12.0, weight=450, wrap=false))
+      .ink(fn() {
+        let s = app.save.get()
+        lg::alpha(sync_text_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
+      })
+    })
   })
+}
+
+fn sync_status_alpha(s : SaveState) -> Double {
+  match s {
+    SaveState::Saved => 0.72
+    SaveState::Unsaved | SaveState::Local | SaveState::Saving => 0.92
+    SaveState::Failed | SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Conflict => 1.0
+  }
+}
+
+fn sync_dot_color(p : Paper, s : SaveState) -> Int64 {
+  match s {
+    SaveState::Saved => p.dot_ok
+    SaveState::Unsaved | SaveState::Local | SaveState::Saving => p.dot_pending
+    SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Failed | SaveState::Conflict => p.dot_warn
+  }
+}
+
+fn sync_text_color(p : Paper, s : SaveState) -> Int64 {
+  match s {
+    SaveState::Failed | SaveState::OfflineOnly | SaveState::Conflict => p.ink
+    _ => p.soft
+  }
+}
+
+fn can_retry_sync(s : SaveState) -> Bool {
+  match s {
+    SaveState::Failed | SaveState::Unsaved | SaveState::Local | SaveState::OfflineLocal | SaveState::OfflineOnly => true
+    _ => false
+  }
+}
+
+fn retry_sync(app : App) -> Unit {
+  let s = app.save.untracked()
+  if !can_retry_sync(s) {
+    return
+  }
+  if s == SaveState::Failed {
+    app.sync.v.hurry()
+  }
+  if s == SaveState::Failed || s == SaveState::OfflineLocal || s == SaveState::OfflineOnly || app.offline.untracked() {
+    app.probe()
+  }
+  app.flush()
 }
 
 fn word_label(n : Int) -> String {
@@ -540,7 +627,7 @@ fn word_label(n : Int) -> String {
 
 fn save_label(s : SaveState) -> String {
   match s {
-    SaveState::Saved => "Saved"
+    SaveState::Saved => "Synced"
     SaveState::Unsaved => "Edited"
     SaveState::Local => "Saved locally"
     SaveState::Saving => "Syncing…"
@@ -551,11 +638,16 @@ fn save_label(s : SaveState) -> String {
   }
 }
 
-///| Worth a phone's margin.
-fn notable(s : SaveState) -> Bool {
+fn save_label_compact(s : SaveState) -> String {
   match s {
-    SaveState::Failed | SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Conflict => true
-    _ => false
+    SaveState::Saved => "Synced"
+    SaveState::Unsaved => "Edited"
+    SaveState::Local => "Saved locally"
+    SaveState::Saving => "Syncing…"
+    SaveState::Failed => "Not synced"
+    SaveState::OfflineLocal => "Offline"
+    SaveState::OfflineOnly => "Offline"
+    SaveState::Conflict => "Conflict"
   }
 }
 
