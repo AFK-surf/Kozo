@@ -1623,12 +1623,35 @@ pub fn EditDoc::delete_by(self : EditDoc, kind : Deletion, now~ : Double = 0.0) 
   }
   if back {
     if lead == 1 && c.offset == 0 {
-      // Before a rule or a frame: as at the end of the block before it.
+      // Before a rule or a frame: what is at the end of the block before it goes (a rule or media whole, an empty
+      // block whole, else the character, word or line), the caret staying before this one.
       if i == 0 {
         return false
       }
-      self.put(Caret::{ block: i - 1, offset: self.blocks[i - 1].span() })
-      return self.delete_by(kind, now~)
+      let prev = self.blocks[i - 1]
+      if prev.lead() == 1 {
+        self.apply(fn() {
+          self.delete_range(Caret::{ block: i - 1, offset: 0 }, Caret::{ block: i - 1, offset: 1 })
+          self.put(Caret::{ block: i - 1, offset: 0 })
+        }, now~)
+        return self.version != v
+      }
+      let pw = prev.edit_text()
+      self.apply(fn() {
+        if pw == "" {
+          arr_remove(self.blocks, i - 1)
+          self.put(Caret::{ block: i - 1, offset: 0 })
+        } else {
+          let to = match kind {
+            Deletion::WordBack => word_start_before(pw, pw.length())
+            Deletion::LineBack => line_start_before(pw, pw.length())
+            _ => char_start_before(pw, pw.length())
+          }
+          self.set_words(i - 1, pw.slice(0, to))
+          self.put(Caret::{ block: i, offset: 0 })
+        }
+      }, now~)
+      return self.version != v
     }
     if lead == 1 && c.offset == 1 {
       // Just after a rule or a frame: it goes.
@@ -1663,11 +1686,32 @@ pub fn EditDoc::delete_by(self : EditDoc, kind : Deletion, now~ : Double = 0.0) 
     self.type_text(i, words.slice(0, off) + words.slice(to, words.length()), off, now~)
     return self.version != v
   }
-  // At the end of the block: the next one's words joined on (a rule or media there goes).
-  if i + 1 >= self.blocks.length() || b.block is Block::Divider {
+  // At the end of the block: the next one's words joined on (a rule or media there goes). After a rule: what the next
+  // block opens with goes (a rule or media whole, else its first character, word or line), the caret staying.
+  if i + 1 >= self.blocks.length() {
     return false
   }
   let next = self.blocks[i + 1]
+  if b.block is Block::Divider && next.lead() == 0 {
+    let nw = next.edit_text()
+    if nw == "" {
+      self.apply(fn() {
+        arr_remove(self.blocks, i + 1)
+        self.put(Caret::{ block: i, offset: 1 })
+      }, now~)
+      return self.version != v
+    }
+    let to = match kind {
+      Deletion::WordOn => word_end_after(nw, 0)
+      Deletion::LineOn => line_end_after(nw, 0)
+      _ => char_end_after(nw, 0)
+    }
+    self.apply(fn() {
+      self.set_words(i + 1, nw.slice(to, nw.length()))
+      self.put(Caret::{ block: i, offset: 1 })
+    }, now~)
+    return self.version != v
+  }
   if next.lead() == 1 {
     self.apply(fn() { self.delete_range(Caret::{ block: i + 1, offset: 0 }, Caret::{ block: i + 1, offset: 1 }) }, now~)
     return self.version != v

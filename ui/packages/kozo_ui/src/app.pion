@@ -968,15 +968,17 @@ fn App::keys_for(self : App, blocks : Array[kozo_core::EditBlock]) -> Array[Stri
   out
 }
 
-///| The words the surface shows under `key` (UTF-8, as the page holds them): a block's edited words, a caption's, none
-///| for a rule or a frame. Followed: the block's own signal.
+///| The words the surface shows under `key` (UTF-8, as the page holds them): a block's edited words, a caption's; a
+///| rule or a frame one object mark (U+FFFC), so it is one place long whether its node is made or not (the surface's
+///| end of a block off the page is its words' length: ⌘A over a document ending in a rule). Followed: the block's own
+///| signal.
 pub fn App::key_text(self : App, key : String) -> String {
   match key_parts(key) {
     Some((id, cap)) =>
     match self.block_of.get(id) {
       Some(b) => {
         let eb = b.get()
-        if cap || eb.lead() == 0 { eb.edit_text() } else { "" }
+        if cap || eb.lead() == 0 { eb.edit_text() } else { "￼" }
       }
       None => ""
     }
@@ -1025,9 +1027,25 @@ pub fn App::sync_sel(self : App) -> Unit {
 }
 
 ///| The person selected `sel` on the surface (a click, a drag, Shift and an arrow): the document's selection.
+///| After a media frame and at its caption's start are one place of the document's (`Caret(i, 1)`), two of the
+///| surface's: the surface moving the caret from the caption's start onto the frame's end (←, ⌥←, ⇧←) is going on
+///| left, so it lands before the frame (and ⇧← selects the frame), never back where it was.
 pub fn App::select(self : App, sel : ui::DocSelection) -> Unit {
   match (self.caret_of(sel.anchor), self.caret_of(sel.focus)) {
-    (Some(a), Some(h)) => self.doc.set_selection(a, h)
+    (Some(a), Some(h)) => {
+      let onto_frame_end = match key_parts(sel.focus.block) {
+        Some((_, false)) => sel.focus.offset > 0 && self.doc.blocks[h.block].lead() == 1 && is_media(self.doc.blocks[h.block].block)
+        _ => false
+      }
+      // (a press on the frame selects it whole: from its start to its end, not a move from its caption)
+      let frame_pressed = sel.anchor.block == sel.focus.block && sel.anchor.offset == 0
+      let head = if onto_frame_end && !frame_pressed && self.doc.caret == h {
+        kozo_core::Caret::{ block: h.block, offset: 0 }
+      } else {
+        h
+      }
+      self.doc.set_selection(if sel.is_collapsed() { head } else { a }, head)
+    }
     _ => ()
   }
   self.sync_sel()

@@ -281,3 +281,35 @@ test "an image's frame is an atom of the page: a click selects it whole; its cap
   lg::assert_apple_ui(t, label="kozo_selection_media")
   t.dispose()
 }
+
+test "from a caption's start ← goes before the frame and on to the block before; ⇧← selects the frame" {
+  let (t, app) = writing("Before\n\n![cap](assets/aa/aa.png)\n\nAfter\n")
+  pause(t)
+  app.doc.set_caret(1, 1)
+  app.settle()
+  t.frames(2)
+  t.key(ui::key_code_left)
+  debug_assert(app.doc.caret == kozo_core::Caret::{ block: 1, offset: 0 } && !app.doc.has_selection(), "before the frame: \{app.doc.caret.block}:\{app.doc.caret.offset}")
+  t.key(ui::key_code_left)
+  debug_assert(app.doc.caret == kozo_core::Caret::{ block: 0, offset: 6 }, "on to the end of the block before: \{app.doc.caret.block}:\{app.doc.caret.offset}")
+  app.doc.set_caret(1, 1)
+  app.settle()
+  t.frames(2)
+  t.key(ui::key_code_left, mods=ui::mod_shift_key)
+  let (lo, hi) = sel_ends(app)
+  debug_assert(lo == kozo_core::Caret::{ block: 1, offset: 0 } && hi == kozo_core::Caret::{ block: 1, offset: 1 }, "the frame selected: \{lo.offset}..\{hi.offset}")
+  t.dispose()
+}
+
+test "⌘A over a document ending in a rule out of sight takes the rule too" {
+  let (t, app) = writing(long_md(120) + "\n---\n")
+  let last = app.doc.blocks.length() - 1
+  debug_assert(app.doc.blocks[last].block == kozo_core::Block::Divider && !app.row_made(app.doc.blocks[last].id), "a rule at the end, out of sight")
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.frames(2)
+  let (lo, hi) = sel_ends(app)
+  debug_assert(lo == kozo_core::Caret::{ block: 0, offset: 0 } && hi == kozo_core::Caret::{ block: last, offset: 1 }, "all of it, the rule too: \{hi.block}:\{hi.offset}")
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  debug_assert(t.clipboard().ends_with("\n\n---"), "the rule copied")
+  t.dispose()
+}
