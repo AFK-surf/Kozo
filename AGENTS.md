@@ -43,7 +43,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
    - Every UI test suite MUST run `lg::assert_apple_ui(t, label=...)`.
    - Three self-hosted font presets (`sans`, `serif`, `mono`) with sliced CJK WOFF2 and Invar `setCjkFace` (`pwid` + weight compensation). No external font CDN.
    - Every visible UI change MUST include offscreen PNG evidence (`film::picture` / `invar shot`) verified visually before merge.
-   - **No literal corner radii in `kozo_ui`** (`lg` corner grammar): a control, a single-line field or chip and a pressable row is a capsule (`h / 2`, `lg::row_radius` for a 40pt row); a container takes an `lg` token (`lg::r_overlay` 26, `lg::r_card` 20, `lg::r_block` 12), an `lg` overlay its own default (never a `radius=` of its own). Only glyph-sized marks (a checkbox, a caret, a bar) and circles size their own.
+   - **No literal corner radii or control heights in `kozo_ui`** (`lg` corner grammar): a control is `lg::button_h` (32) high (a sheet's footer on a phone and the sign-in page's calls to act excepted, 44); a control, a single-line field or chip and a pressable row is a capsule (`h / 2`, `lg::row_radius` for a 40pt row); a container takes an `lg` token (`lg::r_overlay` 28, `lg::r_card` 20, `lg::r_block` 12) and an `lg` overlay its own default, never a `radius=` of its own. Only glyph-sized marks (a checkbox, a caret, a bar) and circles size their own.
 
 7. **Toolchain & CI Hard Limits**:
    - **`beamc`**: ALWAYS use prebuilt release binary **`AFK-surf/beamc` `v2026.12.9`** (`scripts/fetch-beamc.sh`). NEVER build `beamc` from Rust source locally or in CI. `scripts/smoke-beamc.sh` must pass in the native executable; never substitute stock `erl`. OTP's `zstd` module is unavailable (its NIF is not in `beamrt`): server code must not use it.
@@ -51,7 +51,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
    - **Releases**: `.github/workflows/release.yml` (tags `vYYYY.M.N` and manual runs only, never branches or PRs) builds the five platforms with `scripts/build-release.sh`; the tag is the version the binary reports (`KOZO_VERSION`, default `server/gleam.toml`); PR CI stays `ci.yml` alone.
    - **Deploy**: `.github/workflows/deploy.yml` (push to `main` and manual runs, `AFK-surf/Kozo` only, never PRs) builds `kozo` as `ci.yml` does, gates it with `version` + `smoke` alone in an empty directory, and `railway up`s only it with `deploy/railway/{Dockerfile,railway.toml}` to https://kozo.afk.surf; a deployment, not CI: `kozo_rules.py` checks it instead of the Pion linter.
    - **CI `< 3 minutes` hard cap**: Single job in `.github/workflows/ci.yml` (`timeout-minutes: 3`, warn if `> 60s`). NEVER split jobs or add matrix shards to bypass the timeout; parallelize orthogonal lanes inside the single job and cache toolchains (`beamc v2026.12.9`, `pion`, `gleam`, `otp`, `apt`).
-   - **Pinned baseline**: `invar` `c3ae14b6b3338e3ef303f15ed65f4dfb16ad2108`, `pion` `44682905529e3cb0a5714c6fc6c6de79368dcf49`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.9`.
+   - **Pinned baseline**: `invar` `b280df212c5fed2152068e2c55e61aa72b646681`, `pion` `44682905529e3cb0a5714c6fc6c6de79368dcf49`, `gleam` `1.19.2`, `otp` `29.1.2`, `beamc` `v2026.12.9`.
 
 ## 2. PR & Git Hygiene
 - Branch off `origin/main` (`feat/<track>-<topic>`), open a PR, and wait for Architect review + green CI before merge. Never push directly to `main`.

@@ -138,7 +138,7 @@ fn tool_button(bar : view::View, name : String, label : String, press : () -> Un
 }
 
 fn tool_button_in(bar : view::View, name : String, label : String, press : () -> Unit) -> Unit {
-  ignore(lg::Button(bar, label=label, on_press=press, flat=true, ghost=true, height=32.0, pad_x=8.0, children=fn(c : view::View) -> Unit {
+  ignore(lg::Button(bar, label=label, on_press=press, flat=true, ghost=true, height=lg::button_h, pad_x=8.0, children=fn(c : view::View) -> Unit {
     ignore(icons::icon_node(c, name, size=17.0, ink=fn() { lg::colors_in(c).content }))
   }))
 }
@@ -314,7 +314,7 @@ fn folder_menu_button(parent : view::View, app : App, path : () -> String) -> vi
     on_press=fn() { app.folder_sheet(SheetKind::FolderActions, path()) },
     flat=true,
     ghost=true,
-    height=28.0,
+    height=lg::button_h,
     pad_x=6.0,
     children=fn(c : view::View) -> Unit {
       ignore(icons::icon_node(c, "more-horizontal", size=15.0, ink=fn() { lg::colors_in(c).content }))
@@ -562,7 +562,7 @@ fn copy_card(parent : view::View, app : App, value : () -> String, what : String
       .words_runs(fn() { [text_mono(value())] }, look=view::WordsLook::of(size, line=size * 1.5))
       .ink(fn() { lg::colors_in(w).content })
     })
-    <lg::Button in={card} flat ghost height={30.0} pad_x={8.0} label="Copy \{what}" on_press=>{
+    <lg::Button in={card} flat ghost height={lg::button_h} pad_x={8.0} label="Copy \{what}" on_press=>{
       ui::clipboard_set(value())
       app.notice.set("\{what} copied.")
     }>
@@ -609,7 +609,7 @@ fn item_row(
       }
     })
     if action != "" {
-      <lg::Button in={row} flat height={28.0} label={action} on_press={on_action} />
+      <lg::Button in={row} flat height={lg::button_h} label={action} on_press={on_action} />
     }
   })
 }
@@ -1209,7 +1209,7 @@ fn DeleteFolderBody(parent : view::View, app~ : App, loc~ : String = "") -> view
 ///| A sheet's footer buttons: concentric with its corner, which is rounder on a phone.
 fn footer_h(f : view::View) -> Double {
   // Read once as the sheet opens (a sheet is not resized across the phone line while it is up).
-  if signals::untracked(fn() { f.window_w() }) < 600.0 { 44.0 } else { 30.0 }
+  if signals::untracked(fn() { f.window_w() }) < 600.0 { 44.0 } else { lg::button_h }
 }
 
 ///| A tall sheet's most height: the window's less a margin.
