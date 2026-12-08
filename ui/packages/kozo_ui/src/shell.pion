@@ -301,7 +301,8 @@ fn top_edge(root : view::View, app : App, mobile_retry : signals::Ref[Option[vie
           if (d.x - x0).abs() <= ui::touch_slop() && (d.y - y0).abs() <= ui::touch_slop() && !app.chrome.untracked() {
             // On a phone with chrome hidden, a direct tap on the Failed retry pill retries immediately on the first tap
             // rather than forcing a second tap; taps anywhere else in the top strip still reveal chrome (PR #29).
-            let hit_retry = if root.window_w() < 760.0 && app.save.untracked() == SaveState::Failed {
+            let failed = app.save.untracked() == SaveState::Failed || app.save.untracked() == SaveState::FailedOnly
+            let hit_retry = if root.window_w() < 760.0 && failed {
               match mobile_retry.v {
                 Some(btn) => {
                   let (bx, by, bw, bh) = btn.laid_window_now()
@@ -545,7 +546,7 @@ fn sync_capsule(
   let pad_x = if compact { 9.0 } else { 10.0 }
   let can_tap = fn() -> Bool {
     let s = app.save.get()
-    if compact { s == SaveState::Failed } else { can_retry_sync(s) }
+    if compact { s == SaveState::Failed || s == SaveState::FailedOnly } else { can_retry_sync(s) }
   }
   let text_of = fn() -> String {
     let s = app.save.get()
@@ -643,7 +644,7 @@ fn sync_status_alpha(s : SaveState) -> Double {
   match s {
     SaveState::Saved => 0.72
     SaveState::Unsaved | SaveState::Local | SaveState::Saving | SaveState::OfflineLocal => 0.92
-    SaveState::Failed | SaveState::OfflineOnly | SaveState::Conflict => 1.0
+    SaveState::Failed | SaveState::FailedOnly | SaveState::OfflineOnly | SaveState::Conflict => 1.0
   }
 }
 
@@ -651,20 +652,20 @@ fn sync_dot_color(p : Paper, s : SaveState) -> Int64 {
   match s {
     SaveState::Saved => p.dot_ok
     SaveState::Unsaved | SaveState::Local | SaveState::Saving | SaveState::OfflineLocal => p.dot_pending
-    SaveState::OfflineOnly | SaveState::Failed | SaveState::Conflict => p.dot_warn
+    SaveState::OfflineOnly | SaveState::Failed | SaveState::FailedOnly | SaveState::Conflict => p.dot_warn
   }
 }
 
 fn sync_text_color(p : Paper, s : SaveState) -> Int64 {
   match s {
-    SaveState::Failed | SaveState::OfflineOnly | SaveState::Conflict => p.ink
+    SaveState::Failed | SaveState::FailedOnly | SaveState::OfflineOnly | SaveState::Conflict => p.ink
     _ => p.soft
   }
 }
 
 fn can_retry_sync(s : SaveState) -> Bool {
   match s {
-    SaveState::Failed | SaveState::Unsaved | SaveState::Local | SaveState::OfflineLocal | SaveState::OfflineOnly => true
+    SaveState::Failed | SaveState::FailedOnly | SaveState::Unsaved | SaveState::Local | SaveState::OfflineLocal | SaveState::OfflineOnly => true
     _ => false
   }
 }
@@ -684,7 +685,7 @@ fn retry_sync(app : App) -> Unit {
       }
     }
   }
-  if s == SaveState::Failed || s == SaveState::OfflineLocal || s == SaveState::OfflineOnly || app.offline.untracked() {
+  if s == SaveState::Failed || s == SaveState::FailedOnly || s == SaveState::OfflineLocal || s == SaveState::OfflineOnly || app.offline.untracked() {
     app.probe()
   }
   app.flush()
@@ -709,6 +710,7 @@ fn save_label(s : SaveState) -> String {
     SaveState::Local => "Saved locally"
     SaveState::Saving => "Syncing…"
     SaveState::Failed => "Saved locally · Not synced"
+    SaveState::FailedOnly => "Not saved · Not synced"
     SaveState::OfflineLocal => "Offline · Saved locally"
     SaveState::OfflineOnly => "Offline · Not saved"
     SaveState::Conflict => "Conflict copy saved"
@@ -722,6 +724,7 @@ fn save_label_compact(s : SaveState) -> String {
     SaveState::Local => "Saved locally"
     SaveState::Saving => "Syncing…"
     SaveState::Failed => "Not synced"
+    SaveState::FailedOnly => "Not saved"
     SaveState::OfflineLocal => "Offline"
     SaveState::OfflineOnly => "Not saved"
     SaveState::Conflict => "Conflict"
