@@ -550,9 +550,8 @@ fn share_shown(app : App) -> Bool {
 fn share_content(c : view::View, app : App) -> Unit {
   c.gap(12.0)
   c.box(fn(row : view::View) -> Unit {
-    // The switch beside its two lines, centred on them (as a settings row's): out of the popover's corner, where a
-    // 28pt capsule would be squarer than the corner around it.
-    row.row(true).align_items(view::Along::Middle).gap(12.0)
+    // The switch on the title's line, in the popover's corner: a 28pt capsule no squarer than the corner its pad leaves.
+    row.row(true).align_items(view::Along::Start).gap(12.0)
     row.box(fn(words : view::View) -> Unit {
       words.grow(1.0).gap(2.0)
       words.box(fn(w : view::View) -> Unit {
