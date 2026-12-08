@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <clipPath id="sq">
+      <path d="M 118,0 L 394,0 C 468,0 512,44 512,118 L 512,394 C 512,468 468,512 394,512 L 118,512 C 44,512 0,468 0,394 L 0,118 C 0,44 44,0 118,0 Z"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect width="512" height="512" fill="#1C1A17"/>
+    <path d="M 118,128 L 250,128 L 250,384 L 118,384 C 106,384 96,374 96,362 L 96,150 C 96,138 106,128 118,128 Z" fill="#FAF7F0"/>
+    <rect x="132" y="164" width="16" height="82" rx="4" fill="#D9A06A"/>
+    <path d="M 262,128 L 364,128 L 416,180 L 416,362 C 416,374 406,384 394,384 L 262,384 Z" fill="#E9DFC9"/>
+    <path d="M 364,128 L 364,170 C 364,175.5 368.5,180 374,180 L 416,180 Z" fill="#FAF7F0"/>
+    <path d="M 364,180 L 416,180 L 416,192 L 364,180 Z" fill="#C9BC9F" opacity="0.45"/>
+  </g>
+</svg>

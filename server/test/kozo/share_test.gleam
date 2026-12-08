@@ -185,6 +185,7 @@ pub fn the_page_is_typeset_static_html_test() {
 
   assert string.starts_with(page, "<!doctype html>\n")
   assert has("<title>纸与墨</title>")
+  assert has("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">")
   // The serif preset, the 680px measure, 1.8 line height, light and dark.
   // mbface8: the serif face of the self-hosted fonts the page links.
   assert has(":root{--font:mbface8,\"Source Serif 4\",\"Noto Serif SC\"")

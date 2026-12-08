@@ -69,7 +69,10 @@ pub fn serve(req: Request, path: String) -> Response {
 fn names_a_file(path: String) -> Bool {
   string.starts_with(path, "/fonts/")
   || list.any(
-    [".js", ".mjs", ".wasm", ".css", ".woff2", ".map", ".ico", ".png", ".json"],
+    [
+      ".js", ".mjs", ".wasm", ".css", ".woff2", ".map", ".ico", ".png", ".svg",
+      ".json",
+    ],
     string.ends_with(path, _),
   )
 }
