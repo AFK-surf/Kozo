@@ -515,62 +515,79 @@ fn finish_sign_in(
 ) -> Response {
   let query = wisp.get_query(req)
   let nonce = cookie_of(req, provider.state_cookie) |> result.unwrap("")
-  let outcome = {
+  let fail_html = fn(status: Int, reason: String) {
+    wisp.html_response(
+      "<!doctype html><title>Sign-in failed</title><p>Sign-in failed: "
+        <> wisp.escape_html(reason)
+        <> "</p><p><a href=\""
+        <> provider.login_url(p)
+        <> "\">Try again</a></p>",
+      status,
+    )
+  }
+  let verified = {
     use code <- result.try(
       list.key_find(query, "code")
-      |> result.replace_error(auth_problem.Invalid(p.label <> " sent no code")),
+      |> result.replace_error(p.label <> " sent no code"),
     )
     use state <- result.try(
       list.key_find(query, "state")
-      |> result.replace_error(auth_problem.Invalid(p.label <> " sent no state")),
+      |> result.replace_error(p.label <> " sent no state"),
     )
-    use return_to <- result.try(
-      provider.check_state(services.keys, p.id, state, nonce)
-      |> result.map_error(auth_problem.Invalid),
-    )
-    use profile <- result.try(p.finish(code))
-    // A provider only speaks for its own accounts.
-    use <- bool.guard(
-      profile.provider != p.id,
-      Error(auth_problem.Invalid(p.label <> " answered for another provider")),
-    )
-    use #(_, pair) <- result.map(login.sign_in(services, profile))
-    #(return_to, pair)
+    use return_to <- result.map(provider.check_state(
+      services.keys,
+      p.id,
+      state,
+      nonce,
+    ))
+    #(code, return_to)
   }
-  case outcome {
-    Error(err) -> {
-      case err {
-        auth_problem.Forbidden(msg) ->
-          control.audit(
-            services.control,
-            tokens.event("auth.denied", "", [
-              #("provider", json.string(p.id)),
-              #("reason", json.string(msg)),
-            ]),
-          )
-        _ -> Nil
+  case verified {
+    // Missing, forged, or cross-browser state: do not clear kozo_oauth so a
+    // stray callback cannot cancel an in-flight sign-in in another tab.
+    Error(reason) -> fail_html(400, reason)
+    Ok(#(code, return_to)) -> {
+      let outcome = {
+        use profile <- result.try(p.finish(code))
+        // A provider only speaks for its own accounts.
+        use <- bool.guard(
+          profile.provider != p.id,
+          Error(auth_problem.Invalid(
+            p.label <> " answered for another provider",
+          )),
+        )
+        use #(_, pair) <- result.map(login.sign_in(services, profile))
+        pair
       }
-      let #(status, _, reason) = ops.failure_status(ops.from_problem(err))
-      wisp.html_response(
-        "<!doctype html><title>Sign-in failed</title><p>Sign-in failed: "
-          <> wisp.escape_html(reason)
-          <> "</p><p><a href=\""
-          <> provider.login_url(p)
-          <> "\">Try again</a></p>",
-        status,
-      )
-      |> response.prepend_header(
-        "set-cookie",
-        cookie(provider.state_cookie, "", "/auth", 0),
-      )
+      case outcome {
+        Error(err) -> {
+          case err {
+            auth_problem.Forbidden(msg) ->
+              control.audit(
+                services.control,
+                tokens.event("auth.denied", "", [
+                  #("provider", json.string(p.id)),
+                  #("reason", json.string(msg)),
+                ]),
+              )
+            _ -> Nil
+          }
+          let #(status, _, reason) = ops.failure_status(ops.from_problem(err))
+          fail_html(status, reason)
+          |> response.prepend_header(
+            "set-cookie",
+            cookie(provider.state_cookie, "", "/auth", 0),
+          )
+        }
+        Ok(pair) ->
+          wisp.redirect(return_to)
+          |> with_pair(services, pair)
+          |> response.prepend_header(
+            "set-cookie",
+            cookie(provider.state_cookie, "", "/auth", 0),
+          )
+      }
     }
-    Ok(#(return_to, pair)) ->
-      wisp.redirect(return_to)
-      |> with_pair(services, pair)
-      |> response.prepend_header(
-        "set-cookie",
-        cookie(provider.state_cookie, "", "/auth", 0),
-      )
   }
 }
 

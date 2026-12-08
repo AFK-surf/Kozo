@@ -119,13 +119,18 @@ pub fn github_oauth_web_flow_test() {
     |> router.handle(services)
   }
 
-  // Forged or cross-browser callbacks are refused before GitHub is asked.
-  assert callback("good", state, "other-nonce").status == 400
-  assert callback("good", state <> "x", nonce).status == 400
+  // Forged or cross-browser callbacks are refused before GitHub is asked,
+  // without clearing kozo_oauth (so another tab's sign-in is not cancelled).
+  let cross_browser = callback("good", state, "other-nonce")
+  assert cross_browser.status == 400
+  assert set_cookies(cross_browser) == []
+  let forged_state = callback("good", state <> "x", nonce)
+  assert forged_state.status == 400
+  assert set_cookies(forged_state) == []
   assert callback("good", "e30.AAAA", nonce).status == 400
   assert mock_requests(mock) == []
   // A code GitHub rejects.
-  assert callback("bad", state, nonce).status == 503
+  assert callback("bad", state, nonce).status == 400
 
   // 2. Callback: an access + refresh cookie pair, back to where the user
   // started.
@@ -706,11 +711,12 @@ pub fn sign_in_refreshes_only_given_fields_test() {
 pub fn github_parse_allowed_users_test() {
   assert github.parse_allowed_users(None) == None
   assert github.parse_allowed_users(Some(
-      " LIN , @Octo-Cat , id:4242 , ID: 007 ",
+      " LIN , @Octo-Cat , Lin_Corp , id:4242 , ID: 007 ",
     ))
     == Some([
       github.Login("lin"),
       github.Login("octo-cat"),
+      github.Login("lin_corp"),
       github.Id("4242"),
       github.Id("7"),
     ])
