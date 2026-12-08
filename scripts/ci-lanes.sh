@@ -33,12 +33,11 @@ server_lane() {
   wait "$beamc"
   wait "$otp_src"
   cd "$ROOT"
-  # With both lanes, the executable embeds the ui lane's web build (KOZO_LANE_WEB), once
-  # that lane has finished it; alone, build-server-beamc.sh builds its own.
+  # With both lanes, let build-server-beamc.sh run gleam export, static NIFs and
+  # release inputs right away, waiting for the ui lane's web build only before beamc --embed.
   if [ -n "${KOZO_LANE_WEB:-}" ]; then
-    echo "[${SECONDS}s] waiting for the ui lane's web build"
-    until [ -f "$KOZO_LANE_WEB.ready" ]; do sleep 0.2; done
     export KOZO_WEB_DIR="$KOZO_LANE_WEB"
+    export KOZO_WEB_READY_FILE="$KOZO_LANE_WEB.ready"
   fi
   step scripts/build-server-beamc.sh
   step scripts/smoke-beamc.sh
@@ -57,20 +56,32 @@ ui_lane() {
   step scripts/fetch-pion.sh
   source scripts/pion-env.sh
   export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
-  local pkg
+  local pkg fmt_pids=() pid
   for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web kozo_android; do
-    step "$PIONC" fmt --check "ui/packages/$pkg"
+    step "$PIONC" fmt --check "ui/packages/$pkg" &
+    fmt_pids+=("$!")
   done
+  for pid in "${fmt_pids[@]}"; do
+    wait "$pid"
+  done
+  wait "$fonts"
+  # Build the wasm32 web app first with uncontended CPUs so server_lane receives web.ready
+  # right after gleam export/NIFs instead of waiting behind competing native builds, and so
+  # kozo_web check --target wasm32 never races build-web.sh on the same package/CAS.
+  if step scripts/build-web.sh "$LANE_DIR/web"; then
+    touch "$LANE_DIR/web.ready"
+  else
+    touch "$LANE_DIR/web.failed"
+    return 1
+  fi
   for pkg in kozo_core kozo_golden kozo_ui kozo_shots; do
     step "$PIONC" check --locked "ui/packages/$pkg"
   done
   step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
   step "$PIONC" check --locked --target android_arm64 ui/packages/kozo_android
-  wait "$fonts"
-  (step scripts/build-web.sh "$LANE_DIR/web" && touch "$LANE_DIR/web.ready") &
-  local web=$!
   # The editor at 200 blocks and the drawer at 10,000 documents: the least of 5 samples of each frame bench, under its
-  # budget. Its own build is most of its time: run beside the tests below, checked after them.
+  # budget. Its own build is most of its time: run beside the tests below (matching scripts/check-frame-bench.py's
+  # parallel-with-tests calibration), checked after them.
   ("$PIONC" bench --json --iters 1 --samples 5 --filter frame ui/packages/kozo_ui > "$LANE_DIR/frame-bench.json") &
   local frames=$!
   step "$PIONC" test --locked --only-pkg ui/packages/kozo_core
@@ -84,7 +95,6 @@ ui_lane() {
   step python3 scripts/check-frame-bench.py "$LANE_DIR/frame-bench.json"
   step "$PIONC" run ui/packages/kozo_golden -- spec/markdown-golden
   step node ui/packages/kozo_web/test/kozo_js_test.mjs
-  wait "$web"
   if ! wait "$bridge"; then cat "$LANE_DIR/bridge.log"; return 1; fi
   tail -1 "$LANE_DIR/bridge.log"
 }

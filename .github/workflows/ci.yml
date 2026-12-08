@@ -140,8 +140,17 @@ jobs:
           path: ~/.cache/kozo/otp-src-*
           key: ${{ steps.otp-src.outputs.cache-primary-key }}
 
+      - name: Check pionc and invar completeness before saving
+        id: pion-ready
+        if: always() && steps.pion.outputs.cache-hit != 'true'
+        run: |
+          source scripts/pion-env.sh
+          if [ -x "$PIONC" ] && [ -f "$INVAR_ROOT/scripts/invar" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Save pionc and invar
-        if: steps.pion.outputs.cache-hit != 'true'
+        if: always() && steps.pion-ready.outputs.ok == 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
