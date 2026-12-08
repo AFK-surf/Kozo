@@ -1,0 +1,299 @@
+// Per-pane document editing and view state. `App` holds `left` (always present) and `right` (active when split view is
+// open), while keeping legacy `App` fields aliased to `left`'s reference objects for zero-regression compatibility.
+
+import "kozo_core"
+import "signals"
+import "ui"
+import "view"
+
+pub struct Pane {
+  pub index : Int
+  pub doc : kozo_core::EditDoc
+  pub meta : signals::Signal[Option[kozo_core::DocMeta]]
+  pub ids : signals::Signal[Array[Int]]
+  pub block_of : Map[Int, signals::Signal[kozo_core::EditBlock]]
+  word_of : Map[Int, (String, Int)]
+  at_hint : Map[Int, Int]
+  pub rows_made : Map[Int, view::View]
+  pub page_place : view::ListPlace[Int]
+  pub page_scroll : view::Scroll
+  pub words : signals::Signal[Int]
+  pub rev : signals::Signal[Int]
+  pub save : signals::Signal[SaveState]
+  pub mut doc_surface : ui::DocSurface
+  pub doc_node : signals::Ref[Option[view::NodeId]]
+  pub doc_gen : signals::Ref[Int]
+  pub doc_sel : signals::Signal[Option[ui::DocSelection]]
+  pub doc_keys : signals::Signal[Array[String]]
+  pub entry : signals::Ref[Option[kozo_core::Entry]]
+  captured : signals::Ref[Int]
+  renamed : signals::Ref[Bool]
+  opening : signals::Ref[String]
+  opening_n : signals::Ref[Int]
+  opening_first : signals::Ref[Bool]
+  pub share : signals::Signal[Option[kozo_core::Share]]
+  pub share_want : signals::Signal[Option[Bool]]
+}
+
+pub fn Pane::new(index : Int) -> Pane {
+  let doc = kozo_core::EditDoc::open("")
+  let p = Pane::{
+    index,
+    doc,
+    meta: signals::signal(None),
+    ids: signals::signal([], same=fn(a, b) { a == b }),
+    block_of: Map::new(),
+    word_of: Map::new(),
+    at_hint: Map::new(),
+    rows_made: Map::new(),
+    page_place: view::ListPlace::new(),
+    page_scroll: view::Scroll::list(),
+    words: signals::signal(0),
+    rev: signals::signal(0),
+    save: signals::signal(SaveState::Saved),
+    doc_surface: ui::DocSurface::new(no_model()),
+    doc_node: signals::ref_new(None),
+    doc_gen: signals::ref_new(0),
+    doc_sel: signals::signal(None, same=fn(a, b) { a == b }),
+    doc_keys: signals::signal([]),
+    entry: signals::ref_new(None),
+    captured: signals::ref_new(doc.version),
+    renamed: signals::ref_new(false),
+    opening: signals::ref_new(""),
+    opening_n: signals::ref_new(0),
+    opening_first: signals::ref_new(false),
+    share: signals::signal(None),
+    share_want: signals::signal(None),
+  }
+  p
+}
+
+pub fn Pane::open_path(self : Pane) -> String {
+  match self.meta.get() {
+    Some(m) => m.path
+    None => ""
+  }
+}
+
+pub fn Pane::open_path_untracked(self : Pane) -> String {
+  match self.meta.untracked() {
+    Some(m) => m.path
+    None => ""
+  }
+}
+
+pub fn Pane::title(self : Pane) -> String {
+  ignore(self.rev.get())
+  let doc_title = self.doc.title()
+  match self.meta.get() {
+    Some(m) => if doc_title != "" { doc_title } else if m.title != "" { m.title } else { kozo_core::stem_of(m.path) }
+    None => if doc_title != "" { doc_title } else { "Untitled" }
+  }
+}
+
+pub fn Pane::shows(self : Pane, e : kozo_core::Entry) -> Bool {
+  match self.entry.v {
+    Some(x) => x.id == e.id
+    None => false
+  }
+}
+
+pub fn Pane::is_empty_untracked(self : Pane) -> Bool {
+  self.meta.untracked() is None && self.entry.v is None && self.opening.v == "" && self.words.untracked() == 0
+}
+
+pub fn Pane::is_empty(self : Pane) -> Bool {
+  self.meta.get() is None && self.entry.v is None && self.opening.v == "" && self.words.get() == 0
+}
+
+pub fn Pane::index_of(self : Pane, id : Int) -> Int {
+  let blocks = self.doc.blocks
+  match self.at_hint.get(id) {
+    Some(i) => if i >= 0 && i < blocks.length() && blocks[i].id == id { return i }
+    None => ()
+  }
+  let mut found = -1
+  for i in 0..<blocks.length() {
+    let bid = blocks[i].id
+    self.at_hint.set(bid, i)
+    if bid == id {
+      found = i
+    }
+  }
+  found
+}
+
+pub fn Pane::row_made(self : Pane, id : Int) -> Bool {
+  match self.rows_made.get(id) {
+    Some(v) => v.alive()
+    None => false
+  }
+}
+
+pub fn Pane::bring_caret(self : Pane) -> Unit {
+  let c = self.doc.caret
+  if c.block >= 0 && c.block < self.doc.blocks.length() {
+    let id = self.doc.blocks[c.block].id
+    if !self.row_made(id) && !self.in_sight(id) {
+      self.page_place.bring(id, offset=page_bring_offset)
+    }
+  }
+}
+
+fn Pane::in_sight(self : Pane, id : Int) -> Bool {
+  match self.page_place.sight_live() {
+    Some(s) => {
+      let i = self.index_of(id)
+      let first = self.index_of(s.first)
+      let last = self.index_of(s.last)
+      i >= 0 && first >= 0 && last >= 0 && i >= first && i <= last + 1
+    }
+    None => true
+  }
+}
+
+pub fn Pane::key(self : Pane, id : Int) -> String {
+  ignore(self)
+  id.to_string()
+}
+
+pub fn Pane::cap_key(self : Pane, id : Int) -> String {
+  ignore(self)
+  "\{id}:cap"
+}
+
+fn Pane::keys_for(self : Pane, blocks : Array[kozo_core::EditBlock]) -> Array[String] {
+  let out : Array[String] = []
+  for b in blocks {
+    out.push(self.key(b.id))
+    match b.block {
+      kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => out.push(self.cap_key(b.id))
+      _ => ()
+    }
+  }
+  out
+}
+
+pub fn Pane::key_text(self : Pane, key : String) -> String {
+  match key_parts(key) {
+    Some((id, cap)) =>
+    match self.block_of.get(id) {
+      Some(b) => {
+        let eb = b.get()
+        if cap || eb.lead() == 0 { eb.edit_text() } else { "￼" }
+      }
+      None => ""
+    }
+    None => ""
+  }
+}
+
+pub fn Pane::caret_of(self : Pane, pos : ui::DocPos) -> Option[kozo_core::Caret] {
+  guard key_parts(pos.block) is Some((id, cap)) else { return None }
+  let i = self.index_of(id)
+  if i < 0 {
+    return None
+  }
+  let b = self.doc.blocks[i]
+  let offset = if cap {
+    1 + kozo_core::byte_of_utf16(b.edit_text(), pos.offset)
+  } else if b.lead() == 1 {
+    if pos.offset > 0 { 1 } else { 0 }
+  } else {
+    kozo_core::byte_of_utf16(b.edit_text(), pos.offset)
+  }
+  Some(kozo_core::Caret::{ block: i, offset })
+}
+
+pub fn Pane::pos_of(self : Pane, c : kozo_core::Caret) -> ui::DocPos {
+  let b = self.doc.blocks[c.block]
+  match b.block {
+    kozo_core::Block::Divider => ui::DocPos::new(self.key(b.id), if c.offset > 0 { 1 } else { 0 })
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) =>
+    if c.offset == 0 {
+      ui::DocPos::new(self.key(b.id), 0)
+    } else {
+      ui::DocPos::new(self.cap_key(b.id), kozo_core::utf16_of_byte(b.edit_text(), c.offset - 1))
+    }
+    _ => ui::DocPos::new(self.key(b.id), kozo_core::utf16_of_byte(b.edit_text(), c.offset))
+  }
+}
+
+pub fn Pane::sync_sel(self : Pane) -> Unit {
+  let s = self.doc.sel()
+  self.doc_sel.set(Some(ui::DocSelection::range(self.pos_of(s.anchor), self.pos_of(s.head))))
+}
+
+pub fn Pane::select(self : Pane, sel : ui::DocSelection) -> Unit {
+  match (self.caret_of(sel.anchor), self.caret_of(sel.focus)) {
+    (Some(a), Some(h)) => {
+      self.doc.set_selection(a, h)
+      self.doc_sel.set(Some(sel))
+    }
+    _ => self.sync_sel()
+  }
+}
+
+pub fn Pane::refresh_blocks(self : Pane) -> Unit {
+  let blocks = self.doc.blocks
+  let ids : Array[Int] = []
+  let mut n = 0
+  let mut moved = blocks.length() != self.ids.untracked().length()
+  let mut rekeyed = moved
+  let was = self.ids.untracked()
+  for i in 0..<blocks.length() {
+    let b = blocks[i]
+    ids.push(b.id)
+    if !moved && was[i] != b.id {
+      moved = true
+    }
+    self.at_hint.set(b.id, i)
+    match self.block_of.get(b.id) {
+      Some(sig) => {
+        let old = sig.untracked()
+        if old != b {
+          if is_media(old.block) != is_media(b.block) {
+            rekeyed = true
+          }
+          sig.set(b)
+        }
+      }
+      None => {
+        rekeyed = true
+        self.block_of.set(b.id, signals::signal(b))
+      }
+    }
+    let words = b.text()
+    let count = match self.word_of.get(b.id) {
+      Some((w, c)) if w == words => c
+      _ => {
+        let c = kozo_core::word_count(words)
+        self.word_of.set(b.id, (words, c))
+        c
+      }
+    }
+    n += count
+  }
+  if moved {
+    if self.block_of.length() > ids.length() {
+      let keep : Map[Int, Bool] = Map::new()
+      for id in ids {
+        keep.set(id, true)
+      }
+      for id in self.block_of.keys() {
+        if !keep.contains(id) {
+          self.block_of.remove(id)
+          self.word_of.remove(id)
+          self.at_hint.remove(id)
+          self.rows_made.remove(id)
+        }
+      }
+    }
+    self.ids.set(ids)
+  }
+  if moved || rekeyed {
+    self.doc_keys.set(self.keys_for(blocks))
+  }
+  self.words.set(n)
+  self.rev.set(self.doc.version)
+}

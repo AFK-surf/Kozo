@@ -53,7 +53,10 @@ pub fn main() -> Unit {
     media_root=hostapi::app_said("kozo.media_root"),
     choose_server=true,
   )
-  app.pick_media.v = fn() { hostapi::app_tell("kozo.pick", app.workspace.untracked()) }
+  app.pick_media.v = fn() {
+    let uid = app.begin_upload()
+    hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
+  }
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.use_server.v = fn(origin : String) { hostapi::app_tell("kozo.server", origin) }
   app.use_token.v = fn(token : String) { hostapi::app_tell("kozo.token", token) }

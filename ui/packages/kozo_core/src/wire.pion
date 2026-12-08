@@ -281,6 +281,9 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       // A 404 that is not Kozo's own says nothing of the document.
       ApiCmd::WriteDoc(_, p, _, _, k) =>
       if status == 404 && code != "not_found" { [ApiEvent::Offline(cmd)] } else { [ApiEvent::WriteRefused(p, status, why, k)] }
+      ApiCmd::OpenDoc(ws, p, k) => [ApiEvent::OpenFailed(ws, p, k, why)]
+      ApiCmd::CreateShare(ws, p) => [ApiEvent::ShareFailed(ws, p, true, why)]
+      ApiCmd::RevokeShare(ws, tok) => [ApiEvent::ShareFailed(ws, tok, false, why)]
       _ => [ApiEvent::Failed(cmd.name(), why)]
     }
   }
@@ -368,29 +371,32 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::Trash(ws, out)]
     }
-    ApiCmd::OpenDoc(_, _, k) =>
-    with_obj(cmd, v, "doc", fn(d) {
-      if d.get_str("content") is None || s(d, "rev") == "" {
-        return ApiEvent::Offline(cmd)
+    ApiCmd::OpenDoc(ws, p, k) =>
+    match obj(v, "doc") {
+      Some(d) => {
+        if d.get_str("content") is None || s(d, "rev") == "" {
+          return [ApiEvent::Offline(cmd)]
+        }
+        let assets : Array[Asset] = []
+        for a in strs(d, "assets") {
+          assets.push(Asset::{ src: a, width: 0, height: 0 })
+        }
+        [ApiEvent::DocOpened(doc_meta_of(d), s(d, "content"), assets, k)]
       }
-      let assets : Array[Asset] = []
-      for a in strs(d, "assets") {
-        assets.push(Asset::{ src: a, width: 0, height: 0 })
-      }
-      ApiEvent::DocOpened(doc_meta_of(d), s(d, "content"), assets, k)
-    })
+      None => [ApiEvent::OpenFailed(ws, p, k, "unexpected response")]
+    }
     ApiCmd::WriteDoc(_, p, _, _, k) =>
     match obj(v, "doc") {
       Some(d) => if s(d, "rev") != "" { [ApiEvent::DocSaved(doc_meta_of(d).at(p), k)] } else { [ApiEvent::Offline(cmd)] }
       None => [ApiEvent::Offline(cmd)]
     }
     ApiCmd::EditDoc(_, _, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d), 0) })
-    ApiCmd::CreateDoc(_, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(doc_meta_of(d)) })
-    ApiCmd::MoveDoc(_, from, to) => {
+    ApiCmd::CreateDoc(ws, _, _, k) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(ws, doc_meta_of(d), k) })
+    ApiCmd::MoveDoc(ws, from, to) => {
       let at = s(v, "to")
-      [ApiEvent::DocMoved(if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at })]
+      [ApiEvent::DocMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at })]
     }
-    ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
+    ApiCmd::TrashDoc(ws, p) => [ApiEvent::DocTrashed(ws, p)]
     ApiCmd::RestoreDoc(_, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocRestored(doc_meta_of(d)) })
     ApiCmd::Search(_, query) => {
       let hits : Array[SearchHit] = []
@@ -415,7 +421,7 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       [ApiEvent::Assets(ws, out)]
     }
     ApiCmd::DeleteAsset(ws, hash, _) => [ApiEvent::AssetDeleted(ws, hash)]
-    ApiCmd::UploadAsset(_, name, _) => [ApiEvent::AssetUploaded(name, asset_of(v))]
+    ApiCmd::UploadAsset(ws, uid, target_path, name, _) => [ApiEvent::AssetUploaded(ws, uid, target_path, name, asset_of(v))]
     ApiCmd::Import(_, _, _) => [ApiEvent::Imported(strs(v, "docs"), strs(v, "warnings"))]
     ApiCmd::Export(_, _, _) | ApiCmd::ExportWorkspace(_) => [ApiEvent::Exported(s(v, "name"))]
     ApiCmd::ListShares(ws) => {
@@ -425,7 +431,7 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::Shares(ws, out)]
     }
-    ApiCmd::CreateShare(_, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareCreated(share_of(sh)) })
+    ApiCmd::CreateShare(ws, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareCreated(ws, share_of(sh)) })
     ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
     ApiCmd::Subscribe(_) | ApiCmd::Local(_) => []
   }
@@ -459,9 +465,9 @@ fn carries_words(cmd : ApiCmd) -> Bool {
 fn decode_empty(cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::SignOut => [ApiEvent::SignedOut]
-    ApiCmd::TrashDoc(_, p) => [ApiEvent::DocTrashed(p)]
+    ApiCmd::TrashDoc(ws, p) => [ApiEvent::DocTrashed(ws, p)]
     // A link asked for is answered, made or not (its switch waits for it); one taken away is gone (a proxy's 204).
-    ApiCmd::CreateShare(_, _) => [ApiEvent::Failed(cmd.name(), "empty response")]
+    ApiCmd::CreateShare(ws, p) => [ApiEvent::ShareFailed(ws, p, true, "empty response")]
     ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
     _ => []
   }
@@ -476,7 +482,7 @@ pub fn decode_sse(ws : String, event : String, data : String) -> Option[ApiEvent
   match event {
     "doc.changed" => Some(ApiEvent::DocChanged(ws, s(v, "path"), s(v, "rev")))
     "doc.moved" => Some(ApiEvent::PathMoved(ws, s(v, "from"), s(v, "to")))
-    "doc.deleted" => Some(ApiEvent::DocTrashed(s(v, "path")))
+    "doc.deleted" => Some(ApiEvent::DocTrashed(ws, s(v, "path")))
     "folder.moved" => Some(ApiEvent::FolderMoved(ws, s(v, "from"), s(v, "to")))
     "folder.deleted" => Some(ApiEvent::FolderDeleted(ws, s(v, "path")))
     "workspace.changed" => Some(ApiEvent::WorkspaceChanged(ws))

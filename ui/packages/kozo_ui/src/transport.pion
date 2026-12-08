@@ -116,9 +116,13 @@ pub fn Transport::poll(self : Transport) -> Unit {
           Some(e) => e
           None => ""
         }
-        match kozo_core::decode_sse(self.workspace, event, data) {
-          Some(ev) => emit(ev)
-          None => ()
+        match a.get_str("ws") {
+          Some(ev_ws) if ev_ws != "" =>
+          match kozo_core::decode_sse(ev_ws, event, data) {
+            Some(ev) => emit(ev)
+            None => ()
+          }
+          _ => ()
         }
         continue
       }
@@ -157,7 +161,21 @@ pub fn Transport::poll(self : Transport) -> Unit {
         }
         None => continue
       }
-      (_, Some(name), _) => kozo_core::ApiCmd::UploadAsset(self.workspace, name, "")
+      (_, Some(name), _) => {
+        let u_ws = match a.get_str("ws") {
+          Some(w) if w != "" => w
+          _ => self.workspace
+        }
+        let uid = match a.get_i64("uid") {
+          Some(u) => u.to_int()
+          None => 0
+        }
+        let target_path = match a.get_str("target_path") {
+          Some(p) => p
+          None => ""
+        }
+        kozo_core::ApiCmd::UploadAsset(u_ws, uid, target_path, name, "")
+      }
       (_, _, Some(name)) => kozo_core::ApiCmd::Import(self.workspace, name, "")
       _ => continue
     }

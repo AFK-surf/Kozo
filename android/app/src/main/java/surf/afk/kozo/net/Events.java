@@ -5,7 +5,6 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
-import java.util.function.BiConsumer;
 
 /**
  * A workspace's event stream ({@code GET /api/v1/workspaces/:ws/events}), followed on a thread of its own, one
@@ -14,19 +13,25 @@ import java.util.function.BiConsumer;
  * where it was refused (401).
  */
 public final class Events {
+    /** Receives each SSE event tagged with the stream's originating workspace id. */
+    @FunctionalInterface
+    public interface Listener {
+        void onEvent(String ws, String event, String data);
+    }
+
     /** The events the program decodes (server/src/kozo/events/event.gleam). */
     static final String[] NAMES = {"doc.changed", "doc.moved", "doc.deleted", "folder.moved", "folder.deleted", "workspace.changed"};
 
     private final KozoClient client;
-    private final BiConsumer<String, String> said;
+    private final Listener said;
     /** The stream is followed again after a gap: what happened in it went unheard. */
     private final Runnable resumed;
     private Thread thread;
     private volatile KozoClient.Stream open;
     private String following = "";
 
-    /** {@code said(event, data)} for each event, on the stream's thread. */
-    public Events(KozoClient client, BiConsumer<String, String> said, Runnable resumed) {
+    /** {@code said.onEvent(ws, event, data)} for each event, on the stream's thread. */
+    public Events(KozoClient client, Listener said, Runnable resumed) {
         this.client = client;
         this.said = said;
         this.resumed = resumed;
@@ -77,7 +82,7 @@ public final class Events {
                     for (String line; current(ws) && (line = r.readLine()) != null; ) {
                         heard = true;
                         Sse.Event e = sse.line(line);
-                        if (e != null && wanted(e.name)) said.accept(e.name, e.data);
+                        if (e != null && wanted(e.name)) said.onEvent(ws, e.name, e.data);
                     }
                 }
             } catch (IOException e) {

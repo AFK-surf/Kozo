@@ -646,7 +646,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
     ApiCmd::OpenDoc(ws, path, k) => {
       let i = self.live_at(ws, path)
       if i < 0 {
-        return [ApiEvent::Failed(cmd.name(), "no such document")]
+        return [ApiEvent::OpenFailed(ws, path, k, "no such document")]
       }
       let d = self.docs_of(ws)[i]
       let used : Array[Asset] = []
@@ -707,11 +707,11 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
       [ApiEvent::DocSaved(m, 0)]
     }
-    ApiCmd::CreateDoc(ws, folder, title) => {
+    ApiCmd::CreateDoc(ws, folder, title, k) => {
       let body = if title == "" { "" } else { "# \{title}\n" }
       let m = meta(self.free_path(ws, folder, slug_of(title)), body, mock_now)
       self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false, trash_name: "" })
-      [ApiEvent::DocCreated(m)]
+      [ApiEvent::DocCreated(ws, m, k)]
     }
     ApiCmd::MoveDoc(ws, from, to) => {
       let i = self.live_at(ws, from)
@@ -731,7 +731,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let list = self.docs_of(ws)
       let d = list[i]
       list[i] = MockDoc::{ meta: d.meta.at(target), body: d.body, trashed: false, trash_name: "" }
-      [ApiEvent::DocMoved(from, target)]
+      [ApiEvent::DocMoved(ws, from, target)]
     }
     ApiCmd::TrashDoc(ws, path) => {
       let i = self.live_at(ws, path)
@@ -739,7 +739,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         let list = self.docs_of(ws)
         list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: true, trash_name: self.fresh_id("trash") + ".md" }
       }
-      [ApiEvent::DocTrashed(path)]
+      [ApiEvent::DocTrashed(ws, path)]
     }
     ApiCmd::RestoreDoc(ws, name) => {
       let list = self.docs_of(ws)
@@ -795,7 +795,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       [ApiEvent::AssetDeleted(ws, hash)]
     }
-    ApiCmd::UploadAsset(_, name, bytes) => {
+    ApiCmd::UploadAsset(ws, uid, target_path, name, bytes) => {
       let ext = match name.split(".").pop() {
         Some(e) => e
         None => "bin"
@@ -803,7 +803,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let hash = content_rev(name + "\{bytes.length()}")
       let a = Asset::{ src: "assets/\{hash.slice(0, 2)}/\{hash}.\{ext}", width: 1200, height: 800 }
       self.assets.push(a)
-      [ApiEvent::AssetUploaded(name, a)]
+      [ApiEvent::AssetUploaded(ws, uid, target_path, name, a)]
     }
     ApiCmd::Import(ws, name, content) => {
       if !name.ends_with(".md") {
@@ -835,7 +835,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       }
       for sh in self.shares {
         if sh.token.starts_with(ws + ".") && sh.path == path {
-          return [ApiEvent::ShareCreated(sh)]
+          return [ApiEvent::ShareCreated(ws, sh)]
         }
       }
       // The mock's tokens name their workspace (the server's are random).
@@ -843,7 +843,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let url = "https://kozo.example/s/\{token}"
       let sh = Share::{ token, path, url, markdown_url: url + ".md", created_at: mock_now }
       self.shares.push(sh)
-      [ApiEvent::ShareCreated(sh)]
+      [ApiEvent::ShareCreated(ws, sh)]
     }
     ApiCmd::RevokeShare(ws, token) => {
       let kept : Array[Share] = []

@@ -457,6 +457,25 @@ fn shots() -> Array[Shot] {
   out.push(shot("readme-Sepia-Sans", 1440.0, 1060.0, sepia, sans))
   out.push(shot("readme-Dark-Mono", 1440.0, 1060.0, dark, kozo_core::FontPreset::Mono))
   out.push(shot("readme-phone-password", 390.0, 844.0, light, serif, signed_out=true, native=true, origin="https://kozo.example.com", password=true))
+  // Split view: 2x Metal evidence (chrome=true and writing chrome=false).
+  let seed_split = fn(server : kozo_core::MockServer) {
+    server.seed(
+      "ws_personal",
+      "notes/on-quiet-tools.md",
+      "# On Quiet Tools\n\nA tool for thinking should step back the moment you begin to write. Two sheets of paper side by side let you compare notes, draft against a reference, or translate without switching windows.\n\n## Rhythm and Space\n\nBetween the two columns sits a single hairline rule—enough to separate two trains of thought, never enough to compete with the words.\n\n- Independent scroll and caret in each pane\n- Per-pane quiet sync status at the bottom right\n- Drag the center rule to adjust the balance\n",
+    )
+  }
+  let open_split_shot = fn(app : kozo_ui::App) {
+    app.open_split(path="notes/on-quiet-tools.md")
+    app.focus_pane(1)
+  }
+  let open_split_writing = fn(app : kozo_ui::App) {
+    app.open_split(path="notes/on-quiet-tools.md")
+    app.focus_pane(1)
+    app.chrome.set(false)
+  }
+  out.push(shot("split-view-desktop", 1440.0, 900.0, light, serif, seed=seed_split, set=open_split_shot))
+  out.push(shot("split-view-writing", 1440.0, 900.0, light, serif, seed=seed_split, set=open_split_writing))
   out
 }
 

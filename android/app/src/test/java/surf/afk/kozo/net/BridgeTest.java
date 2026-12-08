@@ -630,11 +630,12 @@ public final class BridgeTest {
                 FakePlatform p = new FakePlatform();
                 KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
                 core.tell("kozo.subscribe", "");
-                core.tell("kozo.pick", "ws_1");
+                core.tell("kozo.pick", "ws_1\n42");
                 long n = 48L << 20;
                 core.upload("trip film.mp4", "video/mp4", generated(n));
                 String a = await(core, "\"upload\"");
-                check(a.contains("\"upload\":\"trip film.mp4\"") && a.contains("\"status\":201"), a);
+                check(a.contains("\"upload\":\"trip film.mp4\"") && a.contains("\"status\":201")
+                        && a.contains("\"ws\":\"ws_1\"") && a.contains("\"uid\":42"), a);
                 check(stub.uploaded.get() == n && stub.uploadLength.equals(String.valueOf(n)), "bytes " + stub.uploaded.get() + " length " + stub.uploadLength);
                 check(a.contains("name=trip%20film.mp4"), "name encoded: " + a);
                 core.close();
@@ -675,7 +676,7 @@ public final class BridgeTest {
                 core.tell("kozo.subscribe", "ws_1");
                 String a = await(core, "workspace.changed");
                 stub.events.countDown();
-                check(a.contains("\"event\":\"doc.changed\"") && a.contains("\\\"rev\\\":\\\"r2\\\"") && !a.contains("something.else") && a.contains("folder.moved"), a);
+                check(a.contains("\"event\":\"doc.changed\"") && a.contains("\"ws\":\"ws_1\"") && a.contains("\\\"rev\\\":\\\"r2\\\"") && !a.contains("something.else") && a.contains("folder.moved"), a);
                 core.close();
             });
 

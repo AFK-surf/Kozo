@@ -238,7 +238,7 @@ test "a document trashed elsewhere with words unsaved here keeps them as a new d
   let r = rig()
   r.type_in(1, " RESCUED")
   ignore(r.server.handle(kozo_core::ApiCmd::TrashDoc("ws_personal", "notes/paper-and-ink.md")))
-  r.app.on_event(kozo_core::ApiEvent::DocTrashed("notes/paper-and-ink.md"))
+  r.app.on_event(kozo_core::ApiEvent::DocTrashed("ws_personal", "notes/paper-and-ink.md"))
   r.t.frames(20)
   let p = r.app.open_path()
   debug_assert(p != "" && p != "notes/paper-and-ink.md", "a new document: \{p}")

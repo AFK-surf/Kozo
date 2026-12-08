@@ -69,6 +69,8 @@ public final class KozoCore {
     /** The token the last {@code auth.me} took: kept from then on. */
     private volatile String keptToken = "";
     private volatile String workspace = "";
+    private volatile String pickWorkspace = "";
+    private volatile long pickUid = 0;
     private volatile String invite = "";
     private volatile String mediaRoot = "";
     private volatile String fontsDir = "";
@@ -100,7 +102,7 @@ public final class KozoCore {
             }
         });
         client.setOrigin(origin);
-        events = new Events(client, (name, data) -> answer(Json.object("sse", data, "event", name)),
+        events = new Events(client, (ws, name, data) -> answer(Json.object("sse", data, "event", name, "ws", ws)),
                 () -> host("resumed"));
     }
 
@@ -157,10 +159,27 @@ public final class KozoCore {
                 workspace = arg;
                 events.follow(arg);
                 break;
-            case "kozo.pick":
-                if (!arg.isEmpty()) workspace = arg;
+            case "kozo.pick": {
+                int nl = arg.indexOf('\n');
+                String pickWs = nl >= 0 ? arg.substring(0, nl) : arg;
+                long uid = 0;
+                if (nl >= 0) {
+                    try {
+                        uid = Long.parseLong(arg.substring(nl + 1).trim());
+                    } catch (NumberFormatException ignored) {
+                        uid = 0;
+                    }
+                }
+                if (!pickWs.isEmpty()) {
+                    workspace = pickWs;
+                    pickWorkspace = pickWs;
+                } else {
+                    pickWorkspace = workspace;
+                }
+                pickUid = uid;
                 platform.pick();
                 break;
+            }
             case "kozo.sign_in": signIn(arg); break;
             case "kozo.server": useServer(arg); break;
             case "kozo.token": useToken(arg); break;
@@ -280,7 +299,8 @@ public final class KozoCore {
 
     /** Uploads a picked image or video, streamed from the system's document as it is read ({@code PUT …/assets}). */
     public void upload(String name, String type, Source src) {
-        String ws = workspace;
+        String ws = pickWorkspace.isEmpty() ? workspace : pickWorkspace;
+        long uid = pickUid;
         pool.execute(() -> {
             KozoClient.Response r = ws.isEmpty()
                     ? new KozoClient.Response(0, KozoClient.offline("no workspace is open"))
@@ -293,7 +313,7 @@ public final class KozoCore {
                             return src.length();
                         }
                     }, type == null || type.isEmpty() ? "application/octet-stream" : type);
-            answer(Json.object("upload", name, "status", r.status, "body", r.text()));
+            answer(Json.object("upload", name, "ws", ws, "uid", uid, "status", r.status, "body", r.text()));
         });
     }
 

@@ -18,6 +18,13 @@ import "view"
 
 let header : Double = 44.0
 
+///| Minimum window width (pt) at which side-by-side split view is shown; narrower windows collapse to the active pane.
+pub let split_min_w : Double = 900.0
+
+pub fn is_split_shown(app : App, w : Double) -> Bool {
+  app.split.get() && w >= split_min_w
+}
+
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
@@ -52,16 +59,21 @@ fn try_later(root : view::View, app : App) -> Unit {
 
 ///| `host`: the window's root, where popovers are placed.
 fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
-  // ⌘S and ⌘\ wherever the focus is, a block's words first among them (a focused field keeps keys from `on_key`).
+  // ⌘S, ⌘\, ⌘⇧\, ⌘⌥←, ⌘⌥→ wherever the focus is (a focused field keeps keys from `on_key`).
   root.on_key_first(fn(k : view::Key) -> Bool {
     let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
-    let mine = cmd && (k.mods & ui::mod_shift_key) == 0 && (k.code == ui::key_of_char('s') || k.code == ui::key_of_char('\\'))
+    let shift = (k.mods & ui::mod_shift_key) != 0
+    let alt = (k.mods & ui::mod_alt) != 0
+    let mine = cmd && (
+      (!shift && !alt && (k.code == ui::key_of_char('s') || k.code == ui::key_of_char('\\'))) ||
+      (shift && !alt && k.code == ui::key_of_char('\\')) ||
+      (alt && !shift && (k.code == ui::key_code_left || k.code == ui::key_code_right))
+    )
     mine && app_key(app, k)
   })
-  // Typing hides the chrome after a moment; any change is on the device a blink later, however long the typing goes on,
-  // and on the server a moment after the last one.
+  // Typing in either pane hides the chrome after a moment; any change is kept and flushed.
   let keeping = signals::ref_new(false)
-  root.reacts(fn() { app.rev.get() }, fn(rev : Int) -> Unit {
+  root.reacts(fn() { app.left.rev.get() + app.right.rev.get() }, fn(rev : Int) -> Unit {
     if app.chrome.get() && app.typed_at.v > 0.0 {
       let typed = app.typed_at.v
       ignore(ui::after(root, chrome_fade_ms, fn() {
@@ -78,7 +90,7 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
       }))
     }
     ignore(ui::after(root, autosave_ms, fn() {
-      if app.rev.get() == rev {
+      if app.left.rev.get() + app.right.rev.get() == rev {
         app.flush()
       }
     }))
@@ -179,13 +191,16 @@ fn edit_bar_items(app : App, paste_seq : signals::Ref[Int], can : Int) -> Array[
   let run = fn(what : Int) -> () -> Unit {
     fn() {
       match ui::field_menu_now() {
-        Some(fm) =>
-        if app.doc_node.v is Some(_) && fm.node == app.doc_node.v && what == hostapi::text_menu_cut {
-          doc_bar_cut(app)
-        } else if app.doc_node.v is Some(_) && fm.node == app.doc_node.v && what == hostapi::text_menu_paste {
-          doc_bar_paste(app, paste_seq)
-        } else {
-          ui::field_edit_now(fm.field, what)
+        Some(fm) => {
+          let pane_hit = match fm.node {
+            Some(nid) => app.pane_for_node(nid)
+            None => None
+          }
+          match pane_hit {
+            Some(pane) if what == hostapi::text_menu_cut => doc_bar_cut_pane(app, pane)
+            Some(pane) if what == hostapi::text_menu_paste => doc_bar_paste_pane(app, pane, paste_seq)
+            _ => ui::field_edit_now(fm.field, what)
+          }
         }
         None => ()
       }
@@ -206,49 +221,50 @@ fn edit_bar_items(app : App, paste_seq : signals::Ref[Int], can : Int) -> Array[
   out
 }
 
-///| Safe async Cut for the document surface: waits for the host clipboard write confirmation (`ui::clipboard_set_then`)
-///| before deleting the selection, and aborts without data loss if the clipboard refuses, the session ends, or the
-///| document/selection changed in the meantime.
+///| Safe async Cut for the active pane's document surface (compatibility wrapper).
 fn doc_bar_cut(app : App) -> Unit {
+  doc_bar_cut_pane(app, app.active_untracked())
+}
+
+///| Safe async Cut for a pane's document surface.
+fn doc_bar_cut_pane(app : App, pane : Pane) -> Unit {
   ui::field_menu_dismiss()
-  if !app.doc.has_selection() {
+  if !pane.doc.has_selection() {
     return
   }
-  let plain = app.doc.selected_markdown()
+  let plain = pane.doc.selected_markdown()
   if plain == "" {
     return
   }
-  let doc_gen = app.doc_gen.v
-  let doc_ver = app.doc.version
-  let sel = app.doc.sel()
+  let doc_gen = pane.doc_gen.v
+  let doc_ver = pane.doc.version
+  let sel = pane.doc.sel()
   ui::clipboard_set_then(plain, fn(ok : Bool) -> Unit {
     if !ok {
       app.notice.set("Couldn't write to the clipboard.")
       return
     }
     if app.auth.untracked() == AuthState::SignedIn &&
-    app.doc_node.v is Some(_) &&
-    app.doc_gen.v == doc_gen &&
-    app.doc.version == doc_ver &&
-    app.doc.sel() == sel {
+    pane.doc_node.v is Some(_) &&
+    pane.doc_gen.v == doc_gen &&
+    pane.doc.version == doc_ver &&
+    pane.doc.sel() == sel {
       let now = ui::clock_now()
-      ignore(app.doc.delete_by(kozo_core::Deletion::Selected, now~))
-      app.edited(now)
-      app.doc_surface.model_changed()
+      ignore(pane.doc.delete_by(kozo_core::Deletion::Selected, now~))
+      app.edited_pane(pane, now)
+      pane.doc_surface.model_changed()
     }
   })
 }
 
-///| Safe async Paste for the document surface: binds the clipboard read to `(paste_seq, doc_gen, version, selection)` at
-///| tap time so a late-arriving clipboard promise never writes into another document or signed-out state, while always
-///| letting `r.got()` drain the external clipboard read cleanly.
-fn doc_bar_paste(app : App, paste_seq : signals::Ref[Int]) -> Unit {
+///| Safe async Paste for a pane's document surface.
+fn doc_bar_paste_pane(app : App, pane : Pane, paste_seq : signals::Ref[Int]) -> Unit {
   ui::field_menu_dismiss()
   paste_seq.v = paste_seq.v + 1
   let seq = paste_seq.v
-  let doc_gen = app.doc_gen.v
-  let doc_ver = app.doc.version
-  let sel = app.doc.sel()
+  let doc_gen = pane.doc_gen.v
+  let doc_ver = pane.doc.version
+  let sel = pane.doc.sel()
   match ui::clipboard_read() {
     Some(r) => {
       let my_hook : signals::Ref[Int] = signals::ref_new(0)
@@ -258,15 +274,15 @@ fn doc_bar_paste(app : App, paste_seq : signals::Ref[Int]) -> Unit {
             ui::remove_before_frame(my_hook.v)
             if paste_seq.v == seq &&
             app.auth.untracked() == AuthState::SignedIn &&
-            app.doc_node.v is Some(_) &&
-            app.doc_gen.v == doc_gen &&
-            app.doc.version == doc_ver &&
-            app.doc.sel() == sel &&
+            pane.doc_node.v is Some(_) &&
+            pane.doc_gen.v == doc_gen &&
+            pane.doc.version == doc_ver &&
+            pane.doc.sel() == sel &&
             got.text != "" {
               let now = ui::clock_now()
-              app.doc.paste_at_selection(got.text, now~)
-              app.edited(now)
-              app.doc_surface.model_changed()
+              pane.doc.paste_at_selection(got.text, now~)
+              app.edited_pane(pane, now)
+              pane.doc_surface.model_changed()
             }
           }
           None => ()
@@ -301,7 +317,8 @@ fn top_edge(root : view::View, app : App, mobile_retry : signals::Ref[Option[vie
           if (d.x - x0).abs() <= ui::touch_slop() && (d.y - y0).abs() <= ui::touch_slop() && !app.chrome.untracked() {
             // On a phone with chrome hidden, a direct tap on the Failed retry pill retries immediately on the first tap
             // rather than forcing a second tap; taps anywhere else in the top strip still reveal chrome (PR #29).
-            let failed = app.save.untracked() == SaveState::Failed || app.save.untracked() == SaveState::FailedOnly
+            let active = app.active_untracked()
+            let failed = active.save.untracked() == SaveState::Failed || active.save.untracked() == SaveState::FailedOnly
             let hit_retry = if root.window_w() < 760.0 && failed {
               match mobile_retry.v {
                 Some(btn) => {
@@ -314,7 +331,7 @@ fn top_edge(root : view::View, app : App, mobile_retry : signals::Ref[Option[vie
               false
             }
             if hit_retry {
-              retry_sync(app)
+              retry_sync_pane(app, active)
             } else {
               app.reveal()
             }
@@ -332,7 +349,17 @@ fn top_edge(root : view::View, app : App, mobile_retry : signals::Ref[Option[vie
 fn reveal_by_hand(root : view::View, app : App) -> Unit {
   let furthest : signals::Ref[Option[Double]] = signals::ref_new(None)
   root.reacts(fn() {
-    if !app.chrome.get() && app.page_scroll.in_hand() { Some(app.page_scroll.drawn_now()) } else { None }
+    if !app.chrome.get() {
+      if app.left.page_scroll.in_hand() {
+        Some(app.left.page_scroll.drawn_now())
+      } else if app.split.get() && app.right.page_scroll.in_hand() {
+        Some(app.right.page_scroll.drawn_now())
+      } else {
+        None
+      }
+    } else {
+      None
+    }
   }, fn(at : Option[Double]) -> Unit {
     match (at, furthest.v) {
       (Some(y), Some(most)) if most - y >= 24.0 => {
@@ -400,13 +427,246 @@ pub let autosave_ms : Double = 1200.0
 
 ///| How long words typed are only in memory at the longest (a long document's less often: each time is all of it).
 fn keep_ms(app : App) -> Double {
-  if app.words.untracked() > 10000 { 1000.0 } else { 300.0 }
+  let w = app.left.words.untracked() + if app.split.untracked() { app.right.words.untracked() } else { 0 }
+  if w > 10000 { 1000.0 } else { 300.0 }
 }
 
 fn Page(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(v : view::View) -> Unit {
     v.width_share(1.0)
-    build_page(v, app, header)
+    v.pick(
+      fn() {
+        if is_split_shown(app, v.window_w()) {
+          -1
+        } else if app.split.get() {
+          app.active_pane.get()
+        } else {
+          0
+        }
+      },
+      fn(slot : view::View, mode : Int) -> Unit {
+        slot.width_share(1.0)
+        if mode == -1 {
+          build_split_panes(slot, app, header)
+        } else {
+          build_page_for(slot, app, app.pane(mode), header)
+        }
+      },
+      at_once=true,
+    )
+  })
+}
+
+///| Side-by-side split view on desktop (`>= 900 pt`): two solid paper columns separated by a 1 pt hairline rule
+///| (`paper.rule`) with an invisible 9 pt drag handle (`Cursor::ResizeX`, double-click resets to 0.50), quiet vanishing
+///| per-pane headers inside the 44 pt safe band (zero overlap with the floating islands), and independent always-visible
+///| bottom-right sync status capsules. Zero added glass nodes.
+fn build_split_panes(parent : view::View, app : App, top : Double) -> Unit {
+  parent.box(fn(row : view::View) -> Unit {
+    row
+    .row(true)
+    .width_share(1.0)
+    .height(fn() { Some(row.window_h()) })
+    .ground(fn() { paper_of(app.theme.get()).canvas })
+    let min_pane = 340.0
+    let left_w = fn() -> Double {
+      let avail = row.window_w() - 9.0
+      let raw = (avail * app.split_ratio.get()).floor()
+      let lo = if avail >= min_pane * 2.0 { min_pane } else { (avail * 0.5).floor() }
+      let hi = avail - lo
+      if raw < lo { lo } else if raw > hi { hi } else { raw }
+    }
+    // Left pane
+    row.box(fn(left_box : view::View) -> Unit {
+      left_box
+      .width(fn() { Some(left_w()) })
+      .shrink(0.0)
+      .height(fn() { Some(row.window_h()) })
+      .clips(true)
+      build_page_for(left_box, app, app.left, top)
+      pane_header(left_box, app, app.left, 76.0, 12.0)
+      pane_status_corner(left_box, app, app.left)
+    })
+    // 9 pt invisible drag target containing the centered 1 pt hairline divider (zero sibling overlap)
+    row.box(fn(handle : view::View) -> Unit {
+      handle
+      .width(9.0)
+      .shrink(0.0)
+      .height(fn() { Some(row.window_h()) })
+      .align_items(view::Along::Middle)
+      .cursor(Some(view::Cursor::ResizeX))
+      .says(fn() { Some(view::said(view::Role::Separator, label="Resize split panes")) })
+      handle.box(fn(rule : view::View) -> Unit {
+        rule
+        .width(1.0)
+        .height(fn() { Some(row.window_h()) })
+        .points(false)
+        .ground(fn() { paper_of(app.theme.get()).rule })
+      })
+      let start_x = signals::ref_new(0.0)
+      let start_ratio = signals::ref_new(0.5)
+      let moved = signals::ref_new(false)
+      let last_up_ms = signals::ref_new(-10000.0)
+      ignore(handle.on_drag(fn(d : view::Drag) -> Unit {
+        match d.kind {
+          view::DragIs::Down => {
+            start_x.v = d.wx
+            start_ratio.v = app.split_ratio.untracked()
+            moved.v = false
+          }
+          view::DragIs::Moved => {
+            let dx = d.wx - start_x.v
+            if dx.abs() > 2.0 {
+              moved.v = true
+            }
+            let w = row.window_w()
+            if w > 1.0 {
+              app.set_split_ratio(start_ratio.v + dx / w)
+            }
+          }
+          view::DragIs::Up =>
+          if !moved.v {
+            let now = ui::clock_now()
+            if now - last_up_ms.v <= view::double_press_ms {
+              app.set_split_ratio(0.5)
+              last_up_ms.v = -10000.0
+            } else {
+              last_up_ms.v = now
+            }
+          }
+          view::DragIs::Off => ()
+        }
+      }))
+    })
+    // Right pane
+    row.box(fn(right_box : view::View) -> Unit {
+      right_box
+      .grow(1.0)
+      .basis(0.0)
+      .min_width(0.0)
+      .height(fn() { Some(row.window_h()) })
+      .clips(true)
+      right_box.pick(
+        fn() { app.right.is_empty() },
+        fn(slot : view::View, empty : Bool) -> Unit {
+          slot.width_share(1.0).height(fn() { Some(row.window_h()) })
+          if empty {
+            split_empty_state(slot, app)
+          } else {
+            build_page_for(slot, app, app.right, top)
+          }
+        },
+        at_once=true,
+      )
+      pane_header(right_box, app, app.right, 16.0, 212.0)
+      right_box.show(fn() { !app.right.is_empty() }, fn(st : view::View) -> Unit {
+        st.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+        pane_status_corner(st, app, app.right)
+      }, at_once=true)
+    })
+  })
+}
+
+///| Quiet vanishing pane header inside the top 44 pt safe band: fades out completely with `chrome_alpha` while writing,
+///| never overlaps the floating leading/trailing islands, and adds zero glass nodes.
+fn pane_header(parent : view::View, app : App, pane : Pane, pad_left : Double, pad_right : Double) -> Unit {
+  let pane_idx = pane.index
+  let close_label = if pane_idx == 0 { "Close left pane" } else { "Close right pane" }
+  parent.box(fn(bar : view::View) -> Unit {
+    let a = chrome_alpha(bar, app)
+    bar
+    .over(true, edges=(Some(0.0), Some(10.0), Some(0.0), None))
+    .height(header)
+    .padding((pad_left, 0.0, pad_right, 0.0))
+    .row(true)
+    .align_items(view::Along::Middle)
+    .gap(6.0)
+    .alpha(a)
+    .points(fn() { app.chrome.get() })
+    let is_active = fn() -> Bool { app.active_pane.get() == pane_idx }
+    // Subtle active indicator dot (5 pt circle)
+    bar.box(fn(dot : view::View) -> Unit {
+      dot
+      .width(5.0)
+      .height(5.0)
+      .radius(2.5)
+      .shrink(0.0)
+      .points(false)
+      .ground(fn() { if is_active() { paper_of(app.theme.get()).accent } else { 0L } })
+    })
+    // Document title: clicking activates the pane
+    bar.box(fn(title_box : view::View) -> Unit {
+      title_box
+      .grow(1.0)
+      .basis(0.0)
+      .min_width(0.0)
+      .row(true)
+      .align_items(view::Along::Middle)
+      .on_press(fn() { app.focus_pane(pane_idx) })
+      title_box.box(fn(w : view::View) -> Unit {
+        w
+        .grow(1.0)
+        .basis(0.0)
+        .min_width(0.0)
+        .words(fn() { pane.title() }, look=view::WordsLook::of(12.5, weight=500, wrap=false))
+        .allow_ellipsis(true)
+        .ink(fn() {
+          let p = paper_of(app.theme.get())
+          if is_active() { p.ink } else { p.faint }
+        })
+      })
+    })
+    // Quiet 32 pt close button (zero glass)
+    bar.box(fn(btn_slot : view::View) -> Unit {
+      btn_slot.shrink(0.0)
+      ignore(lg::Button(
+        btn_slot,
+        label=close_label,
+        on_press=fn() { app.close_pane(pane_idx) },
+        flat=true,
+        ghost=true,
+        height=lg::button_h,
+        pad_x=8.0,
+        children=fn(c : view::View) -> Unit {
+          ignore(icons::icon_node(c, "close", size=14.0, ink=fn() { paper_of(app.theme.get()).soft }))
+        },
+      ))
+    })
+  })
+}
+
+///| Quiet empty state for the right pane when the workspace has only one document.
+fn split_empty_state(parent : view::View, app : App) -> Unit {
+  parent.box(fn(v : view::View) -> Unit {
+    v
+    .width_share(1.0)
+    .height(fn() { Some(parent.window_h()) })
+    .ground(fn() { paper_of(app.theme.get()).canvas })
+    .align_items(view::Along::Middle)
+    .justify(view::Lies::Middle)
+    .gap(12.0)
+    .padding((32.0, 0.0, 32.0, 0.0))
+    v.box(fn(t : view::View) -> Unit {
+      t
+      .words("No second document", look=view::WordsLook::of(16.0, weight=600))
+      .ink(fn() { paper_of(app.theme.get()).ink })
+    })
+    v.box(fn(sub : view::View) -> Unit {
+      sub
+      .words("Start a new document or choose one from the sidebar.", look=view::WordsLook::of(13.5, weight=400, wrap=true))
+      .ink(fn() { paper_of(app.theme.get()).soft })
+    })
+    v.box(fn(actions : view::View) -> Unit {
+      actions.row(true).gap(8.0).padding((0.0, 6.0, 0.0, 0.0))
+      <lg::Button in={actions} flat prominent height={lg::button_h} label="New document" on_press=>{
+        app.active_pane.set(1)
+        app.new_doc()
+      } />
+      <lg::Button in={actions} flat height={lg::button_h} label="Browse documents" on_press=>{
+        app.active_pane.set(1)
+        app.drawer.set(true)
+      } />
+    })
   })
 }
 
@@ -414,10 +674,12 @@ fn app_key(app : App, k : view::Key) -> Bool {
   app_shortcut(app, k.code, k.mods)
 }
 
-///| The app's own shortcuts (⌘K, ⌘S, ⌘\, Esc), wherever the focus is (the page's surface hands them on: `editor_key`).
+///| The app's own shortcuts (⌘K, ⌘S, ⌘\, ⌘⇧\, ⌘⌥←, ⌘⌥→, Esc), wherever the focus is.
 fn app_shortcut(app : App, code : Int, mods : Int) -> Bool {
   let cmd = (mods & ui::mod_cmd) != 0 || (mods & ui::mod_ctrl) != 0
-  if cmd && code == ui::key_of_char('k') {
+  let shift = (mods & ui::mod_shift_key) != 0
+  let alt = (mods & ui::mod_alt) != 0
+  if cmd && !shift && !alt && code == ui::key_of_char('k') {
     app.reveal()
     app.palette.set(!app.palette.get())
     app.palette_at.set(0)
@@ -427,14 +689,31 @@ fn app_shortcut(app : App, code : Int, mods : Int) -> Bool {
     }
     return true
   }
-  if cmd && code == ui::key_of_char('s') {
-    app.flush()
+  if cmd && !shift && !alt && code == ui::key_of_char('s') {
+    app.flush_pane(app.active_untracked())
     return true
   }
-  if cmd && code == ui::key_of_char('\\') {
+  if cmd && shift && !alt && code == ui::key_of_char('\\') {
+    app.reveal()
+    app.toggle_split()
+    return true
+  }
+  if cmd && !shift && !alt && code == ui::key_of_char('\\') {
     app.reveal()
     app.drawer.toggle()
     return true
+  }
+  if cmd && alt && !shift && code == ui::key_code_left {
+    if app.split.untracked() {
+      app.focus_pane(0)
+      return true
+    }
+  }
+  if cmd && alt && !shift && code == ui::key_code_right {
+    if app.split.untracked() {
+      app.focus_pane(1)
+      return true
+    }
   }
   if code == ui::key_escape {
     if app.any_overlay() {
@@ -471,7 +750,7 @@ fn leading_island(bar : view::View, root : view::View, app : App, mobile_retry :
   })
   bar.show(fn() { bar.window_w() < 760.0 && !app.drawer.get() }, fn(slot : view::View) -> Unit {
     slot.points(false).row(true).align_items(view::Along::Middle)
-    sync_capsule(slot, app, compact=true, retry_view=Some(mobile_retry))
+    sync_capsule_for(slot, app, None, compact=true, retry_view=Some(mobile_retry))
   }, at_once=true)
 }
 
@@ -490,6 +769,23 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
         }>
         <lg::Icon kind={.Search} size={15.0} />
         </lg::Button>
+        g.show(fn() { g.window_w() >= split_min_w }, fn(sp : view::View) -> Unit {
+          sp.shrink(0.0)
+          ignore(lg::Button(
+            sp,
+            label_by=fn() { if app.split.get() { "Close split view" } else { "Split view" } },
+            on_press=fn() { app.toggle_split() },
+            flat=true,
+            ghost=true,
+            height=lg::button_h,
+            pad_x=7.0,
+            children=fn(c : view::View) -> Unit {
+              ignore(icons::icon_node(c, "panel-right", size=16.0, ink=fn() {
+                if app.split.get() { lg::colors_in(c).accent } else { lg::colors_in(c).content }
+              }))
+            },
+          ))
+        }, at_once=true)
         typography_button(g, root, app)
         share_button(g, root, app)
         document_button(g, root, app)
@@ -498,24 +794,47 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
   })
 }
 
-///| Sync status indicator and desktop word count:
-///| - Desktop (`>= 760 pt`): bottom-right quiet capsule (`right=18, bottom=14`). Word count fades with `chrome_alpha`
-///|   to the left without shifting the always-visible sync capsule anchored on the right.
-///| - Phone (`< 760 pt`): compact always-visible sync capsule centered in the top 44 pt header band between the two
-///|   floating islands (`y = 10..54`, strictly above the first line of prose at `y = 72` and never occluded by the
-///|   soft keyboard). Zero liquid glass nodes.
+///| Single-pane desktop sync status indicator and word count (hidden when split view is shown, where each pane renders
+///| its own `pane_status_corner`).
 fn status_corner(root : view::View, app : App) -> Unit {
+  root.show(fn() { root.window_w() >= 760.0 && !is_split_shown(app, root.window_w()) }, fn(c : view::View) -> Unit {
+    status_corner_body(c, app, None)
+  }, at_once=true)
+}
+
+///| Per-pane bottom-right status corner used inside each split pane.
+fn pane_status_corner(parent : view::View, app : App, pane : Pane) -> Unit {
+  parent.box(fn(c : view::View) -> Unit {
+    status_corner_body(c, app, Some(pane))
+  })
+}
+
+fn is_long_save_status(s : SaveState) -> Bool {
+  match s {
+    SaveState::Failed | SaveState::FailedOnly | SaveState::OfflineLocal | SaveState::OfflineOnly | SaveState::Conflict => true
+    _ => false
+  }
+}
+
+fn status_corner_body(c : view::View, app : App, fixed_pane : Option[Pane]) -> Unit {
   let status_h = 26.0
-  root.show(fn() { root.window_w() >= 760.0 }, fn(c : view::View) -> Unit {
-    c
-    .over(true, edges=(None, None, Some(18.0), Some(14.0)))
-    .height(lg::button_h)
-    .points(false)
-    .row(true)
-    .gap(8.0)
-    .align_items(view::Along::Middle)
-    let a = chrome_alpha(c, app)
-    c.box(fn(wc : view::View) -> Unit {
+  let get_pane = fn() -> Pane {
+    match fixed_pane {
+      Some(p) => p
+      None => app.active()
+    }
+  }
+  c
+  .over(true, edges=(None, None, Some(18.0), Some(14.0)))
+  .height(lg::button_h)
+  .points(false)
+  .row(true)
+  .gap(8.0)
+  .align_items(view::Along::Middle)
+  let a = chrome_alpha(c, app)
+  c.show(fn() { !is_long_save_status(get_pane().save.get()) }, fn(wc_slot : view::View) -> Unit {
+    wc_slot.points(false)
+    wc_slot.box(fn(wc : view::View) -> Unit {
       wc
       .alpha(fn() { a() * 0.92 })
       .points(false)
@@ -527,29 +846,40 @@ fn status_corner(root : view::View, app : App) -> Unit {
       .ground(fn() { paper_of(app.theme.get()).canvas })
       wc.box(fn(w : view::View) -> Unit {
         w
-        .words_runs(fn() { [text::span(word_label(app.words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
+        .words_runs(fn() { [text::span(word_label(get_pane().words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
         .ink(fn() { paper_of(app.theme.get()).faint })
       })
     })
-    sync_capsule(c, app, compact=false, retry_view=None)
   }, at_once=true)
+  sync_capsule_for(c, app, fixed_pane, compact=false, retry_view=None)
 }
 
-fn sync_capsule(
+fn sync_capsule_for(
   parent : view::View,
   app : App,
+  fixed_pane : Option[Pane],
   compact~ : Bool,
   retry_view~ : Option[signals::Ref[Option[view::View]]],
 ) -> Unit {
   let status_h = 26.0
   let dot_size = 6.0
   let pad_x = if compact { 9.0 } else { 10.0 }
+  let get_pane = fn() -> Pane {
+    match fixed_pane {
+      Some(p) => p
+      None => app.active()
+    }
+  }
+  let pane_tag = match fixed_pane {
+    Some(p) => if p.index == 0 { " (left)" } else { " (right)" }
+    None => ""
+  }
   let can_tap = fn() -> Bool {
-    let s = app.save.get()
+    let s = get_pane().save.get()
     if compact { s == SaveState::Failed || s == SaveState::FailedOnly } else { can_retry_sync(s) }
   }
   let text_of = fn() -> String {
-    let s = app.save.get()
+    let s = get_pane().save.get()
     if compact { save_label_compact(s) } else { save_label(s) }
   }
   let build_inner = fn(pill : view::View) -> Unit {
@@ -561,7 +891,7 @@ fn sync_capsule(
       .shrink(0.0)
       .points(false)
       .ground(fn() {
-        let s = app.save.get()
+        let s = get_pane().save.get()
         lg::alpha(sync_dot_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
       })
     })
@@ -570,7 +900,7 @@ fn sync_capsule(
       .points(false)
       .words(text_of, look=view::WordsLook::of(12.0, weight=450, wrap=false))
       .ink(fn() {
-        let s = app.save.get()
+        let s = get_pane().save.get()
         lg::alpha(sync_text_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
       })
     })
@@ -581,12 +911,32 @@ fn sync_capsule(
     .row(true)
     .align_items(view::Along::Middle)
     .justify(view::Lies::End)
-    .min_width(if compact { 0.0 } else { 116.0 })
+    .min_width(fn() {
+      if compact {
+        Some(0.0)
+      } else {
+        match fixed_pane {
+          Some(p) => {
+            let w = slot.window_w()
+            let r = app.split_ratio.get()
+            let pw = if p.index == 0 { w * r } else { w * (1.0 - r) }
+            Some(if pw < 420.0 { 0.0 } else { 116.0 })
+          }
+          None => Some(116.0)
+        }
+      }
+    })
     if retryable {
       ignore(headless::button(
         slot,
-        fn() { "Retry sync · \{save_label(app.save.get())}" },
-        fn(_e) -> Unit { retry_sync(app) },
+        fn() { "Retry sync\{pane_tag} · \{save_label(get_pane().save.get())}" },
+        fn(_e) -> Unit {
+          let target = match fixed_pane {
+            Some(p) => p
+            None => app.active_untracked()
+          }
+          retry_sync_pane(app, target)
+        },
         fn(r : view::View, btn : headless::Button) -> Unit {
           match retry_view {
             Some(holder) => {
@@ -626,7 +976,11 @@ fn sync_capsule(
         pill
         .points(false)
         .presses(false)
-        .says(fn() { Some(view::said(view::Role::Status, label=save_label(app.save.get()))) })
+        .says(fn() {
+          let lbl = save_label(get_pane().save.get())
+          let full = if pane_tag == "" { lbl } else { "\{lbl}\{pane_tag}" }
+          Some(view::said(view::Role::Status, label=full))
+        })
         .row(true)
         .gap(6.0)
         .align_items(view::Along::Middle)
@@ -670,16 +1024,17 @@ fn can_retry_sync(s : SaveState) -> Bool {
   }
 }
 
-fn retry_sync(app : App) -> Unit {
-  let s = app.save.untracked()
+fn retry_sync_pane(app : App, pane : Pane) -> Unit {
+  let s = pane.save.untracked()
   if !can_retry_sync(s) {
     return
   }
-  app.keep()
-  match app.entry.v {
+  app.clock()
+  app.capture_pane(pane)
+  match pane.entry.v {
     Some(e) => app.sync.v.hurry_one(e.ws, e.path)
     None => {
-      let path = app.open_path()
+      let path = pane.open_path_untracked()
       if path != "" {
         app.sync.v.hurry_one(app.workspace.untracked(), path)
       }
@@ -688,7 +1043,7 @@ fn retry_sync(app : App) -> Unit {
   if s == SaveState::Failed || s == SaveState::FailedOnly || s == SaveState::OfflineLocal || s == SaveState::OfflineOnly || app.offline.untracked() {
     app.probe()
   }
-  app.flush()
+  app.flush_pane(pane)
 }
 
 fn word_label(n : Int) -> String {
@@ -743,7 +1098,7 @@ fn typography_button(group : view::View, root : view::View, app : App) -> Unit {
     fn(c : view::View) -> Unit {
       c.gap(14.0)
       setting_row(c, app, "Font", fn() { labels_of(kozo_core::font_presets, font_label) }, fn() {
-        index_of_font(app.font.get())
+        index_of_font(pane_font(app, app.active()))
       }, fn(i : Int) { app.set_font(kozo_core::font_presets[i]) })
       setting_row(c, app, "Paper", fn() { labels_of(kozo_core::paper_themes, theme_label) }, fn() {
         index_of_theme(app.theme.get())
@@ -841,7 +1196,7 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
   ))
 }
 
-///| The open document's own actions where they are seen: renamed or moved (its path is its name), or put in the trash.
+///| The active document's own actions where they are seen: renamed or moved (its path is its name), or put in the trash.
 fn document_button(group : view::View, root : view::View, app : App) -> Unit {
   ignore(lg::liquid_popover_button_node(
     group,
@@ -853,7 +1208,7 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
       ignore(lg::liquid_list_node(
         c,
         fn() {
-          let open = app.meta.get() is Some(_)
+          let open = app.active().meta.get() is Some(_)
           [
             lg::LiquidListRow::new(title="Rename or move…", icon=icon("folder"), disabled=!open, on_press=fn() {
               app.doc_menu.set(false)
@@ -866,7 +1221,7 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
           ]
         },
         header=fn() {
-          match app.meta.get() {
+          match app.active().meta.get() {
             Some(m) => m.path
             None => "Not saved yet"
           }
@@ -888,7 +1243,8 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
 
 ///| The links are shown only for a link there is and not being taken away.
 fn share_shown(app : App) -> Bool {
-  app.share.get() is Some(_) && app.share_want.get() != Some(false)
+  let pane = app.active()
+  pane.share.get() is Some(_) && pane.share_want.get() != Some(false)
 }
 
 fn share_content(c : view::View, app : App) -> Unit {
@@ -917,13 +1273,13 @@ fn share_content(c : view::View, app : App) -> Unit {
   c.show(fn() { share_shown(app) }, fn(links : view::View) -> Unit {
     links.gap(8.0)
     link_row(links, app, "Page", fn() {
-      match app.share.get() {
+      match app.active().share.get() {
         Some(s) => s.page_url(app.origin)
         None => ""
       }
     })
     link_row(links, app, "Markdown", fn() {
-      match app.share.get() {
+      match app.active().share.get() {
         Some(s) => s.markdown_link(app.origin)
         None => ""
       }
@@ -937,7 +1293,7 @@ fn share_content(c : view::View, app : App) -> Unit {
 }
 
 fn export(app : App, f : kozo_core::ExportFormat) -> Unit {
-  match app.meta.get() {
+  match app.active_untracked().meta.get() {
     Some(m) => app.send(kozo_core::ApiCmd::Export(app.workspace.get(), m.path, f))
     None => ()
   }
