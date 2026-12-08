@@ -418,7 +418,7 @@ fn doc_model(app : App) -> ui::DocModel {
     copy_text=fn(_s : ui::DocSelection) { (app.doc.selected_markdown(), "") },
     on_key=fn(code : Int, mods : Int) { editor_key(app, code, mods) },
     on_reveal=fn(k : String) {
-      match app.of_key.get(k) {
+      match key_parts(k) {
         Some((id, _)) => app.page_place.bring(id, offset=page_bring_offset)
         None => ()
       }

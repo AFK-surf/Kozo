@@ -201,14 +201,9 @@ pub struct App {
   ///| The document's selection as the surface names it (block keys, UTF-16 offsets): `doc.selection`'s, set by
   ///| `sync_sel` after every change.
   pub doc_sel : signals::Signal[Option[ui::DocSelection]]
-  ///| The surface's block keys in order (`App::key`, `App::cap_key`): made again only as blocks come, go, move, or
-  ///| become media or stop being it.
+  ///| The surface's block keys in order (`App::key`, `App::cap_key`, read back by `key_parts`): made again only as
+  ///| blocks come, go, move, or become media or stop being it.
   pub doc_keys : signals::Signal[Array[String]]
-  ///| Each block's key, and each media block's caption's, by id (made once, never per frame).
-  key_of : Map[Int, String]
-  cap_key_of : Map[Int, String]
-  ///| What a key names: its block's id, and whether it is a media block's caption.
-  of_key : Map[String, (Int, Bool)]
   ///| Keeps the words between the editor, the device and the server (kozo_core::Sync): the signed-in person's.
   pub sync : signals::Ref[kozo_core::Sync]
   ///| The open document's entry in it (none on an empty page nothing was typed in).
@@ -349,9 +344,6 @@ pub fn App::new(
     doc_surface: ui::DocSurface::new(no_model()),
     doc_sel: signals::signal(None, same=fn(a, b) { a == b }),
     doc_keys: signals::signal([]),
-    key_of: Map::new(),
-    cap_key_of: Map::new(),
-    of_key: Map::new(),
     sync: signals::ref_new(kozo_core::Sync::new("")),
     entry: signals::ref_new(None),
     captured: signals::ref_new(0),
@@ -824,16 +816,6 @@ pub fn App::refresh(self : App) -> Unit {
           self.word_of.remove(id)
           self.at_hint.remove(id)
           self.rows_made.remove(id)
-          match self.key_of.get(id) {
-            Some(k) => self.of_key.remove(k)
-            None => ()
-          }
-          match self.cap_key_of.get(id) {
-            Some(k) => self.of_key.remove(k)
-            None => ()
-          }
-          self.key_of.remove(id)
-          self.cap_key_of.remove(id)
         }
       }
     }
@@ -952,29 +934,24 @@ fn App::in_sight(self : App, id : Int) -> Bool {
 
 // --- the document surface's names for the blocks ------------------------------------
 
-///| Block `id`'s key on the surface (a media block's frame's).
+///| Block `id`'s key on the surface (a media block's frame's): its id.
 pub fn App::key(self : App, id : Int) -> String {
-  match self.key_of.get(id) {
-    Some(k) => k
-    None => {
-      let k = id.to_string()
-      self.key_of.set(id, k)
-      self.of_key.set(k, (id, false))
-      k
-    }
-  }
+  ignore(self)
+  id.to_string()
 }
 
 ///| Media block `id`'s caption's key on the surface.
 pub fn App::cap_key(self : App, id : Int) -> String {
-  match self.cap_key_of.get(id) {
-    Some(k) => k
-    None => {
-      let k = "\{id}:cap"
-      self.cap_key_of.set(id, k)
-      self.of_key.set(k, (id, true))
-      k
-    }
+  ignore(self)
+  "\{id}:cap"
+}
+
+///| What a surface key names: its block's id, and whether it is a media block's caption.
+pub fn key_parts(key : String) -> Option[(Int, Bool)] {
+  let cap = key.ends_with(":cap")
+  match (if cap { key.slice(0, key.length() - 4) } else { key }).to_int() {
+    Some(id) => Some((id, cap))
+    None => None
   }
 }
 
@@ -994,7 +971,7 @@ fn App::keys_for(self : App, blocks : Array[kozo_core::EditBlock]) -> Array[Stri
 ///| The words the surface shows under `key` (UTF-8, as the page holds them): a block's edited words, a caption's, none
 ///| for a rule or a frame. Followed: the block's own signal.
 pub fn App::key_text(self : App, key : String) -> String {
-  match self.of_key.get(key) {
+  match key_parts(key) {
     Some((id, cap)) =>
     match self.block_of.get(id) {
       Some(b) => {
@@ -1009,7 +986,7 @@ pub fn App::key_text(self : App, key : String) -> String {
 
 ///| The document's place for the surface's `pos`, if its block is there.
 pub fn App::caret_of(self : App, pos : ui::DocPos) -> Option[kozo_core::Caret] {
-  guard self.of_key.get(pos.block) is Some((id, cap)) else { return None }
+  guard key_parts(pos.block) is Some((id, cap)) else { return None }
   let i = self.index_of(id)
   if i < 0 {
     return None
