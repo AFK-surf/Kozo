@@ -8,11 +8,11 @@ license = "MIT"
 [dependencies]
 kozo_core = { path = "../kozo_core" }
 kozo_ui = { path = "../kozo_ui" }
-host = { git = "https://github.com/AFK-surf/invar.git", rev = "504a1cb9f6b62a84b7de11826db8c635316c0d6f", subdir = "packages/host" }
-hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "504a1cb9f6b62a84b7de11826db8c635316c0d6f", subdir = "packages/hostapi" }
-lg = { git = "https://github.com/AFK-surf/invar.git", rev = "504a1cb9f6b62a84b7de11826db8c635316c0d6f", subdir = "packages/lg" }
-ui = { git = "https://github.com/AFK-surf/invar.git", rev = "504a1cb9f6b62a84b7de11826db8c635316c0d6f", subdir = "packages/ui" }
-view = { git = "https://github.com/AFK-surf/invar.git", rev = "504a1cb9f6b62a84b7de11826db8c635316c0d6f", subdir = "packages/view" }
+host = { git = "https://github.com/AFK-surf/invar.git", rev = "9aa9f48eb2b443a5e073230951ab830435d239d3", subdir = "packages/host" }
+hostapi = { git = "https://github.com/AFK-surf/invar.git", rev = "9aa9f48eb2b443a5e073230951ab830435d239d3", subdir = "packages/hostapi" }
+lg = { git = "https://github.com/AFK-surf/invar.git", rev = "9aa9f48eb2b443a5e073230951ab830435d239d3", subdir = "packages/lg" }
+ui = { git = "https://github.com/AFK-surf/invar.git", rev = "9aa9f48eb2b443a5e073230951ab830435d239d3", subdir = "packages/ui" }
+view = { git = "https://github.com/AFK-surf/invar.git", rev = "9aa9f48eb2b443a5e073230951ab830435d239d3", subdir = "packages/view" }
 
 [link.android]
 c_sources = ["native/kozo_bridge.c"]
