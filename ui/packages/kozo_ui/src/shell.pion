@@ -493,7 +493,7 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
     pad_x=7.0,
     content_label=fn() { "Share this document" },
     placement=headless::Placement::BelowEnd,
-    width=360.0,
+    width=340.0,
   ))
 }
 
@@ -550,10 +550,12 @@ fn share_shown(app : App) -> Bool {
 fn share_content(c : view::View, app : App) -> Unit {
   c.gap(12.0)
   c.box(fn(row : view::View) -> Unit {
-    // The switch on the title's line, in the popover's corner: a 28pt capsule no squarer than the corner its pad leaves.
+    // The switch on the title's line, in the popover's corner.
     row.row(true).align_items(view::Along::Start).gap(12.0)
+    // (words in from the popover's 12pt track by lg's text inset, clear of its corner; the 28pt switch 2 in, concentric
+    // with it: 12 + 2 + 14 == 28)
     row.box(fn(words : view::View) -> Unit {
-      words.grow(1.0).gap(2.0)
+      words.grow(1.0).gap(2.0).padding((lg::overlay_text_inset, lg::overlay_text_inset, 0.0, 0.0))
       words.box(fn(w : view::View) -> Unit {
         w.words("Public link", look=lg::words_at(14.0, weight=600)).ink(fn() { lg::colors_in(w).content })
       })
@@ -563,7 +565,10 @@ fn share_content(c : view::View, app : App) -> Unit {
         .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
       })
     })
-    <lg::Toggle in={row} on_by=>{app.share_on()} on_change={fn(on : Bool) -> Unit { app.set_shared(on) }} label="Public link" />
+    row.box(fn(sw : view::View) -> Unit {
+      sw.shrink(0.0).margin((0.0, 2.0, 2.0, 0.0))
+      <lg::Toggle in={sw} on_by=>{app.share_on()} on_change={fn(on : Bool) -> Unit { app.set_shared(on) }} label="Public link" />
+    })
   })
   c.show(fn() { share_shown(app) }, fn(links : view::View) -> Unit {
     links.gap(8.0)
