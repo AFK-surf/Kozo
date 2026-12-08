@@ -1,5 +1,6 @@
 // Sync status indicator: always-visible quiet sync pill on desktop (bottom-right) and phone (top bar between the two
-// islands), zero added glass, click-to-retry on failure, and zero regression on PR #29 top-edge chrome reveal.
+// islands), zero added glass, truthful local-keep tracking, mobile OfflineLocal vs OfflineOnly distinction, first-tap
+// retry under chrome=false, single-document hurry_one, keyboard-accessible retry button, and PR #29 top-edge reveal.
 
 import "kozo_core"
 import "lg"
@@ -7,13 +8,34 @@ import "signals"
 import "ui"
 import "view"
 
-fn sync_rig(w : Double, h : Double) -> (ui::Tester, App, kozo_core::MockServer, Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)], signals::Ref[Bool]) {
+struct SyncRig {
+  t : ui::Tester
+  app : App
+  server : kozo_core::MockServer
+  net_q : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)]
+  local_q : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)]
+  hold_net : signals::Ref[Bool]
+  hold_local : signals::Ref[Bool]
+}
+
+fn sync_rig(w : Double, h : Double, broken_store~ : Bool = false) -> SyncRig {
   let server = kozo_core::MockServer::new()
-  let queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
-  let hold = signals::ref_new(false)
+  server.store.broken = broken_store
+  let net_q : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
+  let local_q : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
+  let hold_net = signals::ref_new(false)
+  let hold_local = signals::ref_new(false)
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    if hold.v && !(cmd is kozo_core::ApiCmd::Local(_)) {
-      queue.push((cmd, emit))
+    if cmd is kozo_core::ApiCmd::Local(_) {
+      if hold_local.v {
+        local_q.push((cmd, emit))
+      } else {
+        for ev in server.handle(cmd) {
+          emit(ev)
+        }
+      }
+    } else if hold_net.v {
+      net_q.push((cmd, emit))
     } else {
       for ev in server.handle(cmd) {
         emit(ev)
@@ -25,22 +47,18 @@ fn sync_rig(w : Double, h : Double) -> (ui::Tester, App, kozo_core::MockServer, 
   app.start()
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
   t.frames(20)
-  (t, app, server, queue, hold)
+  SyncRig::{ t, app, server, net_q, local_q, hold_net, hold_local }
 }
 
-fn drain_queue(
-  t : ui::Tester,
-  server : kozo_core::MockServer,
-  queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)],
-) -> Unit {
-  let n = queue.length()
+fn SyncRig::drain(self : SyncRig, q : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)]) -> Unit {
+  let n = q.length()
   for _ in 0..<n {
-    let (cmd, emit) = queue[0]
-    kozo_core::arr_remove(queue, 0)
-    for ev in server.handle(cmd) {
+    let (cmd, emit) = q[0]
+    kozo_core::arr_remove(q, 0)
+    for ev in self.server.handle(cmd) {
       emit(ev)
     }
-    t.frames(2)
+    self.t.frames(2)
   }
 }
 
@@ -48,165 +66,289 @@ fn status_node(t : ui::Tester, expected : String) -> ui::SemNode {
   match t.query(view::Role::Status, label=expected) {
     Some(n) => n
     None => {
-      debug_assert(false, "expected sync status '\{expected}' to be rendered")
+      debug_assert(false, "expected Role::Status '\{expected}' to be rendered")
       t.get(view::Role::Status)
     }
   }
 }
 
-test "sync_status: desktop (1280x800) stays visible through Unsaved -> Local -> Saving -> Saved while chrome=false, with zero added glass and click-to-retry on Failed" {
-  let (t, app, server, queue, hold) = sync_rig(1280.0, 800.0)
-  let saved_with_chrome = status_node(t, "Synced")
-  let right_with_chrome = saved_with_chrome.rect.0 + saved_with_chrome.rect.2
-  debug_assert(t.drawn_glass().length() == 2, "desktop idle with chrome has 2 glass islands: \{t.drawn_glass().length()}")
+fn retry_button_node(t : ui::Tester, expected_status : String) -> ui::SemNode {
+  let lbl = "Retry sync · \{expected_status}"
+  match t.query(view::Role::Button, label=lbl) {
+    Some(n) => n
+    None => {
+      debug_assert(false, "expected Role::Button '\{lbl}' to be rendered")
+      t.get(view::Role::Button)
+    }
+  }
+}
 
-  // Hide chrome (simulating typing fade-out) and verify the sync pill remains anchored at the same right edge.
-  app.chrome.set(false)
-  t.frames(40)
-  debug_assert(!app.chrome.untracked(), "chrome hidden")
-  debug_assert(t.drawn_glass().length() == 0, "desktop with chrome=false has 0 glass: \{t.drawn_glass().length()}")
-  let saved_hidden = status_node(t, "Synced")
+test "sync_status: desktop (1280x800) shows truthful Unsaved -> Local -> Saving -> Saved on cached doc while chrome=false, with 32pt accessible retry button and zero added glass" {
+  let r = sync_rig(1280.0, 800.0)
+  // Document is already cached on device (`kept_n >= 0`) after initial open.
+  let saved_with_chrome = status_node(r.t, "Synced")
+  let right_with_chrome = saved_with_chrome.rect.0 + saved_with_chrome.rect.2
+  debug_assert(r.t.drawn_glass().length() == 2, "desktop idle with chrome has 2 glass islands: \{r.t.drawn_glass().length()}")
+
+  // Hide chrome (simulating typing fade-out) and verify the sync pill stays right-anchored.
+  r.app.chrome.set(false)
+  r.t.frames(40)
+  debug_assert(!r.app.chrome.untracked(), "chrome hidden")
+  debug_assert(r.t.drawn_glass().length() == 0, "desktop with chrome=false has 0 glass: \{r.t.drawn_glass().length()}")
+  let saved_hidden = status_node(r.t, "Synced")
   let right_hidden = saved_hidden.rect.0 + saved_hidden.rect.2
   debug_assert((right_hidden - right_with_chrome).abs() < 1.0, "sync pill right edge stayed steady: \{right_with_chrome} vs \{right_hidden}")
-  lg::assert_no_nested_glass(t, label="kozo_sync_desktop_saved_hidden")
-  lg::assert_apple_ui(t, label="kozo_sync_desktop_saved_hidden")
+  lg::assert_no_nested_glass(r.t, label="kozo_sync_desktop_saved_hidden")
+  lg::assert_apple_ui(r.t, label="kozo_sync_desktop_saved_hidden")
 
-  // Hold network writes so we can observe Unsaved -> Local -> Saving -> Saved while chrome stays false.
-  hold.v = true
-  app.save.set(SaveState::Unsaved)
-  t.frames(4)
-  let n_unsaved = status_node(t, "Edited")
-  debug_assert(n_unsaved.rect.2 > 0.0 && n_unsaved.rect.3 > 0.0, "Unsaved visible")
-  debug_assert(t.drawn_glass().length() == 0, "Unsaved adds 0 glass")
+  // P1-1: Hold both network and local commits, then type REAL text into an already-cached document.
+  // It MUST show "Edited" (Unsaved), NEVER prematurely "Saved locally" before the new commit acks!
+  r.hold_net.v = true
+  r.hold_local.v = true
+  focus_block(r.t, r.app, 1)
+  r.t.key(ui::key_code_end)
+  r.t.type_text(" quiet sync")
+  r.t.frames(2)
+  debug_assert(r.app.save.untracked() == SaveState::Unsaved, "fresh typing on cached doc must be Unsaved, not Local")
+  let n_unsaved = retry_button_node(r.t, "Edited")
+  debug_assert(n_unsaved.rect.3 >= lg::button_h - 0.5, "retry button height >= lg::button_h (32pt): \{n_unsaved.rect.3}")
+  debug_assert(r.t.drawn_glass().length() == 0, "Unsaved adds 0 glass")
 
-  // Real edit -> local keep -> flush in-flight (Saving) -> server ack (Saved).
-  focus_block(t, app, 1)
-  t.key(ui::key_code_end)
-  t.type_text(" quiet sync")
-  t.frames(2)
-  app.keep()
-  t.frames(4)
-  let n_local = status_node(t, "Saved locally")
-  debug_assert(n_local.rect.2 > 0.0 && n_local.rect.3 > 0.0, "Local visible")
-  debug_assert(!app.chrome.untracked(), "chrome still hidden during Local")
+  // Trigger keep() while local commit is still in flight: still Unsaved until device confirms commit!
+  r.app.keep()
+  r.t.frames(2)
+  debug_assert(r.local_q.length() >= 1, "local commit enqueued")
+  debug_assert(r.app.save.untracked() == SaveState::Unsaved, "still Unsaved while local commit is in flight")
+  ignore(retry_button_node(r.t, "Edited"))
 
-  app.flush()
-  t.frames(4)
-  let n_saving = status_node(t, "Syncing…")
+  // Release local commit ack -> NOW transitions cleanly to Local ("Saved locally").
+  r.hold_local.v = false
+  r.drain(r.local_q)
+  r.t.frames(4)
+  debug_assert(r.app.save.untracked() == SaveState::Local, "Local only after device confirms commit")
+  let n_local = retry_button_node(r.t, "Saved locally")
+  debug_assert(n_local.rect.2 > 0.0 && n_local.rect.3 >= lg::button_h - 0.5, "Local retry button visible")
+  debug_assert(!r.app.chrome.untracked(), "chrome still hidden during Local")
+
+  // Flush -> Saving ("Syncing…", non-interactive Role::Status).
+  r.app.flush()
+  r.t.frames(4)
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "Saving after flush")
+  let n_saving = status_node(r.t, "Syncing…")
   debug_assert(n_saving.rect.2 > 0.0 && n_saving.rect.3 > 0.0, "Saving visible")
-  debug_assert(t.drawn_glass().length() == 0, "Saving adds 0 glass")
-  lg::assert_no_nested_glass(t, label="kozo_sync_desktop_saving_hidden")
-  lg::assert_apple_ui(t, label="kozo_sync_desktop_saving_hidden")
+  debug_assert(r.t.drawn_glass().length() == 0, "Saving adds 0 glass")
+  lg::assert_no_nested_glass(r.t, label="kozo_sync_desktop_saving_hidden")
+  lg::assert_apple_ui(r.t, label="kozo_sync_desktop_saving_hidden")
 
-  // Simulate server refusal -> Failed, then click the sync capsule to trigger immediate retry.
-  let write_n = match queue[queue.length() - 1].0 {
+  // Simulate server refusal -> Failed, then activate the Role::Button retry control to trigger immediate retry.
+  let write_n = match r.net_q[r.net_q.length() - 1].0 {
     kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
     _ => 0
   }
-  queue.clear()
-  app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "members cannot write here", write_n))
-  t.frames(5)
-  debug_assert(app.save.untracked() == SaveState::Failed, "entered Failed state")
-  let n_failed = status_node(t, "Saved locally · Not synced")
-  debug_assert(queue.length() == 0, "no write queued before retry click")
+  r.net_q.clear()
+  r.app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "members cannot write here", write_n))
+  r.t.frames(5)
+  debug_assert(r.app.save.untracked() == SaveState::Failed, "entered Failed state")
+  let n_failed = retry_button_node(r.t, "Saved locally · Not synced")
+  debug_assert(n_failed.rect.3 >= lg::button_h - 0.5, "Failed retry button is 32pt: \{n_failed.rect.3}")
+  debug_assert(r.net_q.length() == 0, "no write queued before retry")
 
-  // Click the Failed sync pill -> must immediately re-enqueue WriteDoc and enter Saving.
-  let (fx, fy, fw, fh) = n_failed.rect
-  t.tap(fx + fw / 2.0, fy + fh / 2.0)
-  t.frames(4)
-  debug_assert(queue.length() >= 1, "clicking Failed sync pill retried write: \{queue.length()}")
-  debug_assert(app.save.untracked() == SaveState::Saving, "back to Saving after retry click")
+  // P2: Focus and activate via keyboard (Enter) on the accessible Role::Button retry control.
+  r.t.click(view::Role::Button, label="Retry sync · Saved locally · Not synced")
+  r.t.frames(4)
+  debug_assert(r.net_q.length() >= 1, "activating Failed retry button re-enqueued WriteDoc: \{r.net_q.length()}")
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "back to Saving after retry")
 
   // Release the retried write -> settles to Saved ("Synced").
-  hold.v = false
-  drain_queue(t, server, queue)
-  app.notice.set("")
-  t.frames(30)
-  debug_assert(app.save.untracked() == SaveState::Saved, "settled to Saved after retry")
-  ignore(status_node(t, "Synced"))
-  debug_assert(t.drawn_glass().length() == 0, "zero glass while chrome=false: \{t.drawn_glass().length()}")
-  lg::assert_apple_ui(t, label="kozo_sync_desktop_after_retry")
+  r.hold_net.v = false
+  r.drain(r.net_q)
+  r.app.notice.set("")
+  r.t.frames(30)
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "settled to Saved after retry")
+  ignore(status_node(r.t, "Synced"))
+  debug_assert(r.t.drawn_glass().length() == 0, "zero glass while chrome=false: \{r.t.drawn_glass().length()}")
+  lg::assert_apple_ui(r.t, label="kozo_sync_desktop_after_retry")
 
-  t.dispose()
+  r.t.dispose()
 }
 
-test "sync_status: phone (390x844) renders in top safe band with zero island overlap, stays visible when chrome=false, and preserves PR #29 top-edge reveal" {
-  let (t, app, server, queue, hold) = sync_rig(390.0, 844.0)
-  // Measure leading and trailing island bounds while chrome=true.
-  let docs_btn = t.get(view::Role::Button, label="Documents")
-  let cmd_btn = t.get(view::Role::Button, label="Commands")
+test "sync_status: phone (390x844) renders in top safe band with zero island overlap, distinguishes OfflineLocal vs OfflineOnly, retries on first tap under chrome=false, and preserves PR #29" {
+  let r = sync_rig(390.0, 844.0)
+  let docs_btn = r.t.get(view::Role::Button, label="Documents")
+  let cmd_btn = r.t.get(view::Role::Button, label="Commands")
   let left_island_right = docs_btn.rect.0 + docs_btn.rect.2
   let right_island_left = cmd_btn.rect.0
 
-  let check_states : Array[(SaveState, String)] = [
+  // P1-2: Verify OfflineLocal and OfflineOnly have distinct compact labels, dot colors, and a11y labels.
+  debug_assert(save_label_compact(SaveState::OfflineLocal) == "Offline", save_label_compact(SaveState::OfflineLocal))
+  debug_assert(save_label_compact(SaveState::OfflineOnly) == "Not saved", save_label_compact(SaveState::OfflineOnly))
+  let light_paper = paper_of(kozo_core::PaperTheme::Light)
+  debug_assert(
+    sync_dot_color(light_paper, SaveState::OfflineLocal) != sync_dot_color(light_paper, SaveState::OfflineOnly),
+    "OfflineLocal and OfflineOnly must have distinct dot colors",
+  )
+
+  let non_interactive : Array[(SaveState, String)] = [
     (SaveState::Saved, "Synced"),
     (SaveState::Unsaved, "Edited"),
     (SaveState::Local, "Saved locally"),
     (SaveState::Saving, "Syncing…"),
-    (SaveState::Failed, "Not synced"),
-    (SaveState::OfflineLocal, "Offline"),
+    (SaveState::OfflineLocal, "Offline · Saved locally"),
+    (SaveState::OfflineOnly, "Offline · Not saved"),
   ]
-  // Check both chrome=true and chrome=false.
   for chrome_on in [true, false] {
-    app.chrome.set(chrome_on)
-    t.frames(30)
+    r.app.chrome.set(chrome_on)
+    r.t.frames(30)
     let want_glass = if chrome_on { 2 } else { 0 }
-    debug_assert(t.drawn_glass().length() == want_glass, "phone glass count (chrome=\{chrome_on}): \{t.drawn_glass().length()}")
-    for pair in check_states {
+    debug_assert(r.t.drawn_glass().length() == want_glass, "phone glass count (chrome=\{chrome_on}): \{r.t.drawn_glass().length()}")
+    for pair in non_interactive {
       let (st, lbl) = pair
-      app.save.set(st)
-      t.frames(3)
-      let n = status_node(t, lbl)
+      r.app.save.set(st)
+      r.t.frames(3)
+      let n = status_node(r.t, lbl)
       let (sx, sy, sw, sh) = n.rect
       debug_assert(sw > 0.0 && sh > 0.0, "mobile sync status '\{lbl}' has non-zero rect")
       debug_assert(sy >= 0.0 && sy + sh < 60.0, "mobile sync status '\{lbl}' must sit in top safe band (< 60pt), got y=\{sy}..\{sy + sh}")
       debug_assert(sx >= left_island_right, "mobile sync status '\{lbl}' overlaps leading island: sx=\{sx} < left_right=\{left_island_right}")
       debug_assert(sx + sw <= right_island_left, "mobile sync status '\{lbl}' overlaps trailing island: sx+sw=\{sx + sw} > right_left=\{right_island_left}")
     }
-    app.save.set(SaveState::Saved)
-    t.frames(3)
-    lg::assert_no_nested_glass(t, label="kozo_sync_phone_chrome_\{chrome_on}")
-    lg::assert_apple_ui(t, label="kozo_sync_phone_chrome_\{chrome_on}")
+    // Failed on phone is a 32pt interactive Role::Button, also strictly inside top safe band with zero island overlap.
+    r.app.save.set(SaveState::Failed)
+    r.t.frames(3)
+    let fb = retry_button_node(r.t, "Saved locally · Not synced")
+    let (fx, fy, fw, fh) = fb.rect
+    debug_assert(fh >= lg::button_h - 0.5, "phone Failed button height >= 32pt: \{fh}")
+    debug_assert(fy >= 0.0 && fy + fh < 60.0, "phone Failed button must sit in top safe band (< 60pt), got y=\{fy}..\{fy + fh}")
+    debug_assert(fx >= left_island_right && fx + fw <= right_island_left, "phone Failed button zero island overlap: \{fx}..\{fx + fw}")
+
+    r.app.save.set(SaveState::Saved)
+    r.t.frames(3)
+    lg::assert_no_nested_glass(r.t, label="kozo_sync_phone_chrome_\{chrome_on}")
+    lg::assert_apple_ui(r.t, label="kozo_sync_phone_chrome_\{chrome_on}")
   }
 
-  // PR #29 regression: with chrome=false on a phone, a finger tap and a pull-down on the top edge still reveal chrome.
-  app.chrome.set(false)
-  app.save.set(SaveState::Saved)
-  t.frames(30)
-  debug_assert(!app.chrome.untracked(), "chrome hidden before top-edge drag")
-  finger_drag(t, 195.0, 20.0, 34.0)
-  debug_assert(app.chrome.untracked(), "PR #29: pull-down from top edge still reveals chrome")
+  // PR #29 regression: with chrome=false on a phone, a finger pull-down and tap on the top edge still reveal chrome.
+  r.app.chrome.set(false)
+  r.app.save.set(SaveState::Saved)
+  r.t.frames(30)
+  debug_assert(!r.app.chrome.untracked(), "chrome hidden before top-edge drag")
+  finger_drag(r.t, 195.0, 20.0, 34.0)
+  debug_assert(r.app.chrome.untracked(), "PR #29: pull-down from top edge still reveals chrome")
 
-  app.chrome.set(false)
-  t.frames(30)
-  finger_tap(t, 150.0, 32.0)
-  debug_assert(app.chrome.untracked(), "PR #29: tap on top band while Saved still reveals chrome (pill is points=false)")
+  r.app.chrome.set(false)
+  r.t.frames(30)
+  finger_tap(r.t, 100.0, 32.0)
+  debug_assert(r.app.chrome.untracked(), "PR #29: tap on top band while Saved still reveals chrome (pill is presses=false)")
 
-  // Failed state on phone: tapping the pill retries the failed write.
-  hold.v = true
-  focus_block(t, app, 1)
-  t.key(ui::key_code_end)
-  t.type_text(" phone retry")
-  t.frames(2)
-  app.keep()
-  app.flush()
-  t.frames(4)
-  let write_n = match queue[queue.length() - 1].0 {
+  // P1-3: Failed state on phone while chrome=false — FIRST finger_tap on the retry pill MUST immediately retry!
+  r.hold_net.v = true
+  focus_block(r.t, r.app, 1)
+  r.t.key(ui::key_code_end)
+  r.t.type_text(" phone retry")
+  r.t.frames(2)
+  r.app.keep()
+  r.app.flush()
+  r.t.frames(4)
+  let write_n = match r.net_q[r.net_q.length() - 1].0 {
     kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
     _ => 0
   }
-  queue.clear()
-  app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "members cannot write here", write_n))
-  t.frames(5)
-  let n_fail = status_node(t, "Not synced")
+  r.net_q.clear()
+  r.app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "members cannot write here", write_n))
+  r.app.chrome.set(false)
+  r.t.frames(30)
+  debug_assert(!r.app.chrome.untracked() && r.app.save.untracked() == SaveState::Failed, "phone chrome=false and Failed")
+  let n_fail = retry_button_node(r.t, "Saved locally · Not synced")
   let (fx, fy, fw, fh) = n_fail.rect
-  t.tap(fx + fw / 2.0, fy + fh / 2.0)
-  t.frames(4)
-  debug_assert(queue.length() >= 1 && app.save.untracked() == SaveState::Saving, "tapping Failed pill on phone triggers retry")
-  hold.v = false
-  drain_queue(t, server, queue)
-  t.frames(5)
-  debug_assert(app.save.untracked() == SaveState::Saved, "phone retry settled to Saved")
+  // First touch tap directly on the Failed retry pill under chrome=false:
+  finger_tap(r.t, fx + fw / 2.0, fy + fh / 2.0)
+  r.t.frames(4)
+  debug_assert(r.net_q.length() >= 1, "first tap on Failed pill under chrome=false must immediately enqueue WriteDoc")
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "first tap under chrome=false entered Saving")
+  r.hold_net.v = false
+  r.drain(r.net_q)
+  r.t.frames(5)
+  debug_assert(r.app.save.untracked() == SaveState::Saved, "phone retry settled to Saved")
 
-  t.dispose()
+  r.t.dispose()
+}
+
+test "sync_status: phone (390x844) with broken device store offline surfaces OfflineOnly ('Not saved' / 'Offline · Not saved') with zero island overlap" {
+  let r = sync_rig(390.0, 844.0, broken_store=true)
+  let docs_btn = r.t.get(view::Role::Button, label="Documents")
+  let cmd_btn = r.t.get(view::Role::Button, label="Commands")
+  let left_island_right = docs_btn.rect.0 + docs_btn.rect.2
+  let right_island_left = cmd_btn.rect.0
+
+  r.server.net = false
+  focus_block(r.t, r.app, 1)
+  r.t.key(ui::key_code_end)
+  r.t.type_text(" at risk offline")
+  r.t.frames(110, ms=16.0)
+  debug_assert(r.app.save.untracked() == SaveState::OfflineOnly && r.app.at_risk(), "offline with broken store is OfflineOnly")
+  let n = status_node(r.t, "Offline · Not saved")
+  let (sx, sy, sw, sh) = n.rect
+  debug_assert(sw > 0.0 && sh > 0.0 && sy + sh < 60.0, "OfflineOnly visible in top safe band: y=\{sy}..\{sy + sh}")
+  debug_assert(sx >= left_island_right && sx + sw <= right_island_left, "OfflineOnly zero island overlap: \{sx}..\{sx + sw}")
+  lg::assert_apple_ui(r.t, label="kozo_sync_phone_offline_only")
+  r.t.dispose()
+}
+
+test "sync_status: P1-4 clicking retry on document A only hurries document A and leaves document B's backoff/cross-tab hold untouched" {
+  let r = sync_rig(1280.0, 800.0)
+  // Edit document B (`journal/kyoto.md`) and put it under a cross-tab hold / backoff (`hold > now`).
+  r.app.open_doc("journal/kyoto.md")
+  r.t.frames(10)
+  r.hold_net.v = true
+  focus_block(r.t, r.app, 0)
+  r.t.key(ui::key_code_end)
+  r.t.type_text(" doc B edit")
+  r.t.frames(2)
+  r.app.keep()
+  r.t.frames(2)
+  let b_entry = match r.app.entry.v {
+    Some(e) => e
+    None => {
+      debug_assert(false, "expected entry for doc B")
+      r.t.dispose()
+      return
+    }
+  }
+  let hold_until = r.app.sync.v.now + 60000L
+  b_entry.hold = hold_until
+  b_entry.due = false
+
+  // Switch to document A (`notes/paper-and-ink.md`), edit, autosave, and fail it with 403.
+  r.hold_net.v = false
+  r.app.open_doc("notes/paper-and-ink.md")
+  r.t.frames(10)
+  r.hold_net.v = true
+  r.net_q.clear()
+  focus_block(r.t, r.app, 1)
+  r.t.key(ui::key_code_end)
+  r.t.type_text(" doc A edit")
+  r.t.frames(110, ms=16.0)
+  let write_n = match r.net_q[r.net_q.length() - 1].0 {
+    kozo_core::ApiCmd::WriteDoc(_, path, _, _, n) => {
+      debug_assert(path == "notes/paper-and-ink.md", "initial write is for doc A: \{path}")
+      n
+    }
+    _ => 0
+  }
+  r.net_q.clear()
+  r.app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "refused", write_n))
+  r.t.frames(4)
+  debug_assert(r.app.save.untracked() == SaveState::Failed, "doc A is Failed")
+
+  // Click retry on doc A -> ONLY doc A's WriteDoc is enqueued; doc B's hold is untouched!
+  r.t.click(view::Role::Button, label="Retry sync · Saved locally · Not synced")
+  r.t.frames(4)
+  debug_assert(r.net_q.length() == 1, "exactly one WriteDoc enqueued: \{r.net_q.length()}")
+  match r.net_q[0].0 {
+    kozo_core::ApiCmd::WriteDoc(_, path, _, _, _) => debug_assert(path == "notes/paper-and-ink.md", "retried write must be doc A, not doc B: \{path}")
+    _ => debug_assert(false, "expected WriteDoc for doc A")
+  }
+  debug_assert(b_entry.hold == hold_until, "doc B's cross-tab hold/backoff must remain untouched: \{b_entry.hold} vs \{hold_until}")
+
+  r.t.dispose()
 }

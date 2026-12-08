@@ -717,6 +717,22 @@ pub fn Sync::hurry(self : Sync) -> Unit {
   self.pump()
 }
 
+///| Sends the single document `(ws, path)` now, clearing only its refusal, backoff or cross-tab hold without
+///| disturbing any other document's backoff or cross-tab hold.
+pub fn Sync::hurry_one(self : Sync, ws : String, path : String) -> Unit {
+  match self.docs.get(inner_key(ws, path)) {
+    Some(e) => {
+      e.stuck = ""
+      e.hold = 0L
+      if e.dirty {
+        e.due = true
+        self.push(e)
+      }
+    }
+    None => ()
+  }
+}
+
 ///| Whether the words of `e` (with `all`: everyone's) are on the server, and whether that is not to be expected soon.
 pub fn Sync::settled_for(self : Sync, all : Bool, e : Option[Entry]) -> (Bool, Bool) {
   let list = if all {
