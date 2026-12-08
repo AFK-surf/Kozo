@@ -391,3 +391,41 @@ test "touch_phase2: late async Paste after switching documents never writes into
   ui::feel_as(-1)
   t.dispose()
 }
+
+test "touch_phase2: session expiry preserving unsaved draft invalidates in-flight Cut callback" {
+  let (app, server) = mock_app()
+  server.seed("ws_personal", "notes/draft.md", "Keep unsaved draft\n")
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_app(root, app) },
+    w=390.0,
+    h=844.0,
+    pointing=ui::Pointing::Finger,
+    theme=lg::ui_theme,
+  )
+  ui::feel_as(1)
+  t.frames(20)
+  app.open_doc("notes/draft.md")
+  t.frames(10)
+  // Go offline and edit so `app.forget(true)` takes the early-return path preserving the unsaved draft without `close_doc()`.
+  server.net = false
+  let now = ui::clock_now()
+  app.doc.type_text(0, "Keep unsaved draft!", 19, now~)
+  app.edited(now)
+  app.keep()
+  t.frames(2)
+  let draft = app.doc.to_markdown()
+  select_in(t, app, 0, 0, 4)
+  debug_assert(app.doc.has_selection(), "selection active before Cut")
+
+  doc_bar_cut(app)
+  app.forget(true)
+  t.frames(4)
+  debug_assert(app.auth.untracked() == AuthState::SignedOut, "session expired to SignedOut")
+  debug_assert(
+    app.doc.to_markdown() == draft,
+    "in-flight Cut after session expiry must not delete preserved draft: \{app.doc.to_markdown()}",
+  )
+
+  ui::feel_as(-1)
+  t.dispose()
+}
