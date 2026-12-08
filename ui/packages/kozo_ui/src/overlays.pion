@@ -359,6 +359,9 @@ fn drawer_foot(v : view::View, app : App) -> Unit {
 struct Command {
   title : String
   detail : String
+  ///| `detail` is a document's path: as long as it is, shown at the row's end only where there is room for it beside
+  ///| the title (not on a phone, where it would leave the title none).
+  path : Bool
   icon : String
   run : () -> Unit
 }
@@ -367,40 +370,41 @@ fn commands(app : App) -> Array[Command] {
   let out : Array[Command] = []
   for d in app.loaded_docs() {
     let path = d.path
-    out.push(Command::{ title: d.title, detail: path, icon: "file-text", run: fn() { app.open_doc(path) } })
+    out.push(Command::{ title: d.title, detail: path, path: true, icon: "file-text", run: fn() { app.open_doc(path) } })
   }
-  out.push(Command::{ title: "New document", detail: "⌘N", icon: "compose", run: fn() { app.new_doc() } })
+  out.push(Command::{ path: false, title: "New document", detail: "⌘N", icon: "compose", run: fn() { app.new_doc() } })
   for f in kozo_core::font_presets {
-    out.push(Command::{ title: "Font: \{font_label(f)}", detail: "Typography", icon: "pen", run: fn() { app.set_font(f) } })
+    out.push(Command::{ path: false, title: "Font: \{font_label(f)}", detail: "Typography", icon: "pen", run: fn() { app.set_font(f) } })
   }
   for t in kozo_core::paper_themes {
-    out.push(Command::{ title: "Paper: \{theme_label(t)}", detail: "Typography", icon: "palette", run: fn() { app.theme.set(t) } })
+    out.push(Command::{ path: false, title: "Paper: \{theme_label(t)}", detail: "Typography", icon: "palette", run: fn() { app.theme.set(t) } })
   }
   for m in measures {
-    out.push(Command::{ title: "Width: \{measure_label(m)}", detail: "Typography", icon: "sliders", run: fn() { app.measure.set(m) } })
+    out.push(Command::{ path: false, title: "Width: \{measure_label(m)}", detail: "Typography", icon: "sliders", run: fn() { app.measure.set(m) } })
   }
   for w in app.workspaces.get() {
     let id = w.id
-    out.push(Command::{ title: "Switch to \{w.name}", detail: "Workspace", icon: "layers", run: fn() { app.switch_workspace(id) } })
+    out.push(Command::{ path: false, title: "Switch to \{w.name}", detail: "Workspace", icon: "layers", run: fn() { app.switch_workspace(id) } })
   }
-  out.push(Command::{ title: "Insert image or video", detail: "Upload", icon: "image", run: fn() { (app.pick_media.v)() } })
-  out.push(Command::{ title: "Share…", detail: "Public link", icon: "share", run: fn() { app.sharing.set(true) } })
+  out.push(Command::{ path: false, title: "Insert image or video", detail: "Upload", icon: "image", run: fn() { (app.pick_media.v)() } })
+  out.push(Command::{ path: false, title: "Share…", detail: "Public link", icon: "share", run: fn() { app.sharing.set(true) } })
   out.push(Command::{
     title: "Export as Markdown",
     detail: ".md",
+    path: false,
     icon: "download",
     run: fn() { export(app, kozo_core::ExportFormat::Markdown) },
   })
-  out.push(Command::{ title: "Export as ZIP", detail: ".zip with media", icon: "archive", run: fn() { export(app, kozo_core::ExportFormat::Zip) } })
-  out.push(Command::{ title: "Import Markdown or ZIP", detail: "Drop a file", icon: "upload", run: fn() {
+  out.push(Command::{ path: false, title: "Export as ZIP", detail: ".zip with media", icon: "archive", run: fn() { export(app, kozo_core::ExportFormat::Zip) } })
+  out.push(Command::{ path: false, title: "Import Markdown or ZIP", detail: "Drop a file", icon: "upload", run: fn() {
     app.notice.set("Drop a .md or .zip file on the page to import it.")
   } })
-  out.push(Command::{ title: "Move or rename…", detail: "Path", icon: "folder", run: fn() { app.open_sheet(SheetKind::Move) } })
-  out.push(Command::{ title: "Move to trash", detail: "Document", icon: "trash", run: fn() { app.trash_doc() } })
-  out.push(Command::{ title: "New workspace", detail: "Workspace", icon: "folder-plus", run: fn() { app.open_sheet(SheetKind::NewWorkspace) } })
-  out.push(Command::{ title: "Members and invites", detail: "Workspace", icon: "users", run: fn() { app.open_sheet(SheetKind::Members) } })
-  out.push(Command::{ title: "API tokens", detail: "MCP and agents", icon: "terminal", run: fn() { app.open_sheet(SheetKind::Tokens) } })
-  out.push(Command::{ title: "Sign out", detail: "Account", icon: "user", run: fn() { app.sign_out() } })
+  out.push(Command::{ path: false, title: "Move or rename…", detail: "Path", icon: "folder", run: fn() { app.open_sheet(SheetKind::Move) } })
+  out.push(Command::{ path: false, title: "Move to trash", detail: "Document", icon: "trash", run: fn() { app.trash_doc() } })
+  out.push(Command::{ path: false, title: "New workspace", detail: "Workspace", icon: "folder-plus", run: fn() { app.open_sheet(SheetKind::NewWorkspace) } })
+  out.push(Command::{ path: false, title: "Members and invites", detail: "Workspace", icon: "users", run: fn() { app.open_sheet(SheetKind::Members) } })
+  out.push(Command::{ path: false, title: "API tokens", detail: "MCP and agents", icon: "terminal", run: fn() { app.open_sheet(SheetKind::Tokens) } })
+  out.push(Command::{ path: false, title: "Sign out", detail: "Account", icon: "user", run: fn() { app.sign_out() } })
   out
 }
 
@@ -489,6 +493,7 @@ fn PaletteBody(
         let list = found()
         let rows : Array[lg::LiquidListRow] = []
         let at = app.palette_at.get()
+        let narrow = results.window_w() < 600.0
         // A window of rows around the highlighted one.
         let from = if at >= palette_rows { at - palette_rows + 1 } else { 0 }
         for i in from..<list.length() {
@@ -497,7 +502,7 @@ fn PaletteBody(
           }
           let c = list[i]
           let k = i
-          rows.push(lg::LiquidListRow::new(title=c.title, value=c.detail, icon=icon(c.icon), active=i == at, on_press=fn() {
+          rows.push(lg::LiquidListRow::new(title=c.title, value=if c.path && narrow { "" } else { c.detail }, icon=icon(c.icon), active=i == at, on_press=fn() {
             run(k)
           }))
         }
