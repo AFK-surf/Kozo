@@ -220,8 +220,9 @@ test "documents are opened, moved and trashed by their path" {
   app.open_sheet(SheetKind::Move)
   t.frames(10)
   debug_assert(app.move_path.text() == "journal/kyoto.md", app.move_path.text())
-  app.move_path.set("travel/kyoto-rain.md")
-  app.send(kozo_core::ApiCmd::MoveDoc(app.workspace.untracked(), "journal/kyoto.md", "travel/kyoto-rain.md"))
+  app.select_move_folder("travel")
+  app.move_name_field.set("kyoto-rain")
+  app.submit_move()
   t.frames(10)
   match app.meta.untracked() {
     Some(m) => debug_assert(m.path == "travel/kyoto-rain.md", m.path)
@@ -703,5 +704,163 @@ test "chrome: on a desktop with the bar hidden the wheel over the top edge still
   t.wheel(720.0, 30.0, 240.0)
   t.frames(30, ms=16.0)
   debug_assert(t.list_offset() > start + 100.0, "the page scrolled under the top edge: \{start} → \{t.list_offset()}")
+  t.dispose()
+}
+
+test "sign-in: dual-provider native sign-in keeps Kozo wordmark Y steady when switching to API token" {
+  let (app, _) = mock_app(origin="https://kozo.example.com", signed_in=false, choose_server=true, providers=password_ways)
+  let t = sign_in_tester(app, 390.0, 844.0)
+  let y_ways = t.get(view::Role::Heading, label="Kozo").rect.1
+  app.sign_in_way.set(SignInWay::Token)
+  t.frames(16)
+  let y_token = t.get(view::Role::Heading, label="Kozo").rect.1
+  debug_assert((y_ways - y_token).abs() < 0.5, "wordmark Y shifted: ways=\{y_ways}, token=\{y_token}")
+  lg::assert_apple_ui(t, label="kozo_native_dual_token")
+  app.sign_in_way.set(SignInWay::Ways)
+  t.frames(16)
+  let y_back = t.get(view::Role::Heading, label="Kozo").rect.1
+  debug_assert((y_ways - y_back).abs() < 0.5, "wordmark Y shifted on return: ways=\{y_ways}, back=\{y_back}")
+  t.dispose()
+}
+
+test "sidebar: desktop docked sidebar is solid paper (zero extra glass), non-modal, coexists with split view, workspace switcher, trash, and import" {
+  let (t, app) = tester(1440.0, 900.0)
+  let mut imported = 0
+  app.pick_import.v = fn() { imported += 1 }
+
+  // Open desktop docked sidebar: solid paper (no extra glass; only the 1 trailing island remains since leading hides).
+  app.drawer.set(true)
+  t.frames(40)
+  debug_assert(!app.any_overlay(), "docked desktop sidebar is not a modal overlay")
+  debug_assert(lg::count_liquid_glass(t) == 1, "docked sidebar adds zero glass (1 trailing island): \{lg::count_liquid_glass(t)}")
+  lg::assert_no_nested_glass(t, label="kozo_sidebar_docked")
+  lg::assert_apple_ui(t, label="kozo_sidebar_docked")
+
+  // Workspace Switcher popover opens on desktop (1 extra glass layer, zero nesting) and switches workspace.
+  t.click(view::Role::Button, has="Switch workspace:")
+  t.frames(30)
+  debug_assert(app.ws_menu.untracked(), "workspace switcher popover opened")
+  lg::assert_no_nested_glass(t, label="kozo_sidebar_ws_popover")
+  lg::assert_apple_ui(t, label="kozo_sidebar_ws_popover", allow_large_overlay=true)
+  t.click(view::Role::Button, has="Studio Notes")
+  t.frames(30)
+  debug_assert(app.workspace.untracked() == "ws_team" && !app.ws_menu.untracked(), "switched to Team workspace")
+  app.switch_workspace("ws_personal")
+  t.frames(20)
+
+  // Trash view toggles cleanly and "Back to documents" restores the tree.
+  t.click(view::Role::Button, label="Trash")
+  t.frames(20)
+  debug_assert(app.show_trash.untracked(), "switched to Trash view")
+  lg::assert_apple_ui(t, label="kozo_sidebar_trash")
+  t.click(view::Role::Button, label="Back to documents")
+  t.frames(20)
+  debug_assert(!app.show_trash.untracked(), "returned to documents")
+
+  // Import button invokes app.pick_import.v instead of showing a dead notice.
+  t.click(view::Role::Button, label="Import")
+  t.frames(6)
+  debug_assert(imported == 1, "Import button called pick_import: \{imported}")
+
+  // Coexistence with Split View at 1440x900 (canvas = 1188 >= 900).
+  app.open_split()
+  t.frames(20)
+  debug_assert(is_split_shown(app, 1440.0), "split view active beside docked sidebar")
+  lg::assert_no_nested_glass(t, label="kozo_sidebar_and_split")
+  lg::assert_apple_ui(t, label="kozo_sidebar_and_split")
+  t.dispose()
+}
+
+test "move & rename: sidebar doc actions move a non-open doc via visual folder picker, create inline folder, and quick-rename stem" {
+  let (t, app) = tester(1440.0, 900.0)
+  app.drawer.set(true)
+  t.frames(40)
+
+  // Hover and open actions for non-open root doc `ideas.md` from the sidebar `…` button.
+  let ideas_row = t.get(view::Role::Button, label="ideas")
+  t.move_to(ideas_row.rect.0 + ideas_row.rect.2 / 2.0, ideas_row.rect.1 + ideas_row.rect.3 / 2.0)
+  t.frames(4)
+  t.click(view::Role::Button, label="Actions for ideas")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::DocActions, "DocActions opened")
+  lg::assert_apple_ui(t, label="kozo_doc_actions_sheet", allow_large_overlay=true)
+
+  // Choose "Move to folder…": visual folder picker opens with stem `ideas` (no .md) and Workspace root selected.
+  t.click(view::Role::Button, has="Move to folder")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::Move, "Move sheet opened")
+  debug_assert(app.move_name_field.text() == "ideas", "stem prefilled: \{app.move_name_field.text()}")
+  debug_assert(!app.can_submit_move(), "Move disabled when destination unchanged")
+  lg::assert_apple_ui(t, label="kozo_move_visual_picker", allow_large_overlay=true)
+
+  // Click destination folder `notes` (1 click, zero typed path!) -> Move enabled -> click Move.
+  t.click(view::Role::Button, label="Folder notes")
+  t.frames(10)
+  debug_assert(app.move_destination() == "notes/ideas.md", "composed path: \{app.move_destination()}")
+  debug_assert(app.can_submit_move(), "Move enabled after picking folder")
+  t.click(view::Role::Button, label="Move")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move closed")
+  debug_assert(app.row_of("d:notes/ideas.md") is Some(_), "moved into notes/ without opening it")
+
+  // Quick Rename… on `notes/ideas.md`: edits stem only while staying in `notes/`.
+  app.open_rename_doc("notes/ideas.md")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::RenameDoc, "RenameDoc opened")
+  debug_assert(!app.can_submit_move(), "Rename disabled when unchanged")
+  lg::assert_apple_ui(t, label="kozo_rename_doc_sheet", allow_large_overlay=true)
+  app.move_name_field.set("bright-ideas")
+  t.frames(6)
+  debug_assert(app.move_destination() == "notes/bright-ideas.md", "rename keeps folder: \{app.move_destination()}")
+  t.click(view::Role::Button, label="Rename")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "RenameDoc closed")
+  debug_assert(app.row_of("d:notes/bright-ideas.md") is Some(_), "renamed in place")
+  t.dispose()
+}
+
+test "sidebar mobile: 390x844 drawer workspace switcher completes workspace switch after closing inline list" {
+  let (t, app) = tester(390.0, 844.0)
+  app.drawer.set(true)
+  t.frames(40)
+  t.click(view::Role::Button, has="Switch workspace:")
+  t.frames(20)
+  debug_assert(app.ws_menu.untracked(), "mobile inline workspace switcher opened")
+  t.click(view::Role::Button, has="Studio Notes")
+  t.frames(30)
+  debug_assert(!app.ws_menu.untracked(), "inline workspace switcher closed")
+  debug_assert(app.workspace.untracked() == "ws_team", "mobile workspace switch completed: \{app.workspace.untracked()}")
+  t.dispose()
+}
+
+test "sidebar keyboard & split consistency: tabbing to a tree row reveals actions, and 1000pt docked hides Open in split" {
+  let (t, app) = tester(1000.0, 900.0)
+  app.drawer.set(true)
+  t.frames(40)
+  // Tab until the `ideas` document row receives keyboard focus (without moving the pointer onto it).
+  let mut focused_ideas = false
+  for _ in 0..<24 {
+    t.tab()
+    t.frames(2)
+    match t.focused() {
+      Some(n) if n.label == "ideas" => {
+        focused_ideas = true
+        break
+      }
+      _ => ()
+    }
+  }
+  debug_assert(focused_ideas, "keyboard Tab reached `ideas` sidebar row")
+  // Keyboard focus on the doc row reveals its trailing actions without pointer hover.
+  debug_assert(t.query(view::Role::Button, label="Actions for ideas") is Some(_), "keyboard focus reveals doc actions button")
+  // At 1000 pt with 252 pt docked sidebar, canvas_width = 748 < 900 -> Open in split must NOT appear on doc rows.
+  debug_assert(t.query(view::Role::Button, has="in split") is None, "Open in split hidden when canvas_width < split_min_w")
+  // Tab once more moves focus directly into the revealed `Actions for ideas` button (`acts.focus_within()` keeps it mounted).
+  t.tab()
+  t.frames(2)
+  match t.focused() {
+    Some(n) => debug_assert(n.label == "Actions for ideas", "Tab entered revealed action button: \{n.label}")
+    None => debug_assert(false, "expected focus on Actions for ideas button")
+  }
   t.dispose()
 }

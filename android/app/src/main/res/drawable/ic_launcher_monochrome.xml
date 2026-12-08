@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Monochrome Twin Sheets mark for Android 13+ themed icons: uses evenOdd fill to carve out
+     the caret on the left sheet and the turned-corner crease on the right sheet so both remain
+     legible under single-colour tinting. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Left sheet with carved-out caret slot (evenOdd) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M31.6,33 L53,33 L53,75 L31.6,75 C29.6,75 28,73.4 28,71.4 L28,36.6 C28,34.6 29.6,33 31.6,33 Z M34.45,38.9 L35.75,38.9 C36.1,38.9 36.4,39.2 36.4,39.55 L36.4,51.75 C36.4,52.1 36.1,52.4 35.75,52.4 L34.45,52.4 C34.1,52.4 33.8,52.1 33.8,51.75 L33.8,39.55 C33.8,39.2 34.1,38.9 34.45,38.9 Z" />
+    <!-- Right sheet with carved-out turned-corner L-crease (evenOdd) -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M55,33 L71.5,33 L80,41.5 L80,71.4 C80,73.4 78.4,75 76.4,75 L55,75 Z M70.2,33 L72.2,33 L72.2,40.8 L80,40.8 L80,42.8 L70.2,42.8 Z" />
+</vector>

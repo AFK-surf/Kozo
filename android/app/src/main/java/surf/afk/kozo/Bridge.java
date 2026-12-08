@@ -246,8 +246,14 @@ public final class Bridge {
             app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("cookies", Secrets.seal(app, saved)).apply();
         }
 
-        @Override public void pick() {
-            start(new Intent(app, PickActivity.class));
+        @Override public void pick(String workspace) {
+            start(new Intent(app, PickActivity.class).putExtra(PickActivity.WORKSPACE, workspace));
+        }
+
+        @Override public void pickImport(String workspace) {
+            start(new Intent(app, PickActivity.class)
+                    .putExtra(PickActivity.IMPORT_ONLY, true)
+                    .putExtra(PickActivity.WORKSPACE, workspace));
         }
 
         @Override public void save(String name, String type, byte[] data, Consumer<Boolean> done) {

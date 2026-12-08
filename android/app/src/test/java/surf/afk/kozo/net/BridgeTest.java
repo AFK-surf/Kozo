@@ -73,6 +73,7 @@ public final class BridgeTest {
         final AtomicLong uploaded = new AtomicLong();
         volatile String uploadLength = "";
         volatile String imported = "";
+        volatile String importedWs = "";
         volatile CountDownLatch events = new CountDownLatch(1);
         volatile String lastRange = "";
 
@@ -170,7 +171,9 @@ public final class BridgeTest {
                 send(x, 201, "{\"asset\":{\"hash\":\"7a3f\",\"path\":\"assets/7a/7a3f.mp4\",\"q\":" + Json.quote(q) + "}}");
                 return;
             }
-            if (m.equals("POST") && p.startsWith("/api/v1/workspaces/ws_1/import/")) {
+            if (m.equals("POST") && p.startsWith("/api/v1/workspaces/") && p.contains("/import/")) {
+                String rest = p.substring("/api/v1/workspaces/".length());
+                importedWs = rest.substring(0, rest.indexOf('/'));
                 imported = p.substring(p.lastIndexOf('/') + 1) + " " + new String(read(x), StandardCharsets.UTF_8);
                 send(x, 200, "{\"imported\":[\"notes/a.md\"]}");
                 return;
@@ -230,6 +233,9 @@ public final class BridgeTest {
 
     static final class FakePlatform implements KozoCore.Platform {
         final AtomicInteger wakes = new AtomicInteger();
+        final AtomicInteger picks = new AtomicInteger();
+        final AtomicInteger pickImports = new AtomicInteger();
+        volatile String lastPickWs = "", lastPickImportWs = "";
         volatile String origin = "", token = "", cookies = "", loginUrl = "", savedName = "";
         volatile byte[] saved;
 
@@ -237,7 +243,8 @@ public final class BridgeTest {
         @Override public void keepOrigin(String o) { origin = o; }
         @Override public void keepToken(String t) { token = t; }
         @Override public void keepCookies(String c) { cookies = c; }
-        @Override public void pick() { }
+        @Override public void pick(String ws) { picks.incrementAndGet(); lastPickWs = ws; }
+        @Override public void pickImport(String ws) { pickImports.incrementAndGet(); lastPickImportWs = ws; }
         @Override public void save(String name, String type, byte[] data, Consumer<Boolean> done) { savedName = name; saved = data; done.accept(true); }
         @Override public void openLogin(String url) { loginUrl = url; }
     }
@@ -656,6 +663,47 @@ public final class BridgeTest {
                 await(core, "notes.zip");
                 check(stub.imported.startsWith("zip ") && stub.imported.contains("\"data_base64\":\"a2tra2tra2traw==\""), stub.imported);
                 check(KozoCore.kindOf("IMG_1.HEIC", "image/heic").equals("upload") && KozoCore.kindOf("a.txt", "text/plain").isEmpty(), "kinds");
+                core.close();
+            });
+
+            test("core: kozo.pick_import uses import-only picker and rejects media uploads", () -> {
+                FakePlatform p = new FakePlatform();
+                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
+                stub.uploaded.set(0);
+                stub.imported = "";
+                core.tell("kozo.pick_import", "ws_1");
+                check(p.pickImports.get() == 1 && p.picks.get() == 0, "pickImport called instead of pick");
+                check(!core.handlePicked("photo.png", "image/png", generated(8), true), "png rejected in import-only mode");
+                check(!core.handlePicked("clip.mp4", "video/mp4", generated(8), true), "mp4 rejected in import-only mode");
+                check(stub.uploaded.get() == 0, "no asset upload triggered");
+                byte[] md = "# Import\n".getBytes(StandardCharsets.UTF_8);
+                check(core.handlePicked("note.md", "text/markdown", new KozoCore.Source() {
+                    @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
+                    @Override public long length() { return md.length; }
+                }, true), "md accepted in import-only mode");
+                check(await(core, "note.md").contains("\"status\":200"), "md imported");
+                check(stub.importedWs.equals("ws_1") && stub.imported.startsWith("markdown ") && stub.imported.contains("\"name\":\"note.md\""), stub.imported);
+                core.close();
+            });
+
+            test("core: cancelled kozo.pick_import in ws_1 never hijacks subsequent kozo.pick import in ws_2", () -> {
+                FakePlatform p = new FakePlatform();
+                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
+                stub.imported = "";
+                stub.importedWs = "";
+                // Start import-only picker in ws_1 and cancel without picking any file.
+                core.tell("kozo.pick_import", "ws_1");
+                check(p.lastPickImportWs.equals("ws_1"), "pickImport bound to ws_1");
+                // Switch to ws_2 and pick a .md file via normal picker.
+                core.tell("kozo.pick", "ws_2\n1");
+                check(p.lastPickWs.equals("ws_2"), "pick bound to ws_2");
+                byte[] md = "# Workspace Two\n".getBytes(StandardCharsets.UTF_8);
+                check(core.handlePicked(p.lastPickWs, "two.md", "text/markdown", new KozoCore.Source() {
+                    @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
+                    @Override public long length() { return md.length; }
+                }, false), "md imported in ws_2");
+                check(await(core, "two.md").contains("\"status\":200"), "import succeeded");
+                check(stub.importedWs.equals("ws_2"), "import landed in ws_2, not ws_1: " + stub.importedWs);
                 core.close();
             });
 

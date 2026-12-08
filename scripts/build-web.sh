@@ -33,11 +33,13 @@ rm -rf "$OUT/fonts"
 cp -R "$FONTS_DIR/fonts" "$OUT/fonts"
 # kozo.js runs right after host.js, before the program starts.
 python3 -I - "$OUT/index.html" <<'PY'
-import sys
+import re, sys
 p = sys.argv[1]
 html = open(p, encoding="utf-8").read()
 if '<head>' not in html:
     sys.exit("build-web: index.html has no <head> tag")
+# Remove any placeholder data-URI favicon emitted by the host HTML template so only /favicon.svg remains.
+html = re.sub(r'<link\s+[^>]*rel=["\']icon["\'][^>]*href=["\']data:,["\'][^>]*/?>', '', html, flags=re.IGNORECASE)
 html = html.replace('<head>', '<head><base href="/"><link rel="icon" type="image/svg+xml" href="/favicon.svg">', 1)
 tag = '<script src="./host.js"></script>'
 if tag not in html:

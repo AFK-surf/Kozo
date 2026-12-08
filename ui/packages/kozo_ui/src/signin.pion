@@ -27,6 +27,7 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
       // The word mark: the serif preset's face, large and light, a little tracked in.
       col.box(fn(w : view::View) -> Unit {
         w
+        .says(Some(view::said(view::Role::Heading, label="Kozo")))
         .words_runs([text::span("Kozo", serif=true, face=Some(serif_face))], look=view::WordsLook::of(56.0, weight=500, line=64.0, wrap=false))
         .ink(fn() { paper_of(app.theme.get()).ink })
       })
@@ -42,9 +43,12 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
       col.box(fn(gap : view::View) -> Unit { gap.height(44.0) })
       if app.choose_server {
         // A native app: the server first (its address), then its ways, or an API token.
-        // Hold a steady height across the three forms so the brand mark and wordmark never jump.
+        // Hold a steady height derived from the server's active providers so the brand mark and wordmark never jump.
         col.box(fn(area : view::View) -> Unit {
-          area.width_share(1.0).min_height(176.0).align_items(view::Along::Middle)
+          area
+          .width_share(1.0)
+          .min_height(fn() { Some(native_form_min_h(app.providers.get())) })
+          .align_items(view::Along::Middle)
           area.pick(
             fn() { (app.server.get() == "", app.sign_in_way.get()) },
             fn(v : view::View, at : (Bool, SignInWay)) -> Unit {
@@ -127,6 +131,27 @@ fn has_password(ways : Array[kozo_core::Provider]) -> Bool {
     }
   }
   false
+}
+
+///| Minimum height of the native sign-in form slot so switching between Ways, Token, and Server never shifts the
+///| Twin Sheets mark or wordmark vertically, even when both password and OAuth providers are present.
+fn native_form_min_h(ways : Array[kozo_core::Provider]) -> Double {
+  let mut ways_h = 0.0
+  for i in 0..<ways.length() {
+    if i > 0 {
+      ways_h += 10.0
+    }
+    if ways[i].kind == "password" {
+      ways_h += 116.0
+    } else {
+      ways_h += 44.0
+    }
+  }
+  if ways_h < 44.0 {
+    ways_h = 44.0
+  }
+  let total = ways_h + 92.0
+  if total < 176.0 { 176.0 } else { total }
 }
 
 ///| The instance's password: one masked field (Return signs in) and its button; what went wrong under the field.

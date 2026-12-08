@@ -574,7 +574,7 @@ test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, 
   // Drain stale ws_personal CreateDocs AND deliver stale ws_personal DocTrashed/DocMoved for same path!
   r.drain()
   r.app.on_event(kozo_core::ApiEvent::DocTrashed("ws_personal", "notes/paper-and-ink.md"))
-  r.app.on_event(kozo_core::ApiEvent::DocMoved("ws_personal", "notes/paper-and-ink.md", "notes/moved-in-a.md"))
+  r.app.on_event(kozo_core::ApiEvent::DocMoved("ws_personal", "notes/paper-and-ink.md", "notes/moved-in-a.md", 0))
   r.t.frames(8)
   debug_assert(r.app.workspace.untracked() == "ws_team", "still in ws_team")
   debug_assert(r.app.left.open_path_untracked() == "notes/paper-and-ink.md", "ws_team same-path doc was NOT closed or renamed by ws_personal events")

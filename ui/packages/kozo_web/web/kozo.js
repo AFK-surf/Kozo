@@ -228,6 +228,16 @@
     input.onchange = () => { for (const f of input.files || []) send(f, pickWs, pickUid, ''); };
     input.click();
   };
+  const pickImport = (arg) => {
+    const pickWs = String(arg || '').trim() || workspace;
+    if (pickWs) workspace = pickWs;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = '.md,.markdown,.zip';
+    input.onchange = () => { for (const f of input.files || []) send(f, pickWs, 0, ''); };
+    input.click();
+  };
   window.addEventListener('dragover', (e) => { e.preventDefault(); });
   window.addEventListener('drop', (e) => {
     e.preventDefault();
@@ -408,6 +418,9 @@
   if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
     const keepApp = () => navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then((reg) => {
       const files = performance.getEntriesByType('resource').map((e) => e.name.split('#')[0]);
+      const iconLink = typeof document !== 'undefined' && document.querySelector ? document.querySelector('link[rel="icon"]') : null;
+      if (iconLink && iconLink.href) files.push(iconLink.href.split('#')[0]);
+      else if (typeof location !== 'undefined' && location.origin) files.push(`${location.origin}/favicon.svg`);
       if (reg.active) reg.active.postMessage({ keep: [...new Set(files)] });
     }).catch(() => {});
     // (once the app runs: its files have all been asked for)
@@ -444,6 +457,7 @@
       if (name === 'kozo.store') { store(arg); return; }
       if (name === 'kozo.subscribe') { workspace = arg; return subscribe(arg); }
       if (name === 'kozo.pick') return pick(arg);
+      if (name === 'kozo.pick_import') return pickImport(arg);
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken();
       if (name === 'kozo.route') return setRoute(arg);

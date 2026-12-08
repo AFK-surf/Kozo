@@ -35,7 +35,10 @@ public final class KozoCore {
         void keepCookies(String saved);
 
         /** The system's document picker for media, Markdown and ZIP files ({@link #upload} / {@link #importFile}). */
-        void pick();
+        void pick(String workspace);
+
+        /** The system's document picker restricted to Markdown and ZIP imports only ({@link #importFile}). */
+        void pickImport(String workspace);
 
         /** Saves an export where the person says ({@code done(true)} once written, false where they declined). */
         void save(String name, String type, byte[] data, Consumer<Boolean> done);
@@ -177,7 +180,16 @@ public final class KozoCore {
                     pickWorkspace = workspace;
                 }
                 pickUid = uid;
-                platform.pick();
+                platform.pick(pickWorkspace);
+                break;
+            }
+            case "kozo.pick_import": {
+                String importWs = arg.trim();
+                String targetWs = !importWs.isEmpty() ? importWs : workspace;
+                if (!importWs.isEmpty()) {
+                    workspace = importWs;
+                }
+                platform.pickImport(targetWs);
                 break;
             }
             case "kozo.sign_in": signIn(arg); break;
@@ -299,7 +311,12 @@ public final class KozoCore {
 
     /** Uploads a picked image or video, streamed from the system's document as it is read ({@code PUT …/assets}). */
     public void upload(String name, String type, Source src) {
-        String ws = pickWorkspace.isEmpty() ? workspace : pickWorkspace;
+        upload(pickWorkspace.isEmpty() ? workspace : pickWorkspace, name, type, src);
+    }
+
+    /** Uploads a picked image or video into an explicit {@code targetWs}. */
+    public void upload(String targetWs, String name, String type, Source src) {
+        String ws = (targetWs == null || targetWs.isEmpty()) ? (pickWorkspace.isEmpty() ? workspace : pickWorkspace) : targetWs;
         long uid = pickUid;
         pool.execute(() -> {
             KozoClient.Response r = ws.isEmpty()
@@ -319,7 +336,12 @@ public final class KozoCore {
 
     /** Imports a picked Markdown file ({@code import.markdown}) or ZIP ({@code import.zip}), as ops.gleam declares. */
     public void importFile(String name, Source src) {
-        String ws = workspace;
+        importFile(workspace, name, src);
+    }
+
+    /** Imports a picked Markdown or ZIP file into an explicit {@code targetWs}. */
+    public void importFile(String targetWs, String name, Source src) {
+        String ws = (targetWs == null || targetWs.isEmpty()) ? workspace : targetWs;
         pool.execute(() -> {
             KozoClient.Response r;
             try {
@@ -339,13 +361,33 @@ public final class KozoCore {
         });
     }
 
+    /** Routes a picked file into {@code targetWs}: when {@code importOnly} is true, only Markdown/ZIP imports are accepted. */
+    public boolean handlePicked(String targetWs, String name, String type, Source src, boolean importOnly) {
+        switch (kindOf(name, type, importOnly)) {
+            case "upload": upload(targetWs, name, type, src); return true;
+            case "import": importFile(targetWs, name, src); return true;
+            default: return false;
+        }
+    }
+
+    /** Routes a picked file using the current workspace. */
+    public boolean handlePicked(String name, String type, Source src, boolean importOnly) {
+        return handlePicked("", name, type, src, importOnly);
+    }
+
     /** What a picked file is: an upload (images, videos), an import (Markdown, ZIP), or nothing of Kozo's (""). */
     public static String kindOf(String name, String type) {
+        return kindOf(name, type, false);
+    }
+
+    /** What a picked file is, optionally restricted to Markdown/ZIP imports only (rejecting images and videos). */
+    public static String kindOf(String name, String type, boolean importOnly) {
         String n = name.toLowerCase(Locale.ROOT);
         String t = type == null ? "" : type.toLowerCase(Locale.ROOT);
+        if (n.endsWith(".zip") || n.endsWith(".md") || n.endsWith(".markdown")) return "import";
+        if (importOnly) return "";
         if (t.startsWith("image/") || t.startsWith("video/")
                 || n.matches(".*\\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm)$")) return "upload";
-        if (n.endsWith(".zip") || n.endsWith(".md") || n.endsWith(".markdown")) return "import";
         return "";
     }
 

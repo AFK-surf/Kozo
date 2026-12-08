@@ -19,6 +19,7 @@ pub struct Pane {
   pub page_scroll : view::Scroll
   pub words : signals::Signal[Int]
   pub rev : signals::Signal[Int]
+  pub doc_font : signals::Signal[Option[kozo_core::FontPreset]]
   pub save : signals::Signal[SaveState]
   pub mut doc_surface : ui::DocSurface
   pub doc_node : signals::Ref[Option[view::NodeId]]
@@ -50,6 +51,7 @@ pub fn Pane::new(index : Int) -> Pane {
     page_scroll: view::Scroll::list(),
     words: signals::signal(0),
     rev: signals::signal(0),
+    doc_font: signals::signal(None),
     save: signals::signal(SaveState::Saved),
     doc_surface: ui::DocSurface::new(no_model()),
     doc_node: signals::ref_new(None),
@@ -293,6 +295,11 @@ pub fn Pane::refresh_blocks(self : Pane) -> Unit {
   }
   if moved || rekeyed {
     self.doc_keys.set(self.keys_for(blocks))
+  }
+  let next_font = self.doc.font()
+  let has_content = blocks.length() > 1 || (blocks.length() == 1 && blocks[0].text() != "")
+  if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
+    self.doc_font.set(next_font)
   }
   self.words.set(n)
   self.rev.set(self.doc.version)

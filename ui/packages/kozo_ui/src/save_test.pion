@@ -248,8 +248,8 @@ test "a document trashed elsewhere with words unsaved here keeps them as a new d
 
 ///| Moves `notes` to `essays` on the server and tells the app, as SSE `folder.moved` does.
 fn Rig::move_notes_elsewhere(self : Rig) -> Unit {
-  ignore(self.server.handle(kozo_core::ApiCmd::MoveFolder("ws_personal", "notes", "essays")))
-  self.app.on_event(kozo_core::ApiEvent::FolderMoved("ws_personal", "notes", "essays"))
+  ignore(self.server.handle(kozo_core::ApiCmd::MoveFolder("ws_personal", "notes", "essays", 0)))
+  self.app.on_event(kozo_core::ApiEvent::FolderMoved("ws_personal", "notes", "essays", 0))
   self.t.frames(2)
 }
 

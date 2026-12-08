@@ -7,8 +7,9 @@
 //                                                       system's file picker, answering `{ name }` only)
 //   tell kozo.store      { id, op, … }                the device's store, as on the web: files of the app's own
 //   tell kozo.subscribe  workspace id                 its SSE stream, on a thread of its own
-//   tell kozo.pick       workspace id                 the system's document picker: media streamed to `PUT …/assets`,
+//   tell kozo.pick       workspace id + "\n" + uid    the system's document picker: media streamed to `PUT …/assets`,
 //                                                     .md / .zip imported
+//   tell kozo.pick_import workspace id                import-only picker: only .md / .markdown / .zip accepted
 //   tell kozo.sign_in    login_url                    the server's sign-in page in a login screen, its cookies kept
 //   tell kozo.server     origin                       the server chosen (kept for the next start)
 //   tell kozo.token      token                        the API token to sign in with ("": none)
@@ -56,6 +57,9 @@ pub fn main() -> Unit {
   app.pick_media.v = fn() {
     let uid = app.begin_upload()
     hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
+  }
+  app.pick_import.v = fn() {
+    hostapi::app_tell("kozo.pick_import", app.workspace.untracked())
   }
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.use_server.v = fn(origin : String) { hostapi::app_tell("kozo.server", origin) }
