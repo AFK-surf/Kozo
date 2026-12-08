@@ -685,3 +685,20 @@ test "chrome: on a desktop the pointer near the top brings it back before the cl
   debug_assert(app.drawer.untracked(), "the first click opens the drawer")
   t.dispose()
 }
+
+test "palette: on a phone a document with a long name and path keeps its title readable (no path beside it)" {
+  let (t, app) = tester(390.0, 844.0)
+  app.new_doc()
+  t.frames(20)
+  let field = app.field_of(app.doc.blocks[0].id, app.doc.blocks[0].text())
+  field.focus()
+  t.frames(2)
+  t.type_text("Line 1 of a long draft, written on a phone")
+  t.frames(120, ms=16.0)
+  debug_assert(app.loaded_docs().length() >= 2, "saved: \{app.loaded_docs().length()} documents")
+  app.reveal()
+  app.palette.set(true)
+  t.frames(40, ms=16.0)
+  lg::assert_apple_ui(t, label="kozo_palette_long_path_phone", allow_large_overlay=true)
+  t.dispose()
+}
