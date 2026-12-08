@@ -537,16 +537,14 @@ fn clamp(v : Int, lo : Int, hi : Int) -> Int {
 }
 
 ///| The person typed in block `i`, which now holds `text` with the caret at `caret`. Markdown typed at the start of a
-///| paragraph turns it into the block it names (`# `, `> `, `- `, `1. `, `- [ ] `, ```` ``` ````, `---`).
+///| paragraph turns it into the block it names (`# `, `> `, `- `, `1. `, `- [ ] `, ```` ``` ````, `---`). Always typing:
+///| a paste is `EditDoc::paste`, which the field's edit names.
 pub fn EditDoc::type_text(self : EditDoc, i : Int, text : String, caret : Int, now~ : Double = 0.0) -> Unit {
   if i < 0 || i >= self.blocks.length() {
     return
   }
   self.apply(
     fn() {
-      if self.pasted_blocks(i, text, caret) {
-        return
-      }
       self.set_words(i, text)
       self.caret = Caret::{ block: i, offset: clamp(caret, 0, self.blocks[i].edit_text().length()) }
       match shortcut(self.blocks[i].block) {
@@ -585,64 +583,240 @@ fn EditDoc::set_words(self : EditDoc, i : Int, text : String) -> Unit {
   }
 }
 
-///| Markdown of more than one block pasted into a paragraph (several paragraphs, a fenced code block, a list) becomes
-///| those blocks, as it would read back once saved; the caret stays after what was pasted. Whether it did.
-fn EditDoc::pasted_blocks(self : EditDoc, i : Int, text : String, caret : Int) -> Bool {
+///| Whether words put in at once are a paste of lines: they bring a line break, and are more than the one soft break a
+///| key types (Shift+Enter).
+pub fn is_paste(put : String) -> Bool {
+  (put.contains("\n") || put.contains("\r")) && put != "\n" && put != "\r\n" && put != "\r"
+}
+
+///| Line breaks as one line feed each (`\r\n` and a lone `\r` are what other programs copy).
+fn normal_breaks(s : String) -> String {
+  if !s.contains("\r") { s } else { s.replace("\r\n", "\n").replace("\r", "\n") }
+}
+
+///| `pasted` put in place of bytes `lo..hi` of block `i`'s edited words (`edit_text`), as one undo step of its own: its
+///| lines are the blocks they read as. Markdown keeps its blocks (a fenced code block, a list, a quote, a table), and
+///| each line of a paragraph is a paragraph of its own (what other apps copy puts one line break between paragraphs).
+///| The first pasted paragraph goes on the words before `lo` in the block's own kind (a heading stays one, a list item
+///| one), the words after `hi` go on the last pasted block that reads as words, the caret between them. Code and raw
+///| Markdown take the lines as they are; a caption takes them as one line. Whether it took the paste (false: no line in
+///| it, left to typing).
+pub fn EditDoc::paste(self : EditDoc, i : Int, lo : Int, hi : Int, pasted : String, now~ : Double = 0.0) -> Bool {
+  if i < 0 || i >= self.blocks.length() {
+    return false
+  }
   let b = self.blocks[i]
+  let words = b.edit_text()
+  let lo = clamp(lo, 0, words.length())
+  let hi = clamp(hi, lo, words.length())
+  let lines = normal_breaks(pasted)
   match b.block {
-    Block::Paragraph(_) => ()
-    _ => return false
+    Block::Divider => return false
+    Block::CodeBlock(_, _) | Block::RawBlock => {
+      self.apply(fn() { self.put_words(i, words, lo, hi, lines) }, now~)
+      return true
+    }
+    Block::Image(_, _) | Block::Video(_, _) => {
+      self.apply(fn() { self.put_words(i, words, lo, hi, lines.replace("\n", " ")) }, now~)
+      return true
+    }
+    _ => ()
   }
-  // Only words put in at once (a paste, a drop) that bring line breaks of their own; a keystroke (a character typed
-  // into a paragraph that already has a soft break, a soft break itself) never splits a block.
-  if text.length() - b.text().length() < 2 || line_breaks(text) <= line_breaks(b.text()) {
+  if !lines.contains("\n") {
     return false
   }
-  let parsed = parse(text)
-  if parsed.frontmatter is Some(_) || parsed.blocks.length() == 0 {
+  // (offsets in the words without a heading's marks: a heading's level is its kind, kept)
+  let marks = words.length() - b.text().length()
+  let text = b.text()
+  let lo_w = clamp(lo - marks, 0, text.length())
+  let hi_w = clamp(hi - marks, lo_w, text.length())
+  let head = text.slice(0, lo_w)
+  let tail = text.slice(hi_w, text.length())
+  let pieces = parse_pasted_blocks(lines)
+  if pieces.length() == 0 && !(lines.starts_with("\n") && head != "" && tail != "") {
     return false
   }
-  if parsed.blocks.length() == 1 {
-    match parsed.blocks[0].block {
-      Block::Paragraph(_) => return false
-      _ => ()
+  // A line break the paste starts with ends the words before it; one it ends with starts the words after it.
+  if lines.starts_with("\n") && head != "" {
+    arr_insert(pieces, 0, (Block::Paragraph(""), ""))
+  }
+  // Pasted before a heading's or an item's words with a block first: the blocks go before it, and it keeps its words.
+  let before = !(pieces[0].0 is Block::Paragraph(_)) && head == "" && tail != "" && !(b.block is Block::Paragraph(_))
+  if lines.ends_with("\n") && tail != "" && !before && takes_words(pieces[pieces.length() - 1].0) {
+    pieces.push((Block::Paragraph(""), ""))
+  }
+  // (the spaces around the pasted words, which reading them as Markdown drops, kept where they meet the block's)
+  let (lead, trail) = (spaces_at(lines, true), spaces_at(lines, false))
+  // The blocks the block becomes, and which of them stays block `i` (its id).
+  let made : Array[(Block, String)] = []
+  let mut own = 0
+  let mut from = 0
+  match pieces[0].0 {
+    Block::Paragraph(p0) => {
+      made.push((words_in(b.block, head + (if head != "" { lead } else { "" }) + p0), b.raw_text))
+      from = 1
+    }
+    _ =>
+    if before {
+      own = pieces.length()
+    } else if head != "" {
+      made.push((with_text(b.block, head), b.raw_text))
     }
   }
-  let made : Array[EditBlock] = []
-  for k in 0..<parsed.blocks.length() {
-    let sb = parsed.blocks[k]
-    let raw_text = match sb.block {
-      Block::RawBlock => strip_blank_tail(sb.raw)
-      _ => ""
-    }
-    let id = if k == 0 {
-      b.id
-    } else {
-      let n = self.next_id
-      self.next_id += 1
-      n
-    }
-    made.push(EditBlock::{ id, block: sb.block, raw_text, source: None })
+  for k in from..<pieces.length() {
+    made.push(pieces[k])
   }
-  arr_remove(self.blocks, i)
-  for k in 0..<made.length() {
-    arr_insert(self.blocks, i + k, made[k])
+  // Where the caret goes: after the last pasted block's words, before the words after them.
+  let mut at = made.length() - 1
+  let mut back = 0
+  if own == pieces.length() {
+    made.push((with_text(b.block, tail), b.raw_text))
+    if made[at].0 == Block::Divider {
+      // (a rule takes no caret: it goes before the block's own words, after the rule)
+      at += 1
+      back = tail.length()
+    }
+  } else {
+    let (last, raw) = made[at]
+    if takes_words(last) {
+      let gap = if tail != "" && !lines.ends_with("\n") { trail } else { "" }
+      made[at] = (words_in(last, last_words(last) + gap + tail), raw)
+      back = tail.length()
+    } else if tail != "" || last == Block::Divider {
+      made.push((Block::Paragraph(tail), ""))
+      if last == Block::Divider {
+        // (a rule takes no caret: it goes on in the paragraph after it)
+        at += 1
+        back = tail.length()
+      }
+    }
   }
-  let last = i + made.length() - 1
-  let words = self.blocks[last].edit_text()
-  let after = text.length() - clamp(caret, 0, text.length())
-  self.caret = Caret::{ block: last, offset: clamp(words.length() - after, 0, words.length()) }
+  self.apply(
+    fn() {
+      arr_remove(self.blocks, i)
+      for k in 0..<made.length() {
+        let (block, raw_text) = made[k]
+        let id = if k == own {
+          b.id
+        } else {
+          let n = self.next_id
+          self.next_id += 1
+          n
+        }
+        arr_insert(self.blocks, i + k, EditBlock::{ id, block, raw_text, source: None })
+      }
+      let end = self.blocks[i + at].edit_text().length()
+      self.caret = Caret::{ block: i + at, offset: clamp(end - back, 0, end) }
+    },
+    now~,
+  )
   true
 }
 
-fn line_breaks(t : String) -> Int {
-  let mut n = 0
-  for k in 0..<t.length() {
-    if t.code_unit_at(k) == 10 {
-      n += 1
+///| Bytes `lo..hi` of block `i`'s edited words `words` replaced by `put`, the caret after it.
+fn EditDoc::put_words(self : EditDoc, i : Int, words : String, lo : Int, hi : Int, put : String) -> Unit {
+  self.set_words(i, words.slice(0, lo) + put + words.slice(hi, words.length()))
+  self.caret = Caret::{ block: i, offset: clamp(lo + put.length(), 0, self.blocks[i].edit_text().length()) }
+}
+
+///| The spaces and tabs `s` starts with (`start`) or ends with on its first or last line.
+fn spaces_at(s : String, start : Bool) -> String {
+  let n = s.length()
+  let mut k = 0
+  while k < n {
+    let c = s.code_unit_at(if start { k } else { n - 1 - k })
+    if c != 32 && c != 9 {
+      break
+    }
+    k += 1
+  }
+  if k == n { "" } else if start { s.slice(0, k) } else { s.slice(n - k, n) }
+}
+
+///| `block` with its words `words`, as `set_words` reads them: a paragraph's opening with `#` marks is a heading.
+fn words_in(block : Block, words : String) -> Block {
+  match (block, heading_of(words)) {
+    (Block::Paragraph(_), Some((level, t))) => Block::Heading(level, t)
+    _ => with_text(block, words)
+  }
+}
+
+///| Whether a block reads as words that the words after a paste can go on (not code, raw Markdown, a rule or media).
+fn takes_words(block : Block) -> Bool {
+  match block {
+    Block::Paragraph(_) | Block::Heading(_, _) | Block::Blockquote(_) => true
+    Block::BulletItem(_, _) | Block::OrderedItem(_, _, _) | Block::CheckItem(_, _, _) => true
+    _ => false
+  }
+}
+
+fn last_words(block : Block) -> String {
+  match block {
+    Block::Paragraph(t) | Block::Heading(_, t) | Block::Blockquote(t) => t
+    Block::BulletItem(_, t) | Block::OrderedItem(_, _, t) | Block::CheckItem(_, _, t) => t
+    _ => ""
+  }
+}
+
+///| The blocks pasted lines `lines` (line feeds only) read as, each with a raw block's source: Markdown's blocks as
+///| `parse` reads them, but a paragraph's lines each a block of its own (a line that ends in a hard break, two spaces or
+///| a backslash, keeps the next one with it), read again as Markdown so a line is what it reads as once saved. Empty
+///| lines are no blocks. A paste opening with `---` lines is not front matter (front matter is only a document's first
+///| line on): it is read after a line break, as the blocks it is.
+fn parse_pasted_blocks(lines : String) -> Array[(Block, String)] {
+  let out : Array[(Block, String)] = []
+  let first = parse(lines)
+  let parsed = if first.frontmatter is Some(_) { parse("\n" + lines) } else { first }
+  for sb in parsed.blocks {
+    match sb.block {
+      Block::Paragraph(t) =>
+      if t.contains("\n") {
+        for chunk in paragraph_lines(t) {
+          paste_line(chunk, out)
+        }
+      } else if t != "" {
+        out.push((sb.block, ""))
+      }
+      Block::RawBlock => out.push((sb.block, strip_blank_tail(sb.raw)))
+      _ => out.push((sb.block, ""))
     }
   }
-  n
+  out
+}
+
+///| A paragraph's lines, each a paragraph's words: a line ending in a hard break keeps the next with it; blank lines
+///| dropped, the spaces a line opens with too.
+fn paragraph_lines(t : String) -> Array[String] {
+  let out : Array[String] = []
+  let mut held = ""
+  for line in t.split("\n") {
+    let l = trim_start(line.to_string())
+    if l == "" && held == "" {
+      continue
+    }
+    let words = if held == "" { l } else { held + "\n" + l }
+    if l.ends_with("  ") || l.ends_with("\\") {
+      held = words
+    } else {
+      out.push(words)
+      held = ""
+    }
+  }
+  if held != "" {
+    out.push(held)
+  }
+  out
+}
+
+///| One line of a pasted paragraph as the blocks it reads as (`2. two` an ordered item, a plain line a paragraph).
+fn paste_line(line : String, out : Array[(Block, String)]) -> Unit {
+  for sb in parse(line).blocks {
+    match sb.block {
+      Block::Paragraph("") => ()
+      Block::RawBlock => out.push((sb.block, strip_blank_tail(sb.raw)))
+      _ => out.push((sb.block, ""))
+    }
+  }
 }
 
 ///| What a paragraph (or list item) starting with Markdown becomes, and how many bytes of its text that took.

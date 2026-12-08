@@ -515,3 +515,106 @@ test "the focused block scrolled away and back by the wheel, no key between: typ
   debug_assert(app.doc.blocks[0].text().contains("W"), app.doc.blocks[0].text())
   t.dispose()
 }
+
+///| The rects of the block fields holding each of `names`, in that order.
+fn field_rects(t : ui::Tester, names : Array[String]) -> Array[(Double, Double, Double, Double)] {
+  let rects : Array[(Double, Double, Double, Double)] = []
+  for n in names {
+    let mut got = false
+    for f in t.all(view::Role::TextField, label="Block") {
+      if !got && f.value == n {
+        rects.push(f.rect)
+        got = true
+      }
+    }
+    debug_assert(got, "no field for \{n}")
+  }
+  rects
+}
+
+///| The blocks holding `names` set apart by a paragraph space, plainly more than the leading.
+fn assert_paragraph_spaces(t : ui::Tester, app : App, names : Array[String]) -> Unit {
+  let rects = field_rects(t, names)
+  let t_ = type_of(app.font.untracked())
+  for k in 0..<(rects.length() - 1) {
+    let gap = rects[k + 1].1 - (rects[k].1 + rects[k].3)
+    debug_assert(gap >= t_.line * 0.8, "\{names[k + 1]}: paragraph space \{gap} under \{t_.line * 0.8}")
+    debug_assert(gap > (t_.line - t_.size) * 1.5, "\{names[k + 1]}: a paragraph space reads apart from the leading")
+  }
+}
+
+test "paragraphs pasted one line break apart are blocks set apart by a paragraph space; typing goes on; ⌘Z takes it back" {
+  // The native host's paste and the web host's (its words come as typing: `cb.text(0, …)`).
+  for web in [false, true] {
+    let (t, app) = writing("\n")
+    let pasted = "第一段 the first\n第二段 the second\n第三段 the third"
+    if web {
+      t.type_text(pasted)
+    } else {
+      t.paste(pasted)
+    }
+    t.frames(5)
+    debug_assert(kinds(app) == "paragraph,paragraph,paragraph", "web \{web}: \{kinds(app)}")
+    assert_paragraph_spaces(t, app, ["第一段 the first", "第二段 the second", "第三段 the third"])
+    debug_assert(focused_block(app) == 2, "the last pasted focused")
+    t.type_text("!")
+    t.frames(2)
+    debug_assert(app.doc.blocks[2].text() == "第三段 the third!", app.doc.blocks[2].text())
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+    t.frames(2)
+    t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+    t.frames(3)
+    debug_assert(app.doc.blocks.length() == 1 && app.doc.blocks[0].text() == "", "undone in one step: \{kinds(app)}")
+    lg::assert_apple_ui(t, label="kozo_editor_paste_lines")
+    t.dispose()
+  }
+}
+
+test "lines pasted in a heading, a list item and a quote: the first keeps its kind, the rest are paragraphs set apart" {
+  for md in ["# 标题\n", "- 项目\n", "> 引用\n"] {
+    let (t, app) = writing(md)
+    t.paste("甲\n乙")
+    t.frames(5)
+    debug_assert(app.doc.blocks.length() == 2 && app.doc.blocks[1].block == kozo_core::Block::Paragraph("乙"), "\{md}: \{kinds(app)}")
+    debug_assert(app.doc.blocks[0].text().ends_with("甲") && app.doc.blocks[0].block.type_name() != "paragraph", kinds(app))
+    if md.starts_with("#") {
+      // (words under a heading sit close under it, by design: half a paragraph space, still more than the leading)
+      let r = field_rects(t, [app.doc.blocks[0].edit_text(), "乙"])
+      let gap = r[1].1 - (r[0].1 + r[0].3)
+      let want = space_before(app, Some(app.doc.blocks[0].block), app.doc.blocks[1].block)
+      debug_assert(want > 0.0 && (gap - want).abs() < 0.5, "under the heading: \{gap}, \{want} meant")
+    } else {
+      assert_paragraph_spaces(t, app, [app.doc.blocks[0].edit_text(), "乙"])
+    }
+    debug_assert(focused_block(app) == 1, "focus on the last")
+    t.dispose()
+  }
+}
+
+test "shorter lines pasted over a long selection split into blocks set apart" {
+  let (t, app) = writing("开头 a long paragraph of words selected to be pasted over by shorter lines 结尾\n")
+  let f = app.field_of(app.doc.blocks[0].id, "")
+  f.pick(3, 72)
+  t.frames(2)
+  t.paste("短一\n短二")
+  t.frames(5)
+  debug_assert(app.doc.blocks.length() == 2, kinds(app))
+  debug_assert(app.doc.blocks[0].text() == "开头 短一" && app.doc.blocks[1].text() == "短二 结尾", "\{app.doc.blocks[0].text()}|\{app.doc.blocks[1].text()}")
+  assert_paragraph_spaces(t, app, ["开头 短一", "短二 结尾"])
+  // The caret between the pasted words and the words after them.
+  t.type_text("!")
+  t.frames(2)
+  debug_assert(app.doc.blocks[1].text() == "短二! 结尾", app.doc.blocks[1].text())
+  lg::assert_apple_ui(t, label="kozo_editor_paste_over")
+  t.dispose()
+}
+
+test "Shift+Enter in a paragraph is a soft break, never a new block" {
+  let (t, app) = writing("one\n")
+  t.key_named("shift+enter") |> ignore
+  t.frames(2)
+  t.type_text("two")
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 1, kinds(app))
+  t.dispose()
+}
