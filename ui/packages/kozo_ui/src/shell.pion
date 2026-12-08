@@ -109,10 +109,10 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
 ///| line): the pointer coming into it brings the chrome back before any click; with the chrome away it takes a finger
 ///| too (a finger points at nothing till it presses), a tap there or a pull down from it bringing the chrome back: the
 ///| bar's place, a ground over what scrolls under it as the bar's glass is when shown. With the chrome there it takes
-///| no presses: they are the islands'.
+///| no presses: they are the islands'. A wheel over it scrolls the page under it.
 fn top_edge(root : view::View, app : App) -> Unit {
   root.box(fn(strip : view::View) -> Unit {
-    strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 20.0).points(false).as_ground()
+    strip.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None)).height(header + 20.0).points(false).as_ground().wheel_passes()
     strip.presses(fn() { !app.chrome.get() && !app.any_overlay() })
     strip.reacts(fn() { strip.pointer_within() }, fn(within : Bool) -> Unit {
       if within && !app.chrome.get() {
