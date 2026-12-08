@@ -212,8 +212,17 @@ pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
     .height(fn() { Some(sheet.window_h()) })
     .ground(fn() { paper_of(app.theme.get()).canvas })
     let side = fn() { if sheet.window_w() < 600.0 { 22.0 } else { 40.0 } }
+    // With the chrome away, the words let go of (the keyboard put away) or a tap on the paper off the words bring it
+    // back. Not as the focus moves to another block (Enter: `focus_next`), goes with its block scrolled out of sight
+    // (`away`), or is let go of by a finger setting off to scroll (that is reading on: the page's scroll says so).
+    sheet.reacts(fn() { ui::focused_editor_in_node(sheet) }, fn(focused : Bool) -> Unit {
+      if !focused && app.focus_next.v.0 < 0 && app.away.v < 0 && !app.page_scroll.in_hand() {
+        app.reveal_if_away()
+      }
+    }, at_start=false)
+    sheet.as_ground().on_press(fn() { app.reveal_if_away() })
     ignore(sheet.scrolls_window(
-      view::Scroll::list(),
+      app.page_scroll,
       fn() { app.ids.get() },
       fn(slot : view::View, id : Int) -> Unit {
         slot.padding(fn() { (side(), 0.0, side(), 0.0) }).align_items(view::Along::Middle)
