@@ -369,7 +369,7 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
       }
       (ink, p.faint, p.accent)
     },
-    edited=fn(words : String) -> Unit { field_edited(app, field, id, words) },
+    edit=fn(ev : ui::FieldEdit) -> Unit { field_edit(app, field, id, ev) },
     submitted=fn(words : String) -> Unit {
       let i = app.index_of(id)
       if i < 0 {
@@ -412,6 +412,56 @@ fn words_field(parent : view::View, app : App, b : signals::Signal[kozo_core::Ed
   app.take_focus(id, field)
   f.fills_across(true)
   f.on_focused_key_first(fn(k : view::Key) -> Bool { block_key(app, field, id, k) })
+}
+
+///| An edit of block `id`'s field by the person: lines put in at once (a paste: the native host's, or the web host's,
+///| which comes as typing) are the blocks they read as (`EditDoc::paste`), as one undo step; all else is typing.
+fn field_edit(app : App, field : ui::Field, id : Int, ev : ui::FieldEdit) -> Unit {
+  if ev.now == ev.was {
+    // (the caret or the selection moved: nothing to put in the document)
+    return
+  }
+  let i = app.index_of(id)
+  if i < 0 {
+    return
+  }
+  let pasting = match ev.by {
+    ui::FieldEditBy::Typed | ui::FieldEditBy::Pasted => true
+    _ => false
+  }
+  // (only on the words the document holds: a field ahead of it, its words typed while away, is typing)
+  if pasting && ev.was == app.doc.blocks[i].edit_text() {
+    let (lo, hi, put) = put_in(ev)
+    if kozo_core::is_paste(put) {
+      let now = ui::clock_now()
+      if app.doc.paste(i, lo, hi, put, now~) {
+        app.typed(now)
+        app.settle()
+        return
+      }
+    }
+  }
+  field_edited(app, field, id, ev.now)
+}
+
+///| What an edit put in, in bytes: the selection it replaced (`lo..hi` of `was`) and what it put there, when its words
+///| are those around it (a paste or typing replaces the selection, the caret after what it put); else what changed.
+fn put_in(ev : ui::FieldEdit) -> (Int, Int, String) {
+  let (a, b) = ev.was_selection
+  let (a, b) = if a <= b { (a, b) } else { (b, a) }
+  let lo = kozo_core::byte_of_utf16(ev.was, a)
+  let hi = kozo_core::byte_of_utf16(ev.was, b)
+  let caret = kozo_core::byte_of_utf16(ev.now, ev.selection.1)
+  let tail = ev.was.length() - hi
+  if caret >= lo &&
+  ev.now.length() - caret == tail &&
+  ev.now.slice(0, lo) == ev.was.slice(0, lo) &&
+  ev.now.slice(caret, ev.now.length()) == ev.was.slice(hi, ev.was.length()) {
+    return (lo, hi, ev.now.slice(lo, caret))
+  }
+  let (s, we, ne) = ev.span()
+  let lo = kozo_core::byte_of_utf16(ev.was, s)
+  (lo, kozo_core::byte_of_utf16(ev.was, we), ev.now.slice(kozo_core::byte_of_utf16(ev.now, s), kozo_core::byte_of_utf16(ev.now, ne)))
 }
 
 ///| Words of block `id`'s field put in the document.

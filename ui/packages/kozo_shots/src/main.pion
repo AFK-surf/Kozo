@@ -172,6 +172,23 @@ fn writing_rhythm(app : kozo_ui::App) -> Unit {
   app.settle()
 }
 
+///| Paragraphs pasted one line break apart (as other apps copy them) into the words after a heading: each its own
+///| block, set apart by a paragraph space.
+fn pasted_lines(app : kozo_ui::App) -> Unit {
+  app.doc.load("# 粘贴的段落 Pasted paragraphs\n\n开头的话，")
+  let i = app.doc.blocks.length() - 1
+  let end = app.doc.blocks[i].edit_text().length()
+  ignore(
+    app.doc.paste(
+      i,
+      end,
+      end,
+      "接着粘贴进来的第一段：从备忘录里复制的文字，段与段之间只有一个换行。\nThe second paragraph, copied from a web page, arrives one line break after the first and is a block of its own.\n第三段：短的一段。\nA fourth, in English, closes the paste.",
+    ),
+  )
+  app.settle()
+}
+
 fn shot(
   name : String,
   w : Double,
@@ -304,6 +321,7 @@ fn shots() -> Array[Shot] {
   // Consecutive paragraphs, a heading's faint marks, a list and code: the rhythm of the page as one writes it.
   out.push(shot("paragraphs-Light-Serif", 1440.0, 900.0, light, serif, set=writing_rhythm))
   out.push(shot("paragraphs-Dark-Sans", 1440.0, 900.0, dark, sans, set=writing_rhythm))
+  out.push(shot("pasted-lines-Light-Sans", 1440.0, 900.0, light, sans, set=pasted_lines))
   out.push(shot("document-menu", 1440.0, 900.0, light, serif, set=fn(app) { app.doc_menu.set(true) }))
   out.push(shot("phone-document-menu", 390.0, 844.0, dark, sans, set=fn(app) { app.doc_menu.set(true) }))
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))

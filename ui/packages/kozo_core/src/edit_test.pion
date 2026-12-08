@@ -281,7 +281,7 @@ test "Enter with words selected takes them out and splits where they were" {
 test "pasted Markdown of several blocks becomes those blocks" {
   let doc = EditDoc::open("")
   let pasted = "Intro\n\n```js\nlet a = 1\n```\n\n- one\n- two"
-  doc.type_text(0, pasted, pasted.length())
+  doc.paste(0, 0, 0, pasted)
   let kinds : Array[String] = []
   for b in doc.blocks {
     kinds.push(b.block.type_name())
@@ -294,6 +294,10 @@ test "pasted Markdown of several blocks becomes those blocks" {
   let soft = EditDoc::open("a\n")
   soft.type_text(0, "a\n", 2)
   debug_assert(soft.blocks.length() == 1, "one block")
+  // Nor are words with line breaks put in as typing (a field's words typed while its line was away, put in at once).
+  let away = EditDoc::open("abc\n")
+  away.type_text(0, "abc\nx", 5)
+  debug_assert(away.blocks.length() == 1 && away.blocks[0].block == Block::Paragraph("abc\nx"), "typing never splits")
 }
 
 test "a document is named by its title, else its first heading, else its first words" {
@@ -324,4 +328,151 @@ test "a character typed into a paragraph with a soft break never splits it" {
   debug_assert(doc.blocks.length() == 1 && doc.blocks[0].text() == "first\nsecond字", "one paragraph")
   doc.type_text(0, "first\n\nsecond字", 6)
   debug_assert(doc.blocks.length() == 1, "a soft break typed is not a paste")
+}
+
+fn texts(doc : EditDoc) -> String {
+  let out : Array[String] = []
+  for b in doc.blocks {
+    out.push(b.block.type_name() + ":" + b.edit_text())
+  }
+  out.join("|")
+}
+
+test "paragraphs pasted one line break apart are paragraphs of their own, one undo step" {
+  let doc = EditDoc::open("")
+  let zh = "第一段\n第二段\n第三段"
+  debug_assert(doc.paste(0, 0, 0, zh), "taken")
+  debug_assert(texts(doc) == "paragraph:第一段|paragraph:第二段|paragraph:第三段", texts(doc))
+  debug_assert(doc.caret == Caret::{ block: 2, offset: "第三段".length() }, "caret at the end of the last")
+  debug_assert(doc.undo() && texts(doc) == "paragraph:", "one undo step: \{texts(doc)}")
+  let en = EditDoc::open("")
+  en.paste(0, 0, 0, "First one\nSecond one")
+  debug_assert(texts(en) == "paragraph:First one|paragraph:Second one", texts(en))
+  debug_assert(md_of(en) == "First one\n\nSecond one\n", md_of(en))
+}
+
+test "a paste is its own undo step, not part of the typing before it" {
+  let doc = EditDoc::open("")
+  doc.type_text(0, "a", 1, now=0.0)
+  doc.type_text(0, "ab", 2, now=10.0)
+  doc.paste(0, 2, 2, "X\nY", now=20.0)
+  debug_assert(texts(doc) == "paragraph:abX|paragraph:Y", texts(doc))
+  doc.type_text(1, "YZ", 2, now=30.0)
+  debug_assert(doc.undo() && texts(doc) == "paragraph:abX|paragraph:Y", "typing after: \{texts(doc)}")
+  debug_assert(doc.undo() && texts(doc) == "paragraph:ab", "the paste: \{texts(doc)}")
+}
+
+test "CRLF and CR line breaks pasted split as line feeds do" {
+  let doc = EditDoc::open("")
+  doc.paste(0, 0, 0, "one\r\ntwo\r\n\r\nthree\rfour")
+  debug_assert(texts(doc) == "paragraph:one|paragraph:two|paragraph:three|paragraph:four", texts(doc))
+  let crlf = EditDoc::open("")
+  crlf.paste(0, 0, 0, "a\r\n\r\nb")
+  debug_assert(texts(crlf) == "paragraph:a|paragraph:b", texts(crlf))
+}
+
+test "pasted into the middle of words: the first line goes on the words before, the words after on the last" {
+  let doc = EditDoc::open("Hello world\n")
+  doc.paste(0, 6, 6, "A\nB")
+  debug_assert(texts(doc) == "paragraph:Hello A|paragraph:Bworld", texts(doc))
+  debug_assert(doc.caret == Caret::{ block: 1, offset: 1 }, "caret after B: \{doc.caret.offset}")
+}
+
+test "shorter lines pasted over a long selection still split" {
+  let long = StringBuilder::new()
+  for _ in 0..<20 {
+    long.write_string("words")
+  }
+  let doc = EditDoc::open("x" + long.to_string() + "y\n")
+  doc.paste(0, 1, 101, "A\nB")
+  debug_assert(texts(doc) == "paragraph:xA|paragraph:By", texts(doc))
+  debug_assert(doc.undo() && doc.blocks.length() == 1 && doc.blocks[0].text().length() == 102, "one undo step")
+}
+
+test "lines pasted in a heading, a quote or a list item: the first keeps that kind, the rest are paragraphs" {
+  let h = EditDoc::open("# Title\n")
+  h.paste(0, "# Title".length(), "# Title".length(), " one\ntwo")
+  debug_assert(texts(h) == "heading:# Title one|paragraph:two", texts(h))
+  let empty_h = EditDoc::open("## \n")
+  empty_h.blocks[0] = EditBlock::{ id: empty_h.blocks[0].id, block: Block::Heading(2, ""), raw_text: "", source: None }
+  empty_h.paste(0, 3, 3, "甲\n乙")
+  debug_assert(texts(empty_h) == "heading:## 甲|paragraph:乙", texts(empty_h))
+  let q = EditDoc::open("> quoted\n")
+  q.paste(0, 6, 6, "A\nB")
+  debug_assert(texts(q) == "blockquote:quotedA|paragraph:B", texts(q))
+  let ul = EditDoc::open("- item\n")
+  ul.paste(0, 4, 4, "\nx\ny")
+  debug_assert(texts(ul) == "bullet_item:item|paragraph:x|paragraph:y", texts(ul))
+  let ol = EditDoc::open("1. one\n")
+  ol.paste(0, 3, 3, "甲\n乙")
+  debug_assert(texts(ol) == "ordered_item:one甲|paragraph:乙", texts(ol))
+  let ck = EditDoc::open("- [x] done\n")
+  ck.paste(0, 0, 4, "A\nB")
+  debug_assert(texts(ck) == "check_item:A|paragraph:B", texts(ck))
+  debug_assert(ck.blocks[0].block == Block::CheckItem(0, true, "A"), "still checked")
+}
+
+test "pasted Markdown keeps its blocks, code's lines included, and a paragraph's lines split" {
+  let doc = EditDoc::open("")
+  let md = "# 标题\n第一段\n第二段\n\n```pion\na\nb\n```\n尾段"
+  doc.paste(0, 0, 0, md)
+  debug_assert(texts(doc) == "heading:# 标题|paragraph:第一段|paragraph:第二段|code_block:a\nb|paragraph:尾段", texts(doc))
+  debug_assert(doc.blocks[3].block == Block::CodeBlock("pion", "a\nb"), "code")
+  // A quote's lines stay one quote; a hard break keeps its lines one paragraph; `2. two` is an item.
+  let q = EditDoc::open("")
+  q.paste(0, 0, 0, "> a\n> b\nline  \nbroken\nafter\n2. two")
+  debug_assert(texts(q) == "blockquote:a\nb|paragraph:line  \nbroken|paragraph:after|ordered_item:two", texts(q))
+  // Pasted before a heading's words: the blocks go before it, the heading keeps its words.
+  let before = EditDoc::open("# Title\n")
+  before.paste(0, 2, 2, "```\ncode\n```\n")
+  debug_assert(texts(before) == "code_block:code|heading:# Title", texts(before))
+  // Ending in code with words after: the words are a paragraph after it.
+  let tail = EditDoc::open("ab\n")
+  tail.paste(0, 1, 1, "x\n```\ncode\n```")
+  debug_assert(texts(tail) == "paragraph:ax|code_block:code|paragraph:b", texts(tail))
+  // A paste opening with `---` lines is no front matter: the blocks after them keep their kind.
+  let fm = EditDoc::open("")
+  fm.paste(0, 0, 0, "---\ntitle: x\n---\n```\ncode\n```")
+  debug_assert(fm.frontmatter is None, "no front matter")
+  debug_assert(fm.blocks[fm.blocks.length() - 1].block == Block::CodeBlock("", "code"), texts(fm))
+  // A rule pasted before a heading's words: the caret after the rule, before the heading's words.
+  let rule = EditDoc::open("# Title\n")
+  rule.paste(0, 2, 2, "---\n")
+  debug_assert(texts(rule) == "divider:|heading:# Title", texts(rule))
+  debug_assert(rule.caret == Caret::{ block: 1, offset: 2 }, "caret: \{rule.caret.block} \{rule.caret.offset}")
+  // A list item's lazy continuation line is the item's, as Markdown reads it.
+  let lazy = EditDoc::open("")
+  lazy.paste(0, 0, 0, "- item\ncontinuation")
+  debug_assert(lazy.blocks.length() == 1 && lazy.blocks[0].block == Block::BulletItem(0, "item\ncontinuation"), texts(lazy))
+}
+
+test "lines pasted in code or raw Markdown stay its lines; in a caption, one line" {
+  let doc = EditDoc::open("```\nab\n```\n")
+  debug_assert(doc.paste(0, 1, 1, "x\r\ny\n\nz"), "taken")
+  debug_assert(doc.blocks.length() == 1 && doc.blocks[0].block == Block::CodeBlock("", "ax\ny\n\nzb"), doc.blocks[0].text())
+  debug_assert(doc.caret == Caret::{ block: 0, offset: "ax\ny\n\nz".length() }, "caret")
+  let raw = EditDoc::open("| a | b |\n|---|---|\n")
+  debug_assert(raw.blocks[0].block == Block::RawBlock, "a table is raw")
+  raw.paste(0, 0, 0, "x\ny\n")
+  debug_assert(raw.blocks.length() == 1 && raw.blocks[0].raw_text.starts_with("x\ny\n| a"), raw.blocks[0].raw_text)
+  let img = EditDoc::open("![cap](assets/ab/x.png)\n")
+  img.paste(0, 3, 3, "\none\ntwo")
+  debug_assert(img.blocks.length() == 1 && img.blocks[0].text() == "cap one two", img.blocks[0].text())
+}
+
+test "a soft break typed, a character typed beside one, and words without a line break never split a block" {
+  let doc = EditDoc::open("first\nsecond\n")
+  doc.type_text(0, "first\nsecond字", "first\nsecond字".length())
+  doc.type_text(0, "first\n\nsecond字", 6)
+  debug_assert(doc.blocks.length() == 1, "Shift+Enter")
+  debug_assert(!doc.paste(0, 0, 0, "plain words"), "no line: typing's")
+  debug_assert(!is_paste("\n") && !is_paste("\r\n") && is_paste("a\nb") && is_paste("\n\n"), "is_paste")
+}
+
+test "words pasted that make a paragraph open with # marks make it the heading it reads as once saved" {
+  let doc = EditDoc::open("x\n")
+  doc.blocks[0] = EditBlock::{ id: doc.blocks[0].id, block: Block::Paragraph("#"), raw_text: "", source: None }
+  doc.paste(0, 1, 1, " Title\nnext")
+  debug_assert(texts(doc) == "heading:# Title|paragraph:next", texts(doc))
+  debug_assert(md_of(doc) == "# Title\n\nnext\n", md_of(doc))
 }
