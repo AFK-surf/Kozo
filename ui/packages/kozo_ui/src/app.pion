@@ -19,6 +19,8 @@ pub enum SaveState {
   Saving
   ///| On this device; the server refused them.
   Failed
+  ///| Only in memory (the device could not keep them); the server refused them.
+  FailedOnly
   ///| No server in reach: on this device.
   OfflineLocal
   ///| No server in reach, and the device keeps nothing: only here.
@@ -861,7 +863,7 @@ fn App::save_now(self : App) -> SaveState {
       } else if !typed && !e.dirty {
         if e.conflict { SaveState::Conflict } else { SaveState::Saved }
       } else if e.stuck != "" {
-        SaveState::Failed
+        if kept_now { SaveState::Failed } else { SaveState::FailedOnly }
       } else if kept_now {
         SaveState::Local
       } else {

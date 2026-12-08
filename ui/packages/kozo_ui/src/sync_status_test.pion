@@ -153,11 +153,29 @@ test "sync_status: desktop (1280x800) shows truthful Unsaved -> Local -> Saving 
   debug_assert(n_failed.rect.3 >= lg::button_h - 0.5, "Failed retry button is 32pt: \{n_failed.rect.3}")
   debug_assert(r.net_q.length() == 0, "no write queued before retry")
 
-  // P2: Focus and activate via keyboard (Enter) on the accessible Role::Button retry control.
-  r.t.click(view::Role::Button, label="Retry sync · Saved locally · Not synced")
+  // P2: Focus the accessible Role::Button via real keyboard Shift+Tab navigation (walking backwards from the
+  // end of the focus ring past the editor surface) while chrome=false, and activate it with Enter.
+  r.app.doc_surface.blur()
+  r.app.chrome.set(false)
+  r.t.frames(30)
+  let want_lbl = "Retry sync · Saved locally · Not synced"
+  let mut landed = false
+  for _ in 0..<12 {
+    r.t.key(ui::key_tab, mods=ui::mod_shift_key)
+    r.t.frames(2)
+    match r.t.focused() {
+      Some(f) if f.role == view::Role::Button && f.label == want_lbl => {
+        landed = true
+        break
+      }
+      _ => ()
+    }
+  }
+  debug_assert(landed, "Shift+Tab navigation must reach the Failed retry Role::Button")
+  r.t.key(ui::key_enter)
   r.t.frames(4)
-  debug_assert(r.net_q.length() >= 1, "activating Failed retry button re-enqueued WriteDoc: \{r.net_q.length()}")
-  debug_assert(r.app.save.untracked() == SaveState::Saving, "back to Saving after retry")
+  debug_assert(r.net_q.length() >= 1, "pressing Enter on focused Failed retry button re-enqueued WriteDoc: \{r.net_q.length()}")
+  debug_assert(r.app.save.untracked() == SaveState::Saving, "back to Saving after keyboard Enter retry")
 
   // Release the retried write -> settles to Saved ("Synced").
   r.hold_net.v = false
@@ -351,4 +369,54 @@ test "sync_status: P1-4 clicking retry on document A only hurries document A and
   debug_assert(b_entry.hold == hold_until, "doc B's cross-tab hold/backoff must remain untouched: \{b_entry.hold} vs \{hold_until}")
 
   r.t.dispose()
+}
+
+test "sync_status: broken device store + online 403 refusal enters FailedOnly (never claims Saved locally) and retries cleanly on desktop and phone" {
+  // Desktop
+  let rd = sync_rig(1280.0, 800.0, broken_store=true)
+  rd.hold_net.v = true
+  focus_block(rd.t, rd.app, 1)
+  rd.t.key(ui::key_code_end)
+  rd.t.type_text(" unkept refused")
+  rd.t.frames(110, ms=16.0)
+  let wn_d = match rd.net_q[rd.net_q.length() - 1].0 {
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    _ => 0
+  }
+  rd.net_q.clear()
+  rd.app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "refused", wn_d))
+  rd.t.frames(5)
+  debug_assert(rd.app.save.untracked() == SaveState::FailedOnly && rd.app.at_risk(), "broken store + 403 must be FailedOnly and at_risk")
+  debug_assert(!save_label(SaveState::FailedOnly).contains("Saved locally"), save_label(SaveState::FailedOnly))
+  debug_assert(save_label_compact(SaveState::FailedOnly) == "Not saved", save_label_compact(SaveState::FailedOnly))
+  let bd = retry_button_node(rd.t, "Not saved · Not synced")
+  debug_assert(!bd.label.contains("Saved locally"), "desktop FailedOnly a11y label must never claim Saved locally: \{bd.label}")
+  rd.t.click(view::Role::Button, label="Retry sync · Not saved · Not synced")
+  rd.t.frames(4)
+  debug_assert(rd.net_q.length() >= 1 && rd.app.save.untracked() == SaveState::Saving, "desktop FailedOnly retry re-enqueued WriteDoc")
+  rd.t.dispose()
+
+  // Phone under chrome=false
+  let rp = sync_rig(390.0, 844.0, broken_store=true)
+  rp.hold_net.v = true
+  focus_block(rp.t, rp.app, 1)
+  rp.t.key(ui::key_code_end)
+  rp.t.type_text(" phone unkept refused")
+  rp.t.frames(110, ms=16.0)
+  let wn_p = match rp.net_q[rp.net_q.length() - 1].0 {
+    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n) => n
+    _ => 0
+  }
+  rp.net_q.clear()
+  rp.app.on_event(kozo_core::ApiEvent::WriteRefused("notes/paper-and-ink.md", 403, "refused", wn_p))
+  rp.app.chrome.set(false)
+  rp.t.frames(30)
+  debug_assert(rp.app.save.untracked() == SaveState::FailedOnly && rp.app.at_risk(), "phone broken store + 403 is FailedOnly")
+  let bp = retry_button_node(rp.t, "Not saved · Not synced")
+  debug_assert(!bp.label.contains("Saved locally"), "phone FailedOnly a11y label must never claim Saved locally: \{bp.label}")
+  let (fx, fy, fw, fh) = bp.rect
+  finger_tap(rp.t, fx + fw / 2.0, fy + fh / 2.0)
+  rp.t.frames(4)
+  debug_assert(rp.net_q.length() >= 1 && rp.app.save.untracked() == SaveState::Saving, "phone FailedOnly first tap under chrome=false retries")
+  rp.t.dispose()
 }
