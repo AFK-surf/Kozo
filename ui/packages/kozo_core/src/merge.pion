@@ -265,11 +265,13 @@ fn EditDoc::restore_caret(self : EditDoc, index : Int, text : String, offset : I
   } else {
     self.set_caret(index, offset)
     // (other words now: never inside one of their characters)
+    // (offsets past a rule's or a frame's own place are its words' bytes)
+    let lead = self.blocks[self.caret.block].lead()
     let words = self.blocks[self.caret.block].edit_text()
-    let mut at = self.caret.offset
-    while at < words.length() && (words.code_unit_at(at) & 0xC0) == 0x80 {
+    let mut at = offset - lead
+    while at > 0 && at < words.length() && (words.code_unit_at(at) & 0xC0) == 0x80 {
       at += 1
     }
-    self.set_caret(self.caret.block, at)
+    self.set_caret(self.caret.block, if at < 0 { offset } else { lead + at })
   }
 }

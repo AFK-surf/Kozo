@@ -276,6 +276,17 @@ test "delete keys: characters whole, words, lines, and at a block's edges joinin
   r.set_caret(1, 0)
   ignore(r.delete_by(Deletion::CharBack, now=1.0))
   debug_assert(r.blocks[0].text() == "a" && kinds_of(r) == "paragraph,divider", kinds_of(r))
+  debug_assert(r.caret == cr(1, 0), "the caret stays before the rule: \{r.caret.block}:\{r.caret.offset}")
+  debug_assert(r.undo() && r.blocks[0].text() == "ab" && r.caret == cr(1, 0), "undone, the caret where it was")
+  // Forward after a rule: the next block's first character goes, the caret staying.
+  let on = EditDoc::open("***\n\nxyz\n")
+  on.set_caret(0, 1)
+  ignore(on.delete_by(Deletion::CharOn, now=1.0))
+  debug_assert(on.blocks[1].text() == "yz" && on.caret == cr(0, 1), on.blocks[1].text())
+  ignore(on.delete_by(Deletion::WordOn, now=5.0))
+  debug_assert(on.blocks[1].text() == "" && on.caret == cr(0, 1), on.blocks[1].text())
+  ignore(on.delete_by(Deletion::CharOn, now=9.0))
+  debug_assert(kinds_of(on) == "divider", "the empty block after it goes: \{kinds_of(on)}")
   // A selection: it goes, whatever the key.
   let s = EditDoc::open("one\n\ntwo\n")
   s.set_selection(cr(0, 1), cr(1, 1))
@@ -302,4 +313,11 @@ test "a media block's caption is words after its frame" {
   doc.set_caret(0, 1)
   ignore(doc.delete_by(Deletion::CharBack, now=3.0))
   debug_assert(doc.blocks[0].block == Block::Paragraph("captiona b"), kinds_of(doc))
+}
+
+test "words merged from elsewhere keep the caret in a caption where it was" {
+  let doc = EditDoc::open("![纸与字](assets/aa/aa.png)\n\nend\n")
+  doc.set_caret(0, 1 + "纸与".length())
+  doc.take("![纸与字 changed](assets/aa/aa.png)\n\nend\n")
+  debug_assert(doc.caret == cr(0, 1 + "纸与".length()), "caption offset kept: \{doc.caret.offset}")
 }

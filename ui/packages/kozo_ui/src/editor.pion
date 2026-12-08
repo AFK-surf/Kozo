@@ -458,8 +458,8 @@ fn deletion_of(d : ui::DocDelete) -> kozo_core::Deletion {
 }
 
 ///| The document's own keys on the page, before the surface's (true: taken): ⌘Z and ⇧⌘Z, Tab and ⇧Tab (a list item in
-///| or out; never off the page to the chrome), ⌘Enter (out of code or raw Markdown; elsewhere Enter), ⌘A (all of it,
-///| rules and media at its ends with it), and ⌘B / ⌘I / ⌘E / ⇧⌘X / ⌘K on what is selected in a block. ⌘K with nothing
+///| or out; never off the page to the chrome), ⌘Enter (out of code or raw Markdown; elsewhere Enter), and ⌘B / ⌘I /
+///| ⌘E / ⇧⌘X / ⌘K on what is selected in a block (⌘A is the surface's, by the system's own chord). ⌘K with nothing
 ///| selected is the app's (shell.pion `app_shortcut`); ⌘\, Esc and the rest go on to it.
 fn editor_key(app : App, code : Int, mods : Int) -> Bool {
   let cmd = (mods & ui::mod_cmd) != 0 || (mods & ui::mod_ctrl) != 0
@@ -496,11 +496,6 @@ fn editor_key(app : App, code : Int, mods : Int) -> Bool {
     }
     app.typed(now)
     app.settle()
-    return true
-  }
-  if code == ui::key_of_char('a') && !shift {
-    doc.select_all()
-    app.sync_sel()
     return true
   }
   let mark = if code == ui::key_of_char('b') && !shift {
