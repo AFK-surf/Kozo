@@ -198,6 +198,12 @@ pub struct App {
   ///| The page's one editing surface: every block's words, its rules and media in it, one caret, one selection across
   ///| them, one input method (ui::DocSurface; the document's model is `doc`, its selection `doc.selection`).
   pub mut doc_surface : ui::DocSurface
+  ///| The `View::id()` of the mounted `doc_surface` node (`build_page`), used to distinguish the document editing
+  ///| surface from ordinary `ui::Field` inputs in `build_edit_bar`.
+  pub doc_node : signals::Ref[Option[view::NodeId]]
+  ///| Bumped on every document switch, load, close, workspace switch, or sign-out so stale async clipboard callbacks
+  ///| (Cut / Paste) can never mutate a different document.
+  pub doc_gen : signals::Ref[Int]
   ///| The document's selection as the surface names it (block keys, UTF-16 offsets): `doc.selection`'s, set by
   ///| `sync_sel` after every change of the document's, and as the surface said it on a selection made there (`select`).
   pub doc_sel : signals::Signal[Option[ui::DocSelection]]
@@ -342,6 +348,8 @@ pub fn App::new(
     assets: signals::ref_new(Map::new()),
     sized: signals::signal(0),
     doc_surface: ui::DocSurface::new(no_model()),
+    doc_node: signals::ref_new(None),
+    doc_gen: signals::ref_new(0),
     doc_sel: signals::signal(None, same=fn(a, b) { a == b }),
     doc_keys: signals::signal([]),
     sync: signals::ref_new(kozo_core::Sync::new("")),
@@ -653,6 +661,7 @@ fn App::close_doc(self : App) -> Unit {
     None => ()
   }
   self.entry.v = None
+  self.doc_gen.v = self.doc_gen.v + 1
   self.meta.set(None)
   self.share_want.set(None)
   self.tree.active = ""
@@ -1263,6 +1272,7 @@ fn App::show_entry(self : App, e : kozo_core::Entry) -> Unit {
     None => ()
   }
   self.entry.v = Some(e)
+  self.doc_gen.v = self.doc_gen.v + 1
   self.sync.v.show(e, true)
   self.opening.v = ""
   self.doc.load(e.local_body)

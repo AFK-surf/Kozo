@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-IMPL_RE = re.compile(r'implementation\(\s*"([^:"]+):([^:"]+):([^"]+)"\s*\)')
+IMPL_RE = re.compile(r'implementation\s*\(\s*"([^:"]+):([^:"]+):([^"]+)"\s*\)')
 # Maven AAR artifact names that Gradle KMP resolves through their parent coordinates.
 MAVEN_TO_GRADLE = {
     ("androidx.window", "window-core-android"): ("androidx.window", "window-core"),
@@ -158,6 +158,13 @@ dependencies {
     )
     errs5 = check_texts(dup_gradle, invar_sample)
     assert any("duplicate dependency androidx.webkit:webkit" in e for e in errs5), errs5
+    # Inline block comment between `implementation` and `(` leaves whitespace; must still be matched & caught.
+    spaced_dup_gradle = good_gradle.replace(
+        'implementation("androidx.webkit:webkit:1.14.0")',
+        'implementation("androidx.webkit:webkit:1.14.0")\n    implementation /* note */ ("androidx.webkit:webkit:1.15.0")',
+    )
+    errs6 = check_texts(spaced_dup_gradle, invar_sample)
+    assert any("duplicate dependency androidx.webkit:webkit" in e for e in errs6), errs6
     print("check-android-deps self-test: ok")
     return 0
 

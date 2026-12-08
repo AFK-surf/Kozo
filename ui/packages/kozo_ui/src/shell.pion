@@ -105,7 +105,7 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   build_folder_sheets(root, app)
   build_leave_sheet(root, app)
   build_notice(root, app)
-  build_edit_bar(root)
+  build_edit_bar(root, app)
   glass::liquid_loupe_node(
     root,
     fn() { ui::finger_reads() is Some(_) },
@@ -117,8 +117,16 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
 
 ///| Single-layer Liquid Glass floating editing bar for touch selection and caret (`ui::field_menu_now()`).
 ///| Renders zero nodes and zero glass while no editing menu is open.
-fn build_edit_bar(root : view::View) -> Unit {
+fn build_edit_bar(root : view::View, app : App) -> Unit {
   ignore(ui::field_menu_bar(root))
+  let paste_seq : signals::Ref[Int] = signals::ref_new(0)
+  let paste_hooks : Map[Int, Bool] = Map::new()
+  root.on_leaving(fn() {
+    for h in paste_hooks.keys() {
+      ui::remove_before_frame(h)
+    }
+    paste_hooks.clear()
+  })
   root.show(fn() { ui::field_menu_now() is Some(_) }, fn(slot : view::View) -> Unit {
     slot.over(true, edges=(Some(0.0), Some(0.0), None, None)).over_all(true)
     ignore(ui::keeps_field_menu(slot))
@@ -130,7 +138,7 @@ fn build_edit_bar(root : view::View) -> Unit {
         }
       },
       fn(wrap : view::View, can : Int) -> Unit {
-        let items = edit_bar_items(can)
+        let items = edit_bar_items(app, paste_seq, paste_hooks, can)
         if items.is_empty() {
           return
         }
@@ -165,12 +173,19 @@ fn build_edit_bar(root : view::View) -> Unit {
   }, at_once=true)
 }
 
-fn edit_bar_items(can : Int) -> Array[lg::EditBarItem] {
+fn edit_bar_items(app : App, paste_seq : signals::Ref[Int], paste_hooks : Map[Int, Bool], can : Int) -> Array[lg::EditBarItem] {
   let out : Array[lg::EditBarItem] = []
   let run = fn(what : Int) -> () -> Unit {
     fn() {
       match ui::field_menu_now() {
-        Some(fm) => ui::field_edit_now(fm.field, what)
+        Some(fm) =>
+        if app.doc_node.v is Some(_) && fm.node == app.doc_node.v && what == hostapi::text_menu_cut {
+          doc_bar_cut(app)
+        } else if app.doc_node.v is Some(_) && fm.node == app.doc_node.v && what == hostapi::text_menu_paste {
+          doc_bar_paste(app, paste_seq, paste_hooks)
+        } else {
+          ui::field_edit_now(fm.field, what)
+        }
         None => ()
       }
     }
@@ -188,6 +203,68 @@ fn edit_bar_items(can : Int) -> Array[lg::EditBarItem] {
     out.push(lg::edit_bar_item("Select All", run(hostapi::text_menu_select_all)))
   }
   out
+}
+
+///| Safe async Cut for the document surface: waits for the host clipboard write confirmation (`ui::clipboard_set_then`)
+///| before deleting the selection, and aborts without data loss if the clipboard refuses or if the document/selection
+///| changed in the meantime.
+fn doc_bar_cut(app : App) -> Unit {
+  ui::field_menu_dismiss()
+  if !app.doc.has_selection() {
+    return
+  }
+  let plain = app.doc.selected_markdown()
+  if plain == "" {
+    return
+  }
+  let doc_gen = app.doc_gen.v
+  let doc_ver = app.doc.version
+  let sel = app.doc.sel()
+  ui::clipboard_set_then(plain, fn(ok : Bool) -> Unit {
+    if !ok {
+      app.notice.set("Couldn't write to the clipboard.")
+      return
+    }
+    if app.doc_gen.v == doc_gen && app.doc.version == doc_ver && app.doc.sel() == sel {
+      let now = ui::clock_now()
+      ignore(app.doc.delete_by(kozo_core::Deletion::Selected, now~))
+      app.edited(now)
+      app.doc_surface.model_changed()
+    }
+  })
+}
+
+///| Safe async Paste for the document surface: binds the clipboard read to `(paste_seq, doc_gen, version, selection)` at
+///| tap time so a late-arriving clipboard promise never writes into another document after switching.
+fn doc_bar_paste(app : App, paste_seq : signals::Ref[Int], paste_hooks : Map[Int, Bool]) -> Unit {
+  ui::field_menu_dismiss()
+  paste_seq.v = paste_seq.v + 1
+  let seq = paste_seq.v
+  let doc_gen = app.doc_gen.v
+  let doc_ver = app.doc.version
+  let sel = app.doc.sel()
+  match ui::clipboard_read() {
+    Some(r) => {
+      let my_hook : signals::Ref[Int] = signals::ref_new(0)
+      my_hook.v = ui::on_before_frame(fn() {
+        match r.got() {
+          Some(got) => {
+            ui::remove_before_frame(my_hook.v)
+            paste_hooks.remove(my_hook.v)
+            if paste_seq.v == seq && app.doc_gen.v == doc_gen && app.doc.version == doc_ver && app.doc.sel() == sel && got.text != "" {
+              let now = ui::clock_now()
+              app.doc.paste_at_selection(got.text, now~)
+              app.edited(now)
+              app.doc_surface.model_changed()
+            }
+          }
+          None => ()
+        }
+      })
+      paste_hooks.set(my_hook.v, true)
+    }
+    None => ()
+  }
 }
 
 ///| A strip along the top edge, over the page, as tall as the islands' bar and a little more (above a phone's first

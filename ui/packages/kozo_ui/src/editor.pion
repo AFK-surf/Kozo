@@ -215,6 +215,12 @@ pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
     // caret at the nearest words, a drag selects across blocks; only the paper beside the column (`margins`) is off the
     // words. The words let go of (the keyboard put away, a press off them) bring the chrome back; a finger setting off
     // to scroll is reading on (the page's scroll says so), and the caret's block scrolled out of sight keeps the focus.
+    app.doc_node.v = Some(sheet.id())
+    sheet.on_leaving(fn() {
+      if app.doc_node.v == Some(sheet.id()) {
+        app.doc_node.v = None
+      }
+    })
     ignore(ui::doc_surface(sheet, app.doc_surface, label=fn() { "Document" }))
     ignore(sheet.scrolls_window(
       app.page_scroll,

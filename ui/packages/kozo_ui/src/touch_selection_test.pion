@@ -281,3 +281,113 @@ test "touch_phase2: idle state mounts zero extra glass (only the two top bar isl
   ui::feel_as(-1)
   t.dispose()
 }
+
+test "touch_phase2: Cut never deletes text when clipboard write is refused or when selection/doc changes before callback" {
+  let md = "Keep every word\n\nSecond paragraph\n"
+  let (t, app) = writing_touch(md, feel=1)
+  let (x0, y0, _, h0) = rect_of_block(app, 0)
+
+  // Long-press "Keep" -> open edit bar.
+  t.press_at(x0 + 18.0, y0 + h0 / 2.0)
+  t.frames(35, ms=16.0)
+  t.release(x0 + 18.0, y0 + h0 / 2.0)
+  t.frames(3)
+  let sel_before = app.doc.sel()
+  debug_assert(app.doc.has_selection(), "word selected before Cut")
+
+  // 1. Clipboard refuses write: Cut must preserve document and selection 100%, and surface a gentle notice.
+  t.clipboard_refuses(true)
+  t.click(view::Role::Button, label="Cut")
+  t.frames(4)
+  debug_assert(app.doc.to_markdown() == md, "refused Cut must not delete any text: \{app.doc.to_markdown()}")
+  debug_assert(app.doc.sel() == sel_before, "refused Cut must preserve selection")
+  debug_assert(app.notice.untracked().contains("clipboard"), "refused Cut sets clipboard notice: \{app.notice.untracked()}")
+
+  // 2a. Document switches (`doc_gen` bumps) before async Cut callback runs on next frame: must NOT delete text.
+  t.clipboard_refuses(false)
+  app.notice.set("")
+  doc_bar_cut(app)
+  app.doc_gen.v = app.doc_gen.v + 1
+  t.frames(4)
+  debug_assert(app.doc.to_markdown() == md, "stale Cut after doc switch must not delete text: \{app.doc.to_markdown()}")
+
+  // 2b. Selection changes before async Cut callback runs on next frame: must NOT delete text.
+  doc_bar_cut(app)
+  app.doc.set_caret(1, 0)
+  app.sync_sel()
+  t.frames(4)
+  debug_assert(app.doc.to_markdown() == md, "stale Cut after selection change must not delete text: \{app.doc.to_markdown()}")
+
+  // 3. Normal Cut when clipboard succeeds and doc/selection unchanged: deletes selection cleanly.
+  pause(t)
+  t.press_at(x0 + 18.0, y0 + h0 / 2.0)
+  t.frames(35, ms=16.0)
+  t.release(x0 + 18.0, y0 + h0 / 2.0)
+  t.frames(3)
+  t.click(view::Role::Button, label="Cut")
+  t.frames(4)
+  debug_assert(t.clipboard() == "Keep", "Cut wrote selected word to clipboard: \{t.clipboard()}")
+  debug_assert(app.doc.blocks[0].text() == " every word", "Cut deleted only selected word: \{app.doc.blocks[0].text()}")
+
+  ui::feel_as(-1)
+  t.dispose()
+}
+
+test "touch_phase2: late async Paste after switching documents never writes into doc B, and pasting into doc B still works" {
+  let (app, server) = mock_app()
+  server.seed("ws_personal", "notes/doc-a.md", "Document A original\n")
+  server.seed("ws_personal", "notes/doc-b.md", "Document B untouched\n")
+  let t = ui::Tester::tree(
+    fn(root : view::View) -> Unit { build_app(root, app) },
+    w=390.0,
+    h=844.0,
+    pointing=ui::Pointing::Finger,
+    theme=lg::ui_theme,
+  )
+  ui::feel_as(1)
+  t.frames(20)
+  app.open_doc("notes/doc-a.md")
+  t.frames(10)
+  debug_assert(app.doc.to_markdown() == "Document A original\n", "doc A opened")
+
+  // Long-press on doc A and tap Paste WITHOUT pre-populating clipboard (so clipboard_read stays pending).
+  let (x0, y0, _, h0) = rect_of_block(app, 0)
+  t.press_at(x0 + 25.0, y0 + h0 / 2.0)
+  t.frames(35, ms=16.0)
+  t.release(x0 + 25.0, y0 + h0 / 2.0)
+  t.frames(3)
+  debug_assert(ui::field_menu_now() is Some(_), "edit bar open on doc A")
+  t.click(view::Role::Button, label="Paste")
+  t.frames(1)
+
+  // Before the clipboard promise resolves, switch to doc B!
+  app.open_doc("notes/doc-b.md")
+  t.frames(10)
+  debug_assert(app.doc.to_markdown() == "Document B untouched\n", "doc B opened")
+
+  // Now doc A's clipboard promise resolves late!
+  t.clipboard_gives("STALE_FROM_DOC_A")
+  t.frames(5)
+  debug_assert(
+    app.doc.to_markdown() == "Document B untouched\n",
+    "late Paste from doc A must NEVER mutate doc B: \{app.doc.to_markdown()}",
+  )
+
+  // Verify normal Paste on doc B (both via touch edit bar and desktop paste) still works cleanly.
+  pause(t)
+  let (bx0, by0, _, bh0) = rect_of_block(app, 0)
+  t.press_at(bx0 + 25.0, by0 + bh0 / 2.0)
+  t.frames(35, ms=16.0)
+  t.release(bx0 + 25.0, by0 + bh0 / 2.0)
+  t.frames(3)
+  t.clipboard_gives("FRESH_FOR_B")
+  t.click(view::Role::Button, label="Paste")
+  t.frames(5)
+  debug_assert(
+    app.doc.to_markdown().contains("FRESH_FOR_B"),
+    "fresh touch Paste into doc B must succeed: \{app.doc.to_markdown()}",
+  )
+
+  ui::feel_as(-1)
+  t.dispose()
+}
