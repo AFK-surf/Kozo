@@ -95,7 +95,8 @@ fn DrawerBody(parent : view::View, app~ : App, root~ : view::View, loc~ : String
       bar.row(true).align_items(view::Along::Middle).gap(4.0)
       bar.box(fn(f : view::View) -> Unit {
         f.grow(1.0).basis(0.0).min_width(0.0)
-        ignore(<lg::TextField in={f} field={app.query} placeholder="Filter or search" clearable flat />)
+        // (a search field: its magnifier, its clear button, a capsule, as a sidebar's is; flat on the drawer's content)
+        ignore(lg::liquid_search_bar_node(f, app.query, placeholder="Filter or search", label=fn() { "Filter or search" }))
       })
       tool_button(bar, "folder-plus", "New folder", fn() { app.folder_sheet(SheetKind::NewFolder, "") })
       tool_button(bar, "compose", "New document", fn() { app.new_doc() })
@@ -137,13 +138,29 @@ fn tool_button(bar : view::View, name : String, label : String, press : () -> Un
 }
 
 fn tool_button_in(bar : view::View, name : String, label : String, press : () -> Unit) -> Unit {
-  ignore(lg::Button(bar, label=label, on_press=press, flat=true, ghost=true, height=32.0, pad_x=8.0, children=fn(c : view::View) -> Unit {
+  ignore(lg::Button(bar, label=label, on_press=press, flat=true, ghost=true, height=lg::button_h, pad_x=8.0, children=fn(c : view::View) -> Unit {
     ignore(icons::icon_node(c, name, size=17.0, ink=fn() { lg::colors_in(c).content }))
   }))
 }
 
-///| One line of the folder tree: its height (fixed: the list is windowed by it).
-pub let tree_row_h : Double = 36.0
+///| One line of the folder tree: its height (fixed: the list is windowed by it). The line is a row of the drawer's lists
+///| (`lg::liquid_list_node`: 40 high, 2 apart, `lg::row_radius` round) so the tree and the lists above and below it read
+///| as one list.
+pub let tree_row_h : Double = 42.0
+
+///| The row inside its line, as tall as a list row.
+let tree_row_in_h : Double = 40.0
+
+///| Where a line's icon and words start, as in a list row: its icon in an 18 wide column 12 in, the words 10 after.
+let tree_row_px : Double = 12.0
+
+let tree_icon_w : Double = 18.0
+
+let tree_icon_gap : Double = 10.0
+
+///| A folder's disclosure, hung in the row's leading inset before its icon (Finder's and Xcode's outline): every icon
+///| of a depth, a folder's or a document's, stands in one column.
+let tree_chevron : Double = 10.0
 
 ///| How far each level of folders steps in, and the most levels shown so (deeper ones line up with the 6th).
 let tree_indent : Double = 14.0
@@ -204,13 +221,14 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
         }
       },
       fn(r : view::View, btn : headless::Button) -> Unit {
-        r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_h).gap(7.0).radius(9.0)
+        r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(lg::row_radius)
+        // (the disclosure's column comes out of the leading inset: the icon stands where a list row's does)
         r.padding(fn() {
           let depth = match row() {
             Some(x) => x.depth()
             None => 0
           }
-          (8.0 + indent_of(depth), 0.0, 8.0, 0.0)
+          (tree_row_px - (tree_chevron + 1.0) + indent_of(depth), 0.0, tree_row_px, 0.0)
         })
         r.ground(fn() {
           let pal = lg::surface_in(r)
@@ -227,30 +245,30 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
           }
         })
         r.ring_inset_is(true).ring(fn() { if btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-        // A folder's disclosure, turned a quarter while it is open.
-        if kind == "f" {
-          r.box(fn(ch : view::View) -> Unit {
-            ch.width(12.0).height(12.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
-            icons::icon_node(ch, "chevron-right", size=12.0, ink=fn() { lg::alpha(lg::colors_in(ch).content, 0.5) }).turn(fn() {
+        // A folder's disclosure, turned a quarter while it is open; a document's line keeps the column empty.
+        r.box(fn(ch : view::View) -> Unit {
+          ch.width(tree_chevron).height(tree_chevron).margin((0.0, 0.0, 1.0, 0.0)).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
+          if kind == "f" {
+            icons::icon_node(ch, "chevron-right", size=tree_chevron, ink=fn() { lg::alpha(lg::colors_in(ch).content, 0.5) }).turn(fn() {
               match row() {
                 Some(kozo_core::TreeRow::FolderRow(_, _, _, true, _)) => 1.5707963267948966
                 _ => 0.0
               }
             })
             |> ignore
-          })
-        }
+          }
+        })
         r.box(fn(ic : view::View) -> Unit {
-          ic.shrink(0.0)
+          ic.width(tree_icon_w).margin((0.0, 0.0, tree_icon_gap, 0.0)).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
           let name = match kind {
             "f" => "folder"
             "d" => "file-text"
             _ => "more-horizontal"
           }
-          ignore(icons::icon_node(ic, name, size=15.0, ink=fn() { lg::alpha(lg::colors_in(ic).content, if away() { 0.3 } else if kind == "d" { 0.62 } else { 0.72 }) }))
+          ignore(icons::icon_node(ic, name, size=16.0, ink=fn() { lg::alpha(lg::colors_in(ic).content, if away() { 0.3 } else if kind == "d" { 0.62 } else { 0.72 }) }))
         })
         r.box(fn(w : view::View) -> Unit {
-          w.grow(1.0).min_width(0.0)
+          w.grow(1.0).basis(0.0).min_width(0.0)
           w
           .words(
             fn() {
@@ -261,7 +279,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
                 None => ""
               }
             },
-            look=lg::words_at(13.5, weight=if kind == "f" { 560 } else { 430 }),
+            look=lg::words_at(14.0, weight=if kind == "f" { 560 } else { 400 }),
           )
           .allow_ellipsis(true)
           .ink(fn() { lg::alpha(lg::colors_in(w).content, if away() { 0.42 } else if kind == "m" { 0.6 } else { 0.92 }) })
@@ -277,7 +295,7 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String)
         }
       }
       line.box(fn(more : view::View) -> Unit {
-        more.shrink(0.0).width(36.0).height(tree_row_h).align_items(view::Along::Middle).justify(view::Lies::Middle)
+        more.shrink(0.0).width(36.0).height(tree_row_in_h).align_items(view::Along::Middle).justify(view::Lies::Middle)
         let menu = folder_menu_button(more, app, path)
         // On a phone (no hover) always there; else as the pointer comes over the line, or the keyboard to it.
         let reveal = headless::hover_reveal(line, more, also=[menu], always=fn() { more.window_w() < 600.0 })
@@ -296,7 +314,7 @@ fn folder_menu_button(parent : view::View, app : App, path : () -> String) -> vi
     on_press=fn() { app.folder_sheet(SheetKind::FolderActions, path()) },
     flat=true,
     ghost=true,
-    height=28.0,
+    height=lg::button_h,
     pad_x=6.0,
     children=fn(c : view::View) -> Unit {
       ignore(icons::icon_node(c, "more-horizontal", size=15.0, ink=fn() { lg::colors_in(c).content }))
@@ -306,7 +324,8 @@ fn folder_menu_button(parent : view::View, app : App, path : () -> String) -> vi
 
 ///| Below the documents, scrolling with them: the trash, then the workspace's people, the agents' tokens, the way out.
 fn drawer_foot(v : view::View, app : App) -> Unit {
-  v.gap(14.0).padding((0.0, 14.0, 0.0, 4.0))
+  // (12 apart, as the drawer's other sections: the tree's last line keeps 1 of it below its row)
+  v.gap(12.0).padding((0.0, 12.0 - (tree_row_h - tree_row_in_h) / 2.0, 0.0, 4.0))
   ignore(lg::liquid_list_node(
     v,
     fn() {
@@ -528,7 +547,7 @@ fn copy_card(parent : view::View, app : App, value : () -> String, what : String
   parent.box(fn(card : view::View) -> Unit {
     card
     .padding((14.0, 10.0, 6.0, 10.0))
-    .radius(14.0)
+    .radius(lg::r_block)
     .row(true)
     .align_items(view::Along::Start)
     .gap(8.0)
@@ -543,7 +562,7 @@ fn copy_card(parent : view::View, app : App, value : () -> String, what : String
       .words_runs(fn() { [text_mono(value())] }, look=view::WordsLook::of(size, line=size * 1.5))
       .ink(fn() { lg::colors_in(w).content })
     })
-    <lg::Button in={card} flat ghost height={30.0} pad_x={8.0} label="Copy \{what}" on_press=>{
+    <lg::Button in={card} flat ghost height={lg::button_h} pad_x={8.0} label="Copy \{what}" on_press=>{
       ui::clipboard_set(value())
       app.notice.set("\{what} copied.")
     }>
@@ -569,7 +588,7 @@ fn item_row(
     .align_items(view::Along::Middle)
     .gap(8.0)
     .padding((14.0, 9.0, 8.0, 9.0))
-    .radius(14.0)
+    .radius(lg::r_block)
     .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
     row.box(fn(words : view::View) -> Unit {
       words.grow(1.0).shrink(1.0).basis(0.0).min_width(0.0).gap(2.0)
@@ -590,7 +609,7 @@ fn item_row(
       }
     })
     if action != "" {
-      <lg::Button in={row} flat height={28.0} label={action} on_press={on_action} />
+      <lg::Button in={row} flat height={lg::button_h} label={action} on_press={on_action} />
     }
   })
 }
@@ -1190,7 +1209,7 @@ fn DeleteFolderBody(parent : view::View, app~ : App, loc~ : String = "") -> view
 ///| A sheet's footer buttons: concentric with its corner, which is rounder on a phone.
 fn footer_h(f : view::View) -> Double {
   // Read once as the sheet opens (a sheet is not resized across the phone line while it is up).
-  if signals::untracked(fn() { f.window_w() }) < 600.0 { 44.0 } else { 30.0 }
+  if signals::untracked(fn() { f.window_w() }) < 600.0 { 44.0 } else { lg::button_h }
 }
 
 ///| A tall sheet's most height: the window's less a margin.

@@ -268,7 +268,7 @@ fn leading_island(bar : view::View, root : view::View, app : App) -> Unit {
     // The drawer slides over where this island is: it steps aside (never glass over glass).
     v.show(fn() { !app.drawer.get() }, fn(slot : view::View) -> Unit {
       <lg::BarPillGroup in={slot} label="Documents">
-        <lg::Button flat ghost height={30.0} pad_x={7.0} label="Documents" on_press=>{ app.drawer.toggle() }>
+        <lg::Button flat ghost height={lg::button_h} pad_x={7.0} label="Documents" on_press=>{ app.drawer.toggle() }>
           <lg::Icon kind={.Sidebar} size={16.0} />
         </lg::Button>
       </lg::BarPillGroup>
@@ -283,7 +283,7 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
     // Where the drawer would reach it (a narrow window), it steps aside too.
     v.show(fn() { !app.drawer.get() || v.window_w() >= 760.0 }, fn(slot : view::View) -> Unit {
       ignore(lg::BarPillGroup(slot, label="Writing", children=fn(g : view::View) -> Unit {
-        <lg::Button in={g} flat ghost height={30.0} pad_x={7.0} label="Commands" on_press=>{
+        <lg::Button in={g} flat ghost height={lg::button_h} pad_x={7.0} label="Commands" on_press=>{
           app.palette.set(true)
           app.palette_at.set(0)
           app.palette_query.set("")
@@ -302,6 +302,8 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
 ///| Bottom right: how many words, and whether they are saved. Tabular figures, nothing else. Only where there is room
 ///| beside the column: a phone has no margin for it, and no hover.
 fn status_corner(root : view::View, app : App) -> Unit {
+  // (one line: a capsule, round by its height)
+  let status_h = 26.0
   root.show(fn() { root.window_w() >= 760.0 }, fn(c : view::View) -> Unit {
     c.over(true, edges=(None, None, Some(18.0), Some(14.0)))
     let a = chrome_alpha(c, app)
@@ -310,8 +312,10 @@ fn status_corner(root : view::View, app : App) -> Unit {
     .points(false)
     .row(true)
     .gap(14.0)
-    .padding((10.0, 5.0, 10.0, 5.0))
-    .radius(10.0)
+    .align_items(view::Along::Middle)
+    .height(status_h)
+    .padding((10.0, 0.0, 10.0, 0.0))
+    .radius(status_h / 2.0)
     .ground(fn() { paper_of(app.theme.get()).canvas })
     c.box(fn(w : view::View) -> Unit {
       w
@@ -410,12 +414,11 @@ fn typography_button(group : view::View, root : view::View, app : App) -> Unit {
     show_label=false,
     flat=true,
     ghost=true,
-    height=30.0,
+    height=lg::button_h,
     pad_x=7.0,
     content_label=fn() { "Typography and paper" },
     placement=headless::Placement::BelowEnd,
     width=300.0,
-    radius=27.0,
   ))
 }
 
@@ -486,12 +489,11 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
     show_label=false,
     flat=true,
     ghost=true,
-    height=30.0,
+    height=lg::button_h,
     pad_x=7.0,
     content_label=fn() { "Share this document" },
     placement=headless::Placement::BelowEnd,
     width=340.0,
-    radius=26.0,
   ))
 }
 
@@ -532,12 +534,11 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
     show_label=false,
     flat=true,
     ghost=true,
-    height=30.0,
+    height=lg::button_h,
     pad_x=7.0,
     content_label=fn() { "Document actions" },
     placement=headless::Placement::BelowEnd,
     width=280.0,
-    radius=24.0,
   ))
 }
 
@@ -549,10 +550,12 @@ fn share_shown(app : App) -> Bool {
 fn share_content(c : view::View, app : App) -> Unit {
   c.gap(12.0)
   c.box(fn(row : view::View) -> Unit {
-    // The toggle sits in the corner, as far from its top as from its side (concentric with the popover).
+    // The switch on the title's line, in the popover's corner.
     row.row(true).align_items(view::Along::Start).gap(12.0)
+    // (words in from the popover's 12pt track by lg's text inset, clear of its corner; the 28pt switch 2 in, concentric
+    // with it: 12 + 2 + 14 == 28)
     row.box(fn(words : view::View) -> Unit {
-      words.grow(1.0).gap(2.0)
+      words.grow(1.0).gap(2.0).padding((lg::overlay_text_inset, lg::overlay_text_inset, 0.0, 0.0))
       words.box(fn(w : view::View) -> Unit {
         w.words("Public link", look=lg::words_at(14.0, weight=600)).ink(fn() { lg::colors_in(w).content })
       })
@@ -562,7 +565,10 @@ fn share_content(c : view::View, app : App) -> Unit {
         .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
       })
     })
-    <lg::Toggle in={row} on_by=>{app.share_on()} on_change={fn(on : Bool) -> Unit { app.set_shared(on) }} label="Public link" />
+    row.box(fn(sw : view::View) -> Unit {
+      sw.shrink(0.0).margin((0.0, 2.0, 2.0, 0.0))
+      <lg::Toggle in={sw} on_by=>{app.share_on()} on_change={fn(on : Bool) -> Unit { app.set_shared(on) }} label="Public link" />
+    })
   })
   c.show(fn() { share_shown(app) }, fn(links : view::View) -> Unit {
     links.gap(8.0)
@@ -581,8 +587,8 @@ fn share_content(c : view::View, app : App) -> Unit {
   })
   c.box(fn(row : view::View) -> Unit {
     row.row(true).gap(8.0)
-    <lg::Button in={row} flat height={28.0} label="Export .md" on_press=>{ export(app, kozo_core::ExportFormat::Markdown) } />
-    <lg::Button in={row} flat height={28.0} label="Export .zip" on_press=>{ export(app, kozo_core::ExportFormat::Zip) } />
+    <lg::Button in={row} flat height={lg::button_h} label="Export .md" on_press=>{ export(app, kozo_core::ExportFormat::Markdown) } />
+    <lg::Button in={row} flat height={lg::button_h} label="Export .zip" on_press=>{ export(app, kozo_core::ExportFormat::Zip) } />
   })
 }
 
@@ -593,14 +599,21 @@ fn export(app : App, f : kozo_core::ExportFormat) -> Unit {
   }
 }
 
+///| A public link's line: a round copy button `link_row_pad` in from its end.
+let link_row_pad : Double = 6.0
+
+let link_row_h : Double = lg::button_h + 2.0 * link_row_pad
+
 fn link_row(c : view::View, app : App, name : String, url : () -> String) -> Unit {
   c.box(fn(row : view::View) -> Unit {
     row
     .row(true)
     .align_items(view::Along::Middle)
     .gap(8.0)
-    .padding((12.0, 6.0, 6.0, 6.0))
-    .radius(12.0)
+    // (one line holding a round button: a capsule, its button concentric in its end)
+    .height(link_row_h)
+    .padding((16.0, 0.0, link_row_pad, 0.0))
+    .radius(link_row_h / 2.0)
     .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
     row.box(fn(w : view::View) -> Unit {
       w.width(70.0).words(name, look=lg::words_at(12.0, weight=600)).ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
@@ -612,7 +625,7 @@ fn link_row(c : view::View, app : App, name : String, url : () -> String) -> Uni
       .words_runs(fn() { [text::span(display_url(url()), mono=true)] }, look=view::WordsLook::of(12.0, wrap=false))
       .ink(fn() { lg::colors_in(w).content })
     })
-    <lg::Button in={row} flat ghost height={28.0} pad_x={8.0} label="Copy \{name} link" on_press=>{
+    <lg::Button in={row} flat ghost height={lg::button_h} pad_x={(lg::button_h - 14.0) / 2.0} label="Copy \{name} link" on_press=>{
       ui::clipboard_set(url())
       app.notice.set("Link copied.")
     }>
