@@ -1,0 +1,243 @@
+// The page as one editing surface: a selection dragged across blocks (paragraphs, a heading, a rule, a list, code),
+// copied as Markdown, deleted, typed and pasted over, each one undo step; Shift and a click or an arrow extending it;
+// the arrows going up and down across blocks where the caret was; ⌘A over 200 blocks.
+
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+///| The rect of block `i`'s words on the page (a rule's or a media frame's own).
+fn rect_of_block(app : App, i : Int) -> (Double, Double, Double, Double) {
+  match app.doc_surface.block_rect(app.key(app.doc.blocks[i].id)) {
+    Some(r) => r
+    None => {
+      debug_assert(false, "block \{i} not on the page")
+      (0.0, 0.0, 0.0, 0.0)
+    }
+  }
+}
+
+///| A point `dx` into the middle line of block `i`'s words.
+fn into_block(app : App, i : Int, dx : Double) -> (Double, Double) {
+  let (x, y, _, h) = rect_of_block(app, i)
+  (x + dx, y + h / 2.0)
+}
+
+///| Long enough after the last press that the next is no double click.
+fn pause(t : ui::Tester) -> Unit {
+  t.frames(40, ms=16.0)
+}
+
+fn sel_ends(app : App) -> (kozo_core::Caret, kozo_core::Caret) {
+  app.doc.sel().ordered()
+}
+
+test "a mouse dragged down across three paragraphs selects across them; ⌘C copies them, Backspace joins, ⌘Z gives them back" {
+  let md = "Alpha first paragraph\n\nBeta second paragraph\n\nGamma third paragraph\n\nDelta fourth paragraph\n"
+  let (t, app) = writing(md)
+  pause(t)
+  let (x0, y0) = into_block(app, 0, 38.0)
+  let (x3, y3) = into_block(app, 3, 52.0)
+  t.drag(x0, y0, x3, y3, steps=8)
+  t.frames(2)
+  let s = app.doc.sel()
+  debug_assert(s.anchor.block == 0 && s.head.block == 3, "dragged from block 0 to 3: \{s.anchor.block}..\{s.head.block}")
+  debug_assert(s.anchor.offset > 0 && s.head.offset > 0, "from inside the first to inside the last")
+  debug_assert(app.doc_surface.focused(), "the page has the focus")
+  // The surface's selection is the document's.
+  match app.doc_sel.untracked() {
+    Some(ds) => debug_assert(ds.anchor.block == app.key(app.doc.blocks[0].id) && ds.focus.block == app.key(app.doc.blocks[3].id), "the surface's")
+    None => debug_assert(false, "the surface has a selection")
+  }
+  lg::assert_apple_ui(t, label="kozo_selection_drag")
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  let copied = t.clipboard()
+  let a = s.anchor.offset
+  let h = s.head.offset
+  let want = "Alpha first paragraph".slice(a, 21) + "\n\nBeta second paragraph\n\nGamma third paragraph\n\n" + "Delta fourth paragraph".slice(0, h)
+  debug_assert(copied == want, "copied: \{copied}")
+  t.key(ui::key_code_backspace)
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 1, "joined into one: \{app.doc.blocks.length()}")
+  debug_assert(app.doc.blocks[0].text() == "Alpha first paragraph".slice(0, a) + "Delta fourth paragraph".slice(h, 22), app.doc.blocks[0].text())
+  debug_assert(app.doc.caret == kozo_core::Caret::{ block: 0, offset: a }, "the caret at the seam")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(2)
+  debug_assert(app.doc.to_markdown() == md, "one ⌘Z gives back all four: \{app.doc.to_markdown()}")
+  debug_assert(app.doc.sel() == s, "and the selection")
+  // Typing goes on where the caret is after the undo: over the selection, as one step.
+  t.type_text("X")
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 1 && app.doc.blocks[0].text().contains("X"), app.doc.blocks[0].text())
+  t.dispose()
+}
+
+test "a mouse dragged up across paragraphs selects them backwards: the anchor where it started" {
+  let (t, app) = writing("One alpha\n\nTwo beta\n\nThree gamma\n")
+  pause(t)
+  let (x2, y2) = into_block(app, 2, 40.0)
+  let (x0, y0) = into_block(app, 0, 20.0)
+  t.drag(x2, y2, x0, y0, steps=8)
+  t.frames(2)
+  let s = app.doc.sel()
+  debug_assert(s.anchor.block == 2 && s.head.block == 0, "backwards: \{s.anchor.block}..\{s.head.block}")
+  debug_assert(app.doc.caret == s.head, "the caret where the drag ended")
+  t.key(ui::key_of_char('x'), mods=ui::mod_cmd)
+  t.frames(2)
+  debug_assert(t.clipboard().contains("\n\nTwo beta\n\n"), "cut: \{t.clipboard()}")
+  debug_assert(app.doc.blocks.length() == 1, "cut joins: \{app.doc.blocks.length()}")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 3 && app.doc.sel() == s, "⌘Z: the blocks and the selection")
+  t.dispose()
+}
+
+test "a drag across a heading, words, a rule, a list and code: copied in their kinds, replaced by typing in one step" {
+  let md = "# Title words\n\nAlpha paragraph here\n\n---\n\n- item one\n- item two\n\n```\nlet code = 1\n```\n\nOmega\n"
+  let (t, app) = writing(md)
+  pause(t)
+  let (x0, y0) = into_block(app, 0, 50.0)
+  let (x5, y5) = into_block(app, 5, 40.0)
+  t.drag(x0, y0, x5, y5, steps=10)
+  t.frames(2)
+  let (lo, hi) = sel_ends(app)
+  debug_assert(lo.block == 0 && hi.block == 5, "heading to code: \{lo.block}..\{hi.block}")
+  lg::assert_apple_ui(t, label="kozo_selection_kinds")
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  let copied = t.clipboard()
+  debug_assert(copied.contains("\n\nAlpha paragraph here\n\n---\n\n- item one\n- item two\n\n```\nlet"), "copied in their kinds: \{copied}")
+  debug_assert(copied == app.doc.selected_markdown(), "the document's Markdown")
+  t.type_text("Z")
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 2, "one block and Omega: \{app.doc.blocks.length()}")
+  debug_assert(app.doc.blocks[0].block is kozo_core::Block::Heading(1, _), "the first keeps its kind")
+  debug_assert(app.doc.blocks[0].text().contains("Z"), app.doc.blocks[0].text())
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(2)
+  debug_assert(app.doc.to_markdown() == md, "one ⌘Z gives back every kind: \{app.doc.to_markdown()}")
+  // A click on the rule selects it whole; Backspace takes it.
+  pause(t)
+  let (rx, ry, rw, rh) = rect_of_block(app, 2)
+  t.tap(rx + rw / 2.0, ry + rh / 2.0)
+  t.frames(2)
+  let (rlo, rhi) = sel_ends(app)
+  debug_assert(rlo == kozo_core::Caret::{ block: 2, offset: 0 } && rhi == kozo_core::Caret::{ block: 2, offset: 1 }, "the rule selected")
+  t.key(ui::key_code_backspace)
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 6 && !(app.doc.blocks[2].block is kozo_core::Block::Divider), "the rule taken")
+  t.dispose()
+}
+
+test "Shift and a click, Shift and the arrows extend the selection across blocks; up and down keep the caret's place" {
+  let long = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty"
+  let (t, app) = writing("First short\n\n\{long}\n\n\{long}\n\nLast short\n")
+  pause(t)
+  // Shift and a click: from the caret (the first block's end) to the click.
+  t.hold_mods(ui::mod_shift_key)
+  let (x2, y2) = into_block(app, 2, 120.0)
+  t.tap(x2, y2)
+  t.hold_mods(0)
+  t.frames(2)
+  let s = app.doc.sel()
+  debug_assert(s.anchor == kozo_core::Caret::{ block: 0, offset: 11 } && s.head.block == 2 && s.head.offset > 0, "shift-click: \{s.head.block}:\{s.head.offset}")
+  // Shift and the arrow: on into the next block.
+  pause(t)
+  app.doc.set_caret(0, 100)
+  app.sync_sel()
+  t.frames(1)
+  t.key(ui::key_code_right, mods=ui::mod_shift_key)
+  debug_assert(app.doc.sel() == kozo_core::Selection::{ anchor: kozo_core::Caret::{ block: 0, offset: 11 }, head: kozo_core::Caret::{ block: 1, offset: 0 } }, "shift-right crosses the block's end")
+  t.key(ui::key_code_down, mods=ui::mod_shift_key)
+  let down = app.doc.sel()
+  debug_assert(down.anchor == kozo_core::Caret::{ block: 0, offset: 11 } && down.head.block >= 1 && down.head.offset > 0, "shift-down extends")
+  // Down from where a click put the caret on the first line: through the long block's lines and into the next, at
+  // about the same place.
+  pause(t)
+  let (x1, y1, _, _) = rect_of_block(app, 1)
+  t.tap(x1 + 260.0, y1 + 8.0)
+  t.frames(1)
+  debug_assert(app.doc.caret.block == 1 && app.doc.caret.offset > 20, "clicked into the first line: \{app.doc.caret.offset}")
+  let x_start = match app.doc_surface.caret_rect() {
+    Some(r) => r.0
+    None => 0.0
+  }
+  let mut steps = 0
+  while app.doc.caret.block == 1 && steps < 20 {
+    t.key(ui::key_code_down)
+    steps += 1
+  }
+  t.frames(1)
+  debug_assert(app.doc.caret.block == 2 && app.doc.caret.offset > 0, "down into the next block: \{app.doc.caret.block}:\{app.doc.caret.offset}")
+  let x_now = match app.doc_surface.caret_rect() {
+    Some(r) => r.0
+    None => -100.0
+  }
+  debug_assert((x_now - x_start).abs() < 24.0, "where it was across: \{x_start} → \{x_now}")
+  t.key(ui::key_code_up)
+  t.frames(1)
+  debug_assert(app.doc.caret.block == 1 && app.doc.caret.offset > 60, "up back into the last line of the one before: \{app.doc.caret.offset}")
+  lg::assert_apple_ui(t, label="kozo_selection_keys")
+  t.dispose()
+}
+
+test "200 blocks: ⌘A selects them all and ⌘C copies every word; the caret's block scrolled away takes typing, nothing lost" {
+  let md = long_md(200)
+  let (t, app) = writing(md)
+  t.key(ui::key_of_char('a'), mods=ui::mod_cmd)
+  t.frames(2)
+  let (lo, hi) = sel_ends(app)
+  debug_assert(lo == kozo_core::Caret::{ block: 0, offset: 0 } && hi.block == 199, "all: \{hi.block}")
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  debug_assert(t.clipboard() == md.slice(0, md.length() - 1), "every word copied: \{t.clipboard().length()} of \{md.length()}")
+  lg::assert_apple_ui(t, label="kozo_selection_all_200")
+  // The caret in the first block, scrolled far away by the wheel: typing brings it back, every key in it.
+  app.doc.set_caret(0, 0)
+  app.settle()
+  t.frames(3)
+  for _ in 0..<6 {
+    t.wheel(720.0, 450.0, 2000.0)
+    t.frames(6)
+  }
+  debug_assert(!app.row_made(app.doc.blocks[0].id), "scrolled away")
+  debug_assert(app.doc_surface.focused(), "the focus kept while it is away")
+  t.type_text("a")
+  t.type_text("b")
+  t.type_text("c")
+  t.frames(8)
+  debug_assert(app.doc.blocks[0].text().starts_with("abcParagraph 0"), "typed in, nothing lost: \{app.doc.blocks[0].text()}")
+  debug_assert(app.row_made(app.doc.blocks[0].id) && app.doc_surface.focused(), "brought back, still focused")
+  debug_assert(t.scroll_faults().length() == 0, "scrolls cleanly")
+  t.dispose()
+}
+
+test "lines pasted over a selection across blocks: one step, the new blocks set apart by a paragraph space" {
+  let (t, app) = writing("Alpha first\n\nBeta second\n\nGamma third\n")
+  pause(t)
+  let (x0, y0) = into_block(app, 0, 36.0)
+  let (x2, y2) = into_block(app, 2, 40.0)
+  t.drag(x0, y0, x2, y2, steps=8)
+  t.frames(2)
+  let s = app.doc.sel()
+  debug_assert(s.anchor.block == 0 && s.head.block == 2, "selected across")
+  t.paste("新第一段\n新第二段")
+  t.frames(4)
+  debug_assert(app.doc.blocks.length() == 2, "two blocks: \{app.doc.blocks.length()}")
+  debug_assert(app.doc.blocks[0].text().ends_with("新第一段") && app.doc.blocks[1].text().starts_with("新第二段"), "\{app.doc.blocks[0].text()}|\{app.doc.blocks[1].text()}")
+  let r0 = rect_of_block(app, 0)
+  let r1 = rect_of_block(app, 1)
+  let line = type_of(app.font.untracked()).line
+  let gap = r1.1 - (r0.1 + r0.3)
+  debug_assert(gap >= line * 0.8, "a paragraph space between them: \{gap} under \{line * 0.8}")
+  t.type_text("!")
+  t.frames(2)
+  debug_assert(app.doc.blocks[1].text().starts_with("新第二段!"), "typing goes on after the pasted words: \{app.doc.blocks[1].text()}")
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(2)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(2)
+  debug_assert(app.doc.blocks.length() == 3 && app.doc.blocks[1].text() == "Beta second", "the paste undone in one step")
+  debug_assert(app.doc.sel() == s, "the selection back")
+  lg::assert_apple_ui(t, label="kozo_selection_paste")
+  t.dispose()
+}

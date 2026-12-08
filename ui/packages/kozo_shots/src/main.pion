@@ -189,6 +189,16 @@ fn pasted_lines(app : kozo_ui::App) -> Unit {
   app.settle()
 }
 
+///| A selection dragged from inside a heading, across two paragraphs, into a list: one selection across blocks, in the
+///| accent's tint, the page focused.
+fn cross_selection(app : kozo_ui::App) -> Unit {
+  app.doc.load(
+    "# 跨段选择 Selecting across blocks\n\n第一段：从标题中间一直拖到列表里，选区跨过段落、标题与列表，一步复制、删除或替换。\n\nA second paragraph in English sits between them, selected whole, line after line of it.\n\n- 列表第一项 the first item\n- 列表第二项 the second item\n\n最后一段不在选区里。The last paragraph is left out.\n",
+  )
+  app.doc.set_selection(kozo_core::Caret::{ block: 0, offset: "# 跨段".length() }, kozo_core::Caret::{ block: 4, offset: "列表第二项".length() })
+  app.settle()
+}
+
 fn shot(
   name : String,
   w : Double,
@@ -322,6 +332,7 @@ fn shots() -> Array[Shot] {
   out.push(shot("paragraphs-Light-Serif", 1440.0, 900.0, light, serif, set=writing_rhythm))
   out.push(shot("paragraphs-Dark-Sans", 1440.0, 900.0, dark, sans, set=writing_rhythm))
   out.push(shot("pasted-lines-Light-Sans", 1440.0, 900.0, light, sans, set=pasted_lines))
+  out.push(shot("cross-block-selection-Light-Sans", 1440.0, 900.0, light, sans, set=cross_selection))
   out.push(shot("document-menu", 1440.0, 900.0, light, serif, set=fn(app) { app.doc_menu.set(true) }))
   out.push(shot("phone-document-menu", 390.0, 844.0, dark, sans, set=fn(app) { app.doc_menu.set(true) }))
   out.push(shot("palette", 1440.0, 900.0, light, serif, script="wait 300\nkey cmd+k\nwait 600\ntype font\nwait 900"))
