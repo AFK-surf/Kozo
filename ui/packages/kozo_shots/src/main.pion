@@ -476,6 +476,26 @@ fn shots() -> Array[Shot] {
   }
   out.push(shot("split-view-desktop", 1440.0, 900.0, light, serif, seed=seed_split, set=open_split_shot))
   out.push(shot("split-view-writing", 1440.0, 900.0, light, serif, seed=seed_split, set=open_split_writing))
+  // PR #41: AFFiNE-style docked desktop sidebar (Light / Dark / Sepia), sidebar + split view,
+  // workspace switcher popover, visual Move Document folder picker (Light & Dark), and mobile drawer.
+  out.push(shot("pr41-sidebar-light", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree))
+  out.push(shot("pr41-sidebar-dark", 1440.0, 900.0, dark, sans, seed=seed_folders, set=open_tree))
+  out.push(shot("pr41-sidebar-sepia", 1440.0, 900.0, sepia, serif, seed=seed_folders, set=open_tree))
+  out.push(shot("pr41-sidebar-split-light", 1440.0, 900.0, light, serif, seed=seed_split, set=fn(app) {
+    app.drawer.set(true)
+    app.open_split(path="notes/on-quiet-tools.md")
+    app.focus_pane(1)
+  }))
+  out.push(shot("pr41-ws-switcher-light", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, later=fn(app) {
+    app.ws_menu.set(true)
+  }))
+  out.push(shot("pr41-move-picker-light", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, later=fn(app) {
+    app.open_sheet(kozo_ui::SheetKind::Move)
+  }))
+  out.push(shot("pr41-move-picker-dark", 1440.0, 900.0, dark, sans, seed=seed_folders, set=open_tree, later=fn(app) {
+    app.open_sheet(kozo_ui::SheetKind::Move)
+  }))
+  out.push(shot("pr41-mobile-drawer-light", 390.0, 844.0, light, sans, seed=seed_folders, set=open_tree))
   out
 }
 

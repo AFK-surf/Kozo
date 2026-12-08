@@ -270,6 +270,17 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   up.fire('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'c.png', type: 'image/png' }] } });
   const ansC = await up.until((x) => x.upload === 'c.png');
   check('drop upload freezes current route (ws, target_path)', [ansC.ws, ansC.uid, ansC.target_path], ['ws_2', 0, 'notes/right.md']);
+
+  // kozo.pick_import opens a native file input filtered to Markdown & ZIP and imports selected files.
+  const imp = pageOf({
+    fetched: async (path, init) => reply(201, JSON.stringify({ path, body: init.body })),
+  });
+  imp.tell('kozo.pick_import', 'ws_personal');
+  check('pick_import creates multiple .md/.markdown/.zip input', [imp.inputs.length, imp.inputs[0].multiple, imp.inputs[0].accept], [1, true, '.md,.markdown,.zip']);
+  imp.inputs[0].files = [{ name: 'note.md', type: 'text/markdown', async text() { return '# Hello\n'; } }];
+  imp.inputs[0].onchange();
+  const ansImp = await imp.until((x) => x.import === 'note.md');
+  check('pick_import sends import.markdown for chosen file', [ansImp.ws, ansImp.status], ['ws_personal', 201]);
 }
 
 // --- sw.js ---

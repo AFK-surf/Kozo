@@ -72,6 +72,9 @@ fn main() -> Unit {
     let uid = app.begin_upload()
     hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
   }
+  app.pick_import.v = fn() {
+    hostapi::app_tell("kozo.pick_import", app.workspace.untracked())
+  }
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.pending_invite.v = hostapi::app_said("kozo.invite")
   let initial_route = hostapi::app_said("kozo.route")

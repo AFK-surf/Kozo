@@ -658,6 +658,216 @@ pub fn FolderTree::first_doc(self : FolderTree, folder : String) -> Option[DocMe
   None
 }
 
+///| One row in the visual folder picker (Move document / Move folder): either a folder or a pagination row (`is_more`).
+#derive(Eq)
+pub struct FolderPickerRow {
+  pub path : String
+  pub name : String
+  pub depth : Int
+  pub expanded : Bool
+  pub loaded : Bool
+  pub loading : Bool
+  pub has_children : Bool
+  pub is_more : Bool
+}
+
+///| Builds the destination folder list for the visual folder picker: `Workspace root` (`""`) first, then known
+///| folders in hierarchical order (or filtered flat by `query`). Any folder equal to or below `exclude_prefix` is
+///| omitted so a folder can never be moved into itself or its descendants.
+pub fn FolderTree::folder_rows(
+  self : FolderTree,
+  exclude_prefix~ : String = "",
+  query~ : String = "",
+) -> Array[FolderPickerRow] {
+  let excluded = fn(p : String) -> Bool {
+    exclude_prefix != "" && (p == exclude_prefix || p.starts_with(exclude_prefix + "/"))
+  }
+  let words : Array[String] = []
+  for w in ascii_lower(trim(query)).split(" ") {
+    if w != "" {
+      words.push(w)
+    }
+  }
+  let out : Array[FolderPickerRow] = []
+  if words.length() > 0 {
+    let holds = fn(hay : String) -> Bool {
+      for w in words {
+        if !hay.contains(w) {
+          return false
+        }
+      }
+      true
+    }
+    if holds("workspace root") {
+      out.push(FolderPickerRow::{
+        path: "",
+        name: "Workspace root",
+        depth: 0,
+        expanded: true,
+        loaded: true,
+        loading: false,
+        has_children: false,
+        is_more: false,
+      })
+    }
+    let seen : Map[String, Bool] = Map::new()
+    let found : Array[FolderMeta] = []
+    for k in self.nodes.keys() {
+      match self.nodes.get(k) {
+        Some(n) => {
+          for f in n.folders {
+            if !seen.contains(f.path) && !excluded(f.path) && holds(ascii_lower(f.path)) {
+              seen.set(f.path, true)
+              found.push(f)
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    // Insertion sort by path (folder count in loaded nodes is small; deterministic byte order).
+    for i in 1..<found.length() {
+      let mut j = i
+      while j > 0 && compare_paths(found[j - 1].path, found[j].path) > 0 {
+        found.swap(j - 1, j)
+        j -= 1
+      }
+    }
+    for f in found {
+      let child = self.nodes.get(f.path)
+      let (expanded, loaded, loading, has_children) = match child {
+        Some(c) => (c.expanded, c.loaded, c.loading, !c.loaded || c.folders.length() > 0)
+        None => (false, false, false, true)
+      }
+      out.push(FolderPickerRow::{ path: f.path, name: f.path, depth: 0, expanded, loaded, loading, has_children, is_more: false })
+    }
+    // Keep pagination reachable while filtering if any loaded folder (preferring root) still has unloaded pages.
+    let mut more_node : Option[(String, Bool)] = None
+    match self.nodes.get("") {
+      Some(r) if r.has_more => more_node = Some(("", r.loading))
+      _ => {
+        for k in self.nodes.keys() {
+          match self.nodes.get(k) {
+            Some(n) if n.has_more => {
+              match more_node {
+                None => more_node = Some((k, n.loading))
+                Some((best, _)) => if compare_paths(k, best) < 0 { more_node = Some((k, n.loading)) }
+              }
+            }
+            _ => ()
+          }
+        }
+      }
+    }
+    match more_node {
+      Some((mp, loading)) =>
+      out.push(FolderPickerRow::{
+        path: mp,
+        name: if loading { "Loading…" } else { "Show more folders…" },
+        depth: 0,
+        expanded: false,
+        loaded: false,
+        loading,
+        has_children: false,
+        is_more: true,
+      })
+      None => ()
+    }
+    return out
+  }
+  let root = self.nodes.get("")
+  let (root_loaded, root_loading, root_children) = match root {
+    Some(r) => (r.loaded, r.loading, r.folders.length() > 0)
+    None => (false, false, false)
+  }
+  out.push(FolderPickerRow::{
+    path: "",
+    name: "Workspace root",
+    depth: 0,
+    expanded: true,
+    loaded: root_loaded,
+    loading: root_loading,
+    has_children: root_children,
+    is_more: false,
+  })
+  self.walk_picker_folders("", 1, excluded, out)
+  out
+}
+
+fn FolderTree::walk_picker_folders(
+  self : FolderTree,
+  folder : String,
+  depth : Int,
+  excluded : (String) -> Bool,
+  out : Array[FolderPickerRow],
+) -> Unit {
+  let n = match self.nodes.get(folder) {
+    Some(n) => n
+    None => return
+  }
+  for f in n.folders {
+    if excluded(f.path) {
+      continue
+    }
+    let child = self.nodes.get(f.path)
+    let (expanded, loaded, loading, has_children) = match child {
+      Some(c) => (c.expanded, c.loaded, c.loading, !c.loaded || c.folders.length() > 0)
+      None => (false, false, false, true)
+    }
+    out.push(FolderPickerRow::{ path: f.path, name: f.name, depth, expanded, loaded, loading, has_children, is_more: false })
+    if expanded {
+      self.walk_picker_folders(f.path, depth + 1, excluded, out)
+    }
+  }
+  if n.has_more {
+    out.push(FolderPickerRow::{
+      path: folder,
+      name: if n.loading { "Loading…" } else { "Show more folders…" },
+      depth,
+      expanded: false,
+      loaded: false,
+      loading: n.loading,
+      has_children: false,
+      is_more: true,
+    })
+  }
+}
+
+///| Best known title for a document path (learned title, loaded DocMeta title, else file stem).
+pub fn FolderTree::doc_title(self : FolderTree, path : String) -> String {
+  match self.titles.get(path) {
+    Some(t) if t != "" => return t
+    _ => ()
+  }
+  match self.nodes.get(folder_of(path)) {
+    Some(n) => {
+      for d in n.docs {
+        if d.path == path && d.title != "" {
+          return d.title
+        }
+      }
+    }
+    None => ()
+  }
+  stem_of(path)
+}
+
+///| Composes a workspace-relative document path from a destination folder (`""` for root) and a file stem
+///| (without directory separators). Strips a trailing `.md` case-insensitively and rejects empty, leading-dot,
+///| or slash-containing stems.
+pub fn compose_doc_path(folder : String, stem : String) -> String {
+  let s = trim(stem)
+  if s == "" || s.contains("/") || s.starts_with(".") {
+    return ""
+  }
+  let base = if ascii_lower(s).ends_with(".md") { s.slice(0, s.length() - 3) } else { s }
+  if base == "" || base.starts_with(".") {
+    return ""
+  }
+  let file = base + ".md"
+  if folder == "" { file } else { folder + "/" + file }
+}
+
 ///| What a list shows of `count` rows of `row_h` points in a window `view_h` tall scrolled to `top`, with `extra` rows
 ///| above and below: `(first, past_last)`. The drawer's list itself is Invar's (`View::list_reused`, windowed the same
 ///| way); this is the arithmetic, tested on its own.

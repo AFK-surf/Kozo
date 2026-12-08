@@ -357,11 +357,11 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::FolderPage(ws, folder, cursor, folders, metas(v), s(v, "next_cursor"), b(v, "has_more"))]
     }
-    ApiCmd::CreateFolder(ws, _) =>
-    with_obj(cmd, v, "folder", fn(f) { ApiEvent::FolderCreated(ws, FolderMeta::{ path: s(f, "path"), name: s(f, "name") }) })
-    ApiCmd::MoveFolder(ws, from, to) => {
+    ApiCmd::CreateFolder(ws, _, n) =>
+    with_obj(cmd, v, "folder", fn(f) { ApiEvent::FolderCreated(ws, FolderMeta::{ path: s(f, "path"), name: s(f, "name") }, n) })
+    ApiCmd::MoveFolder(ws, from, to, n) => {
       let at = s(v, "to")
-      [ApiEvent::FolderMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at })]
+      [ApiEvent::FolderMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at }, n)]
     }
     ApiCmd::DeleteFolder(ws, p, _) => [ApiEvent::FolderDeleted(ws, p)]
     ApiCmd::ListTrash(ws) => {
@@ -392,9 +392,9 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
     ApiCmd::EditDoc(_, _, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d), 0) })
     ApiCmd::CreateDoc(ws, _, _, k) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(ws, doc_meta_of(d), k) })
-    ApiCmd::MoveDoc(ws, from, to) => {
+    ApiCmd::MoveDoc(ws, from, to, n) => {
       let at = s(v, "to")
-      [ApiEvent::DocMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at })]
+      [ApiEvent::DocMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at }, n)]
     }
     ApiCmd::TrashDoc(ws, p) => [ApiEvent::DocTrashed(ws, p)]
     ApiCmd::RestoreDoc(_, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocRestored(doc_meta_of(d)) })
@@ -483,7 +483,7 @@ pub fn decode_sse(ws : String, event : String, data : String) -> Option[ApiEvent
     "doc.changed" => Some(ApiEvent::DocChanged(ws, s(v, "path"), s(v, "rev")))
     "doc.moved" => Some(ApiEvent::PathMoved(ws, s(v, "from"), s(v, "to")))
     "doc.deleted" => Some(ApiEvent::DocTrashed(ws, s(v, "path")))
-    "folder.moved" => Some(ApiEvent::FolderMoved(ws, s(v, "from"), s(v, "to")))
+    "folder.moved" => Some(ApiEvent::FolderMoved(ws, s(v, "from"), s(v, "to"), 0))
     "folder.deleted" => Some(ApiEvent::FolderDeleted(ws, s(v, "path")))
     "workspace.changed" => Some(ApiEvent::WorkspaceChanged(ws))
     _ => None

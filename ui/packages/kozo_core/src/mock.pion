@@ -558,7 +558,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::Docs(ws, out)]
     }
     ApiCmd::ListFolder(ws, folder, cursor, limit) => self.list_folder(ws, folder, cursor, limit)
-    ApiCmd::CreateFolder(ws, path) => {
+    ApiCmd::CreateFolder(ws, path, n) => {
       let p = self.folder_path(ws, path)
       if p == "" || p.starts_with(".") || p.contains("/.") || p == "assets" {
         return [ApiEvent::Failed(cmd.name(), "not a folder of documents: \{path}")]
@@ -567,9 +567,9 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         return [ApiEvent::Failed(cmd.name(), "a folder is already there: \{p}")]
       }
       self.folders_of(ws).push(p)
-      [ApiEvent::FolderCreated(ws, FolderMeta::{ path: p, name: base_of(p) })]
+      [ApiEvent::FolderCreated(ws, FolderMeta::{ path: p, name: base_of(p) }, n)]
     }
-    ApiCmd::MoveFolder(ws, from, to) => {
+    ApiCmd::MoveFolder(ws, from, to, n) => {
       let dest = self.folder_path(ws, to)
       if !self.has_folder(ws, from) {
         return [ApiEvent::Failed(cmd.name(), "no such folder")]
@@ -597,7 +597,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
           self.shares[i] = Share::{ token: sh.token, path: rebase_path(sh.path, from, dest), url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }
         }
       }
-      [ApiEvent::FolderMoved(ws, from, dest)]
+      [ApiEvent::FolderMoved(ws, from, dest, n)]
     }
     ApiCmd::DeleteFolder(ws, path, recursive) => {
       if !self.has_folder(ws, path) {
@@ -713,7 +713,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false, trash_name: "" })
       [ApiEvent::DocCreated(ws, m, k)]
     }
-    ApiCmd::MoveDoc(ws, from, to) => {
+    ApiCmd::MoveDoc(ws, from, to, n) => {
       let i = self.live_at(ws, from)
       let mut target = trim(to)
       if target == "" || target.ends_with("/") {
@@ -731,7 +731,7 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       let list = self.docs_of(ws)
       let d = list[i]
       list[i] = MockDoc::{ meta: d.meta.at(target), body: d.body, trashed: false, trash_name: "" }
-      [ApiEvent::DocMoved(ws, from, target)]
+      [ApiEvent::DocMoved(ws, from, target, n)]
     }
     ApiCmd::TrashDoc(ws, path) => {
       let i = self.live_at(ws, path)

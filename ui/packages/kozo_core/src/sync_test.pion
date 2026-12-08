@@ -383,7 +383,7 @@ test "case 5: moved on the server while edited offline: the words go to a new do
   d.offline()
   d.typed(e, "离线写的\n")
   server.net = true
-  ignore(server.handle(ApiCmd::MoveDoc(ws1, "a.md", "b.md")))
+  ignore(server.handle(ApiCmd::MoveDoc(ws1, "a.md", "b.md", 0)))
   d.online()
   is_body("recovered", on_server(server, "a-recovered.md"), "离线写的\n")
   debug_assert(on_server(server, "b.md").starts_with("第一段\n"), "the moved one")
@@ -631,7 +631,7 @@ test "case 10: the write landed at the old path, folder.moved comes before its a
   // It lands; the folder moves with it; the news of that is here first.
   let answer = server.handle(d.held[0])
   d.held.clear()
-  ignore(server.handle(ApiCmd::MoveFolder(ws1, "old", "new")))
+  ignore(server.handle(ApiCmd::MoveFolder(ws1, "old", "new", 0)))
   d.sync.folder_moved(ws1, "old", "new")
   d.run()
   debug_assert(e.path == "new/a.md" && d.sync.sending(e), "followed, the write still out")
@@ -657,7 +657,7 @@ test "case 10: typed on, and the answer lost altogether: still no copy" {
   server.deaf = true
   d.push(e)
   server.deaf = false
-  ignore(server.handle(ApiCmd::MoveFolder(ws1, "old", "new")))
+  ignore(server.handle(ApiCmd::MoveFolder(ws1, "old", "new", 0)))
   d.sync.folder_moved(ws1, "old", "new")
   d.typed(e, "改过，同一行又改\n")
   d.online()
@@ -1001,8 +1001,8 @@ test "400 random days: offline, lost answers, restarts, two pages, others writin
           server.net = true
           server.deaf = false
           let (from, to) = if next(2) == 0 { ("old", "new") } else { ("new", "old") }
-          match server.handle(ApiCmd::MoveFolder(ws1, from, to))[0] {
-            ApiEvent::FolderMoved(_, _, _) => {
+          match server.handle(ApiCmd::MoveFolder(ws1, from, to, 0))[0] {
+            ApiEvent::FolderMoved(_, _, _, _) => {
               log.write_string(" folder:\{from}>\{to}")
               for x in desks {
                 if next(3) > 0 {

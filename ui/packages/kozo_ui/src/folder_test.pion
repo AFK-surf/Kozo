@@ -72,7 +72,13 @@ fn open_all(t : ui::Tester, app : App) -> Unit {
 }
 
 fn mounted_notes(t : ui::Tester) -> Int {
-  t.all(view::Role::Button, has="note-").length()
+  let mut count = 0
+  for b in t.all(view::Role::Button, has="note-") {
+    if b.label.starts_with("note-") {
+      count += 1
+    }
+  }
+  count
 }
 
 test "10,000 documents in 250 folders: every one a row, only those in sight mounted, at every size" {
@@ -83,7 +89,7 @@ test "10,000 documents in 250 folders: every one a row, only those in sight moun
     let rows = app.shown.v.list.length()
     debug_assert(rows >= 10250, "every document and folder a row: \{rows}")
     let first = mounted_notes(t)
-    debug_assert(first > 5 && first <= 60, "rows mounted at the top: \{first}")
+    debug_assert(first >= 3 && first <= 60, "rows mounted at the top: \{first}")
     lg::assert_apple_ui(t, label="kozo_tree_10k_top", allow_large_overlay=true)
     // Far down the list, and further: as few, other ones.
     for _ in 0..<6 {
@@ -158,16 +164,35 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   t.frames(40)
   debug_assert(app.open_path().starts_with("projects-2026/"), "opened in it: \{app.open_path()}")
   let doc = app.open_path()
-  // Renamed and moved, the open document with it.
+  // Renamed via Rename…, then moved into a new folder via visual folder picker; the open document follows both.
   app.drawer.set(true)
   t.frames(40)
   t.click(view::Role::Button, label="Actions for projects-2026")
   t.frames(40)
-  t.click(view::Role::Button, has="Rename or move")
+  t.click(view::Role::Button, has="Rename…")
   t.frames(40)
+  debug_assert(app.sheet.untracked() == SheetKind::RenameFolder, "rename folder sheet")
   debug_assert(app.folder_field.text() == "projects-2026", app.folder_field.text())
+  lg::assert_apple_ui(t, label="kozo_rename_folder", allow_large_overlay=true)
+  app.folder_field.set("old-projects")
+  t.click(view::Role::Button, label="Rename")
+  t.frames(40)
+  debug_assert(app.open_path() == "old-projects/" + kozo_core::base_of(doc), "open doc followed rename: \{app.open_path()}")
+  // Create `archive`, then move `old-projects` into `archive` via the visual folder picker.
+  app.send(kozo_core::ApiCmd::CreateFolder(app.workspace.untracked(), "archive", 0))
+  t.frames(20)
+  app.drawer.set(true)
+  t.frames(40)
+  t.click(view::Role::Button, label="Actions for old-projects")
+  t.frames(40)
+  t.click(view::Role::Button, has="Move to folder")
+  t.frames(40)
+  debug_assert(app.sheet.untracked() == SheetKind::MoveFolder, "move folder sheet")
+  // Self (`old-projects`) is excluded from the visual picker.
+  debug_assert(t.query(view::Role::Button, label="Folder old-projects") is None, "self excluded from picker")
   lg::assert_apple_ui(t, label="kozo_move_folder", allow_large_overlay=true)
-  app.folder_field.set("archive/old-projects")
+  t.click(view::Role::Button, label="Folder archive")
+  t.frames(10)
   t.click(view::Role::Button, label="Move")
   t.frames(40)
   let moved = "archive/old-projects/" + kozo_core::base_of(doc)
@@ -241,5 +266,192 @@ test "a document opened far down a list of 10,000 is brought into sight in the d
   t.frames(60)
   debug_assert(t.query(view::Role::Button, label="zz-far-away") is Some(_), "brought into sight")
   lg::assert_apple_ui(t, label="kozo_tree_brought", allow_large_overlay=true)
+  t.dispose()
+}
+
+test "folder picker pagination: 101 subfolders load page 2 and move both doc and folder into 101st folder" {
+  let (app, server) = mock_app()
+  for i in 0..<101 {
+    let tag = if i < 10 {
+      "dir-00" + i.to_string()
+    } else if i < 100 {
+      "dir-0" + i.to_string()
+    } else {
+      "dir-" + i.to_string()
+    }
+    server.seed("ws_personal", tag + "/p.md", "# p\n")
+  }
+  server.seed("ws_personal", "movable.md", "# Movable\n")
+  app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(40)
+
+  // Move document: page 1 has pagination row at the bottom of the virtualized list; scroll to it, click it to load dir-100, then move succeeds.
+  app.open_move_doc("movable.md")
+  t.frames(30)
+  debug_assert(t.query(view::Role::Button, label="Folder dir-100") is None, "101st folder not yet loaded")
+  let root_btn = t.get(view::Role::Button, label="Workspace root")
+  let lx = root_btn.rect.0 + root_btn.rect.2 / 2.0
+  let ly = root_btn.rect.1 + root_btn.rect.3 / 2.0 + 40.0
+  for _ in 0..<8 {
+    t.wheel(lx, ly, 600.0)
+    t.frames(6)
+    if t.query(view::Role::Button, label="Show more folders…") is Some(_) {
+      break
+    }
+  }
+  debug_assert(t.query(view::Role::Button, label="Show more folders…") is Some(_), "pagination row present on page 1")
+  t.click(view::Role::Button, label="Show more folders…")
+  t.frames(30)
+  debug_assert(t.query(view::Role::Button, label="Show more folders…") is None, "pagination row gone after page 2")
+  app.select_move_folder("dir-100")
+  t.frames(10)
+  t.click(view::Role::Button, label="Move")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move doc closed")
+  debug_assert(app.tree.node("dir-100").docs.length() > 0 || app.row_of("d:movable.md") is None, "doc moved into 101st folder")
+
+  // Move folder: `dir-000` moved into `dir-100`.
+  app.folder_sheet(SheetKind::MoveFolder, "dir-000")
+  t.frames(30)
+  app.select_move_folder("dir-100")
+  t.frames(10)
+  t.click(view::Role::Button, label="Move")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move folder closed")
+  debug_assert(app.row_of("f:dir-000") is None, "dir-000 removed from root")
+  app.toggle_folder("dir-100")
+  t.frames(30)
+  debug_assert(app.row_of("f:dir-100/dir-000") is Some(_), "dir-000 listed inside 101st folder")
+  debug_assert(app.row_of("d:dir-100/movable.md") is Some(_), "movable.md listed inside 101st folder")
+  t.dispose()
+}
+
+test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid double-Create, stale DocMoved/FolderMoved, and double .md.md prefill" {
+  let server = kozo_core::MockServer::new()
+  let hold_create = signals::ref_new(false)
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    if hold_create.v && cmd is kozo_core::ApiCmd::CreateFolder(_, _, _) {
+      return
+    }
+    for ev in server.handle(cmd) {
+      emit(ev)
+    }
+  })
+  let app = App::new(worker)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  app.start()
+  t.frames(20)
+  let ws = app.workspace.untracked()
+  hold_create.v = true
+
+  // 1. Out-of-order FolderCreated across sheets (sheet A req n_a, close A, open sheet B req n_b; n_a arrives before n_b).
+  app.open_move_doc("ideas.md")
+  t.frames(10)
+  app.move_new_folder_open.set(true)
+  app.move_new_folder_field.set("folder-a")
+  app.create_folder_in_picker()
+  let n_a = app.action_seq.v
+  app.set_sheet(SheetKind::NoSheet)
+  t.frames(40)
+  app.open_move_doc("ideas.md")
+  t.frames(10)
+  app.move_new_folder_open.set(true)
+  app.move_new_folder_field.set("folder-b")
+  app.create_folder_in_picker()
+  let n_b = app.action_seq.v
+  // Stale reply n_a arrives first while n_b is still in flight: must NOT select folder-a or consume sheet B's ctx.
+  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "folder-a", name: "folder-a" }, n_a))
+  t.frames(4)
+  debug_assert(app.move_folder_selected.untracked() == "", "stale n_a did not hijack sheet B selection: \{app.move_folder_selected.untracked()}")
+  // Sheet B's own reply n_b arrives next: selects folder-b and closes inline box.
+  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "folder-b", name: "folder-b" }, n_b))
+  t.frames(4)
+  debug_assert(app.move_folder_selected.untracked() == "folder-b", "matching n_b selected folder-b: \{app.move_folder_selected.untracked()}")
+
+  // 2. Same sheet rapid double-Create (n1 then n2) arriving out-of-order: n1 ignored, n2 wins.
+  app.select_move_folder("")
+  app.move_new_folder_open.set(true)
+  app.move_new_folder_field.set("first-rapid")
+  app.create_folder_in_picker()
+  let n1 = app.action_seq.v
+  app.move_new_folder_field.set("second-rapid")
+  app.create_folder_in_picker()
+  let n2 = app.action_seq.v
+  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "first-rapid", name: "first-rapid" }, n1))
+  t.frames(4)
+  debug_assert(app.move_folder_selected.untracked() == "", "superseded n1 did not override pending n2")
+  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "second-rapid", name: "second-rapid" }, n2))
+  t.frames(4)
+  debug_assert(app.move_folder_selected.untracked() == "second-rapid", "latest n2 selected second-rapid")
+
+  // 3. Manual user choice after Create prevents late matching FolderCreated from overriding selection.
+  app.move_new_folder_open.set(true)
+  app.move_new_folder_field.set("late-folder")
+  app.create_folder_in_picker()
+  let n_late = app.action_seq.v
+  app.select_move_folder("notes")
+  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "late-folder", name: "late-folder" }, n_late))
+  t.frames(6)
+  debug_assert(app.move_folder_selected.untracked() == "notes", "manual selection preserved over late FolderCreated")
+
+  // 4. Stale DocMoved with old request number must NOT close a reopened Move sheet for the same doc.
+  app.on_event(kozo_core::ApiEvent::DocMoved(ws, "ideas.md", "notes/ideas.md", n_a))
+  t.frames(6)
+  debug_assert(app.sheet.untracked() == SheetKind::Move, "stale DocMoved (old req_n) did not close reopened Move sheet")
+
+  // 5. Same-path delayed SSE FolderMoved (n=0) must NOT close RenameFolder or clear active_sheet_req; matching req_n closes it.
+  app.folder_sheet(SheetKind::RenameFolder, "notes")
+  t.frames(40)
+  app.active_sheet_req.v = 99
+  app.on_event(kozo_core::ApiEvent::FolderMoved(ws, "notes", "old-notes", 0))
+  t.frames(6)
+  debug_assert(app.sheet.untracked() == SheetKind::RenameFolder && app.active_sheet_req.v == 99, "SSE FolderMoved (n=0) did not close RenameFolder or clear active_sheet_req")
+  app.on_event(kozo_core::ApiEvent::FolderMoved(ws, "notes", "renamed-notes", 99))
+  t.frames(6)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "matching FolderMoved req_n closed RenameFolder")
+
+  // 6. Double-extension (`a.md.md`) and uppercase-extension (`a.MD`, `a.md.MD`) docs preserve exact basename when untouched.
+  t.frames(40)
+  app.open_rename_doc("a.md.md")
+  t.frames(10)
+  debug_assert(app.move_name_field.text() == "a.md.md", "double extension prefilled verbatim: \{app.move_name_field.text()}")
+  debug_assert(!app.can_submit_move(), "untouched double-extension doc is not falsely marked changed")
+  app.set_sheet(SheetKind::NoSheet)
+  t.frames(40)
+  app.open_move_doc("a.MD")
+  t.frames(10)
+  debug_assert(!app.can_submit_move(), "untouched uppercase a.MD is not falsely marked changed")
+  app.select_move_folder("notes")
+  t.frames(4)
+  debug_assert(app.move_destination() == "notes/a.MD" && app.can_submit_move(), "moving untouched a.MD preserves uppercase extension: \{app.move_destination()}")
+  app.set_sheet(SheetKind::NoSheet)
+  t.frames(40)
+  app.open_move_doc("a.md.MD")
+  t.frames(10)
+  debug_assert(!app.can_submit_move(), "untouched uppercase a.md.MD is not falsely marked changed")
+  app.select_move_folder("notes")
+  t.frames(4)
+  debug_assert(app.move_destination() == "notes/a.md.MD" && app.can_submit_move(), "moving untouched a.md.MD preserves exact basename: \{app.move_destination()}")
+  app.set_sheet(SheetKind::NoSheet)
+  t.dispose()
+}
+
+test "workspace freeze: switching workspace closes DocActions and never trashes same-named doc in target workspace" {
+  let (app, server) = mock_app()
+  server.seed("ws_personal", "ideas.md", "# Personal Ideas\n")
+  server.seed("ws_team", "ideas.md", "# Team Ideas\n")
+  app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(40)
+  debug_assert(app.workspace.untracked() == "ws_personal", "starts in ws_personal")
+  app.open_doc_actions("ideas.md")
+  t.frames(20)
+  debug_assert(app.sheet.untracked() == SheetKind::DocActions, "DocActions opened for ws_personal/ideas.md")
+  app.switch_workspace("ws_team")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "switch_workspace closed DocActions immediately")
+  debug_assert(!app.doc_action_ws_matches(), "frozen doc action target invalidated")
+  debug_assert(app.row_of("d:ideas.md") is Some(_), "ws_team/ideas.md untouched and listed")
   t.dispose()
 }

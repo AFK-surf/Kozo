@@ -37,8 +37,8 @@ test "commands map onto their ops.gleam routes, method, query and body" {
     "/api/v1/workspaces/w/docs?folder=notes%2F%E6%97%A5%E8%AE%B0&recursive=false&limit=50&cursor=d%3Anotes%2F%E6%97%A5%E8%AE%B0%2Fa.md",
     "",
   )
-  route_is(ApiCmd::CreateFolder("w", "notes/daily"), "POST", "/api/v1/workspaces/w/folders", "{\"path\":\"notes/daily\"}")
-  route_is(ApiCmd::MoveFolder("w", "a", "b/a"), "POST", "/api/v1/workspaces/w/folders/move", "{\"from\":\"a\",\"to\":\"b/a\"}")
+  route_is(ApiCmd::CreateFolder("w", "notes/daily", 0), "POST", "/api/v1/workspaces/w/folders", "{\"path\":\"notes/daily\"}")
+  route_is(ApiCmd::MoveFolder("w", "a", "b/a", 0), "POST", "/api/v1/workspaces/w/folders/move", "{\"from\":\"a\",\"to\":\"b/a\"}")
   route_is(ApiCmd::DeleteFolder("w", "a b", true), "DELETE", "/api/v1/workspaces/w/folders?path=a%20b&recursive=true", "")
   debug_assert(ApiCmd::ListFolder("w", "", "", 1).name() == "doc.list" && ApiCmd::DeleteFolder("w", "a", false).name() == "folder.delete", "names")
   route_is(ApiCmd::OpenDoc("w", "notes/paper-and-ink.md", 0), "GET", "/api/v1/workspaces/w/doc?path=notes%2Fpaper-and-ink.md", "")
@@ -51,7 +51,7 @@ test "commands map onto their ops.gleam routes, method, query and body" {
     "{\"path\":\"a.md\",\"edits\":[{\"old_text\":\"old\",\"new_text\":\"new\"}],\"base_rev\":\"r1\"}",
   )
   route_is(ApiCmd::CreateDoc("w", "notes", "Ink", 0), "POST", "/api/v1/workspaces/w/docs", "{\"folder\":\"notes\",\"title\":\"Ink\"}")
-  route_is(ApiCmd::MoveDoc("w", "a.md", "notes/"), "POST", "/api/v1/workspaces/w/doc/move", "{\"from\":\"a.md\",\"to\":\"notes/\"}")
+  route_is(ApiCmd::MoveDoc("w", "a.md", "notes/", 0), "POST", "/api/v1/workspaces/w/doc/move", "{\"from\":\"a.md\",\"to\":\"notes/\"}")
   route_is(ApiCmd::TrashDoc("w", "notes/a.md"), "DELETE", "/api/v1/workspaces/w/doc?path=notes%2Fa.md", "")
   route_is(ApiCmd::ListTrash("w"), "GET", "/api/v1/workspaces/w/trash", "")
   route_is(ApiCmd::RestoreDoc("w", "a.1796637600000.md"), "POST", "/api/v1/workspaces/w/trash/restore", "{\"name\":\"a.1796637600000.md\"}")
@@ -102,11 +102,11 @@ test "the mock server lists, opens, writes and refuses stale writes, by path" {
     ApiEvent::DocConflict(p, rev, now, k) => debug_assert(k == 6 && p == path && rev == content_rev(now) && now == body + "more\n", "conflict carries the current body")
     _ => debug_assert(false, "stale write refused")
   }
-  match first(m.handle(ApiCmd::MoveDoc("ws_personal", path, "essays/paper-and-ink.md"))) {
-    ApiEvent::DocMoved(_, from, to) => debug_assert(from == path && to == "essays/paper-and-ink.md", to)
+  match first(m.handle(ApiCmd::MoveDoc("ws_personal", path, "essays/paper-and-ink.md", 11))) {
+    ApiEvent::DocMoved(_, from, to, k) => debug_assert(k == 11 && from == path && to == "essays/paper-and-ink.md", to)
     _ => debug_assert(false, "move")
   }
-  match first(m.handle(ApiCmd::MoveDoc("ws_personal", "ideas.md", "journal/kyoto.md"))) {
+  match first(m.handle(ApiCmd::MoveDoc("ws_personal", "ideas.md", "journal/kyoto.md", 12))) {
     ApiEvent::Failed(op, _) => debug_assert(op == "doc.move", op)
     _ => debug_assert(false, "move onto a taken path")
   }
@@ -331,12 +331,12 @@ test "folder answers decode into events" {
     ApiEvent::FolderPage(_, _, _, f, d, next, more) => debug_assert(f.length() == 0 && d.length() == 0 && next == "" && !more, "empty")
     _ => debug_assert(false, "the last page")
   }
-  match one(ApiCmd::CreateFolder("w", "Notes"), 200, "{\"folder\":{\"path\":\"notes\",\"name\":\"notes\"}}") {
-    ApiEvent::FolderCreated("w", f) => debug_assert(f.path == "notes", f.path)
+  match one(ApiCmd::CreateFolder("w", "Notes", 3), 200, "{\"folder\":{\"path\":\"notes\",\"name\":\"notes\"}}") {
+    ApiEvent::FolderCreated("w", f, k) => debug_assert(k == 3 && f.path == "notes", f.path)
     _ => debug_assert(false, "folder.create")
   }
-  match one(ApiCmd::MoveFolder("w", "a", "B"), 200, "{\"from\":\"a\",\"to\":\"b\",\"docs\":3}") {
-    ApiEvent::FolderMoved("w", "a", "b") => ()
+  match one(ApiCmd::MoveFolder("w", "a", "B", 4), 200, "{\"from\":\"a\",\"to\":\"b\",\"docs\":3}") {
+    ApiEvent::FolderMoved("w", "a", "b", 4) => ()
     _ => debug_assert(false, "folder.move: the server's name")
   }
   match one(ApiCmd::DeleteFolder("w", "a", false), 409, "{\"code\":\"folder_not_empty\",\"message\":\"the folder still holds 2 documents, folders or other files: a\"}") {
@@ -344,7 +344,7 @@ test "folder answers decode into events" {
     _ => debug_assert(false, "refused")
   }
   match decode_sse("w", "folder.moved", "{\"from\":\"a\",\"to\":\"b/a\",\"actor\":\"usr_1\",\"ts\":1}") {
-    Some(ApiEvent::FolderMoved("w", "a", "b/a")) => ()
+    Some(ApiEvent::FolderMoved("w", "a", "b/a", 0)) => ()
     _ => debug_assert(false, "SSE folder.moved")
   }
   match decode_sse("w", "folder.deleted", "{\"path\":\"a\",\"actor\":\"usr_1\",\"ts\":1}") {
@@ -364,16 +364,16 @@ test "the mock lists, makes, moves and deletes folders as the server does" {
   let (top, loose) = page("")
   debug_assert(top.length() == 2 && top[0].path == "journal" && top[1].path == "notes", "the top's folders")
   debug_assert(loose.length() == 1 && loose[0].path == "ideas.md" && loose[0].title == "ideas", "titled by file name")
-  match m.handle(ApiCmd::CreateFolder("ws_personal", "notes/Daily Log"))[0] {
-    ApiEvent::FolderCreated(_, f) => debug_assert(f.path == "notes/daily-log", f.path)
+  match m.handle(ApiCmd::CreateFolder("ws_personal", "notes/Daily Log", 1))[0] {
+    ApiEvent::FolderCreated(_, f, k) => debug_assert(k == 1 && f.path == "notes/daily-log", f.path)
     _ => debug_assert(false, "made")
   }
-  match m.handle(ApiCmd::CreateFolder("ws_personal", "notes/daily-log"))[0] {
+  match m.handle(ApiCmd::CreateFolder("ws_personal", "notes/daily-log", 2))[0] {
     ApiEvent::Failed(_, why) => debug_assert(why.contains("already"), why)
     _ => debug_assert(false, "there already")
   }
   debug_assert(page("notes").0 == [FolderMeta::{ path: "notes/daily-log", name: "daily-log" }], "an empty folder is listed")
-  match m.handle(ApiCmd::MoveFolder("ws_personal", "notes", "notes/x"))[0] {
+  match m.handle(ApiCmd::MoveFolder("ws_personal", "notes", "notes/x", 3))[0] {
     ApiEvent::Failed(_, why) => debug_assert(why.contains("into itself"), why)
     _ => debug_assert(false, "never into itself")
   }
@@ -381,8 +381,8 @@ test "the mock lists, makes, moves and deletes folders as the server does" {
     ApiEvent::Failed(_, why) => debug_assert(why.contains("still holds"), why)
     _ => debug_assert(false, "not empty")
   }
-  match m.handle(ApiCmd::MoveFolder("ws_personal", "notes", "Archive"))[0] {
-    ApiEvent::FolderMoved(_, "notes", "archive") => ()
+  match m.handle(ApiCmd::MoveFolder("ws_personal", "notes", "Archive", 4))[0] {
+    ApiEvent::FolderMoved(_, "notes", "archive", 4) => ()
     _ => debug_assert(false, "moved")
   }
   debug_assert(page("archive").1.length() == 2 && page("archive").0[0].path == "archive/daily-log", "with everything in it")
@@ -430,8 +430,8 @@ test "document answers decode into events" {
     ApiEvent::DocCreated(_, m, _) => debug_assert(m.path == "notes/a.md", "created")
     _ => debug_assert(false, "doc.create")
   }
-  match one(ApiCmd::MoveDoc("w", "a.md", "notes/"), 200, "{\"from\":\"a.md\",\"to\":\"notes/a-2.md\"}") {
-    ApiEvent::DocMoved(_, from, to) => debug_assert(from == "a.md" && to == "notes/a-2.md", to)
+  match one(ApiCmd::MoveDoc("w", "a.md", "notes/", 9), 200, "{\"from\":\"a.md\",\"to\":\"notes/a-2.md\"}") {
+    ApiEvent::DocMoved(_, from, to, k) => debug_assert(k == 9 && from == "a.md" && to == "notes/a-2.md", to)
     _ => debug_assert(false, "doc.move")
   }
   match one(ApiCmd::TrashDoc("w", "notes/a.md"), 200, "{\"trashed\":{\"name\":\"a.1796637600000.md\",\"original_path\":\"notes/a.md\",\"size\":40,\"deleted_at\":1796637600000}}") {

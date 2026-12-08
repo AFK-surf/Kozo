@@ -140,3 +140,72 @@ test "the window of a list is what shows, and a little more" {
   let (a, b) = window_of(10250, 36.0, 12345.0, 900.0)
   debug_assert(b - a <= 40, "never more than a window: \{b - a}")
 }
+
+test "folder_rows lists Workspace root first, respects hierarchy, excludes self/descendants, and filters by query" {
+  let t = FolderTree::new()
+  t.page(
+    "",
+    "",
+    [FolderMeta::{ path: "archive", name: "archive" }, FolderMeta::{ path: "notes", name: "notes" }],
+    [DocMeta::{ path: "ideas.md", title: "Ideas", rev: "", updated_at: 0L }],
+    "",
+    false,
+  )
+  ignore(t.toggle("notes"))
+  t.page("notes", "", [FolderMeta::{ path: "notes/essays", name: "essays" }], [], "", false)
+  ignore(t.toggle("notes/essays"))
+  t.page("notes/essays", "", [FolderMeta::{ path: "notes/essays/drafts", name: "drafts" }], [], "", false)
+
+  let all = t.folder_rows()
+  debug_assert(all.length() == 5, "root + 4 folders: \{all.length()}")
+  debug_assert(all[0].path == "" && all[0].name == "Workspace root" && all[0].depth == 0, "root first")
+  debug_assert(all[1].path == "archive" && all[1].depth == 1, "archive depth 1")
+  debug_assert(all[2].path == "notes" && all[2].depth == 1 && all[2].expanded, "notes expanded")
+  debug_assert(all[3].path == "notes/essays" && all[3].depth == 2, "essays depth 2")
+  debug_assert(all[4].path == "notes/essays/drafts" && all[4].depth == 3, "drafts depth 3")
+
+  // Excluding `notes` removes `notes`, `notes/essays`, and `notes/essays/drafts` (cycle prevention).
+  let no_notes = t.folder_rows(exclude_prefix="notes")
+  debug_assert(no_notes.length() == 2, "root + archive only: \{no_notes.length()}")
+  debug_assert(no_notes[0].path == "" && no_notes[1].path == "archive", "only non-descendants remain")
+
+  // Filtering narrows to matching folders and still respects exclude_prefix.
+  let filtered = t.folder_rows(query="drafts")
+  debug_assert(filtered.length() == 1 && filtered[0].path == "notes/essays/drafts", "query matches deep folder")
+  let filtered_excl = t.folder_rows(exclude_prefix="notes", query="drafts")
+  debug_assert(filtered_excl.length() == 0, "query also excludes descendants")
+
+  // compose_doc_path handles root, nested folders, case-insensitive .md dedup, and rejects slashes/empty/leading dots.
+  debug_assert(compose_doc_path("", "hello") == "hello.md", "root stem")
+  debug_assert(compose_doc_path("notes", "hello.md") == "notes/hello.md", "no double .md")
+  debug_assert(compose_doc_path("notes", "Hello.MD") == "notes/Hello.md", "case-insensitive .md dedup")
+  debug_assert(compose_doc_path("notes/essays", "paper-and-ink") == "notes/essays/paper-and-ink.md", "nested")
+  debug_assert(compose_doc_path("notes", "a/b") == "", "rejects slash in stem")
+  debug_assert(compose_doc_path("notes", "   ") == "", "rejects blank stem")
+  debug_assert(compose_doc_path("notes", ".md") == "", "rejects bare .md")
+  debug_assert(compose_doc_path("notes", ".hidden") == "", "rejects leading dot")
+  debug_assert(compose_doc_path("notes", ".hidden.MD") == "", "rejects leading dot with .MD")
+}
+
+test "folder_rows appends pagination row when a folder has_more and clears it once page 2 loads" {
+  let t = FolderTree::new()
+  let page1 : Array[FolderMeta] = []
+  for i in 0..<100 {
+    let tag = if i < 10 { "f00" + i.to_string() } else { "f0" + i.to_string() }
+    page1.push(FolderMeta::{ path: tag, name: tag })
+  }
+  t.page("", "", page1, [], "c1", true)
+  let r1 = t.folder_rows()
+  // Workspace root + 100 folders + 1 pagination row
+  debug_assert(r1.length() == 102, "expected 102 rows, got \{r1.length()}")
+  debug_assert(r1[101].is_more && r1[101].path == "" && r1[101].depth == 1, "trailing pagination row for root")
+  // Filtering while unloaded pages exist still retains a trailing pagination row so users can load page 2.
+  let filtered_p1 = t.folder_rows(query="f100")
+  debug_assert(filtered_p1.length() == 1 && filtered_p1[0].is_more && filtered_p1[0].path == "", "filtered pagination row present while has_more")
+  t.page("", "c1", [FolderMeta::{ path: "f100", name: "f100" }], [], "", false)
+  let r2 = t.folder_rows()
+  debug_assert(r2.length() == 102, "root + 101 folders, no pagination row: \{r2.length()}")
+  debug_assert(!r2[101].is_more && r2[101].path == "f100", "101st folder reachable")
+  let filtered_p2 = t.folder_rows(query="f100")
+  debug_assert(filtered_p2.length() == 1 && !filtered_p2[0].is_more && filtered_p2[0].path == "f100", "filtered finds 101st folder with no pagination row")
+}

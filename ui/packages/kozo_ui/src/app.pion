@@ -38,15 +38,21 @@ pub enum SheetKind {
   Members
   ///| Personal access tokens for agents (MCP).
   Tokens
-  ///| Move or rename the open document (its path).
+  ///| Move or rename a document (visual folder picker + filename).
   Move
+  ///| Quick rename a document (filename only, same folder).
+  RenameDoc
+  ///| What can be done to the document `doc_target` (from the sidebar `…` button).
+  DocActions
   ///| The token just issued: its secret, once.
   TokenIssued
   ///| The invite link just made, once.
   InviteLink
   ///| A new folder in `folder_target` ("" the top).
   NewFolder
-  ///| Rename or move the folder `folder_target`.
+  ///| Rename the folder `folder_target` (single segment, same parent).
+  RenameFolder
+  ///| Move the folder `folder_target` to another folder (visual folder picker).
   MoveFolder
   ///| Delete the folder `folder_target`, its documents to the trash.
   DeleteFolder
@@ -123,13 +129,27 @@ pub struct App {
   pub typed_at : signals::Ref[Double]
   pub hover_status : signals::Signal[Bool]
   // overlays
+  pub window_w : signals::Signal[Double]
   pub palette : signals::Signal[Bool]
   pub drawer : signals::Signal[Bool]
+  pub ws_menu : signals::Signal[Bool]
   pub typography : signals::Signal[Bool]
   pub sharing : signals::Signal[Bool]
-  ///| The open document's menu (rename or move, trash).
+  ///| The open document's menu (move, rename, export, trash).
   pub doc_menu : signals::Signal[Bool]
   pub sheet : signals::Signal[SheetKind]
+  ///| Monotonic generation bumped on every sheet open/switch/close so stale async responses cannot hijack a later sheet.
+  pub sheet_gen : signals::Ref[Int]
+  ///| Monotonic client request sequence for `CreateFolder` / `MoveFolder` / `MoveDoc`.
+  action_seq : signals::Ref[Int]
+  ///| Request number issued by the currently open sheet (`0` if none).
+  active_sheet_req : signals::Ref[Int]
+  ///| Pending inline folder creation inside Move/MoveFolder picker: `(sheet_gen, workspace, req_n, user_changed)`.
+  picker_create_ctx : signals::Ref[Option[(Int, String, Int, Bool)]]
+  ///| Workspace frozen when a folder sheet opened.
+  folder_ws : signals::Ref[String]
+  ///| Document path targeted by `DocActions`, `Move`, or `RenameDoc`.
+  pub doc_target : signals::Signal[String]
   // the server's
   pub auth : signals::Signal[AuthState]
   ///| The ways to sign in the server offers (`auth.providers`).
@@ -230,8 +250,8 @@ pub struct App {
   no_server : signals::Ref[Bool]
   ///| What waits for words to be on the server (moving, trashing, signing out), frozen to its originating workspace/doc.
   after_save : signals::Ref[Option[PendingSave]]
-  ///| Frozen target of the open Move dialog: `(workspace, entry_id, path)`.
-  move_target : signals::Ref[Option[(String, Int, String)]]
+  ///| Frozen target of the open Move/Rename dialog: `(workspace, entry_id, path, must_be_open)`.
+  move_target : signals::Ref[Option[(String, Int, String, Bool)]]
   ///| Frozen targets of in-flight media uploads, keyed by monotonic `uid`: `(workspace, pane_index, entry_id, doc_gen, caret_block)`.
   upload_targets : Map[Int, (String, Int, Int, Int, Int)]
   upload_seq : signals::Ref[Int]
@@ -249,8 +269,22 @@ pub struct App {
   ///| The scopes picked for the next token.
   pub token_scopes : signals::Signal[Array[String]]
   pub move_path : ui::Field
+  ///| Selected destination folder in the visual folder picker (`""` = Workspace root).
+  pub move_folder_selected : signals::Signal[String]
+  ///| Filter query in the visual folder picker.
+  pub move_folder_query : ui::Field
+  ///| Document file stem (without folder or `.md`) in Move / RenameDoc.
+  pub move_name_field : ui::Field
+  ///| Original prefilled filename text when Move / RenameDoc opened, so untouched uppercase extensions (`a.MD`) stay exact.
+  move_orig_name : signals::Ref[String]
+  ///| Whether the inline "+ New folder" row is open inside the visual folder picker.
+  pub move_new_folder_open : signals::Signal[Bool]
+  ///| Name input for the inline "+ New folder" row inside the visual folder picker.
+  pub move_new_folder_field : ui::Field
   ///| Opens the host's picker for images and videos to upload (the web page's; elsewhere: a hint to drop files).
   pub pick_media : signals::Ref[() -> Unit]
+  ///| Opens the host's picker for Markdown or ZIP files to import.
+  pub pick_import : signals::Ref[() -> Unit]
   ///| Goes to a provider's sign-in, its `login_url` (the web page navigates there; elsewhere: nothing to go to).
   pub sign_in : signals::Ref[(String) -> Unit]
   pub palette_query : ui::Field
@@ -290,12 +324,20 @@ pub fn App::new(
     chrome: signals::signal(true),
     typed_at: signals::ref_new(-100000.0),
     hover_status: signals::signal(false),
+    window_w: signals::signal(1440.0),
     palette: signals::signal(false),
     drawer: signals::signal(false),
+    ws_menu: signals::signal(false),
     typography: signals::signal(false),
     sharing: signals::signal(false),
     doc_menu: signals::signal(false),
     sheet: signals::signal(SheetKind::NoSheet),
+    sheet_gen: signals::ref_new(0),
+    action_seq: signals::ref_new(0),
+    active_sheet_req: signals::ref_new(0),
+    picker_create_ctx: signals::ref_new(None),
+    folder_ws: signals::ref_new(""),
+    doc_target: signals::signal(""),
     auth: signals::signal(AuthState::Checking),
     providers: signals::signal([]),
     user: signals::signal(None),
@@ -374,12 +416,20 @@ pub fn App::new(
     invite_role: signals::signal("member"),
     token_scopes: signals::signal(["read", "write"]),
     move_path: ui::Field::new(),
+    move_folder_selected: signals::signal(""),
+    move_folder_query: ui::Field::new(),
+    move_name_field: ui::Field::new(),
+    move_orig_name: signals::ref_new(""),
+    move_new_folder_open: signals::signal(false),
+    move_new_folder_field: ui::Field::new(),
     pick_media: signals::ref_new(fn() { () }),
+    pick_import: signals::ref_new(fn() { () }),
     sign_in: signals::ref_new(fn(_url : String) { () }),
     palette_query: ui::Field::new(),
     palette_at: signals::signal(0),
   }
   app.pick_media.v = fn() { app.notice.set("Drop an image or a video on the page to add it.") }
+  app.pick_import.v = fn() { app.notice.set("Drop a .md or .zip file on the page to import it.") }
   let left_surface = ui::DocSurface::new(doc_model_for(app, left))
   let right_surface = ui::DocSurface::new(doc_model_for(app, right))
   left.doc_surface = left_surface
@@ -658,8 +708,7 @@ pub fn App::begin_upload(self : App) -> Int {
 
 ///| The effective font preset for `pane`: its document's frontmatter font if set, else the app default.
 pub fn pane_font(app : App, pane : Pane) -> kozo_core::FontPreset {
-  ignore(pane.rev.get())
-  match pane.doc.font() {
+  match pane.doc_font.get() {
     Some(f) => f
     None => app.font.get()
   }
@@ -765,7 +814,9 @@ pub fn App::sign_out(self : App) -> Unit {
       self.leave()
     } else {
       self.close_overlays()
-      self.sheet.set(SheetKind::LeaveUnsent)
+      self.drawer.set(false)
+      self.show_trash.set(false)
+      self.set_sheet(SheetKind::LeaveUnsent)
     }
   })
 }
@@ -773,7 +824,7 @@ pub fn App::sign_out(self : App) -> Unit {
 ///| Signs out, whatever the server does not have yet.
 pub fn App::leave(self : App) -> Unit {
   self.after_save.v = None
-  self.sheet.set(SheetKind::NoSheet)
+  self.set_sheet(SheetKind::NoSheet)
   self.capture()
   if self.offline.untracked() {
     self.leave_here()
@@ -914,6 +965,8 @@ fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
   self.workspaces.set([])
   self.hits.set([])
   self.close_overlays()
+  self.drawer.set(false)
+  self.show_trash.set(false)
   // Signed out by the server (the session could not be renewed) with words not yet sent: they stay where they are, on
   // the device too, and are sent once the same person signs in again. Anyone else finds nothing of them (`signed_in`).
   if ended && was && self.sync.v.unsent() > 0 && self.workspace.get() != "" {
@@ -978,19 +1031,150 @@ fn App::close_doc(self : App) -> Unit {
   self.close_pane_doc(self.left)
 }
 
+fn App::next_action_seq(self : App) -> Int {
+  self.action_seq.v = self.action_seq.v + 1
+  self.action_seq.v
+}
+
+///| Prefill text for the Move / RenameDoc filename field: strips `.md` for ordinary docs (`hello.md` -> `hello`),
+///| but preserves double-extension names (`a.md.md` -> `a.md.md`) so `compose_doc_path` round-trips cleanly.
+fn doc_name_input_of(path : String) -> String {
+  let stem = kozo_core::stem_of(path)
+  if kozo_core::ascii_lower(stem).ends_with(".md") { kozo_core::base_of(path) } else { stem }
+}
+
+///| Opens, switches, or closes the active sheet, bumping `sheet_gen` so stale async replies cannot affect a later sheet.
+pub fn App::set_sheet(self : App, kind : SheetKind) -> Unit {
+  self.sheet_gen.v = self.sheet_gen.v + 1
+  self.active_sheet_req.v = 0
+  self.picker_create_ctx.v = None
+  if kind == SheetKind::NoSheet {
+    self.move_target.v = None
+    self.move_new_folder_open.set(false)
+  }
+  self.sheet.set(kind)
+}
+
+///| Updates the destination folder selected inside the visual folder picker, recording manual user choice so a late
+///| `FolderCreated` reply will not override it.
+pub fn App::select_move_folder(self : App, path : String) -> Unit {
+  self.move_folder_selected.set(path)
+  match self.picker_create_ctx.v {
+    Some((gen, ws, req_n, _)) => self.picker_create_ctx.v = Some((gen, ws, req_n, true))
+    None => ()
+  }
+}
+
+///| Whether the frozen target of `DocActions` still belongs to the active workspace.
+pub fn App::doc_action_ws_matches(self : App) -> Bool {
+  match self.move_target.v {
+    Some((ws, _, _, _)) => ws == self.workspace.untracked()
+    None => false
+  }
+}
+
 pub fn App::close_overlays(self : App) -> Unit {
   self.palette.set(false)
-  self.drawer.set(false)
+  if self.window_w.untracked() < sidebar_min_w {
+    self.drawer.set(false)
+  }
+  self.ws_menu.set(false)
   self.typography.set(false)
   self.sharing.set(false)
   self.doc_menu.set(false)
-  self.move_target.v = None
-  self.sheet.set(SheetKind::NoSheet)
+  self.folder_ws.v = ""
+  self.set_sheet(SheetKind::NoSheet)
+}
+
+///| Captures a frozen move/rename target for `path` (whether open in a pane or chosen from the sidebar tree).
+fn App::freeze_doc_target(self : App, path : String) -> Unit {
+  let ws = self.workspace.untracked()
+  let mut eid = -1
+  let mut must_be_open = false
+  for pane in [self.left, self.right] {
+    if pane.index == 1 && !self.split.untracked() {
+      continue
+    }
+    if pane.open_path_untracked() == path {
+      eid = match pane.entry.v {
+        Some(e) => e.id
+        None => -1
+      }
+      must_be_open = true
+      break
+    }
+  }
+  self.move_target.v = Some((ws, eid, path, must_be_open))
+  self.doc_target.set(path)
+}
+
+///| Opens the visual folder-picker Move sheet for any document `path` (open or in the sidebar tree).
+pub fn App::open_move_doc(self : App, path : String) -> Unit {
+  if path == "" {
+    return
+  }
+  if self.window_w.untracked() < sidebar_min_w {
+    self.drawer.set(false)
+  }
+  self.ws_menu.set(false)
+  self.palette.set(false)
+  self.doc_menu.set(false)
+  self.freeze_doc_target(path)
+  let folder = kozo_core::folder_of(path)
+  let stem = doc_name_input_of(path)
+  self.move_orig_name.v = stem
+  self.move_folder_selected.set(folder)
+  self.move_folder_query.set("")
+  self.move_name_field.set(stem)
+  self.move_path.set(path)
+  self.move_new_folder_open.set(false)
+  self.move_new_folder_field.set("")
+  for f in self.tree.expand_to(path) {
+    self.load_folder(f)
+  }
+  self.bump()
+  self.set_sheet(SheetKind::Move)
+}
+
+///| Opens the quick Rename sheet for any document `path` (filename only, same folder).
+pub fn App::open_rename_doc(self : App, path : String) -> Unit {
+  if path == "" {
+    return
+  }
+  if self.window_w.untracked() < sidebar_min_w {
+    self.drawer.set(false)
+  }
+  self.ws_menu.set(false)
+  self.palette.set(false)
+  self.doc_menu.set(false)
+  self.freeze_doc_target(path)
+  let stem = doc_name_input_of(path)
+  self.move_orig_name.v = stem
+  self.move_folder_selected.set(kozo_core::folder_of(path))
+  self.move_name_field.set(stem)
+  self.move_path.set(path)
+  self.set_sheet(SheetKind::RenameDoc)
+}
+
+///| Opens the actions sheet for any document row in the sidebar, freezing its workspace and entry target.
+pub fn App::open_doc_actions(self : App, path : String) -> Unit {
+  if path == "" {
+    return
+  }
+  if self.window_w.untracked() < sidebar_min_w {
+    self.drawer.set(false)
+  }
+  self.ws_menu.set(false)
+  self.freeze_doc_target(path)
+  self.set_sheet(SheetKind::DocActions)
 }
 
 ///| Opens a sheet, asking for what it shows.
 pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
-  self.drawer.set(false)
+  if self.window_w.untracked() < sidebar_min_w {
+    self.drawer.set(false)
+  }
+  self.ws_menu.set(false)
   self.palette.set(false)
   match kind {
     SheetKind::Members => {
@@ -1009,20 +1193,26 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
       let pane = self.active_untracked()
       match pane.meta.get() {
         Some(m) => {
-          let eid = match pane.entry.v {
-            Some(e) => e.id
-            None => -1
-          }
-          self.move_target.v = Some((self.workspace.untracked(), eid, m.path))
-          self.move_path.set(m.path)
+          self.open_move_doc(m.path)
+          return
+        }
+        None => return
+      }
+    }
+    SheetKind::RenameDoc => {
+      let pane = self.active_untracked()
+      match pane.meta.get() {
+        Some(m) => {
+          self.open_rename_doc(m.path)
+          return
         }
         None => return
       }
     }
     SheetKind::NewWorkspace => self.new_ws_name.set("")
-    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder | SheetKind::FolderActions | SheetKind::LeaveUnsent => ()
+    SheetKind::NoSheet | SheetKind::DocActions | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::RenameFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder | SheetKind::FolderActions | SheetKind::LeaveUnsent => ()
   }
-  self.sheet.set(kind)
+  self.set_sheet(kind)
 }
 
 ///| Whether the caller is an owner or admin of the open workspace.
@@ -1235,9 +1425,14 @@ pub fn App::faces_in_use(self : App) -> String {
   if left_serif || right_serif || signing_in { "1,3,\{serif_face}" } else { "1,3" }
 }
 
+pub fn App::is_narrow_drawer(self : App) -> Bool {
+  self.drawer.get() && self.window_w.get() < sidebar_min_w
+}
+
 pub fn App::any_overlay(self : App) -> Bool {
   self.palette.get() ||
-  self.drawer.get() ||
+  self.is_narrow_drawer() ||
+  self.ws_menu.get() ||
   self.typography.get() ||
   self.sharing.get() ||
   self.doc_menu.get() ||
@@ -2173,60 +2368,208 @@ fn App::open_something(self : App, folder : String) -> Unit {
 
 ///| Opens a folder sheet for `folder` (the parent of a new one, or the folder itself).
 pub fn App::folder_sheet(self : App, kind : SheetKind, folder : String) -> Unit {
-  // One layer of glass at a time: the drawer steps aside while the sheet is up, and comes back with what it did.
-  self.drawer.set(false)
+  if self.window_w.untracked() < sidebar_min_w {
+    self.drawer.set(false)
+  }
+  self.ws_menu.set(false)
+  self.folder_ws.v = self.workspace.untracked()
   self.folder_target.set(folder)
   match kind {
     SheetKind::NewFolder => self.folder_field.set("")
-    SheetKind::MoveFolder => self.folder_field.set(folder)
+    SheetKind::RenameFolder => self.folder_field.set(kozo_core::base_of(folder))
+    SheetKind::MoveFolder => {
+      self.folder_field.set(folder)
+      self.move_folder_selected.set(kozo_core::folder_of(folder))
+      self.move_folder_query.set("")
+      self.move_new_folder_open.set(false)
+      self.move_new_folder_field.set("")
+      for f in self.tree.expand_to(folder) {
+        self.load_folder(f)
+      }
+      self.bump()
+    }
     _ => ()
   }
-  self.sheet.set(kind)
+  self.set_sheet(kind)
 }
 
 ///| The new folder the sheet names: made in its folder.
 pub fn App::create_folder(self : App) -> Unit {
+  let ws = self.workspace.untracked()
+  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
   let name = kozo_core::trim(self.folder_field.text())
   if name == "" {
     return
   }
   let parent = self.folder_target.get()
-  self.send(kozo_core::ApiCmd::CreateFolder(self.workspace.get(), if parent == "" { name } else { parent + "/" + name }))
+  let req_n = self.next_action_seq()
+  self.active_sheet_req.v = req_n
+  self.send(kozo_core::ApiCmd::CreateFolder(ws, if parent == "" { name } else { parent + "/" + name }, req_n))
+}
+
+///| Creates a new folder inside the currently selected destination of the visual folder picker.
+pub fn App::create_folder_in_picker(self : App) -> Unit {
+  let name = kozo_core::trim(self.move_new_folder_field.text())
+  if name == "" || name.contains("/") {
+    return
+  }
+  let ws = self.workspace.untracked()
+  let parent = self.move_folder_selected.untracked()
+  let req_n = self.next_action_seq()
+  self.picker_create_ctx.v = Some((self.sheet_gen.v, ws, req_n, false))
+  self.send(kozo_core::ApiCmd::CreateFolder(ws, if parent == "" { name } else { parent + "/" + name }, req_n))
+}
+
+///| Renames `folder_target` in place (single segment, same parent).
+pub fn App::rename_folder(self : App) -> Unit {
+  let ws = self.workspace.untracked()
+  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
+  let from = self.folder_target.untracked()
+  let name = kozo_core::trim(self.folder_field.text())
+  if name == "" || name.contains("/") {
+    return
+  }
+  let parent = kozo_core::folder_of(from)
+  let to = if parent == "" { name } else { parent + "/" + name }
+  if to == from {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
+  let req_n = self.next_action_seq()
+  self.active_sheet_req.v = req_n
+  self.sync.v.hurry()
+  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+}
+
+///| Moves `folder_target` into `move_folder_selected` (visual folder picker).
+pub fn App::move_folder_to_selected(self : App) -> Unit {
+  let ws = self.workspace.untracked()
+  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
+  let from = self.folder_target.untracked()
+  let dest_parent = self.move_folder_selected.untracked()
+  if dest_parent == from || dest_parent.starts_with(from + "/") {
+    self.notice.set("A folder cannot be moved into itself.")
+    return
+  }
+  let name = kozo_core::base_of(from)
+  let to = if dest_parent == "" { name } else { dest_parent + "/" + name }
+  if to == from {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
+  let req_n = self.next_action_seq()
+  self.active_sheet_req.v = req_n
+  self.sync.v.hurry()
+  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
 }
 
 ///| The folder the sheet is for, to the path it names: its documents' words written first (a write in flight would
 ///| land at the old path).
 pub fn App::move_folder(self : App) -> Unit {
+  let ws = self.workspace.untracked()
+  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
   let from = self.folder_target.get()
   let to = kozo_core::trim(self.folder_field.text())
   if to == "" || to == from {
-    self.sheet.set(SheetKind::NoSheet)
+    self.set_sheet(SheetKind::NoSheet)
     return
   }
+  let req_n = self.next_action_seq()
+  self.active_sheet_req.v = req_n
   self.sync.v.hurry()
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::MoveFolder(self.workspace.get(), from, to)) }, all=true)
+  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
 }
 
 ///| The folder the sheet is for, deleted: its documents to the trash (each restored from there to its folder).
 pub fn App::delete_folder(self : App) -> Unit {
+  let ws = self.workspace.untracked()
+  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+    self.set_sheet(SheetKind::NoSheet)
+    return
+  }
   let at = self.folder_target.get()
   self.sync.v.hurry()
-  self.when_saved(fn() { self.send(kozo_core::ApiCmd::DeleteFolder(self.workspace.get(), at, true)) }, all=true)
+  self.when_saved_bound(true, ws, None, "", fn() { self.send(kozo_core::ApiCmd::DeleteFolder(ws, at, true)) })
 }
 
 ///| Moves the active document to the trash, bound to its originating workspace and entry.
 pub fn App::trash_doc(self : App) -> Unit {
   let pane = self.active_untracked()
-  let ws = self.workspace.untracked()
   match pane.meta.get() {
-    Some(m) => {
-      let path = m.path
+    Some(m) => self.trash_doc_at(m.path)
+    None => ()
+  }
+}
+
+///| Moves any document `path` (open or closed in the sidebar tree) to the trash, waiting for any dirty write first.
+pub fn App::trash_doc_at(self : App, path : String) -> Unit {
+  if path == "" {
+    return
+  }
+  let ws = self.workspace.untracked()
+  for pane in [self.left, self.right] {
+    if pane.index == 1 && !self.split.untracked() {
+      continue
+    }
+    if pane.open_path_untracked() == path {
       self.when_saved_bound(false, ws, pane.entry.v, path, fn() {
         self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
       })
+      return
     }
-    None => ()
   }
+  match self.sync.v.find(ws, path) {
+    Some(e) if e.dirty => {
+      self.sync.v.push(e)
+      self.when_saved_bound(false, ws, Some(e), path, fn() {
+        self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
+      })
+    }
+    _ => self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
+  }
+}
+
+///| Exports any document `path` in `f` format.
+pub fn App::export_doc_at(self : App, path : String, f : kozo_core::ExportFormat) -> Unit {
+  if path == "" {
+    return
+  }
+  self.send(kozo_core::ApiCmd::Export(self.workspace.untracked(), path, f))
+}
+
+///| Composes the target path for Move / RenameDoc, preserving the original basename (including uppercase `.MD`)
+///| whenever the user has not edited the filename field.
+fn App::compose_move_target(self : App, folder : String, from : String, input : String) -> String {
+  if from != "" && kozo_core::trim(input) == self.move_orig_name.v {
+    let base = kozo_core::base_of(from)
+    if folder == "" { base } else { folder + "/" + base }
+  } else {
+    kozo_core::compose_doc_path(folder, input)
+  }
+}
+
+///| Destination path composed from the visual folder picker's selected folder and stem field.
+pub fn App::move_destination(self : App) -> String {
+  self.compose_move_target(self.move_folder_selected.get(), self.doc_target.get(), self.move_name_field.text())
+}
+
+///| Whether the Move / RenameDoc dialog currently has a valid, changed destination path.
+pub fn App::can_submit_move(self : App) -> Bool {
+  let to = self.move_destination()
+  let from = self.doc_target.get()
+  to != "" && to != from
 }
 
 ///| Moves the active document to `to`, bound to its originating workspace and entry.
@@ -2236,22 +2579,22 @@ pub fn App::move_doc(self : App, to : String) -> Unit {
   match pane.meta.get() {
     Some(m) => {
       let path = m.path
+      let req_n = self.next_action_seq()
       self.when_saved_bound(false, ws, pane.entry.v, path, fn() {
-        self.send(kozo_core::ApiCmd::MoveDoc(ws, path, to))
+        self.send(kozo_core::ApiCmd::MoveDoc(ws, path, to, req_n))
       })
     }
     None => ()
   }
 }
 
-///| Submits the Move dialog against the frozen `(ws, entry_id, path)` target captured when the dialog opened.
+///| Submits the Move or RenameDoc dialog against the frozen `(ws, entry_id, path, must_be_open)` target.
 pub fn App::submit_move(self : App) -> Unit {
-  let to = kozo_core::trim(self.move_path.text())
   match self.move_target.v {
-    Some((ws, eid, from_path)) => {
+    Some((ws, eid, from_path, must_be_open)) => {
+      let to = self.compose_move_target(self.move_folder_selected.untracked(), from_path, self.move_name_field.text())
       if ws != self.workspace.untracked() {
-        self.move_target.v = None
-        self.sheet.set(SheetKind::NoSheet)
+        self.set_sheet(SheetKind::NoSheet)
         self.notice.set("That document is no longer open.")
         return
       }
@@ -2271,23 +2614,35 @@ pub fn App::submit_move(self : App) -> Unit {
           break
         }
       }
-      if !alive {
-        self.move_target.v = None
-        self.sheet.set(SheetKind::NoSheet)
+      if must_be_open && !alive {
+        self.set_sheet(SheetKind::NoSheet)
         self.notice.set("That document is no longer open.")
         return
       }
       if to == from_path || to == "" {
-        self.move_target.v = None
-        self.sheet.set(SheetKind::NoSheet)
+        self.set_sheet(SheetKind::NoSheet)
         return
       }
-      self.when_saved_bound(false, ws, found_entry, from_path, fn() {
-        self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to))
-      })
+      let req_n = self.next_action_seq()
+      self.active_sheet_req.v = req_n
+      if alive {
+        self.when_saved_bound(false, ws, found_entry, from_path, fn() {
+          self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to, req_n))
+        })
+      } else {
+        match self.sync.v.find(ws, from_path) {
+          Some(e) if e.dirty => {
+            self.sync.v.push(e)
+            self.when_saved_bound(false, ws, Some(e), from_path, fn() {
+              self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to, req_n))
+            })
+          }
+          _ => self.send(kozo_core::ApiCmd::MoveDoc(ws, from_path, to, req_n))
+        }
+      }
     }
     None => {
-      self.sheet.set(SheetKind::NoSheet)
+      self.set_sheet(SheetKind::NoSheet)
     }
   }
 }
@@ -2298,8 +2653,9 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   }
   // (its words are on the device and on their way: they go on being sent from any workspace)
   self.flush()
+  self.close_overlays()
+  self.show_trash.set(false)
   self.after_save.v = None
-  self.move_target.v = None
   self.upload_targets.clear()
   self.creating_targets.clear()
   self.split.set(false)
@@ -2466,7 +2822,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       // The list is asked for again as its sheet comes back (not grown under the sheet as it goes).
       self.issued.set(Some((t, secret)))
       self.token_name.set("")
-      self.sheet.set(SheetKind::TokenIssued)
+      self.set_sheet(SheetKind::TokenIssued)
     }
     kozo_core::ApiEvent::TokenRevoked(id) => {
       let list : Array[kozo_core::Token] = []
@@ -2491,7 +2847,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       list.push(w)
       self.workspaces.set(list)
       self.switch_workspace(w.id)
-      self.sheet.set(SheetKind::NoSheet)
+      self.set_sheet(SheetKind::NoSheet)
       self.new_ws_name.set("")
     }
     kozo_core::ApiEvent::WorkspaceUpdated(w) => {
@@ -2517,7 +2873,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
           }
         }
         self.workspaces.set(list)
-        self.sheet.set(SheetKind::NoSheet)
+        self.set_sheet(SheetKind::NoSheet)
         if self.workspace.get() == ws {
           self.clear_desk()
           if list.length() > 0 {
@@ -2532,7 +2888,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::InviteCreated(_, secret) => {
       // As a token's: the pending list is asked for again as the members sheet comes back.
       self.invite_link.set(self.invite_url(secret))
-      self.sheet.set(SheetKind::InviteLink)
+      self.set_sheet(SheetKind::InviteLink)
     }
     kozo_core::ApiEvent::InviteRevoked(ws, id) => {
       let list : Array[kozo_core::Invite] = []
@@ -2554,20 +2910,35 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       let n = self.tree.node(folder)
       self.sync.v.listed(ws, folder, kozo_core::FolderSnap::{ folders: n.folders.copy(), docs: n.docs.copy(), more: n.has_more })
     }
-    kozo_core::ApiEvent::FolderCreated(ws, f) =>
+    kozo_core::ApiEvent::FolderCreated(ws, f, n) =>
     if ws == self.workspace.get() {
       self.tree.add_folder(f)
       self.reveal_path(f.path + "/")
-      if self.sheet.get() == SheetKind::NewFolder {
-        self.sheet.set(SheetKind::NoSheet)
+      if self.sheet.get() == SheetKind::NewFolder &&
+      (self.folder_ws.v == "" || self.folder_ws.v == ws) &&
+      n > 0 && n == self.active_sheet_req.v {
+        self.set_sheet(SheetKind::NoSheet)
         self.drawer.set(true)
+      } else if self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::MoveFolder {
+        match self.picker_create_ctx.v {
+          Some((gen, pws, req_n, user_changed)) if n == req_n && req_n > 0 && gen == self.sheet_gen.v && pws == ws && !user_changed => {
+            self.picker_create_ctx.v = None
+            self.move_folder_selected.set(f.path)
+            self.move_new_folder_open.set(false)
+            self.move_new_folder_field.set("")
+          }
+          _ => ()
+        }
       }
     }
-    kozo_core::ApiEvent::FolderMoved(ws, from, to) =>
+    kozo_core::ApiEvent::FolderMoved(ws, from, to, n) =>
     if ws == self.workspace.get() {
       self.follow_folder(from, to)
-      if self.sheet.get() == SheetKind::MoveFolder {
-        self.sheet.set(SheetKind::NoSheet)
+      if (self.sheet.get() == SheetKind::MoveFolder || self.sheet.get() == SheetKind::RenameFolder) &&
+      from == self.folder_target.untracked() &&
+      (self.folder_ws.v == "" || self.folder_ws.v == ws) &&
+      n > 0 && n == self.active_sheet_req.v {
+        self.set_sheet(SheetKind::NoSheet)
         self.drawer.set(true)
       }
     }
@@ -2578,17 +2949,17 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.sync.v.folder_deleted(ws, path)
       self.tree.remove_folder(path)
       self.bump()
-      if self.sheet.get() == SheetKind::DeleteFolder {
-        self.sheet.set(SheetKind::NoSheet)
+      if self.sheet.get() == SheetKind::DeleteFolder && self.folder_target.untracked() == path {
+        self.set_sheet(SheetKind::NoSheet)
         self.drawer.set(true)
       }
-      if self.sheet.get() == SheetKind::Move {
-        match self.move_target.v {
-          Some((mws, _, mpath)) if mws == ws && mpath.starts_with(path + "/") => {
-            self.move_target.v = None
-            self.sheet.set(SheetKind::NoSheet)
-          }
-          _ => ()
+      if self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc || self.sheet.get() == SheetKind::DocActions {
+        let hit = match self.move_target.v {
+          Some((mws, _, mpath, _)) => mws == ws && mpath.starts_with(path + "/")
+          None => self.doc_target.untracked().starts_with(path + "/")
+        }
+        if hit {
+          self.set_sheet(SheetKind::NoSheet)
         }
       }
       let right_recovered = match self.right.entry.v {
@@ -2696,15 +3067,18 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         None => if n == 0 { self.open_doc(m.path) }
       }
     }
-    kozo_core::ApiEvent::DocMoved(ws, from, to) => {
+    kozo_core::ApiEvent::DocMoved(ws, from, to, n) => {
       self.sync.v.moved(ws, from, to)
       if ws != self.workspace.untracked() {
         return
       }
       self.follow_move_ui(from, to)
-      if self.sheet.get() == SheetKind::Move {
-        self.move_target.v = None
-        self.sheet.set(SheetKind::NoSheet)
+      if (self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc) &&
+      n > 0 && n == self.active_sheet_req.v {
+        match self.move_target.v {
+          Some((mws, _, mpath, _)) if mws == ws && mpath == from => self.set_sheet(SheetKind::NoSheet)
+          _ => ()
+        }
       }
       self.notice.set("Moved to \{to}.")
     }
@@ -2723,13 +3097,13 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       let right_open = if self.split.untracked() { self.right.open_path_untracked() } else { "" }
       self.tree.remove_doc(path)
       self.bump()
-      if self.sheet.get() == SheetKind::Move {
-        match self.move_target.v {
-          Some((mws, _, mpath)) if mws == ws && mpath == path => {
-            self.move_target.v = None
-            self.sheet.set(SheetKind::NoSheet)
-          }
-          _ => ()
+      if self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc || self.sheet.get() == SheetKind::DocActions {
+        let hit = match self.move_target.v {
+          Some((mws, _, mpath, _)) => mws == ws && mpath == path
+          None => self.doc_target.untracked() == path
+        }
+        if hit {
+          self.set_sheet(SheetKind::NoSheet)
         }
       }
       if !kept {
