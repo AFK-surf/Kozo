@@ -18,7 +18,7 @@ let header : Double = 44.0
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
-  root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && (app.caret_away(k) || app_key(app, k)) })
+  root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && app_key(app, k) })
   // While there is no server in reach, or words wait for their moment, it is tried again now and then.
   root.reacts(fn() { app.restless.get() }, fn(on : Bool) -> Unit { if on { try_later(root, app) } })
   // Off the screen (another tab, the app behind another, the page going): what is typed is kept and sent at once, in the
@@ -221,8 +221,13 @@ fn Page(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
 }
 
 fn app_key(app : App, k : view::Key) -> Bool {
-  let cmd = (k.mods & ui::mod_cmd) != 0 || (k.mods & ui::mod_ctrl) != 0
-  if cmd && k.code == ui::key_of_char('k') {
+  app_shortcut(app, k.code, k.mods)
+}
+
+///| The app's own shortcuts (⌘K, ⌘S, ⌘\, Esc), wherever the focus is (the page's surface hands them on: `editor_key`).
+fn app_shortcut(app : App, code : Int, mods : Int) -> Bool {
+  let cmd = (mods & ui::mod_cmd) != 0 || (mods & ui::mod_ctrl) != 0
+  if cmd && code == ui::key_of_char('k') {
     app.reveal()
     app.palette.set(!app.palette.get())
     app.palette_at.set(0)
@@ -232,16 +237,16 @@ fn app_key(app : App, k : view::Key) -> Bool {
     }
     return true
   }
-  if cmd && k.code == ui::key_of_char('s') {
+  if cmd && code == ui::key_of_char('s') {
     app.flush()
     return true
   }
-  if cmd && k.code == ui::key_of_char('\\') {
+  if cmd && code == ui::key_of_char('\\') {
     app.reveal()
     app.drawer.toggle()
     return true
   }
-  if k.code == ui::key_escape {
+  if code == ui::key_escape {
     if app.any_overlay() {
       app.close_overlays()
     }

@@ -34,7 +34,6 @@ fn bench_writing(md : String) -> (ui::Tester, App) {
   t.frames_unjudged(true)
   t.frames(20)
   app.doc.load(md)
-  app.fields.clear()
   app.refresh()
   t.frames(5)
   app.doc.set_caret(1, 100000)
@@ -89,7 +88,6 @@ bench "frame: open a 200-block document" {
   bench_loop {
     flip = !flip
     app.doc.load(if flip { b } else { a })
-    app.fields.clear()
     app.refresh()
     t.frames(1)
   }

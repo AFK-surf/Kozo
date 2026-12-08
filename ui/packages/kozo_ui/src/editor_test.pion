@@ -3,7 +3,7 @@ import "lg"
 import "ui"
 import "view"
 
-///| The app on `md`, the caret at the end of its first block, that block's field focused.
+///| The app on `md`, the caret at the end of its first block, the page's surface focused.
 fn writing(md : String) -> (ui::Tester, App) {
   let (app, _) = mock_app()
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
@@ -17,16 +17,43 @@ fn writing(md : String) -> (ui::Tester, App) {
   (t, app)
 }
 
-///| The index of the block whose field has the keyboard's focus (-1: none).
+///| The index of the block the caret is in, with the page's surface focused (-1: not focused).
 fn focused_block(app : App) -> Int {
-  let mut at = -1
-  for i in 0..<app.doc.blocks.length() {
-    match app.fields.get(app.doc.blocks[i].id) {
-      Some(f) => if f.focused() { at = i }
-      None => ()
+  if app.doc_surface.focused() { app.doc.caret.block } else { -1 }
+}
+
+///| The caret at the end of block `i`, the page's surface focused: writing there.
+fn focus_block(t : ui::Tester, app : App, i : Int) -> Unit {
+  app.doc.set_caret(i, 100000)
+  app.settle()
+  t.frames(2)
+}
+
+///| UTF-16 offsets `a..b` of block `i`'s words selected.
+fn select_in(t : ui::Tester, app : App, i : Int, a : Int, b : Int) -> Unit {
+  let words = app.doc.blocks[i].edit_text()
+  app.doc.set_selection(
+    kozo_core::Caret::{ block: i, offset: kozo_core::byte_of_utf16(words, a) },
+    kozo_core::Caret::{ block: i, offset: kozo_core::byte_of_utf16(words, b) },
+  )
+  app.sync_sel()
+  t.frames(2)
+}
+
+///| The words the page's surface shows for block `id`.
+fn shown_words(app : App, id : Int) -> String {
+  app.key_text(app.key(id))
+}
+
+///| The rect of the words of the block showing `words` (whole, or containing them).
+fn words_rect(app : App, words : String, whole~ : Bool = false) -> Option[(Double, Double, Double, Double)] {
+  for b in app.doc.blocks {
+    let w = b.edit_text()
+    if (whole && w == words) || (!whole && w.contains(words)) {
+      return app.doc_surface.block_rect(app.key(b.id))
     }
   }
-  at
+  None
 }
 
 fn kinds(app : App) -> String {
@@ -63,9 +90,7 @@ test "Enter moves the focus to the new block, and typing goes on there" {
 
 test "Enter with words selected replaces them with the split" {
   let (t, app) = writing("Hello brave world\n")
-  let f = app.field_of(app.doc.blocks[0].id, "")
-  f.pick(5, 11)
-  t.frames(2)
+  select_in(t, app, 0, 5, 11)
   t.key(ui::key_enter)
   t.frames(3)
   debug_assert(app.doc.blocks[0].text() == "Hello" && app.doc.blocks[1].text() == " world", "\{app.doc.blocks[0].text()}|\{app.doc.blocks[1].text()}")
@@ -106,12 +131,11 @@ test "a heading shows its # marks, faint; adding and taking them changes its lev
   t.frames(2)
   debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(2, "Hello"), kinds(app))
   let id = app.doc.blocks[0].id
-  let f = app.field_of(id, "")
-  debug_assert(f.text() == "## Hello", f.text())
+  debug_assert(shown_words(app, id) == "## Hello", shown_words(app, id))
   debug_assert(focused_block(app) == 0, "still focused")
   let paper = paper_of(app.theme.untracked())
   let sets = match app.block_of.get(id) {
-    Some(b) => sets_of(app, b)(f.text())
+    Some(b) => sets_of(app, b)(shown_words(app, id))
     None => []
   }
   debug_assert(sets.length() > 0 && sets[0].from == 0 && sets[0].to == 3 && sets[0].color == paper.faint, "the marks faint")
@@ -127,7 +151,7 @@ test "a heading shows its # marks, faint; adding and taking them changes its lev
   t.key(ui::key_code_backspace)
   t.frames(2)
   debug_assert(app.doc.blocks[0].block == kozo_core::Block::Heading(1, "Hello"), app.doc.blocks[0].edit_text())
-  debug_assert(app.field_of(id, "").text() == "# Hello", "the field shows # Hello")
+  debug_assert(shown_words(app, id) == "# Hello", "the page shows # Hello")
   // Its space, then its last #: a paragraph.
   t.key(ui::key_code_right)
   t.key(ui::key_code_right)
@@ -183,14 +207,10 @@ test "paragraphs are set apart by a paragraph space, plainly more than the space
   let names = ["Title", "Alpha one", "Beta two", "Gamma three", "item", "code"]
   let rects : Array[(Double, Double, Double, Double)] = []
   for n in names {
-    let mut got = false
-    for f in t.all(view::Role::TextField, label="Block") {
-      if !got && f.value.contains(n) {
-        rects.push(f.rect)
-        got = true
-      }
+    match words_rect(app, n) {
+      Some(r) => rects.push(r)
+      None => debug_assert(false, "no words for \{n}")
     }
-    debug_assert(got, "no field for \{n}")
   }
   let t_ = type_of(app.font.untracked())
   let gap = fn(a : Int, b : Int) -> Double { rects[b].1 - (rects[a].1 + rects[a].3) }
@@ -516,25 +536,22 @@ test "the focused block scrolled away and back by the wheel, no key between: typ
   t.dispose()
 }
 
-///| The rects of the block fields holding each of `names`, in that order.
-fn field_rects(t : ui::Tester, names : Array[String]) -> Array[(Double, Double, Double, Double)] {
+///| The rects of the blocks' words holding each of `names`, in that order.
+fn field_rects(app : App, names : Array[String]) -> Array[(Double, Double, Double, Double)] {
   let rects : Array[(Double, Double, Double, Double)] = []
   for n in names {
-    let mut got = false
-    for f in t.all(view::Role::TextField, label="Block") {
-      if !got && f.value == n {
-        rects.push(f.rect)
-        got = true
-      }
+    match words_rect(app, n, whole=true) {
+      Some(r) => rects.push(r)
+      None => debug_assert(false, "no words for \{n}")
     }
-    debug_assert(got, "no field for \{n}")
   }
   rects
 }
 
 ///| The blocks holding `names` set apart by a paragraph space, plainly more than the leading.
 fn assert_paragraph_spaces(t : ui::Tester, app : App, names : Array[String]) -> Unit {
-  let rects = field_rects(t, names)
+  ignore(t)
+  let rects = field_rects(app, names)
   let t_ = type_of(app.font.untracked())
   for k in 0..<(rects.length() - 1) {
     let gap = rects[k + 1].1 - (rects[k].1 + rects[k].3)
@@ -579,7 +596,7 @@ test "lines pasted in a heading, a list item and a quote: the first keeps its ki
     debug_assert(app.doc.blocks[0].text().ends_with("甲") && app.doc.blocks[0].block.type_name() != "paragraph", kinds(app))
     if md.starts_with("#") {
       // (words under a heading sit close under it, by design: half a paragraph space, still more than the leading)
-      let r = field_rects(t, [app.doc.blocks[0].edit_text(), "乙"])
+      let r = field_rects(app, [app.doc.blocks[0].edit_text(), "乙"])
       let gap = r[1].1 - (r[0].1 + r[0].3)
       let want = space_before(app, Some(app.doc.blocks[0].block), app.doc.blocks[1].block)
       debug_assert(want > 0.0 && (gap - want).abs() < 0.5, "under the heading: \{gap}, \{want} meant")
@@ -593,9 +610,7 @@ test "lines pasted in a heading, a list item and a quote: the first keeps its ki
 
 test "shorter lines pasted over a long selection split into blocks set apart" {
   let (t, app) = writing("开头 a long paragraph of words selected to be pasted over by shorter lines 结尾\n")
-  let f = app.field_of(app.doc.blocks[0].id, "")
-  f.pick(3, 72)
-  t.frames(2)
+  select_in(t, app, 0, 3, 72)
   t.paste("短一\n短二")
   t.frames(5)
   debug_assert(app.doc.blocks.length() == 2, kinds(app))

@@ -56,10 +56,7 @@ fn Rig::release(self : Rig) -> Unit {
 
 ///| Types `words` at the end of block `i`, with the keyboard.
 fn Rig::type_in(self : Rig, i : Int, words : String) -> Unit {
-  let b = self.app.doc.blocks[i]
-  let field = self.app.field_of(b.id, b.text())
-  field.focus()
-  self.t.frames(2)
+  focus_block(self.t, self.app, i)
   self.t.key(ui::key_code_end)
   self.t.type_text(words)
   self.t.frames(2)

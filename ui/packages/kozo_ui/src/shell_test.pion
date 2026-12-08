@@ -91,10 +91,7 @@ test "typing in a block edits the document, hides the chrome after a moment, and
   t.frames(20)
   let n = app.doc.blocks.length()
   debug_assert(n == 1, "a new doc is a heading: \{n}")
-  let id = app.doc.blocks[0].id
-  let field = app.field_of(id, app.doc.blocks[0].text())
-  field.focus()
-  t.frames(2)
+  focus_block(t, app, 0)
   t.key(ui::key_code_end)
   t.type_text(" and more")
   t.frames(2)
@@ -575,13 +572,11 @@ fn write_till_hidden(t : ui::Tester, app : App) -> Int {
     }
   }
   let id = app.doc.blocks[at].id
-  let field = app.field_of(id, app.doc.blocks[at].text())
-  field.focus()
-  t.frames(2)
+  focus_block(t, app, at)
   t.key(ui::key_code_end)
   t.type_text(" and more")
   t.frames(70, ms=16.0)
-  debug_assert(field.focused(), "still writing")
+  debug_assert(app.doc_surface.focused() && app.doc.caret.block == at, "still writing")
   debug_assert(!app.chrome.untracked(), "the chrome went while writing")
   id
 }
@@ -690,9 +685,7 @@ test "palette: on a phone a document with a long name and path keeps its title r
   let (t, app) = tester(390.0, 844.0)
   app.new_doc()
   t.frames(20)
-  let field = app.field_of(app.doc.blocks[0].id, app.doc.blocks[0].text())
-  field.focus()
-  t.frames(2)
+  focus_block(t, app, 0)
   t.type_text("Line 1 of a long draft, written on a phone")
   t.frames(120, ms=16.0)
   debug_assert(app.loaded_docs().length() >= 2, "saved: \{app.loaded_docs().length()} documents")
