@@ -84,6 +84,7 @@ jobs:
           key: otp-src-v1-${{ hashFiles('scripts/fetch-otp-src.sh') }}
 
       - name: Restore pionc and invar
+        id: pion
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -120,20 +121,30 @@ jobs:
 
       - name: Linux packages (static OpenSSL)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libssl-dev libzstd-dev zlib1g-dev
+          if ! dpkg -s libssl-dev libzstd-dev zlib1g-dev > /dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends -qq libssl-dev libzstd-dev zlib1g-dev
+          fi
 
       - name: Build the single-file kozo
         run: |
           export PION_CACHE_DIR="$HOME/.cache/kozo/cas"
           export KOZO_VERSION="v$(sed -n 's/^version = "\(.*\)"$/\1/p' server/gleam.toml)-${GITHUB_SHA::7}"
           export KOZO_OUT="$RUNNER_TEMP/kozo"
-          scripts/fetch-pion.sh > /dev/null
-          scripts/fetch-fonts.sh > /dev/null
-          scripts/build-web.sh "$RUNNER_TEMP/web"
-          KOZO_WEB_DIR="$RUNNER_TEMP/web" scripts/build-server-beamc.sh
+          # Leave KOZO_WEB_DIR unset so build-server-beamc.sh runs fetch-pion/fonts/build-web
+          # in parallel with build-static-nifs.sh and gleam export.
+          scripts/build-server-beamc.sh
           echo "KOZO_BIN=$KOZO_OUT" >> "$GITHUB_ENV"
           echo "KOZO_VERSION=$KOZO_VERSION" >> "$GITHUB_ENV"
+
+      - name: Save pionc and invar (cache miss only)
+        if: steps.pion.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/kozo/pion-*
+            ~/.cache/kozo/invar-*
+          key: ${{ steps.pion.outputs.cache-primary-key }}
 
       - name: Gate - the file alone in an empty directory
         run: |
@@ -156,12 +167,28 @@ jobs:
           cp deploy/railway/Dockerfile deploy/railway/railway.toml deploy-ctx/
           ls -l deploy-ctx
 
+      - name: Restore Railway CLI
+        id: railway
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.railway/bin
+          key: railway-v1-${{ runner.os }}-${{ env.RAILWAY_VERSION }}
+
       - name: Install the Railway CLI
         run: |
-          curl -fsSL https://railway.com/install.sh -o "$RUNNER_TEMP/railway-install.sh"
-          RAILWAY_BIN_DIR="$HOME/.railway/bin" sh "$RUNNER_TEMP/railway-install.sh" --yes
+          if [ ! -x "$HOME/.railway/bin/railway" ]; then
+            curl -fsSL https://railway.com/install.sh -o "$RUNNER_TEMP/railway-install.sh"
+            RAILWAY_BIN_DIR="$HOME/.railway/bin" sh "$RUNNER_TEMP/railway-install.sh" --yes
+          fi
           echo "$HOME/.railway/bin" >> "$GITHUB_PATH"
           "$HOME/.railway/bin/railway" --version
+
+      - name: Save Railway CLI (cache miss only)
+        if: steps.railway.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.railway/bin
+          key: ${{ steps.railway.outputs.cache-primary-key }}
 
       # --ci streams the build and exits with the deployment's verdict (SUCCESS, which
       # includes Railway's /healthz check, or FAILED/CRASHED).

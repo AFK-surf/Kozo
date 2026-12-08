@@ -18,8 +18,25 @@ checkout() { # REPO REV DIR
 
 # Each install is built beside its destination and moved into place complete.
 staging() { mkdir -p "$(dirname "$1")" && mktemp -d "$(dirname "$1")/.fetch.XXXXXX"; }
-tmp_pion="" tmp_invar=""
-trap 'rm -rf "$tmp_pion" "$tmp_invar"' EXIT
+tmp_pion="" tmp_invar="" invar_pid=""
+cleanup() {
+  if [ -n "$invar_pid" ]; then
+    kill -TERM "$invar_pid" 2>/dev/null || true
+    wait "$invar_pid" 2>/dev/null || true
+  fi
+  rm -rf "$tmp_pion" "$tmp_invar"
+}
+trap cleanup EXIT
+
+if [ ! -f "$INVAR_ROOT/scripts/invar" ]; then
+  tmp_invar="$(staging "$KOZO_INVAR_DIR")"
+  (
+    checkout invar "$INVAR_REV" "$tmp_invar"
+    rm -rf "$KOZO_INVAR_DIR"
+    mv "$tmp_invar" "$KOZO_INVAR_DIR"
+  ) &
+  invar_pid=$!
+fi
 
 if [ ! -x "$PIONC" ]; then
   tmp_pion="$(staging "$KOZO_PION_DIR")"
@@ -37,10 +54,8 @@ if [ ! -x "$PIONC" ]; then
 fi
 "$PIONC" --version
 
-if [ ! -f "$INVAR_ROOT/scripts/invar" ]; then
-  tmp_invar="$(staging "$KOZO_INVAR_DIR")"
-  checkout invar "$INVAR_REV" "$tmp_invar"
-  rm -rf "$KOZO_INVAR_DIR"
-  mv "$tmp_invar" "$KOZO_INVAR_DIR"
+if [ -n "$invar_pid" ]; then
+  wait "$invar_pid"
+  invar_pid=""
 fi
 echo "invar $INVAR_REV"
