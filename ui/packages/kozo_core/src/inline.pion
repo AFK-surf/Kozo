@@ -25,23 +25,27 @@ struct Style {
 
 let plain_style : Style = Style::{ bold: false, italic: false, code: false, strike: false, link: false }
 
+///| Zero-allocation scan for any inline Markdown delimiter byte (`*`, `_`, `` ` ``, `~`, `[`, `\`, `!`) at or after `from`.
+pub fn has_inline_mark(text : String, from~ : Int = 0) -> Bool {
+  let n = text.length()
+  let mut i = from
+  while i < n {
+    let c = text.code_unit_at(i)
+    if c == 42 || c == 95 || c == 96 || c == 126 || c == 91 || c == 92 || c == 33 {
+      return true
+    }
+    i += 1
+  }
+  false
+}
+
 ///| The stretches of `text` in order, covering it all; neighbours set alike are merged.
 pub fn inline_spans(text : String) -> Array[Inline] {
   let n = text.length()
   if n == 0 {
     return []
   }
-  let mut has_mark = false
-  let mut i = 0
-  while i < n {
-    let c = text.code_unit_at(i)
-    if c == 42 || c == 95 || c == 96 || c == 126 || c == 91 || c == 92 || c == 33 {
-      has_mark = true
-      break
-    }
-    i += 1
-  }
-  if !has_mark {
+  if !has_inline_mark(text) {
     return [Inline::{ from: 0, to: n, bold: false, italic: false, code: false, strike: false, link: false, mark: false }]
   }
   let out : Array[Inline] = []

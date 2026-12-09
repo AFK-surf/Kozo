@@ -1387,11 +1387,34 @@ pub fn App::cap_key(self : App, id : Int) -> String {
 
 ///| What a surface key names: its block's id, and whether it is a media block's caption.
 pub fn key_parts(key : String) -> Option[(Int, Bool)] {
-  let cap = key.ends_with(":cap")
-  match (if cap { key.slice(0, key.length() - 4) } else { key }).to_int() {
-    Some(id) => Some((id, cap))
-    None => None
+  let n = key.length()
+  let cap = n >= 4 &&
+  key.code_unit_at(n - 4) == 58 &&
+  key.code_unit_at(n - 3) == 99 &&
+  key.code_unit_at(n - 2) == 97 &&
+  key.code_unit_at(n - 1) == 112
+  let end = if cap { n - 4 } else { n }
+  if end <= 0 {
+    return None
   }
+  let mut i = 0
+  let neg = key.code_unit_at(0) == 45
+  if neg {
+    i = 1
+    if end == 1 {
+      return None
+    }
+  }
+  let mut acc = 0
+  while i < end {
+    let c = key.code_unit_at(i)
+    if c < 48 || c > 57 {
+      return None
+    }
+    acc = acc * 10 + (c - 48)
+    i += 1
+  }
+  Some((if neg { -acc } else { acc }, cap))
 }
 
 pub fn App::key_text(self : App, key : String) -> String {
