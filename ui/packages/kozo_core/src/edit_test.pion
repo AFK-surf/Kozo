@@ -478,3 +478,35 @@ test "words pasted that make a paragraph open with # marks make it the heading i
   debug_assert(texts(doc) == "heading:# Title|paragraph:next", texts(doc))
   debug_assert(md_of(doc) == "# Title\n\nnext\n", md_of(doc))
 }
+
+test "coalesced single-block typing preserves undo/redo parity, blocks_version, and divider expansion" {
+  let doc = EditDoc::open("First\n\nSecond\n\nThird\n")
+  let bv0 = doc.blocks_version
+  let v0 = doc.version
+  doc.set_font(FontPreset::Serif)
+  debug_assert(doc.version == v0 + 1 && doc.blocks_version == bv0, "set_font does not bump blocks_version")
+
+  // Coalesced typing burst in block 1 (index 1)
+  doc.type_text(1, "Second!", 7, now=10.0)
+  debug_assert(doc.last_edited_block == 1 && doc.blocks_version == bv0 + 1, "first keystroke")
+  doc.type_text(1, "Second!!", 8, now=20.0)
+  debug_assert(doc.last_edited_block == 1 && doc.blocks_version == bv0 + 2, "coalesced keystroke")
+  doc.type_text(1, "Second!!!", 9, now=30.0)
+  debug_assert(doc.last_edited_block == 1 && doc.blocks[1].text() == "Second!!!", "third coalesced keystroke")
+
+  // Undo collapses the entire coalesced burst back to original block 1
+  debug_assert(doc.undo(), "undo coalesced burst")
+  debug_assert(doc.blocks[1].text() == "Second" && doc.last_edited_block == -1, "restored before burst")
+  // Redo restores the final coalesced state
+  debug_assert(doc.redo(), "redo coalesced burst")
+  debug_assert(doc.blocks[1].text() == "Second!!!" && doc.blocks[0].text() == "First" && doc.blocks[2].text() == "Third", "redone burst")
+
+  // Mid-coalesce divider expansion (`---`) falls back safely from single-block to full snapshot
+  let d2 = EditDoc::open("Intro\n\n-\n")
+  d2.type_text(1, "--", 2, now=10.0)
+  debug_assert(d2.last_edited_block == 1 && d2.blocks.length() == 2, "two dashes")
+  d2.type_text(1, "---", 3, now=20.0)
+  debug_assert(d2.last_edited_block == -1 && d2.blocks.length() == 3 && d2.blocks[1].block == Block::Divider, "divider split")
+  debug_assert(d2.undo() && d2.blocks.length() == 2 && d2.blocks[1].text() == "-", "undo divider burst")
+  debug_assert(d2.redo() && d2.blocks.length() == 3 && d2.blocks[1].block == Block::Divider, "redo divider burst")
+}

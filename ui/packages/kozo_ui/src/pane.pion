@@ -12,8 +12,13 @@ pub struct Pane {
   pub meta : signals::Signal[Option[kozo_core::DocMeta]]
   pub ids : signals::Signal[Array[Int]]
   pub block_of : Map[Int, signals::Signal[kozo_core::EditBlock]]
+  pub prev_kind_of : Map[Int, signals::Signal[Int]]
   word_of : Map[Int, (String, Int)]
   at_hint : Map[Int, Int]
+  synced_blocks_ver : signals::Ref[Int]
+  synced_load_ver : signals::Ref[Int]
+  synced_blocks_len : signals::Ref[Int]
+  word_total : signals::Ref[Int]
   pub rows_made : Map[Int, view::View]
   pub page_place : view::ListPlace[Int]
   pub page_scroll : view::Scroll
@@ -44,8 +49,13 @@ pub fn Pane::new(index : Int) -> Pane {
     meta: signals::signal(None),
     ids: signals::signal([], same=fn(a, b) { a == b }),
     block_of: Map::new(),
+    prev_kind_of: Map::new(),
     word_of: Map::new(),
     at_hint: Map::new(),
+    synced_blocks_ver: signals::ref_new(-1),
+    synced_load_ver: signals::ref_new(-1),
+    synced_blocks_len: signals::ref_new(-1),
+    word_total: signals::ref_new(0),
     rows_made: Map::new(),
     page_place: view::ListPlace::new(),
     page_scroll: view::Scroll::list(),
@@ -184,7 +194,15 @@ pub fn Pane::key_text(self : Pane, key : String) -> String {
         let eb = b.get()
         if cap || eb.lead() == 0 { eb.edit_text() } else { "￼" }
       }
-      None => ""
+      None => {
+        let i = self.index_of(id)
+        if i >= 0 {
+          let eb = self.doc.blocks[i]
+          if cap || eb.lead() == 0 { eb.edit_text() } else { "￼" }
+        } else {
+          ""
+        }
+      }
     }
     None => ""
   }
@@ -236,48 +254,193 @@ pub fn Pane::select(self : Pane, sel : ui::DocSelection) -> Unit {
   }
 }
 
+///| Predecessor category for `space_before_kind`: 0=None, 1=ListItem, 2=Heading, 3=Other.
+fn block_prev_kind(block : kozo_core::Block) -> Int {
+  match block {
+    kozo_core::Block::BulletItem(_, _) | kozo_core::Block::OrderedItem(_, _, _) | kozo_core::Block::CheckItem(_, _, _) => 1
+    kozo_core::Block::Heading(_, _) => 2
+    _ => 3
+  }
+}
+
+pub fn Pane::block_signal(self : Pane, id : Int) -> Option[signals::Signal[kozo_core::EditBlock]] {
+  match self.block_of.get(id) {
+    Some(sig) => Some(sig)
+    None => {
+      let i = self.index_of(id)
+      if i >= 0 {
+        let sig = signals::signal(self.doc.blocks[i])
+        self.block_of.set(id, sig)
+        Some(sig)
+      } else {
+        None
+      }
+    }
+  }
+}
+
+pub fn Pane::prev_kind(self : Pane, id : Int) -> Int {
+  match self.prev_kind_of.get(id) {
+    Some(sig) => sig.get()
+    None => {
+      let i = self.index_of(id)
+      let pk = if i > 0 { block_prev_kind(self.doc.blocks[i - 1].block) } else { 0 }
+      let sig = signals::signal(pk)
+      self.prev_kind_of.set(id, sig)
+      sig.get()
+    }
+  }
+}
+
+fn Pane::update_prev_kind_if_watched(self : Pane, id : Int, pk : Int) -> Unit {
+  match self.prev_kind_of.get(id) {
+    Some(sig) => if sig.untracked() != pk { sig.set(pk) }
+    None => ()
+  }
+}
+
 pub fn Pane::refresh_blocks(self : Pane) -> Unit {
+  signals::batch(fn() { self.refresh_blocks_inner() })
+}
+
+fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
   let blocks = self.doc.blocks
+  let blen = blocks.length()
+  let bver = self.doc.blocks_version
+  // Fast path 1: frontmatter-only change (e.g. `set_font`): no block changed.
+  if self.synced_load_ver.v == self.doc.load_version && self.synced_blocks_ver.v == bver && self.synced_blocks_len.v == blen {
+    let next_font = self.doc.font()
+    let has_content = blen > 1 || (blen == 1 && blocks[0].text() != "")
+    if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
+      self.doc_font.set(next_font)
+    }
+    self.rev.set(self.doc.version)
+    return
+  }
+  // Fast path 2: single block edited in place (same length & id, e.g. typing a character).
+  let edited = self.doc.last_edited_block
+  if self.synced_load_ver.v == self.doc.load_version &&
+  self.synced_blocks_ver.v + 1 == bver &&
+  self.synced_blocks_len.v == blen &&
+  edited >= 0 &&
+  edited < blen {
+    let b = blocks[edited]
+    let was = self.ids.untracked()
+    if was.length() == blen && was[edited] == b.id {
+      let mut rekeyed = false
+      match self.block_of.get(b.id) {
+        Some(sig) => {
+          let old = sig.untracked()
+          if old != b {
+            if is_media(old.block) != is_media(b.block) {
+              rekeyed = true
+            }
+            sig.set(b)
+            if edited + 1 < blen {
+              let old_pk = block_prev_kind(old.block)
+              let new_pk = block_prev_kind(b.block)
+              if old_pk != new_pk {
+                self.update_prev_kind_if_watched(blocks[edited + 1].id, new_pk)
+              }
+            }
+          }
+        }
+        None => ()
+      }
+      let words = b.text()
+      match self.word_of.get(b.id) {
+        Some((w, c)) if w == words => ()
+        Some((_, c)) => {
+          let nc = kozo_core::word_count(words)
+          self.word_of.set(b.id, (words, nc))
+          self.word_total.v = self.word_total.v - c + nc
+        }
+        None => {
+          let nc = kozo_core::word_count(words)
+          self.word_of.set(b.id, (words, nc))
+          self.word_total.v = self.word_total.v + nc
+        }
+      }
+      if rekeyed {
+        self.doc_keys.set(self.keys_for(blocks))
+      }
+      let next_font = self.doc.font()
+      let has_content = blen > 1 || (blen == 1 && blocks[0].text() != "")
+      if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
+        self.doc_font.set(next_font)
+      }
+      self.synced_blocks_ver.v = bver
+      self.words.set(self.word_total.v)
+      self.rev.set(self.doc.version)
+      return
+    }
+  }
   let ids : Array[Int] = []
   let mut n = 0
-  let mut moved = blocks.length() != self.ids.untracked().length()
-  let mut rekeyed = moved
   let was = self.ids.untracked()
-  for i in 0..<blocks.length() {
+  let mut moved = blen != was.length()
+  let mut rekeyed = moved
+  let mut prev_pk = 0
+  let has_watched_blocks = self.block_of.length() > 0
+  let has_watched_prev = self.prev_kind_of.length() > 0
+  // Exact full document replacement (`load`/`swap_with`/`take_from`): clear stale maps in O(1)
+  // without allocating a 200-entry `keep` Map.
+  let full_replace = self.synced_load_ver.v != self.doc.load_version
+  if full_replace {
+    self.block_of.clear()
+    self.prev_kind_of.clear()
+    self.word_of.clear()
+    self.at_hint.clear()
+    self.rows_made.clear()
+    moved = true
+    rekeyed = true
+  }
+  for i in 0..<blen {
     let b = blocks[i]
     ids.push(b.id)
     if !moved && was[i] != b.id {
       moved = true
     }
     self.at_hint.set(b.id, i)
-    match self.block_of.get(b.id) {
-      Some(sig) => {
-        let old = sig.untracked()
-        if old != b {
-          if is_media(old.block) != is_media(b.block) {
-            rekeyed = true
+    if !full_replace {
+      if has_watched_blocks {
+        match self.block_of.get(b.id) {
+          Some(sig) => {
+            let old = sig.untracked()
+            if old != b {
+              if is_media(old.block) != is_media(b.block) {
+                rekeyed = true
+              }
+              sig.set(b)
+            }
           }
-          sig.set(b)
+          None => ()
         }
       }
-      None => {
-        rekeyed = true
-        self.block_of.set(b.id, signals::signal(b))
+      if has_watched_prev {
+        self.update_prev_kind_if_watched(b.id, prev_pk)
       }
+      prev_pk = block_prev_kind(b.block)
     }
     let words = b.text()
-    let count = match self.word_of.get(b.id) {
-      Some((w, c)) if w == words => c
-      _ => {
-        let c = kozo_core::word_count(words)
-        self.word_of.set(b.id, (words, c))
-        c
+    let count = if full_replace {
+      let c = kozo_core::word_count(words)
+      self.word_of.set(b.id, (words, c))
+      c
+    } else {
+      match self.word_of.get(b.id) {
+        Some((w, c)) if w == words => c
+        _ => {
+          let c = kozo_core::word_count(words)
+          self.word_of.set(b.id, (words, c))
+          c
+        }
       }
     }
     n += count
   }
   if moved {
-    if self.block_of.length() > ids.length() {
+    if !full_replace && (self.block_of.length() > 0 || self.word_of.length() > ids.length()) {
       let keep : Map[Int, Bool] = Map::new()
       for id in ids {
         keep.set(id, true)
@@ -285,6 +448,15 @@ pub fn Pane::refresh_blocks(self : Pane) -> Unit {
       for id in self.block_of.keys() {
         if !keep.contains(id) {
           self.block_of.remove(id)
+        }
+      }
+      for id in self.prev_kind_of.keys() {
+        if !keep.contains(id) {
+          self.prev_kind_of.remove(id)
+        }
+      }
+      for id in self.word_of.keys() {
+        if !keep.contains(id) {
           self.word_of.remove(id)
           self.at_hint.remove(id)
           self.rows_made.remove(id)
@@ -297,10 +469,14 @@ pub fn Pane::refresh_blocks(self : Pane) -> Unit {
     self.doc_keys.set(self.keys_for(blocks))
   }
   let next_font = self.doc.font()
-  let has_content = blocks.length() > 1 || (blocks.length() == 1 && blocks[0].text() != "")
+  let has_content = blen > 1 || (blen == 1 && blocks[0].text() != "")
   if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
     self.doc_font.set(next_font)
   }
+  self.synced_blocks_ver.v = bver
+  self.synced_load_ver.v = self.doc.load_version
+  self.synced_blocks_len.v = blen
+  self.word_total.v = n
   self.words.set(n)
   self.rev.set(self.doc.version)
 }

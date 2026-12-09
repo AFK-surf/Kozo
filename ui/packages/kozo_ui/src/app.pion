@@ -2729,16 +2729,20 @@ pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
   let pane = self.active_untracked()
   if self.split.untracked() && pane.meta.get() is Some(_) {
     if pane.doc.font() != Some(f) {
-      pane.doc.set_font(f)
-      self.refresh_pane(pane)
+      signals::batch(fn() {
+        pane.doc.set_font(f)
+        self.refresh_pane(pane)
+      })
     }
     return
   }
-  self.font.set(f)
-  if pane.meta.get() is Some(_) && pane.doc.font() != Some(f) {
-    pane.doc.set_font(f)
-    self.refresh_pane(pane)
-  }
+  signals::batch(fn() {
+    self.font.set(f)
+    if pane.meta.get() is Some(_) && pane.doc.font() != Some(f) {
+      pane.doc.set_font(f)
+      self.refresh_pane(pane)
+    }
+  })
 }
 
 // --- events --------------------------------------------------------------------

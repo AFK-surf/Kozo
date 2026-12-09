@@ -23,53 +23,56 @@ pub struct Paper {
   pub dark : Bool
 }
 
+let paper_light : Paper = Paper::{
+  canvas: 0xFAF8F4FFL,
+  ink: 0x221F1AFFL,
+  soft: 0x6E675CFFL,
+  faint: 0xB0A99DFFL,
+  rule: 0xE4DED3FFL,
+  well: 0xF2EEE6FFL,
+  accent: 0x9A5B34FFL,
+  poster: 0x2A2723FFL,
+  dot_ok: 0x5A8A68FFL,
+  dot_pending: 0xC27D38FFL,
+  dot_warn: 0xB84A39FFL,
+  dark: false,
+}
+
+let paper_dark : Paper = Paper::{
+  canvas: 0x181715FFL,
+  ink: 0xE7E2D8FFL,
+  soft: 0xA29C91FFL,
+  faint: 0x625D55FFL,
+  rule: 0x2E2B27FFL,
+  well: 0x201F1CFFL,
+  accent: 0xD9A06AFFL,
+  poster: 0x0F0E0DFFL,
+  dot_ok: 0x78A885FFL,
+  dot_pending: 0xD9A06AFFL,
+  dot_warn: 0xD96B5AFFL,
+  dark: true,
+}
+
+let paper_sepia : Paper = Paper::{
+  canvas: 0xF4ECD8FFL,
+  ink: 0x3B2F20FFL,
+  soft: 0x77664FFFL,
+  faint: 0xB3A285FFL,
+  rule: 0xE2D5B8FFL,
+  well: 0xEDE2C7FFL,
+  accent: 0x8C5A2EFFL,
+  poster: 0x2E261CFFL,
+  dot_ok: 0x557E5EFFL,
+  dot_pending: 0xB06F2EFFL,
+  dot_warn: 0xAE4332FFL,
+  dark: false,
+}
+
 pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
   match theme {
-    kozo_core::PaperTheme::Light =>
-    Paper::{
-      canvas: 0xFAF8F4FFL,
-      ink: 0x221F1AFFL,
-      soft: 0x6E675CFFL,
-      faint: 0xB0A99DFFL,
-      rule: 0xE4DED3FFL,
-      well: 0xF2EEE6FFL,
-      accent: 0x9A5B34FFL,
-      poster: 0x2A2723FFL,
-      dot_ok: 0x5A8A68FFL,
-      dot_pending: 0xC27D38FFL,
-      dot_warn: 0xB84A39FFL,
-      dark: false,
-    }
-    kozo_core::PaperTheme::Dark =>
-    Paper::{
-      canvas: 0x181715FFL,
-      ink: 0xE7E2D8FFL,
-      soft: 0xA29C91FFL,
-      faint: 0x625D55FFL,
-      rule: 0x2E2B27FFL,
-      well: 0x201F1CFFL,
-      accent: 0xD9A06AFFL,
-      poster: 0x0F0E0DFFL,
-      dot_ok: 0x78A885FFL,
-      dot_pending: 0xD9A06AFFL,
-      dot_warn: 0xD96B5AFFL,
-      dark: true,
-    }
-    kozo_core::PaperTheme::Sepia =>
-    Paper::{
-      canvas: 0xF4ECD8FFL,
-      ink: 0x3B2F20FFL,
-      soft: 0x77664FFFL,
-      faint: 0xB3A285FFL,
-      rule: 0xE2D5B8FFL,
-      well: 0xEDE2C7FFL,
-      accent: 0x8C5A2EFFL,
-      poster: 0x2E261CFFL,
-      dot_ok: 0x557E5EFFL,
-      dot_pending: 0xB06F2EFFL,
-      dot_warn: 0xAE4332FFL,
-      dark: false,
-    }
+    kozo_core::PaperTheme::Light => paper_light
+    kozo_core::PaperTheme::Dark => paper_dark
+    kozo_core::PaperTheme::Sepia => paper_sepia
   }
 }
 
@@ -123,10 +126,14 @@ pub struct Type {
   pub mono : Bool
 }
 
+let type_sans : Type = Type::{ size: 17.0, line: 17.0 * 1.78, serif: false, mono: false }
+let type_serif : Type = Type::{ size: 18.0, line: 18.0 * 1.78, serif: true, mono: false }
+let type_mono : Type = Type::{ size: 15.5, line: 15.5 * 1.8, serif: false, mono: true }
+
 pub fn type_of(f : kozo_core::FontPreset) -> Type {
   match f {
-    kozo_core::FontPreset::Sans => Type::{ size: 17.0, line: 17.0 * 1.78, serif: false, mono: false }
-    kozo_core::FontPreset::Serif => Type::{ size: 18.0, line: 18.0 * 1.78, serif: true, mono: false }
-    kozo_core::FontPreset::Mono => Type::{ size: 15.5, line: 15.5 * 1.8, serif: false, mono: true }
+    kozo_core::FontPreset::Sans => type_sans
+    kozo_core::FontPreset::Serif => type_serif
+    kozo_core::FontPreset::Mono => type_mono
   }
 }
