@@ -402,18 +402,91 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
               }, size=14.0, width=28.0)
               sidebar_icon_btn(hdr, app, "folder-plus", fn() { "New folder" }, fn() { app.folder_sheet(SheetKind::NewFolder, "") }, size=14.0, width=28.0)
             })
-            // Virtualized folder tree: only visible rows are mounted (10,000+ docs <= 60 mounted).
+            // Fixed-height O(1) virtualized folder tree: mounts only a fixed pool of visible slots (`<= 44`) and updates
+            // them in place on fold/unfold/scroll with zero 10k-key `OrderedMap`/transition overhead.
             slot.box(fn(list : view::View) -> Unit {
               list.grow(1.0).basis(0.0).min_height(0.0).padding((6.0, 0.0, 6.0, 4.0))
-              ignore(list.scrolls_reused(
-                view::Scroll::list(),
-                fn() { app.row_keys() },
-                fn(row_slot : view::View, key : () -> String) -> Unit {
-                  tree_row(row_slot, host, app, key, docked=docked)
+              let scroller = if docked { app.tree_scroll_docked } else { app.tree_scroll_drawer }
+              ignore(list.scrolls(
+                scroller,
+                fn(inner : view::View) -> Unit {
+                  let view_h = fn() -> Double {
+                    let h = match list.laid_size_told() {
+                      Some((_, lh)) if lh > 0.0 => lh
+                      _ => list.window_h()
+                    }
+                    if h > 0.0 {
+                      app.tree_view_h.v = h
+                    }
+                    if h > 0.0 { h } else { 700.0 }
+                  }
+                  let win_bounds = fn() -> (Int, Int, Int) {
+                    ignore(app.tree_list_rev.get())
+                    let count = app.tree_count.v
+                    let vh = view_h()
+                    let total_h = count.to_double() * tree_row_h
+                    let max_top = if total_h > vh { total_h - vh } else { 0.0 }
+                    let raw_top = scroller.drawn_now()
+                    let top = if raw_top < 0.0 { 0.0 } else if raw_top > max_top { max_top } else { raw_top }
+                    let (a, b) = kozo_core::window_of(count, tree_row_h, top, vh, extra=1)
+                    (a, b, count)
+                  }
+                  inner.width_share(1.0).height(fn() {
+                    ignore(app.tree_list_rev.get())
+                    Some(app.tree_count.v.to_double() * tree_row_h)
+                  })
+                  let slot_bucket = fn() -> Int {
+                    let needed = (view_h() / tree_row_h).ceil().to_int() + 4
+                    if needed <= 24 { 24 } else if needed <= 32 { 32 } else if needed <= 48 { 48 } else { ((needed + 15) / 16) * 16 }
+                  }
+                  inner.box(fn(band : view::View) -> Unit {
+                    band
+                    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
+                    .offset(fn() {
+                      let (a, _, _) = win_bounds()
+                      (0.0, a.to_double() * tree_row_h)
+                    })
+                    band.pick(
+                      slot_bucket,
+                      fn(pool : view::View, n_slots : Int) -> Unit {
+                        pool.width_share(1.0)
+                        let slots : Array[signals::Signal[Option[kozo_core::TreeRow]]] = Array::with_capacity(n_slots)
+                        for _ in 0..<n_slots {
+                          slots.push(signals::signal(None))
+                        }
+                        pool.reacts(
+                          fn() {
+                            let (a, b, _) = win_bounds()
+                            (app.tree_list_rev.get(), a, b)
+                          },
+                          fn(st : (Int, Int, Int)) -> Unit {
+                            let (_, a, b) = st
+                            let slice = app.rows_window(a, b)
+                            signals::batch(fn() {
+                              for i in 0..<n_slots {
+                                let next = if i < slice.length() { Some(slice[i]) } else { None }
+                                slots[i].set(next)
+                              }
+                            })
+                          },
+                        )
+                        for i in 0..<n_slots {
+                          let row_sig = slots[i]
+                          pool.show(
+                            fn() { row_sig.get() is Some(_) },
+                            fn(row_slot : view::View) -> Unit {
+                              tree_row(row_slot, host, app, row_sig, docked=docked)
+                            },
+                            at_once=true,
+                          )
+                        }
+                      },
+                      at_once=true,
+                    )
+                  })
                 },
-                est=tree_row_h,
-                shape=fn(k : String) -> Int { if k.starts_with("f:") { 0 } else if k.starts_with("d:") { 1 } else { 2 } },
-                place=app.tree_place,
+                slop=ui::touch_slop(),
+                bar=ui::tree_scroll_bar(),
               ))
             })
           }
@@ -758,13 +831,28 @@ fn indent_of(depth : Int) -> Double {
   (if depth > tree_indent_most { tree_indent_most } else { depth }).to_double() * tree_indent
 }
 
-///| A line of the tree, made once for its kind and taken again for other keys of that kind as the list scrolls: what
-///| it shows follows `key()`.
-fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String, docked~ : Bool = true) -> Unit {
+fn tree_row_kind(r : Option[kozo_core::TreeRow]) -> Int {
+  match r {
+    Some(kozo_core::TreeRow::FolderRow(_, _, _, _, _)) => 0
+    Some(kozo_core::TreeRow::DocRow(_, _, _)) => 1
+    Some(kozo_core::TreeRow::MoreRow(_, _, _)) => 2
+    None => -1
+  }
+}
+
+///| A pooled line of the tree, created once per visible slot and updated in place via `row_sig` as the tree folds,
+///| unfolds, or scrolls. Keeping `line` / `main` persistent across folder/doc kind transitions avoids full-row node
+///| teardown and rebuild when rows shift across folder/doc boundaries.
+fn tree_row(
+  line : view::View,
+  root : view::View,
+  app : App,
+  row_sig : signals::Signal[Option[kozo_core::TreeRow]],
+  docked~ : Bool = true,
+) -> Unit {
   ignore(root)
-  // Its own row, followed by its key alone: a change elsewhere in the list reaches only the lines it changes.
-  let row = fn() -> Option[kozo_core::TreeRow] { app.row_of(key()) }
-  let kind = signals::untracked(key).slice(0, 1)
+  let row = fn() -> Option[kozo_core::TreeRow] { row_sig.get() }
+  let row_kind = fn() -> Int { tree_row_kind(row_sig.get()) }
   // A document that cannot be opened now (no server in reach, and not on this device): its line fainter.
   let away = fn() -> Bool {
     match row() {
@@ -779,220 +867,238 @@ fn tree_row(slot : view::View, root : view::View, app : App, key : () -> String,
       _ => false
     }
   }
-  slot.box(fn(line : view::View) -> Unit {
-    line.row(true).align_items(view::Along::Middle).height(tree_row_h).gap(1.0)
-    let main = headless::button(
-      line,
-      fn() {
-        match row() {
-          Some(kozo_core::TreeRow::FolderRow(_, name, _, open, _)) => if open { "Close folder \{name}" } else { "Open folder \{name}" }
-          Some(kozo_core::TreeRow::DocRow(d, _, _)) => if app.available(d.path) { d.title } else { "\{d.title}, available when online" }
-          Some(kozo_core::TreeRow::MoreRow(_, _, _)) => "Show more"
-          None => ""
-        }
-      },
-      fn(_e) -> Unit {
-        match row() {
-          Some(kozo_core::TreeRow::FolderRow(path, _, _, _, _)) =>
-          // Found by a filter: shown where it is in the tree.
-          if kozo_core::trim(app.query.text()) != "" {
-            app.query.set("")
-            app.reveal_path(path + "/")
-            if !app.tree.node(path).expanded {
-              app.toggle_folder(path)
-            }
-          } else {
+  line.width_share(1.0).row(true).align_items(view::Along::Middle).height(tree_row_h).gap(1.0)
+  let main = headless::button(
+    line,
+    fn() {
+      match row() {
+        Some(kozo_core::TreeRow::FolderRow(_, name, _, open, _)) => if open { "Close folder \{name}" } else { "Open folder \{name}" }
+        Some(kozo_core::TreeRow::DocRow(d, _, _)) => if app.available(d.path) { d.title } else { "\{d.title}, available when online" }
+        Some(kozo_core::TreeRow::MoreRow(_, _, _)) => "Show more"
+        None => ""
+      }
+    },
+    fn(_e) -> Unit {
+      match row() {
+        Some(kozo_core::TreeRow::FolderRow(path, _, _, _, _)) =>
+        // Found by a filter: shown where it is in the tree.
+        if kozo_core::trim(app.query.text()) != "" {
+          app.query.set("")
+          app.reveal_path(path + "/")
+          if !app.tree.node(path).expanded {
             app.toggle_folder(path)
           }
-          Some(kozo_core::TreeRow::DocRow(d, _, _)) => {
-            if app.available(d.path) && !docked {
-              app.drawer.set(false)
-            }
-            app.open_doc(d.path)
-          }
-          Some(kozo_core::TreeRow::MoreRow(folder, _, _)) => app.load_folder(folder, more=true)
-          None => ()
+        } else {
+          app.toggle_folder(path)
         }
-      },
-      fn(r : view::View, btn : headless::Button) -> Unit {
-        r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(6.0).cursor(Some(view::Cursor::Hand))
-        r.padding(fn() {
-          let depth = match row() {
-            Some(x) => x.depth()
-            None => 0
+        Some(kozo_core::TreeRow::DocRow(d, _, _)) => {
+          if app.available(d.path) && !docked {
+            app.drawer.set(false)
           }
-          (tree_row_px + indent_of(depth), 0.0, 6.0, 0.0)
-        })
-        r.ground(fn() {
-          let p = paper_of(app.theme.get())
-          if is_active() {
-            lg::alpha(p.ink, 0.08)
-          } else if btn.pressed() || btn.hovered() {
-            lg::alpha(p.ink, 0.05)
-          } else {
-            0L
+          app.open_doc(d.path)
+        }
+        Some(kozo_core::TreeRow::MoreRow(folder, _, _)) => app.load_folder(folder, more=true)
+        None => ()
+      }
+    },
+    fn(r : view::View, btn : headless::Button) -> Unit {
+      r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(6.0).cursor(Some(view::Cursor::Hand))
+      r.padding(fn() {
+        let (depth, has_chev) = match row() {
+          Some(kozo_core::TreeRow::FolderRow(_, _, d, _, _)) => (d, true)
+          Some(x) => (x.depth(), false)
+          None => (0, false)
+        }
+        // Non-folder rows reserve the chevron column in padding instead of mounting an empty chevron box.
+        let lead = tree_row_px + indent_of(depth) + (if has_chev { 0.0 } else { tree_chevron + 2.0 })
+        (lead, 0.0, 6.0, 0.0)
+      })
+      r.ground(fn() {
+        let p = paper_of(app.theme.get())
+        if is_active() {
+          lg::alpha(p.ink, 0.08)
+        } else if btn.pressed() || btn.hovered() {
+          lg::alpha(p.ink, 0.05)
+        } else {
+          0L
+        }
+      })
+      r.ring_inset_is(true).ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+      // Leading icon(s): only this compact badge switches when a slot flips between folder / doc / more.
+      r.pick(
+        row_kind,
+        fn(ic_wrap : view::View, kind : Int) -> Unit {
+          ic_wrap.row(true).align_items(view::Along::Middle).shrink(0.0)
+          if kind == 0 {
+            ignore(
+              icons::icon_node(ic_wrap, "chevron-right", size=tree_chevron, ink=fn() { paper_of(app.theme.get()).soft })
+              .margin((0.0, 0.0, 2.0, 0.0))
+              .turn(fn() {
+                match row() {
+                  Some(kozo_core::TreeRow::FolderRow(_, _, _, true, _)) => 1.5707963267948966
+                  _ => 0.0
+                }
+              }),
+            )
           }
-        })
-        r.ring_inset_is(true).ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-        // A folder's disclosure, turned a quarter while it is open; a document's line keeps the column empty.
-        r.box(fn(ch : view::View) -> Unit {
-          ch.width(tree_chevron).height(tree_chevron).margin((0.0, 0.0, 2.0, 0.0)).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
-          if kind == "f" {
-            icons::icon_node(ch, "chevron-right", size=tree_chevron, ink=fn() { paper_of(app.theme.get()).soft }).turn(fn() {
-              match row() {
-                Some(kozo_core::TreeRow::FolderRow(_, _, _, true, _)) => 1.5707963267948966
-                _ => 0.0
-              }
-            })
-            |> ignore
-          }
-        })
-        r.box(fn(ic : view::View) -> Unit {
-          ic.width(tree_icon_w).margin((0.0, 0.0, tree_icon_gap, 0.0)).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
           let name = match kind {
-            "f" => "folder"
-            "d" => "file-text"
+            0 => "folder"
+            1 => "file-text"
             _ => "more-horizontal"
           }
-          ignore(icons::icon_node(ic, name, size=14.0, ink=fn() {
-            let p = paper_of(app.theme.get())
-            if away() {
-              lg::alpha(p.ink, 0.3)
-            } else if is_active() {
-              p.accent
-            } else {
-              p.soft
-            }
-          }))
-        })
-        r.box(fn(w : view::View) -> Unit {
-          w.grow(1.0).basis(0.0).min_width(0.0)
-          w
-          .words(
-            fn() {
-              match row() {
-                Some(kozo_core::TreeRow::FolderRow(_, name, _, _, loading)) => if loading { name + " …" } else { name }
-                Some(kozo_core::TreeRow::DocRow(d, _, _)) => d.title
-                Some(kozo_core::TreeRow::MoreRow(_, _, loading)) => if loading { "Loading…" } else { "Show more" }
-                None => ""
+          ignore(
+            icons::icon_node(ic_wrap, name, size=14.0, ink=fn() {
+              let p = paper_of(app.theme.get())
+              if away() {
+                lg::alpha(p.ink, 0.3)
+              } else if is_active() {
+                p.accent
+              } else {
+                p.soft
               }
-            },
-            look=lg::words_at(13.5, weight=if kind == "f" { 550 } else { 420 }),
+            }).margin((1.0, 0.0, tree_icon_gap + 1.0, 0.0)),
           )
-          .allow_ellipsis(true)
-          .ink(fn() {
-            let p = paper_of(app.theme.get())
-            if away() {
-              lg::alpha(p.ink, 0.42)
-            } else if kind == "m" {
-              p.soft
-            } else {
-              p.ink
+        },
+        at_once=true,
+      )
+      r.box(fn(w : view::View) -> Unit {
+        w.grow(1.0).basis(0.0).min_width(0.0)
+        w
+        .words_runs(
+          fn() {
+            match row() {
+              Some(kozo_core::TreeRow::FolderRow(_, name, _, _, loading)) => [text::span(if loading { name + " …" } else { name }, weight=550)]
+              Some(kozo_core::TreeRow::DocRow(d, _, _)) => [text::span(d.title, weight=420)]
+              Some(kozo_core::TreeRow::MoreRow(_, _, loading)) => [text::span(if loading { "Loading…" } else { "Show more" }, weight=420)]
+              None => []
             }
-          })
+          },
+          look=lg::words_at(13.5, weight=420),
+        )
+        .allow_ellipsis(true)
+        .ink(fn() {
+          let p = paper_of(app.theme.get())
+          if away() {
+            lg::alpha(p.ink, 0.42)
+          } else if row_kind() == 2 {
+            p.soft
+          } else {
+            p.ink
+          }
         })
-      },
-    )
-    // Folder hover actions: `+` (new document here) and `…` (folder actions).
-    // Fixed-width slot avoids any layout shift on `main`, while mounting buttons only on hover (or phone) keeps fan-out minimal.
-    if kind == "f" {
-      let path = fn() -> String {
-        match row() {
-          Some(kozo_core::TreeRow::FolderRow(p, _, _, _, _)) => p
-          _ => ""
-        }
-      }
-      line.box(fn(acts : view::View) -> Unit {
-        acts.shrink(0.0).width(53.0).height(tree_row_in_h).row(true).align_items(view::Along::Middle).gap(1.0)
-        acts.show(fn() { line.pointer_within() || acts.window_w() < 600.0 || main.focused() || acts.focus_within() }, fn(inner : view::View) -> Unit {
-          inner.row(true).align_items(view::Along::Middle).gap(1.0)
-          ignore(sidebar_icon_btn(
-            inner,
-            app,
-            "plus",
-            fn() { "New document in \{kozo_core::base_of(path())}" },
-            fn() {
-              let p = path()
-              if p != "" {
-                if !docked {
-                  app.drawer.set(false)
-                }
-                app.new_doc(folder=p)
-              }
-            },
-            size=14.0,
-            width=26.0,
-          ))
-          ignore(folder_menu_button(inner, app, path))
-        }, at_once=true)
       })
-    }
-    // Document hover actions: Open in split (desktop) + `…` document actions (move, rename, export, trash).
-    if kind == "d" {
-      let path = fn() -> String {
-        match row() {
-          Some(kozo_core::TreeRow::DocRow(d, _, _)) => d.path
-          _ => ""
-        }
+    },
+  )
+  // Row hover/focus actions: fixed-width slot avoids any layout shift on `main`, mounting buttons only on hover, focus, or phone.
+  line.box(fn(acts : view::View) -> Unit {
+    acts
+    .shrink(0.0)
+    .width(fn() {
+      match row_kind() {
+        0 => Some(53.0)
+        1 => Some(if canvas_width(app, acts.window_w()) >= split_min_w { 53.0 } else { 26.0 })
+        _ => Some(0.0)
       }
-      line.box(fn(acts : view::View) -> Unit {
-        acts
-        .shrink(0.0)
-        .width(fn() { Some(if canvas_width(app, acts.window_w()) >= split_min_w { 53.0 } else { 26.0 }) })
-        .height(tree_row_in_h)
-        .row(true)
-        .align_items(view::Along::Middle)
-        .gap(1.0)
-        acts.show(fn() { line.pointer_within() || acts.window_w() < 600.0 || main.focused() || acts.focus_within() }, fn(inner : view::View) -> Unit {
-          inner.row(true).align_items(view::Along::Middle).gap(1.0)
-          inner.show(fn() { canvas_width(app, inner.window_w()) >= split_min_w }, fn(sp : view::View) -> Unit {
-            sp.shrink(0.0)
-            ignore(sidebar_icon_btn(
-              sp,
-              app,
-              "panel-right",
-              fn() {
+    })
+    .height(tree_row_in_h)
+    .row(true)
+    .align_items(view::Along::Middle)
+    .gap(1.0)
+    acts.show(
+      fn() {
+        let k = row_kind()
+        (k == 0 || k == 1) && (line.pointer_within() || acts.window_w() < 600.0 || main.focused() || acts.focus_within())
+      },
+      fn(inner : view::View) -> Unit {
+        inner.row(true).align_items(view::Along::Middle).gap(1.0)
+        inner.pick(
+          row_kind,
+          fn(slot : view::View, kind : Int) -> Unit {
+            slot.row(true).align_items(view::Along::Middle).gap(1.0)
+            if kind == 0 {
+              let path = fn() -> String {
                 match row() {
-                  Some(kozo_core::TreeRow::DocRow(d, _, _)) => "Open \{d.title} in split"
-                  _ => "Open in split"
+                  Some(kozo_core::TreeRow::FolderRow(p, _, _, _, _)) => p
+                  _ => ""
                 }
-              },
-              fn() {
-                let p = path()
-                if p != "" {
-                  if app.available(p) {
+              }
+              ignore(sidebar_icon_btn(
+                slot,
+                app,
+                "plus",
+                fn() { "New document in \{kozo_core::base_of(path())}" },
+                fn() {
+                  let p = path()
+                  if p != "" {
                     if !docked {
                       app.drawer.set(false)
                     }
-                    app.open_split(path=p)
-                  } else {
-                    app.notice.set(needs_server)
+                    app.new_doc(folder=p)
                   }
+                },
+                size=14.0,
+                width=26.0,
+              ))
+              ignore(folder_menu_button(slot, app, path))
+            } else if kind == 1 {
+              let path = fn() -> String {
+                match row() {
+                  Some(kozo_core::TreeRow::DocRow(d, _, _)) => d.path
+                  _ => ""
                 }
-              },
-              size=14.0,
-              width=26.0,
-            ))
-          }, at_once=true)
-          ignore(sidebar_icon_btn(
-            inner,
-            app,
-            "more-horizontal",
-            fn() {
-              match row() {
-                Some(kozo_core::TreeRow::DocRow(d, _, _)) => "Actions for \{d.title}"
-                _ => "Document actions"
               }
-            },
-            fn() { app.open_doc_actions(path()) },
-            size=14.0,
-            width=26.0,
-          ))
-        }, at_once=true)
-      })
-    }
-    ignore(main)
+              slot.show(fn() { canvas_width(app, slot.window_w()) >= split_min_w }, fn(sp : view::View) -> Unit {
+                sp.shrink(0.0)
+                ignore(sidebar_icon_btn(
+                  sp,
+                  app,
+                  "panel-right",
+                  fn() {
+                    match row() {
+                      Some(kozo_core::TreeRow::DocRow(d, _, _)) => "Open \{d.title} in split"
+                      _ => "Open in split"
+                    }
+                  },
+                  fn() {
+                    let p = path()
+                    if p != "" {
+                      if app.available(p) {
+                        if !docked {
+                          app.drawer.set(false)
+                        }
+                        app.open_split(path=p)
+                      } else {
+                        app.notice.set(needs_server)
+                      }
+                    }
+                  },
+                  size=14.0,
+                  width=26.0,
+                ))
+              }, at_once=true)
+              ignore(sidebar_icon_btn(
+                slot,
+                app,
+                "more-horizontal",
+                fn() {
+                  match row() {
+                    Some(kozo_core::TreeRow::DocRow(d, _, _)) => "Actions for \{d.title}"
+                    _ => "Document actions"
+                  }
+                },
+                fn() { app.open_doc_actions(path()) },
+                size=14.0,
+                width=26.0,
+              ))
+            }
+          },
+          at_once=true,
+        )
+      },
+      at_once=true,
+    )
   })
+  ignore(main)
 }
 
 ///| A folder's "…": its actions, in a sheet.

@@ -209,3 +209,101 @@ test "folder_rows appends pagination row when a folder has_more and clears it on
   let filtered_p2 = t.folder_rows(query="f100")
   debug_assert(filtered_p2.length() == 1 && !filtered_p2[0].is_more && filtered_p2[0].path == "f100", "filtered finds 101st folder with no pagination row")
 }
+
+fn assert_window_parity(t : FolderTree, label : String) -> Unit {
+  let rows = t.rows()
+  let n = rows.length()
+  debug_assert(t.visible_count() == n, "\{label}: visible_count \{t.visible_count()} != \{n}")
+  debug_assert(t.rows_window(0, n) == rows, "\{label}: full rows_window mismatch")
+  if n > 0 {
+    let mid = n / 2
+    let hi = if mid + 5 < n { mid + 5 } else { n }
+    let slice = t.rows_window(mid, hi)
+    debug_assert(slice.length() == hi - mid, "\{label}: slice length")
+    for i in 0..<slice.length() {
+      debug_assert(slice[i] == rows[mid + i], "\{label}: slice[\{i}] mismatch")
+    }
+    for idx in [0, mid, n - 1] {
+      let r = rows[idx]
+      let k = r.key()
+      debug_assert(t.index_of_key(k) == idx, "\{label}: index_of_key(\{k}) != \{idx}")
+      debug_assert(t.row_for_key(k) == Some(r), "\{label}: row_for_key(\{k}) mismatch")
+    }
+  }
+}
+
+test "visible_count, rows_window, index_of_key, and row_for_key match rows() across fold, pagination, mutations, and 10k tree" {
+  let t = FolderTree::new()
+  assert_window_parity(t, "empty")
+  debug_assert(t.index_of_key("f:notes") == -1 && t.row_for_key("f:notes") is None, "empty hides all")
+
+  t.page(
+    "",
+    "",
+    [FolderMeta::{ path: "archive", name: "archive" }, FolderMeta::{ path: "notes", name: "notes" }],
+    [DocMeta::{ path: "a.md", title: "A", rev: "", updated_at: 0L }],
+    "c1",
+    true,
+  )
+  assert_window_parity(t, "root page 1")
+
+  ignore(t.toggle("notes"))
+  t.page(
+    "notes",
+    "",
+    [FolderMeta::{ path: "notes/sub", name: "sub" }],
+    [DocMeta::{ path: "notes/hi.md", title: "Hi", rev: "", updated_at: 0L }],
+    "nc1",
+    true,
+  )
+  ignore(t.toggle("notes/sub"))
+  t.page("notes/sub", "", [], [DocMeta::{ path: "notes/sub/deep.md", title: "Deep", rev: "", updated_at: 0L }], "", false)
+  t.active = "notes/sub/deep.md"
+  ignore(t.set_title("notes/sub/deep.md", "Deep Title"))
+  assert_window_parity(t, "nested expanded")
+
+  // Fold hides children + MoreRow.
+  ignore(t.toggle("notes"))
+  assert_window_parity(t, "notes folded")
+  debug_assert(t.index_of_key("d:notes/hi.md") == -1 && t.row_for_key("d:notes/hi.md") is None, "folded doc hidden")
+  debug_assert(t.index_of_key("m:notes") == -1 && t.row_for_key("m:notes") is None, "folded more hidden")
+
+  // Re-open, mutate docs/folders, clear pagination, and reset.
+  ignore(t.toggle("notes"))
+  t.add_doc(DocMeta::{ path: "notes/mid.md", title: "Mid", rev: "", updated_at: 0L })
+  assert_window_parity(t, "after add_doc")
+  t.move_doc("notes/mid.md", "notes/sub/mid2.md")
+  assert_window_parity(t, "after move_doc")
+  t.remove_doc("notes/sub/mid2.md")
+  t.move_folder("notes/sub", "archive/sub")
+  ignore(t.toggle("archive"))
+  assert_window_parity(t, "after move_folder")
+  t.remove_folder("archive/sub")
+  t.page("", "c1", [], [DocMeta::{ path: "z.md", title: "Z", rev: "", updated_at: 0L }], "", false)
+  assert_window_parity(t, "after page 2")
+  debug_assert(t.index_of_key("m:") == -1 && t.row_for_key("m:") is None, "cleared more hidden")
+
+  // 10,000-document tree window slicing at start, middle, and tail.
+  let m = big_server()
+  let big = FolderTree::new()
+  open_all(big, m, "")
+  let all = big.rows()
+  debug_assert(big.visible_count() == all.length(), "10k visible_count")
+  for pair in [(0, 25), (4990, 5020), (all.length() - 20, all.length())] {
+    let w = big.rows_window(pair.0, pair.1)
+    debug_assert(w.length() == pair.1 - pair.0, "10k window length")
+    for i in 0..<w.length() {
+      debug_assert(w[i] == all[pair.0 + i], "10k window item \{pair.0 + i}")
+    }
+  }
+  let far_key = all[all.length() - 1].key()
+  debug_assert(big.index_of_key(far_key) == all.length() - 1, "10k tail index_of_key")
+  ignore(big.toggle("t00"))
+  debug_assert(big.visible_count() == 10250 - 409, "10k folded visible_count")
+  let folded_all = big.rows()
+  let folded_top = big.rows_window(0, 20)
+  debug_assert(folded_top.length() == 20, "10k folded top window length")
+  for i in 0..<20 {
+    debug_assert(folded_top[i] == folded_all[i], "10k folded top window item \{i}")
+  }
+}
