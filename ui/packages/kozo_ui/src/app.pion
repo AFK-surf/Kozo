@@ -230,7 +230,6 @@ pub struct App {
   pub doc_node : signals::Ref[Option[view::NodeId]]
   pub doc_gen : signals::Ref[Int]
   pub doc_sel : signals::Signal[Option[ui::DocSelection]]
-  pub doc_keys : signals::Signal[Array[String]]
   ///| Keeps the words between the editor, the device and the server (kozo_core::Sync): the signed-in person's.
   pub sync : signals::Ref[kozo_core::Sync]
   pub entry : signals::Ref[Option[kozo_core::Entry]]
@@ -401,7 +400,6 @@ pub fn App::new(
     doc_node: left.doc_node,
     doc_gen: left.doc_gen,
     doc_sel: left.doc_sel,
-    doc_keys: left.doc_keys,
     sync: signals::ref_new(kozo_core::Sync::new("")),
     entry: left.entry,
     turning: signals::ref_new(false),

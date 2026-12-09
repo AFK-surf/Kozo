@@ -33,7 +33,9 @@ pub struct Pane {
   pub doc_node : signals::Ref[Option[view::NodeId]]
   pub doc_gen : signals::Ref[Int]
   pub doc_sel : signals::Signal[Option[ui::DocSelection]]
-  pub doc_keys : signals::Signal[Array[String]]
+  doc_keys_cache : signals::Ref[Array[String]]
+  doc_keys_dirty : signals::Ref[Bool]
+  doc_keys_ver : signals::Signal[Int]
   pub entry : signals::Ref[Option[kozo_core::Entry]]
   captured : signals::Ref[Int]
   renamed : signals::Ref[Bool]
@@ -73,7 +75,9 @@ pub fn Pane::new(index : Int) -> Pane {
     doc_node: signals::ref_new(None),
     doc_gen: signals::ref_new(0),
     doc_sel: signals::signal(None, same=fn(a, b) { a == b }),
-    doc_keys: signals::signal([]),
+    doc_keys_cache: signals::ref_new([]),
+    doc_keys_dirty: signals::ref_new(true),
+    doc_keys_ver: signals::signal(0),
     entry: signals::ref_new(None),
     captured: signals::ref_new(doc.version),
     renamed: signals::ref_new(false),
@@ -236,6 +240,20 @@ pub fn Pane::key(self : Pane, id : Int) -> String {
 pub fn Pane::cap_key(self : Pane, id : Int) -> String {
   ignore(self)
   "\{id}:cap"
+}
+
+fn Pane::invalidate_doc_keys(self : Pane) -> Unit {
+  self.doc_keys_dirty.v = true
+  self.doc_keys_ver.set(self.doc_keys_ver.untracked() + 1)
+}
+
+pub fn Pane::get_doc_keys(self : Pane) -> Array[String] {
+  ignore(self.doc_keys_ver.get())
+  if self.doc_keys_dirty.v {
+    self.doc_keys_cache.v = self.keys_for(self.doc.blocks)
+    self.doc_keys_dirty.v = false
+  }
+  self.doc_keys_cache.v
 }
 
 fn Pane::keys_for(self : Pane, blocks : Array[kozo_core::EditBlock]) -> Array[String] {
@@ -483,7 +501,7 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
       self.ids.set(next_ids)
     }
     if rekeyed {
-      self.doc_keys.set(self.keys_for(blocks))
+      self.invalidate_doc_keys()
     }
     self.finish_refresh(blocks, blen, bver)
     return
@@ -500,12 +518,10 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
     }
     if s == wlen {
       self.at_hint.clear()
-      let mut rekeyed = false
       let mut prev_shape = false
       let mut next_shape = false
       if p > 0 {
-        let (rk, sc) = self.sync_watched_block(blocks[p - 1])
-        rekeyed = rekeyed || rk
+        let (_, sc) = self.sync_watched_block(blocks[p - 1])
         prev_shape = sc
         let nc = kozo_core::word_count(blocks[p - 1].text())
         let oc = self.word_counts[p - 1]
@@ -515,8 +531,7 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
         }
       }
       if p + 1 < blen {
-        let (rk, sc) = self.sync_watched_block(blocks[p + 1])
-        rekeyed = rekeyed || rk
+        let (_, sc) = self.sync_watched_block(blocks[p + 1])
         next_shape = sc
         self.update_prev_kind_if_watched(blocks[p + 1].id, block_prev_kind(blocks[p].block))
       }
@@ -539,20 +554,7 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
         next_ids[p + 1] = self.row_key(blocks[p + 1].id)
       }
       self.ids.set(next_ids)
-      let prev_keys = self.doc_keys.untracked()
-      if !rekeyed && prev_keys.length() == wlen && !is_media(blocks[p].block) {
-        let ks : Array[String] = []
-        for i in 0..<p {
-          ks.push(prev_keys[i])
-        }
-        ks.push(self.key(blocks[p].id))
-        for i in p..<wlen {
-          ks.push(prev_keys[i])
-        }
-        self.doc_keys.set(ks)
-      } else {
-        self.doc_keys.set(self.keys_for(blocks))
-      }
+      self.invalidate_doc_keys()
       self.finish_refresh(blocks, blen, bver)
       return
     }
@@ -576,12 +578,10 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
       self.forget_row_key(removed_id)
       self.word_total.v -= self.word_counts[p]
       wc_remove(self.word_counts, p)
-      let mut rekeyed = false
       let mut prev_shape = false
       let mut next_shape = false
       if p > 0 {
-        let (rk, sc) = self.sync_watched_block(blocks[p - 1])
-        rekeyed = rekeyed || rk
+        let (_, sc) = self.sync_watched_block(blocks[p - 1])
         prev_shape = sc
         let nc = kozo_core::word_count(blocks[p - 1].text())
         let oc = self.word_counts[p - 1]
@@ -591,8 +591,7 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
         }
       }
       if p < blen {
-        let (rk, sc) = self.sync_watched_block(blocks[p])
-        rekeyed = rekeyed || rk
+        let (_, sc) = self.sync_watched_block(blocks[p])
         next_shape = sc
         let pk = if p > 0 { block_prev_kind(blocks[p - 1].block) } else { 0 }
         self.update_prev_kind_if_watched(blocks[p].id, pk)
@@ -617,19 +616,7 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
         next_ids[p] = self.row_key(blocks[p].id)
       }
       self.ids.set(next_ids)
-      let prev_keys = self.doc_keys.untracked()
-      if !rekeyed && prev_keys.length() == wlen {
-        let ks : Array[String] = []
-        for i in 0..<p {
-          ks.push(prev_keys[i])
-        }
-        for i in (p + 1)..<wlen {
-          ks.push(prev_keys[i])
-        }
-        self.doc_keys.set(ks)
-      } else {
-        self.doc_keys.set(self.keys_for(blocks))
-      }
+      self.invalidate_doc_keys()
       self.finish_refresh(blocks, blen, bver)
       return
     }
@@ -711,9 +698,9 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
       }
     }
     self.ids.set(ids)
-    self.doc_keys.set(self.keys_for(blocks))
+    self.invalidate_doc_keys()
   } else if rekeyed {
-    self.doc_keys.set(self.keys_for(blocks))
+    self.invalidate_doc_keys()
   }
   self.word_total.v = n
   self.finish_refresh(blocks, blen, bver)

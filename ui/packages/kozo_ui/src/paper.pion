@@ -76,6 +76,21 @@ pub fn paper_of(theme : kozo_core::PaperTheme) -> Paper {
   }
 }
 
+let paper_light_ink_colors : (Int64, Int64, Int64) = (0x221F1AFFL, 0xB0A99DFFL, 0x9A5B34FFL)
+let paper_light_soft_colors : (Int64, Int64, Int64) = (0x6E675CFFL, 0xB0A99DFFL, 0x9A5B34FFL)
+let paper_dark_ink_colors : (Int64, Int64, Int64) = (0xE7E2D8FFL, 0x625D55FFL, 0xD9A06AFFL)
+let paper_dark_soft_colors : (Int64, Int64, Int64) = (0xA29C91FFL, 0x625D55FFL, 0xD9A06AFFL)
+let paper_sepia_ink_colors : (Int64, Int64, Int64) = (0x3B2F20FFL, 0xB3A285FFL, 0x8C5A2EFFL)
+let paper_sepia_soft_colors : (Int64, Int64, Int64) = (0x77664FFFL, 0xB3A285FFL, 0x8C5A2EFFL)
+
+pub fn paper_colors(theme : kozo_core::PaperTheme, soft : Bool) -> (Int64, Int64, Int64) {
+  match theme {
+    kozo_core::PaperTheme::Light => if soft { paper_light_soft_colors } else { paper_light_ink_colors }
+    kozo_core::PaperTheme::Dark => if soft { paper_dark_soft_colors } else { paper_dark_ink_colors }
+    kozo_core::PaperTheme::Sepia => if soft { paper_sepia_soft_colors } else { paper_sepia_ink_colors }
+  }
+}
+
 ///| The column's width for a measure.
 pub fn measure_width(m : Measure) -> Double {
   match m {

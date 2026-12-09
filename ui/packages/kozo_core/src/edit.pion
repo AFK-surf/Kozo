@@ -56,19 +56,33 @@ pub fn EditBlock::edit_text(self : EditBlock) -> String {
 
 ///| `level` `#` marks and the space after them.
 pub fn heading_marks(level : Int) -> String {
-  let sb = StringBuilder::new()
-  for _ in 0..<level {
-    sb.write_string("#")
+  match level {
+    1 => "# "
+    2 => "## "
+    3 => "### "
+    4 => "#### "
+    5 => "##### "
+    6 => "###### "
+    _ => {
+      let sb = StringBuilder::new()
+      for _ in 0..<level {
+        sb.write_string("#")
+      }
+      sb.write_string(" ")
+      sb.to_string()
+    }
   }
-  sb.write_string(" ")
-  sb.to_string()
 }
 
 ///| A heading's level and words, when `text` opens with one to six `#` and a space.
 pub fn heading_of(text : String) -> Option[(Int, String)] {
-  let (hashes, rest) = count_prefix(text, 35)
-  if hashes >= 1 && hashes <= 6 && rest.starts_with(" ") {
-    Some((hashes, rest.slice(1, rest.length())))
+  let n = text.length()
+  let mut hashes = 0
+  while hashes < n && hashes < 7 && text.code_unit_at(hashes) == 35 {
+    hashes += 1
+  }
+  if hashes >= 1 && hashes <= 6 && hashes < n && text.code_unit_at(hashes) == 32 {
+    Some((hashes, drop_start(text, hashes + 1)))
   } else {
     None
   }
@@ -76,9 +90,15 @@ pub fn heading_of(text : String) -> Option[(Int, String)] {
 
 ///| How many bytes of a heading's edited words are its marks (`## ` is 3), 0 for other words.
 pub fn heading_marks_length(text : String) -> Int {
-  match heading_of(text) {
-    Some((level, _)) => level + 1
-    None => 0
+  let n = text.length()
+  let mut hashes = 0
+  while hashes < n && hashes < 7 && text.code_unit_at(hashes) == 35 {
+    hashes += 1
+  }
+  if hashes >= 1 && hashes <= 6 && hashes < n && text.code_unit_at(hashes) == 32 {
+    hashes + 1
+  } else {
+    0
   }
 }
 
