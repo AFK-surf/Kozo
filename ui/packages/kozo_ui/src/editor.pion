@@ -338,29 +338,58 @@ pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
 }
 
 ///| One pane's full-height sheet of paper with the column of blocks centred on it.
-pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double) -> Unit {
+pub fn build_page_for(
+  parent : view::View,
+  app : App,
+  pane : Pane,
+  top : Double,
+  live_width~ : Option[() -> Double] = None,
+) -> Unit {
   parent.box(fn(sheet : view::View) -> Unit {
     sheet
     .width_share(1.0)
     .height(fn() { Some(sheet.window_h()) })
     .ground(fn() { paper_of(app.theme.get()).canvas })
     let side_sig = signals::signal(40.0)
+    let col_pad_sig = signals::signal(40.0)
     sheet.reacts(
       fn() {
-        let w = canvas_width(app, sheet.window_w())
-        if is_split_shown(app, sheet.window_w()) {
-          let r = app.split_ratio.get()
-          let pw = if pane.index == 0 { w * r } else { w * (1.0 - r) }
+        let win_w = sheet.window_w()
+        let pw = pane_width(app, pane.index, win_w)
+        let s = if is_split_shown(app, win_w) {
           if pw < 520.0 { 24.0 } else if pw < 680.0 { 32.0 } else { 40.0 }
-        } else if w < 600.0 {
+        } else if pw < 600.0 {
           22.0
         } else {
           40.0
         }
+        let mw = measure_width(app.measure.get())
+        let pad = if pw > mw + s * 2.0 { (pw - mw) / 2.0 } else { s }
+        (s, pad)
       },
-      fn(v : Double) -> Unit { side_sig.set(v) },
+      fn(sp : (Double, Double)) -> Unit {
+        side_sig.set(sp.0)
+        col_pad_sig.set(sp.1)
+      },
     )
     let side = fn() { side_sig.get() }
+    let col_pad = match live_width {
+      Some(lw) => {
+        let mw_sig = signals::signal(measure_width(app.measure.untracked()))
+        sheet.reacts(
+          fn() { measure_width(app.measure.get()) },
+          fn(v : Double) -> Unit { mw_sig.set(v) },
+          at_start=false,
+        )
+        fn() {
+          let pw = lw()
+          let s = if pw < 600.0 { 22.0 } else { 40.0 }
+          let mw = mw_sig.get()
+          if pw > mw + s * 2.0 { (pw - mw) / 2.0 } else { s }
+        }
+      }
+      None => fn() { col_pad_sig.get() }
+    }
     pane.doc_node.v = Some(sheet.id())
     sheet.on_leaving(fn() {
       if pane.doc_node.v == Some(sheet.id()) {
@@ -379,9 +408,8 @@ pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double)
       fn() { pane.ids.get() },
       fn(slot : view::View, rk : Int) -> Unit {
         let id = pane.block_id_of_row(rk)
-        slot.align_items(view::Along::Middle)
         match pane.block_signal(id) {
-          Some(b) => block_view(slot, app, pane, side, b)
+          Some(b) => block_view(slot, app, pane, col_pad, b)
           None => ()
         }
       },
@@ -472,35 +500,39 @@ fn block_view(
   slot : view::View,
   app : App,
   pane : Pane,
-  side : () -> Double,
+  col_pad : () -> Double,
   b : signals::Signal[kozo_core::EditBlock],
 ) -> Unit {
   let id = b.untracked().id
   // Isolate font reads to 1 subscription per block so `pane.doc_font` / `app.font` never fans out >= 64 subscribers.
   let f_sig = signals::signal(signals::untracked(fn() { pane_font(app, pane) }))
   slot.reacts(fn() { pane_font(app, pane) }, fn(f : kozo_core::FontPreset) -> Unit { f_sig.set(f) }, at_start=false)
-  slot.padding(fn() {
-    let s = side()
-    (s, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), s, 0.0)
-  })
   let shape = block_shape(b.untracked().block)
-  let v = slot.box(fn(v : view::View) -> Unit {
-    pane.rows_made.set(id, v)
-    v.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
-    match shape {
-      0 => text_block(v, app, pane, f_sig, b)
-      1 => marker_list_block(v, app, pane, f_sig, b)
-      2 => check_list_block(v, app, pane, f_sig, b)
-      3 => quote_block(v, app, pane, f_sig, b)
-      4 => code_block(v, app, pane, f_sig, b)
-      5 => divider_block(v, app, pane, id)
-      6 => media_block(v, app, pane, f_sig, b)
-      _ => raw_block(v, app, pane, f_sig, b)
+  let tracked = match shape {
+    1 => marker_list_block(slot, app, pane, col_pad, f_sig, b)
+    2 => check_list_block(slot, app, pane, col_pad, f_sig, b)
+    3 => quote_block(slot, app, pane, col_pad, f_sig, b)
+    _ => {
+      slot.padding(fn() {
+        let p = col_pad()
+        (p, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), p, 0.0)
+      })
+      slot.box(fn(v : view::View) -> Unit {
+        v.width_share(1.0)
+        match shape {
+          0 => text_block(v, app, pane, f_sig, b)
+          4 => code_block(v, app, pane, f_sig, b)
+          5 => divider_block(v, app, pane, id)
+          6 => media_block(v, app, pane, f_sig, b)
+          _ => raw_block(v, app, pane, f_sig, b)
+        }
+      })
     }
-  })
+  }
+  pane.rows_made.set(id, tracked)
   slot.on_leaving(fn() {
     match pane.rows_made.get(id) {
-      Some(cur) if cur.id() == v.id() => {
+      Some(cur) if cur.id() == tracked.id() => {
         pane.rows_made.remove(id)
         pane.block_of.remove(id)
         pane.prev_kind_of.remove(id)
@@ -769,22 +801,25 @@ fn marker_look(f : kozo_core::FontPreset) -> view::WordsLook {
 }
 
 fn marker_list_block(
-  v : view::View,
+  slot : view::View,
   app : App,
   pane : Pane,
+  col_pad : () -> Double,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
-) -> Unit {
+) -> view::View {
   let id = b.untracked().id
-  v.row(true).align_items(view::Along::Start)
-  v.padding(fn() {
-    let depth = match kozo_core::list_indent(b.get().block) {
+  slot.row(true).align_items(view::Along::Start)
+  slot.padding(fn() {
+    let blk = b.get().block
+    let depth = match kozo_core::list_indent(blk) {
       Some(d) => d
       None => 0
     }
-    (depth.to_double() * 26.0, 0.0, 0.0, 0.0)
+    let p = col_pad()
+    (p + depth.to_double() * 26.0, space_before_kind(f_sig.get(), pane.prev_kind(id), blk), p, 0.0)
   })
-  v.box(fn(mark : view::View) -> Unit {
+  slot.box(fn(mark : view::View) -> Unit {
     // The marker set like the words beside it (same size and line), so their baselines meet.
     // Reactive `words_look` updates size/line in place with zero node teardown on font switch.
     mark
@@ -794,29 +829,32 @@ fn marker_list_block(
     .words_look(fn() { marker_look(f_sig.get()) })
     .ink(fn() { paper_of(app.theme.get()).faint })
   })
-  v.box(fn(w : view::View) -> Unit {
+  slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
     doc_words_in(w, app, pane, f_sig, b, pane.key(id))
   })
 }
 
 fn check_list_block(
-  v : view::View,
+  slot : view::View,
   app : App,
   pane : Pane,
+  col_pad : () -> Double,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
-) -> Unit {
+) -> view::View {
   let id = b.untracked().id
-  v.row(true).align_items(view::Along::Start)
-  v.padding(fn() {
-    let depth = match kozo_core::list_indent(b.get().block) {
+  slot.row(true).align_items(view::Along::Start)
+  slot.padding(fn() {
+    let blk = b.get().block
+    let depth = match kozo_core::list_indent(blk) {
       Some(d) => d
       None => 0
     }
-    (depth.to_double() * 26.0, 0.0, 0.0, 0.0)
+    let p = col_pad()
+    (p + depth.to_double() * 26.0, space_before_kind(f_sig.get(), pane.prev_kind(id), blk), p, 0.0)
   })
-  v.box(fn(mark : view::View) -> Unit {
+  slot.box(fn(mark : view::View) -> Unit {
     mark.width(30.0).shrink(0.0).padding(fn() { (0.0, (type_of(f_sig.get()).line - 17.0) / 2.0, 0.0, 0.0) })
     mark.pick(
       fn() {
@@ -829,7 +867,7 @@ fn check_list_block(
       at_once=true,
     )
   })
-  v.box(fn(w : view::View) -> Unit {
+  slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
     doc_words_in(w, app, pane, f_sig, b, pane.key(id))
   })
@@ -878,19 +916,25 @@ fn check_box(m : view::View, app : App, pane : Pane, id : Int, checked : Bool) -
 }
 
 fn quote_block(
-  v : view::View,
+  slot : view::View,
   app : App,
   pane : Pane,
+  col_pad : () -> Double,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
-) -> Unit {
-  v.row(true)
-  v.box(fn(bar : view::View) -> Unit {
+) -> view::View {
+  let id = b.untracked().id
+  slot.row(true)
+  slot.padding(fn() {
+    let p = col_pad()
+    (p, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), p, 0.0)
+  })
+  slot.box(fn(bar : view::View) -> Unit {
     bar.width(2.5).radius(1.25).fills_across(true).ground(fn() { paper_of(app.theme.get()).rule })
   })
-  v.box(fn(w : view::View) -> Unit {
+  slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
-    doc_words_in(w, app, pane, f_sig, b, pane.key(b.untracked().id), soft=true)
+    doc_words_in(w, app, pane, f_sig, b, pane.key(id), soft=true)
   })
 }
 

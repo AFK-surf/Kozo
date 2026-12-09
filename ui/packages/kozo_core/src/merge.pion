@@ -243,7 +243,14 @@ pub fn EditDoc::take(self : EditDoc, text : String) -> Unit {
       k += 1
     }
     if k < before.length() {
-      self.blocks[i] = EditBlock::{ id: before[k].id, block: b.block, raw_text: b.raw_text, source: b.source }
+      self.blocks[i] = EditBlock::{
+        id: before[k].id,
+        block: b.block,
+        raw_text: b.raw_text,
+        source_doc: b.source_doc,
+        source_from: b.source_from,
+        source_to: b.source_to,
+      }
       from = k + 1
     }
   }
