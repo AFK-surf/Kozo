@@ -220,15 +220,35 @@ pub fn EditDoc::open(source : String) -> EditDoc {
 ///| Replaces everything with `source` as unedited blocks (no undo step). An empty document has one empty paragraph to
 ///| type in, which is not written out until it holds words.
 pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
-  let parsed = parse(source)
-  self.frontmatter = parsed.frontmatter
-  self.blocks = []
-  for b in parsed.blocks {
-    self.blocks.push(self.sourced(b))
+  let blocks : Array[EditBlock] = []
+  self.frontmatter = parse_into(
+    source,
+    fn(block, raw) {
+      let id = self.next_id
+      self.next_id += 1
+      let raw_text = match block {
+        Block::RawBlock => strip_blank_tail(raw)
+        _ => ""
+      }
+      blocks.push(EditBlock::{ id, block, raw_text, source: Some(raw) })
+    },
+    fn(leading) {
+      let b0 = blocks[0]
+      let next_src = match b0.source {
+        Some(r) => leading + r
+        None => leading
+      }
+      let raw_text = match b0.block {
+        Block::RawBlock => strip_blank_tail(next_src)
+        _ => b0.raw_text
+      }
+      blocks[0] = EditBlock::{ id: b0.id, block: b0.block, raw_text, source: Some(next_src) }
+    },
+  )
+  if blocks.length() == 0 {
+    blocks.push(self.fresh(Block::Paragraph("")))
   }
-  if self.blocks.length() == 0 {
-    self.blocks.push(self.fresh(Block::Paragraph("")))
-  }
+  self.blocks = blocks
   self.undo_steps.clear()
   self.redo_steps.clear()
   self.put(Caret::{ block: 0, offset: 0 })
