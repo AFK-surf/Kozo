@@ -456,7 +456,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                         pool.width_share(1.0)
                         let slots : Array[signals::Signal[Option[kozo_core::TreeRow]]] = Array::with_capacity(n_slots)
                         for _ in 0..<n_slots {
-                          slots.push(signals::signal(None))
+                          slots.push(signals::signal(None, same=fn(a, b) { a == b }))
                         }
                         pool.reacts(
                           fn() {
@@ -474,12 +474,67 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                             })
                           },
                         )
+                        let shapes_chevron = icons::icon_shapes("chevron-right", tree_chevron, 0x01010100L)
+                        let shapes_folder = icons::icon_shapes("folder", 14.0, 0x01010100L)
+                        let shapes_file = icons::icon_shapes("file-text", 14.0, 0x01010100L)
+                        let shapes_more = icons::icon_shapes("more-horizontal", 14.0, 0x01010100L)
+                        let shapes_empty = icons::icon_shapes("", 0.0, 0L)
+                        let bind_icons = fn(
+                          r : view::View,
+                          row : () -> Option[kozo_core::TreeRow],
+                          row_kind : () -> Int,
+                          away : () -> Bool,
+                          is_active : () -> Bool,
+                        ) -> Unit {
+                          r.box(fn(chev : view::View) -> Unit {
+                            chev
+                            .width(tree_chevron)
+                            .height(tree_chevron)
+                            .shrink(0.0)
+                            .points(false)
+                            .margin((0.0, 0.0, 2.0, 0.0))
+                            .shapes(fn() { if row_kind() == 0 { shapes_chevron } else { shapes_empty } })
+                            .tint(fn() { paper_of(app.theme.get()).soft })
+                            .turn(fn() {
+                              match row() {
+                                Some(kozo_core::TreeRow::FolderRow(_, _, _, true, _)) => 1.5707963267948966
+                                _ => 0.0
+                              }
+                            })
+                          })
+                          r.box(fn(ic : view::View) -> Unit {
+                            ic
+                            .width(14.0)
+                            .height(14.0)
+                            .shrink(0.0)
+                            .points(false)
+                            .margin((1.0, 0.0, tree_icon_gap + 1.0, 0.0))
+                            .shapes(fn() {
+                              match row_kind() {
+                                0 => shapes_folder
+                                1 => shapes_file
+                                2 => shapes_more
+                                _ => shapes_empty
+                              }
+                            })
+                            .tint(fn() {
+                              let p = paper_of(app.theme.get())
+                              if away() {
+                                lg::alpha(p.ink, 0.3)
+                              } else if is_active() {
+                                p.accent
+                              } else {
+                                p.soft
+                              }
+                            })
+                          })
+                        }
                         for i in 0..<n_slots {
                           let row_sig = slots[i]
                           pool.show(
                             fn() { row_sig.get() is Some(_) },
                             fn(row_slot : view::View) -> Unit {
-                              tree_row(row_slot, host, app, row_sig, docked=docked)
+                              tree_row(row_slot, host, app, row_sig, bind_icons, docked=docked)
                             },
                             at_once=true,
                           )
@@ -835,6 +890,28 @@ fn indent_of(depth : Int) -> Double {
   (if depth > tree_indent_most { tree_indent_most } else { depth }).to_double() * tree_indent
 }
 
+let tree_folder_look : view::WordsLook = lg::words_at(13.5, weight=550)
+let tree_doc_look : view::WordsLook = lg::words_at(13.5, weight=420)
+let tree_pad_0 : (Double, Double, Double, Double) = (tree_row_px, 0.0, 6.0, 0.0)
+let tree_pad_1 : (Double, Double, Double, Double) = (tree_row_px + tree_indent, 0.0, 6.0, 0.0)
+let tree_pad_2 : (Double, Double, Double, Double) = (tree_row_px + 2.0 * tree_indent, 0.0, 6.0, 0.0)
+let tree_pad_3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_indent, 0.0, 6.0, 0.0)
+let tree_pad_4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 6.0, 0.0)
+let tree_pad_5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 6.0, 0.0)
+let tree_pad_6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 6.0, 0.0)
+
+fn tree_row_pad(depth : Int) -> (Double, Double, Double, Double) {
+  match depth {
+    0 => tree_pad_0
+    1 => tree_pad_1
+    2 => tree_pad_2
+    3 => tree_pad_3
+    4 => tree_pad_4
+    5 => tree_pad_5
+    _ => if depth < 0 { tree_pad_0 } else { tree_pad_6 }
+  }
+}
+
 fn tree_row_kind(r : Option[kozo_core::TreeRow]) -> Int {
   match r {
     Some(kozo_core::TreeRow::FolderRow(_, _, _, _, _)) => 0
@@ -852,6 +929,7 @@ fn tree_row(
   root : view::View,
   app : App,
   row_sig : signals::Signal[Option[kozo_core::TreeRow]],
+  bind_icons : (view::View, () -> Option[kozo_core::TreeRow], () -> Int, () -> Bool, () -> Bool) -> Unit,
   docked~ : Bool = true,
 ) -> Unit {
   ignore(root)
@@ -908,14 +986,11 @@ fn tree_row(
     fn(r : view::View, btn : headless::Button) -> Unit {
       r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(6.0).cursor(Some(view::Cursor::Hand))
       r.padding(fn() {
-        let (depth, has_chev) = match row() {
-          Some(kozo_core::TreeRow::FolderRow(_, _, d, _, _)) => (d, true)
-          Some(x) => (x.depth(), false)
-          None => (0, false)
+        let depth = match row() {
+          Some(x) => x.depth()
+          None => 0
         }
-        // Non-folder rows reserve the chevron column in padding instead of mounting an empty chevron box.
-        let lead = tree_row_px + indent_of(depth) + (if has_chev { 0.0 } else { tree_chevron + 2.0 })
-        (lead, 0.0, 6.0, 0.0)
+        tree_row_pad(depth)
       })
       r.ground(fn() {
         let p = paper_of(app.theme.get())
@@ -928,57 +1003,24 @@ fn tree_row(
         }
       })
       r.ring_inset_is(true).ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-      // Leading icon(s): only this compact badge switches when a slot flips between folder / doc / more.
-      r.pick(
-        row_kind,
-        fn(ic_wrap : view::View, kind : Int) -> Unit {
-          ic_wrap.row(true).align_items(view::Along::Middle).shrink(0.0)
-          if kind == 0 {
-            ignore(
-              icons::icon_node(ic_wrap, "chevron-right", size=tree_chevron, ink=fn() { paper_of(app.theme.get()).soft })
-              .margin((0.0, 0.0, 2.0, 0.0))
-              .turn(fn() {
-                match row() {
-                  Some(kozo_core::TreeRow::FolderRow(_, _, _, true, _)) => 1.5707963267948966
-                  _ => 0.0
-                }
-              }),
-            )
-          }
-          let name = match kind {
-            0 => "folder"
-            1 => "file-text"
-            _ => "more-horizontal"
-          }
-          ignore(
-            icons::icon_node(ic_wrap, name, size=14.0, ink=fn() {
-              let p = paper_of(app.theme.get())
-              if away() {
-                lg::alpha(p.ink, 0.3)
-              } else if is_active() {
-                p.accent
-              } else {
-                p.soft
-              }
-            }).margin((1.0, 0.0, tree_icon_gap + 1.0, 0.0)),
-          )
-        },
-        at_once=true,
-      )
+      // Persistent static icon nodes driven by precomputed `icon_shapes`: folding/unfolding/scrolling across
+      // folder/doc boundaries mutates zero tree structure (avoiding `r.pick` teardown and full-tree kept checks).
+      bind_icons(r, row, row_kind, away, is_active)
       r.box(fn(w : view::View) -> Unit {
         w.grow(1.0).basis(0.0).min_width(0.0)
         w
-        .words_runs(
+        .words(
           fn() {
             match row() {
-              Some(kozo_core::TreeRow::FolderRow(_, name, _, _, loading)) => [text::span(if loading { name + " …" } else { name }, weight=550)]
-              Some(kozo_core::TreeRow::DocRow(d, _, _)) => [text::span(d.title, weight=420)]
-              Some(kozo_core::TreeRow::MoreRow(_, _, loading)) => [text::span(if loading { "Loading…" } else { "Show more" }, weight=420)]
-              None => []
+              Some(kozo_core::TreeRow::FolderRow(_, name, _, _, loading)) => if loading { name + " …" } else { name }
+              Some(kozo_core::TreeRow::DocRow(d, _, _)) => d.title
+              Some(kozo_core::TreeRow::MoreRow(_, _, loading)) => if loading { "Loading…" } else { "Show more" }
+              None => ""
             }
           },
-          look=lg::words_at(13.5, weight=420),
+          look=tree_doc_look,
         )
+        .words_look(fn() { if row_kind() == 0 { tree_folder_look } else { tree_doc_look } })
         .allow_ellipsis(true)
         .ink(fn() {
           let p = paper_of(app.theme.get())
