@@ -7,6 +7,7 @@ import sys
 CI = ".github/workflows/ci.yml"
 RELEASE = ".github/workflows/release.yml"
 DEPLOY = ".github/workflows/deploy.yml"
+TESTFLIGHT = ".github/workflows/ios-testflight.yml"
 LANES = "scripts/ci-lanes.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
@@ -14,10 +15,11 @@ PION = "scripts/pion-env.sh"
 UI = "ui/pion.toml"
 WEB = "ui/packages/kozo_web/pion.toml"
 ANDROID = "ui/packages/kozo_android/pion.toml"
+IOS = "ui/packages/kozo_ios/pion.toml"
 AGENTS = "AGENTS.md"
 OPS = "server/src/kozo/ops.gleam"
 SERVICE = "server/src/kozo/doc/service.gleam"
-FILES = [CI, RELEASE, DEPLOY, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, AGENTS, OPS, SERVICE]
+FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
 # The only server modules that may walk a whole workspace (`service.scan_all`): its
 # definition, the index's build/reconciliation, and the whole-workspace export.
 SCAN_ALLOWED = {SERVICE, "server/src/kozo/index/reconcile.gleam", "server/src/kozo/media/transfer.gleam"}
@@ -40,6 +42,8 @@ LANE_COMMANDS = [
     "scripts/build-web.sh",
     "scripts/fetch-fonts.sh",
     '"$PIONC" check --locked --target android_arm64 ui/packages/kozo_android',
+    '"$PIONC" check --locked --target ios_arm64 ui/packages/kozo_ios',
+    'kozo_android kozo_ios; do',
     "android/bridge-test.sh",
 ]
 
@@ -53,8 +57,8 @@ def check(files):
 
     ci, lanes = files[CI], files[LANES]
     workflows = [f for f in files if f.startswith(".github/workflows/")]
-    need(sorted(workflows) == [CI, DEPLOY, RELEASE],
-         f"the workflows must be {CI}, {RELEASE} and {DEPLOY}, found {workflows}")
+    need(sorted(workflows) == [CI, DEPLOY, TESTFLIGHT, RELEASE],
+         f"the workflows must be {CI}, {RELEASE}, {DEPLOY} and {TESTFLIGHT}, found {workflows}")
     # The release workflow never runs for a branch or a pull request: PR CI is ci.yml alone.
     release_on = files[RELEASE].split("\non:\n", 1)[-1].split("\n\n", 1)[0]
     need(re.findall(r"^  ([\w-]+):", release_on, re.M) == ["push", "workflow_dispatch"]
@@ -74,6 +78,21 @@ def check(files):
     need("cancel-in-progress: false" in deploy, f"{DEPLOY}: never cancel a deployment in progress")
     need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
     need("cargo" not in deploy, f"{DEPLOY}: beamc is never built from source")
+    # TestFlight uploads run by hand alone (never a pull request or a branch push), from AFK-surf/Kozo alone, in its
+    # `ios-testflight` environment (the signing secrets'), one at a time and never cancelled midway.
+    tf = files[TESTFLIGHT]
+    tf_on = tf.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
+    need(re.findall(r"^  ([\w-]+):", tf_on, re.M) == ["workflow_dispatch"],
+         f"{TESTFLIGHT} must trigger only on workflow_dispatch")
+    need(re.findall(r"^  ([\w-]+):\s*$", tf.split("\njobs:\n", 1)[-1], re.M) == ["testflight"],
+         f"{TESTFLIGHT} must have the single job `testflight`")
+    need("    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'\n" in tf,
+         f"{TESTFLIGHT}: only AFK-surf/Kozo's main uploads (forks and other branches never reach the signing secrets)")
+    need(re.findall(r"^    environment: *(\S+)", tf, re.M) == ["ios-testflight"],
+         f"{TESTFLIGHT}: its secrets are the `ios-testflight` environment's")
+    need("cancel-in-progress: false" in tf, f"{TESTFLIGHT}: never cancel an upload in progress")
+    need(re.findall(r"^    runs-on: *(\S+)", tf, re.M) == ["macos-latest"], f"{TESTFLIGHT}: runs on macos-latest")
+    need("scripts/ios-testflight.sh" in tf, f"{TESTFLIGHT}: uploads with scripts/ios-testflight.sh")
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
     need(jobs == ["ci"], f"ci.yml must have the single job `ci`, found {jobs}")
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
@@ -101,7 +120,7 @@ def check(files):
     pinned(BUILD, r"/beamc-(v[\d.]+\d)", "beamc")
     pinned(PION, r"PION_REV=(\w+)", "pion")
     pinned(PION, r"INVAR_REV=(\w+)", "invar")
-    for manifest in (UI, WEB, ANDROID):
+    for manifest in (UI, WEB, ANDROID, IOS):
         pinned(manifest, r'invar\.git", rev = "(\w+)"', "invar")
 
     # No request scans the storage (AGENTS.md §1.1): search is the Redis index's alone,
@@ -162,6 +181,16 @@ def self_test(files):
         ("beamc drift", BEAMC, "\nVERSION=v", "\nVERSION=v9"),
         ("pion drift", PION, "PION_REV=", "PION_REV=0"),
         ("invar drift", WEB, 'rev = "', 'rev = "0'),
+        ("invar drift on iOS", IOS, 'rev = "', 'rev = "0'),
+        ("testflight on pull requests", TESTFLIGHT, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
+        ("testflight on branch pushes", TESTFLIGHT, "  workflow_dispatch:\n", "  push:\n    branches: [main]\n  workflow_dispatch:\n"),
+        ("testflight from forks", TESTFLIGHT, "    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'\n", ""),
+        ("testflight from any branch", TESTFLIGHT, " && github.ref == 'refs/heads/main'", ""),
+        ("testflight without its environment", TESTFLIGHT, "    environment: ios-testflight\n", ""),
+        ("testflight in another environment", TESTFLIGHT, "    environment: ios-testflight\n", "    environment: production\n"),
+        ("testflight cancelled midway", TESTFLIGHT, "cancel-in-progress: false", "cancel-in-progress: true"),
+        ("second testflight job", TESTFLIGHT, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("a workflow beside them", TESTFLIGHT, None, None),
         ("search scans the storage", OPS, "use idx <- arg(ready_index(ctx, ws))",
          "use _ <- docs(service.scan_all(ws))\n        use idx <- arg(ready_index(ctx, ws))"),
         ("search falls back to a listing", OPS, "use idx <- arg(ready_index(ctx, ws))",
@@ -176,6 +205,11 @@ def self_test(files):
     ] + [(f"no `{c}`", LANES, c, "true") for c in LANE_COMMANDS]
     failed = 0
     for label, name, old, new in mutations:
+        if old is None and new is None:
+            rejected = bool(check({**files, ".github/workflows/extra.yml": files[TESTFLIGHT]}))
+            failed += not rejected
+            print(("PASS" if rejected else "FAIL"), "rejects:", label)
+            continue
         text = files[name]
         assert old is None or old in text, (label, old)
         mutated = text + new if old is None else text.replace(old, new)

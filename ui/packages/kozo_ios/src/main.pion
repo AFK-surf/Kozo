@@ -1,0 +1,183 @@
+// Kozo on iOS and iPadOS: the same program as the web's and Android's (kozo_ui over kozo_core), drawn by Invar's native
+// host (Metal, ios_app.m) instead of WebGL2. The app's Objective-C side (ios/: KozoBridge over KozoCore) does what the
+// web page's kozo.js does, on its own threads: the program never waits for it. The calls are Android's
+// (ui/packages/kozo_android/src/main.pion), and three of iOS's own:
+//
+//   tell kozo.request    { id, method, path, body, save }   as on the web (HTTP on a background pool, the session's
+//                                                       cookies or the API token; an export is saved with the
+//                                                       system's document picker, answering `{ name }` only)
+//   tell kozo.store      { id, op, … }                the device's store, as on the web: files of the app's own
+//   tell kozo.subscribe  workspace id                 its SSE stream, on a thread of its own
+//   tell kozo.pick       workspace id + "\n" + uid    Photos or Files: media streamed to `PUT …/assets`, .md / .zip
+//                                                     imported (that workspace and uid kept as the picker opened)
+//   tell kozo.pick_import workspace id                Files, only .md / .markdown / .zip
+//   tell kozo.sign_in    login_url                    the server's sign-in page in a login screen, its cookies kept
+//   tell kozo.server     origin                       the server chosen (kept for the next start)
+//   tell kozo.token      token                        the API token to sign in with ("": none)
+//   tell kozo.invite_taken                            the invite the app was opened with was used
+//   tell kozo.link       url                          iOS: a link the system opened the app with (an invite)
+//   tell kozo.media_read rid \n at \n length \n url   iOS: bytes of a video for AVPlayer, which asks the program for
+//                                                     them (Invar's apple_views.m MBLoader): posted back on the
+//                                                     channel `kozo.media` as `[rid, total, more]` with the bytes
+//   tell kozo.media_stop rid                          iOS: the player let go of that read
+//   said kozo.answers    as on the web, and `{ host: "signed_in" | "invite" | "invite_elsewhere" | "online" | "offline" |
+//                        "resumed", value }` (invite_elsewhere: an invite of another server than the one in use, not taken)
+//   said kozo.origin     the server chosen ("": none yet)
+//   said kozo.invite     an invite secret the app was opened with, or ""
+//   said kozo.media_root where media files are read from (the app's own loopback reader, which signs its requests)
+//   said kozo.fonts      the folder of the bundled fonts
+
+import "host"
+import "hostapi"
+import "kozo_core"
+import "kozo_ui"
+import "lg"
+import "ui"
+import "view"
+
+///| The bundled faces, as kozo.js registers the web's: 1 the app's words (Inter), 8 the serif (Source Serif 4), 3 code
+///| (JetBrains Mono). Variable fonts: one file serves every weight. Han and the rest fall back to the system's.
+fn add_fonts(dir : String) -> Unit {
+  if dir == "" {
+    return
+  }
+  ignore(hostapi::face_add(1, "\{dir}/Inter.ttf", 0))
+  ignore(hostapi::face_add(8, "\{dir}/SourceSerif4.ttf", 0))
+  ignore(hostapi::face_add(3, "\{dir}/JetBrainsMono.ttf", 0))
+}
+
+///| A video's reads under way, by their number: where each one's bytes go.
+struct Reads {
+  answers : Map[Int, (Bytes, Double, Bool) -> Unit]
+  mut next : Int
+}
+
+///| The numbers of `[rid, total, more]` as the bridge posts them (whole numbers, -2 for a total: unreadable).
+fn numbers(json : String) -> Array[Double] {
+  let out : Array[Double] = []
+  let mut n = 0.0
+  let mut neg = false
+  let mut any = false
+  for i in 0..<json.length() {
+    let c = json.code_unit_at(i)
+    if c >= 48 && c <= 57 {
+      n = n * 10.0 + (c - 48).to_double()
+      any = true
+    } else if c == 45 {
+      neg = true
+    } else {
+      if any {
+        out.push(if neg { -n } else { n })
+      }
+      n = 0.0
+      neg = false
+      any = false
+    }
+  }
+  if any {
+    out.push(if neg { -n } else { n })
+  }
+  out
+}
+
+///| Bytes of a video read by the bridge (`kozo.media_read`), each piece handed to its read's answer as it comes.
+fn read_video(reads : Reads, url : String, at : Double, len : Int, answer : (Bytes, Double, Bool) -> Unit) -> () -> Unit {
+  reads.next += 1
+  let rid = reads.next
+  reads.answers.set(rid, answer)
+  hostapi::app_tell("kozo.media_read", "\{rid}\n\{at.to_int64()}\n\{len}\n\{url}")
+  fn() {
+    if reads.answers.contains(rid) {
+      reads.answers.remove(rid)
+      hostapi::app_tell("kozo.media_stop", "\{rid}")
+    }
+  }
+}
+
+fn video_came(reads : Reads, json : String, bytes : Option[Bytes]) -> Unit {
+  let n = numbers(json)
+  if n.length() < 3 {
+    return
+  }
+  let rid = n[0].to_int()
+  let more = n[2] != 0.0
+  match reads.answers.get(rid) {
+    Some(answer) => {
+      if !more {
+        reads.answers.remove(rid)
+      }
+      answer(bytes.unwrap_or(Bytes::new(0)), n[1], more)
+    }
+    None => ()
+  }
+}
+
+pub fn main() -> Unit {
+  host::install()
+  add_fonts(hostapi::app_said("kozo.fonts"))
+  let transport = kozo_ui::Transport::new()
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+    transport.handle(cmd, emit)
+  })
+  ignore(ui::on_before_frame(fn() { transport.poll() }))
+  let app = kozo_ui::App::new(
+    worker,
+    origin=hostapi::app_said("kozo.origin"),
+    media_root=hostapi::app_said("kozo.media_root"),
+    choose_server=true,
+  )
+  app.pick_media.v = fn() {
+    let uid = app.begin_upload()
+    hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
+  }
+  app.pick_import.v = fn() {
+    hostapi::app_tell("kozo.pick_import", app.workspace.untracked())
+  }
+  app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
+  app.use_server.v = fn(origin : String) { hostapi::app_tell("kozo.server", origin) }
+  app.use_token.v = fn(token : String) { hostapi::app_tell("kozo.token", token) }
+  app.pending_invite.v = hostapi::app_said("kozo.invite")
+  // AVPlayer asks the program for a video's bytes: the bridge reads them off the render thread and posts them back.
+  let reads = Reads::{ answers: Map::new(), next: 0 }
+  app.media_read.v = Some(fn(url, at, len, answer) { read_video(reads, url, at, len, answer) })
+  ui::on_message("kozo.media", fn(json : String, bytes : Option[Bytes]) { video_came(reads, json, bytes) })
+  // A link the system opened the app with (kozo://invite?…, ios_app.m's say_link): the bridge reads its invite.
+  ui::on_message(hostapi::system_channel, fn(json : String, _bytes : Option[Bytes]) {
+    for said in hostapi::system_said(json) {
+      match said {
+        hostapi::SystemSaid::Link(url) => hostapi::app_tell("kozo.link", url)
+        _ => ()
+      }
+    }
+  })
+  transport.host_said = Some(fn(name : String, value : String) {
+    match name {
+      // The login screen came back with a session: who it is.
+      "signed_in" => app.start()
+      // An invite link opened while running: taken now if signed in, else once signed in. Opened before any server
+      // was chosen, its server is the one (the bridge chose it): asked how to sign in there.
+      "invite" => {
+        let chosen = hostapi::app_said("kozo.origin")
+        if app.origin == "" && chosen != "" {
+          app.pending_invite.v = value
+          app.connect(chosen)
+        } else if app.auth.untracked() == kozo_ui::AuthState::SignedIn {
+          app.send(kozo_core::ApiCmd::AcceptInvite(value))
+        } else {
+          app.pending_invite.v = value
+        }
+      }
+      // An invite of another server than the one in use: its secret stays on the device, never sent here.
+      "invite_elsewhere" => app.notice.set("This invite is for \{value}: change server to accept it.")
+      _ => app.host_said(name)
+    }
+  })
+  ui::run(
+    "Kozo",
+    fn(root : view::View) {
+      kozo_ui::build_app(root, app)
+      app.start()
+    },
+    theme=lg::ui_theme,
+  )
+}

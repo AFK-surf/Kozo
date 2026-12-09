@@ -288,6 +288,10 @@ pub struct App {
   pub pick_import : signals::Ref[() -> Unit]
   ///| Goes to a provider's sign-in, its `login_url` (the web page navigates there; elsewhere: nothing to go to).
   pub sign_in : signals::Ref[(String) -> Unit]
+  ///| Reads a video's bytes for a host whose player asks the program for them (`player::MediaTrack.read`: Apple's
+  ///| AVPlayer): `(url, at, length, answer)` as `read` takes them, answered as they come and never waited for; what it
+  ///| gives back stops the read. None: the host reads them itself (`direct`) or cannot (the web, Android).
+  pub media_read : signals::Ref[Option[(String, Double, Int, (Bytes, Double, Bool) -> Unit) -> () -> Unit]]
   pub palette_query : ui::Field
   pub palette_at : signals::Signal[Int]
 }
@@ -426,6 +430,7 @@ pub fn App::new(
     pick_media: signals::ref_new(fn() { () }),
     pick_import: signals::ref_new(fn() { () }),
     sign_in: signals::ref_new(fn(_url : String) { () }),
+    media_read: signals::ref_new(None),
     palette_query: ui::Field::new(),
     palette_at: signals::signal(0),
   }

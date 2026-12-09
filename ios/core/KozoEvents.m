@@ -1,0 +1,160 @@
+#import "KozoEvents.h"
+
+#import "KozoServerUrl.h"
+
+@implementation KozoSseEvent
+- (instancetype)initWithName:(NSString *)name data:(NSString *)data {
+  if ((self = [super init])) {
+    _name = [name copy];
+    _data = [data copy];
+  }
+  return self;
+}
+@end
+
+@implementation KozoSse {
+  NSString *_name;
+  NSMutableString *_data;
+}
+
+- (instancetype)init {
+  if ((self = [super init])) _name = @"";
+  return self;
+}
+
+- (KozoSseEvent *)line:(NSString *)line {
+  if (!line.length) {
+    KozoSseEvent *e = _data ? [[KozoSseEvent alloc] initWithName:_name.length ? _name : @"message" data:_data] : nil;
+    _name = @"";
+    _data = nil;
+    return e;
+  }
+  if ([line hasPrefix:@":"]) return nil;
+  NSRange colon = [line rangeOfString:@":"];
+  NSString *field = colon.location == NSNotFound ? line : [line substringToIndex:colon.location];
+  NSString *value = colon.location == NSNotFound ? @"" : [line substringFromIndex:colon.location + 1];
+  if ([value hasPrefix:@" "]) value = [value substringFromIndex:1];
+  if ([field isEqualToString:@"event"]) {
+    _name = value;
+  } else if ([field isEqualToString:@"data"]) {
+    if (!_data) _data = [NSMutableString new];
+    else [_data appendString:@"\n"];
+    [_data appendString:value];
+  }
+  return nil;
+}
+
+@end
+
+@implementation KozoEvents {
+  KozoClient *_client;
+  KozoEventListener _said;
+  void (^_resumed)(void);
+  NSCondition *_cond;
+  NSThread *_thread;
+  KozoStream *_open;
+  NSString *_following;
+}
+
++ (NSArray<NSString *> *)names {
+  return @[ @"doc.changed", @"doc.moved", @"doc.deleted", @"folder.moved", @"folder.deleted", @"workspace.changed" ];
+}
+
+- (instancetype)initWithClient:(KozoClient *)client said:(KozoEventListener)said resumed:(void (^)(void))resumed {
+  if ((self = [super init])) {
+    _client = client;
+    _said = [said copy];
+    _resumed = [resumed copy];
+    _cond = [NSCondition new];
+    _following = @"";
+    _firstBackoffMs = 1000;
+  }
+  return self;
+}
+
+- (void)follow:(NSString *)ws {
+  [_cond lock];
+  BOOL same = [ws isEqualToString:_following] && _thread && !_thread.isFinished;
+  [_cond unlock];
+  if (same) return;
+  [self stop];
+  if (!ws.length) return;
+  [_cond lock];
+  _following = [ws copy];
+  NSThread *t = [[NSThread alloc] initWithBlock:^{
+    [self run:ws];
+  }];
+  t.name = @"kozo-events";
+  _thread = t;
+  [_cond unlock];
+  [t start];
+}
+
+- (void)stop {
+  [_cond lock];
+  _following = @"";
+  _thread = nil;
+  KozoStream *s = _open;
+  [_cond broadcast];
+  [_cond unlock];
+  [s close];
+}
+
+- (BOOL)current:(NSString *)ws {
+  [_cond lock];
+  BOOL yes = _thread == NSThread.currentThread && [ws isEqualToString:_following];
+  [_cond unlock];
+  return yes;
+}
+
+- (void)run:(NSString *)ws {
+  double backoff = _firstBackoffMs;
+  BOOL before = NO;
+  NSString *path = [NSString stringWithFormat:@"/api/v1/workspaces/%@/events", [KozoPaths encode:ws]];
+  NSSet *wanted = [NSSet setWithArray:KozoEvents.names];
+  while ([self current:ws]) {
+    BOOL heard = NO;
+    @autoreleasepool {
+      KozoStream *s = [_client open:path headers:@{@"Accept" : @"text/event-stream"} readTimeoutMs:0 error:NULL];
+      if (s) {
+        [_cond lock];
+        BOOL still = _thread == NSThread.currentThread;
+        if (still) _open = s;
+        [_cond unlock];
+        if (!still) {
+          [s close];
+          return;
+        }
+        // refused even after the client renewed the session (it said so): nothing to follow
+        if (s.status == 401 || s.status == 403 || s.status == 404) {
+          [s close];
+          return;
+        }
+        if (s.status == 200) {
+          if (before) _resumed();
+          before = YES;
+          KozoSse *sse = [KozoSse new];
+          for (NSString *line; [self current:ws] && (line = [s readLine]);) {
+            heard = YES;
+            KozoSseEvent *e = [sse line:line];
+            if (e && [wanted containsObject:e.name]) _said(ws, e.name, e.data);
+          }
+        }
+        [s close];
+        [_cond lock];
+        if (_open == s) _open = nil;
+        [_cond unlock];
+      }
+    }
+    if (heard) backoff = _firstBackoffMs;
+    [_cond lock];
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:backoff / 1000.0];
+    while (_thread == NSThread.currentThread && [ws isEqualToString:_following]) {
+      if (![_cond waitUntilDate:until]) break;
+    }
+    [_cond unlock];
+    backoff = MIN(backoff * 2, 30000);
+  }
+}
+
+@end
