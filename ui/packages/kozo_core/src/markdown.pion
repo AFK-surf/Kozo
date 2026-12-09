@@ -2,11 +2,16 @@
 ///| the shared corpus in `spec/markdown-golden/` (`spec/README.md` is the contract). Every line goes to exactly one
 ///| block, so `parse(md).serialize() == md` for any text.
 
-///| A line of the source: `[start, end)` byte slice with its line feed, `text` without it (nor the `\r` of a CRLF).
-struct Line {
-  start : Int
-  end : Int
-  text : String
+///| Flat parallel arrays of source lines: `[starts[i], ends[i])` byte slice with its line feed, `texts[i]` without it
+///| (nor the `\r` of a CRLF). Avoids allocating a heap struct per line.
+struct Lines {
+  starts : Array[Int]
+  ends : Array[Int]
+  texts : Array[String]
+}
+
+fn Lines::length(self : Lines) -> Int {
+  self.texts.length()
 }
 
 ///| What the first line of a block says it is.
@@ -40,7 +45,7 @@ fn parse_into(
   let all = split_lines(source)
   let (frontmatter, body_at) = take_frontmatter(source, all)
   let mut first = body_at
-  while first < all.length() && is_blank(all[first]) {
+  while first < all.length() && is_blank(all.texts[first]) {
     first += 1
   }
   let leading = raw_of(source, all, body_at, first)
@@ -60,8 +65,10 @@ fn parse_into(
 // --- lines -------------------------------------------------------------------
 
 ///| Split after every line feed, keeping its byte range (a CRLF splits after its LF).
-fn split_lines(source : String) -> Array[Line] {
-  let out : Array[Line] = []
+fn split_lines(source : String) -> Lines {
+  let starts : Array[Int] = []
+  let ends : Array[Int] = []
+  let texts : Array[String] = []
   let n = source.length()
   let mut start = 0
   let mut i = 0
@@ -69,46 +76,49 @@ fn split_lines(source : String) -> Array[Line] {
     if source.code_unit_at(i) == 10 {
       let text_end = if i > start && source.code_unit_at(i - 1) == 13 { i - 1 } else { i }
       let text = if start == text_end { "" } else { source.slice(start, text_end) }
-      out.push(Line::{ start, end: i + 1, text })
+      starts.push(start)
+      ends.push(i + 1)
+      texts.push(text)
       start = i + 1
     }
     i += 1
   }
   if start < n {
     let text = if start == 0 { source } else { source.slice(start, n) }
-    out.push(Line::{ start, end: n, text })
+    starts.push(start)
+    ends.push(n)
+    texts.push(text)
   }
-  out
+  Lines::{ starts, ends, texts }
 }
 
-fn raw_of(source : String, lines : Array[Line], from : Int, to : Int) -> String {
+fn raw_of(source : String, lines : Lines, from : Int, to : Int) -> String {
   if from >= to {
     return ""
   }
-  let a = lines[from].start
-  let b = lines[to - 1].end
+  let a = lines.starts[from]
+  let b = lines.ends[to - 1]
   if a == 0 && b == source.length() { source } else { source.slice(a, b) }
 }
 
-fn text_of(lines : Array[Line], from : Int, to : Int) -> String {
+fn text_of(lines : Lines, from : Int, to : Int) -> String {
   if from >= to {
     return ""
   }
   if to == from + 1 {
-    return lines[from].text
+    return lines.texts[from]
   }
   let sb = StringBuilder::new()
   for i in from..<to {
     if i > from {
       sb.write_string("\n")
     }
-    sb.write_string(lines[i].text)
+    sb.write_string(lines.texts[i])
   }
   sb.to_string()
 }
 
-fn is_blank(line : Line) -> Bool {
-  let s = line.text
+fn is_blank(s : String) -> Bool {
   let n = s.length()
   let mut i = 0
   while i < n {
@@ -226,31 +236,28 @@ fn all_of(s : String, allowed : String) -> Bool {
 // --- frontmatter -------------------------------------------------------------
 
 ///| The frontmatter, if the file opens with one, and where the body starts.
-fn take_frontmatter(source : String, all : Array[Line]) -> (Option[Frontmatter], Int) {
-  if all.length() == 0 || all[0].text != "---" {
+fn take_frontmatter(source : String, all : Lines) -> (Option[Frontmatter], Int) {
+  let n = all.length()
+  if n == 0 || all.texts[0] != "---" {
     return (None, 0)
   }
   let mut close = 1
-  while close < all.length() && all[close].text != "---" {
+  while close < n && all.texts[close] != "---" {
     close += 1
   }
-  if close == all.length() {
+  if close == n {
     return (None, 0)
   }
   let mut body = close + 1
-  while body < all.length() && is_blank(all[body]) {
+  while body < n && is_blank(all.texts[body]) {
     body += 1
   }
-  let fields : Array[Line] = []
-  for i in 1..<close {
-    fields.push(all[i])
-  }
-  (Some(read_frontmatter(fields, raw_of(source, all, 0, body))), body)
+  (Some(read_frontmatter(all.texts, 1, close, raw_of(source, all, 0, body))), body)
 }
 
-fn field_value(fields : Array[Line], key : String) -> Option[String] {
-  for l in fields {
-    match split_once(l.text, ":") {
+fn field_value(texts : Array[String], from : Int, to : Int, key : String) -> Option[String] {
+  for i in from..<to {
+    match split_once(texts[i], ":") {
       Some((k, v)) => if k == key { return Some(trim(v)) }
       None => ()
     }
@@ -258,9 +265,9 @@ fn field_value(fields : Array[Line], key : String) -> Option[String] {
   None
 }
 
-fn read_frontmatter(fields : Array[Line], raw : String) -> Frontmatter {
+fn read_frontmatter(texts : Array[String], from : Int, to : Int, raw : String) -> Frontmatter {
   let scalar = fn(key : String) -> Option[String] {
-    match field_value(fields, key) {
+    match field_value(texts, from, to, key) {
       Some(v) => Some(unquote(v))
       None => None
     }
@@ -269,7 +276,7 @@ fn read_frontmatter(fields : Array[Line], raw : String) -> Frontmatter {
     Some(name) => FontPreset::of_name(name)
     None => None
   }
-  let tags = match field_value(fields, "tags") {
+  let tags = match field_value(texts, from, to, "tags") {
     Some(v) => flow_list(v)
     None => []
   }
@@ -300,16 +307,17 @@ fn flow_list(value : String) -> Array[String] {
 // --- blocks ------------------------------------------------------------------
 
 let empty_cols : Array[Int] = []
-let empty_lines : Array[Line] = []
+let empty_lines : Lines = Lines::{ starts: [], ends: [], texts: [] }
 
 ///| Reads blocks from `at` (never a blank line) to the end. `columns` is the content column of each list item the
 ///| next line could be nested in, innermost first.
-fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Block, String) -> Unit) -> Unit {
+fn read_blocks_into(source : String, lines : Lines, at : Int, emit : (Block, String) -> Unit) -> Unit {
+  let texts = lines.texts
   let mut i = at
   let mut columns : Array[Int] = empty_cols
-  let n = lines.length()
+  let n = texts.length()
   while i < n {
-    let first = lines[i]
+    let first = texts[i]
     let start_at = i
     let mut next_columns : Array[Int] = empty_cols
     let block = match start(first, lines, i + 1, columns) {
@@ -319,7 +327,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
       }
       Start::Fence(c, length, lang) => {
         let mut j = i + 1
-        while j < n && !closes(lines[j], c, length) {
+        while j < n && !closes(texts[j], c, length) {
           j += 1
         }
         let code = text_of(lines, i + 1, j)
@@ -329,7 +337,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
       Start::Quote => {
         // The first line always: an indented `>` starts a quote too.
         let mut j = i + 1
-        while j < n && lines[j].text.starts_with(">") {
+        while j < n && texts[j].starts_with(">") {
           j += 1
         }
         let body = if j == i + 1 {
@@ -340,7 +348,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
             if k > i {
               sb.write_string("\n")
             }
-            sb.write_string(unquoted(lines[k]))
+            sb.write_string(unquoted(texts[k]))
           }
           sb.to_string()
         }
@@ -349,7 +357,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
       }
       Start::Item(width, content, kind, number, text) => {
         let mut j = i + 1
-        while j < n && continues(lines[j], true) {
+        while j < n && continues(texts[j], true) {
           j += 1
         }
         let t = if j == i + 1 {
@@ -359,7 +367,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
           sb.write_string(text)
           for k in (i + 1)..<j {
             sb.write_string("\n")
-            sb.write_string(trim_start(lines[k].text))
+            sb.write_string(trim_start(texts[k]))
           }
           sb.to_string()
         }
@@ -388,12 +396,12 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
         }
       }
       Start::RawUntil(until) => {
-        let after_first = drop_start(trim(first.text), 2)
+        let after_first = drop_start(trim(first), 2)
         if after_first.contains(until) {
           i += 1
         } else {
           let mut j = i + 1
-          while j < n && !lines[j].text.contains(until) {
+          while j < n && !texts[j].contains(until) {
             j += 1
           }
           i = if j < n { j + 1 } else { j }
@@ -402,7 +410,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
       }
       Start::RawRun => {
         let mut j = i
-        while j < n && !is_blank(lines[j]) {
+        while j < n && !is_blank(texts[j]) {
           j += 1
         }
         i = j
@@ -410,10 +418,10 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
       }
       Start::Text => {
         let mut j = i + 1
-        while j < n && continues(lines[j], false) {
+        while j < n && continues(texts[j], false) {
           j += 1
         }
-        if j < n && is_setext(lines[j].text) {
+        if j < n && is_setext(texts[j]) {
           i = j + 1
           Block::RawBlock
         } else {
@@ -423,7 +431,7 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
         }
       }
     }
-    while i < n && is_blank(lines[i]) {
+    while i < n && is_blank(texts[i]) {
       i += 1
     }
     emit(block, raw_of(source, lines, start_at, i))
@@ -431,9 +439,8 @@ fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Bloc
   }
 }
 
-///| `rest` is where the lines after `line` start (for a table's delimiter row).
-fn start(line : Line, lines : Array[Line], rest : Int, columns : Array[Int]) -> Start {
-  let raw_t = line.text
+///| `rest` is where the lines after `raw_t` start (for a table's delimiter row).
+fn start(raw_t : String, lines : Lines, rest : Int, columns : Array[Int]) -> Start {
   let (width, text) = if raw_t.length() > 0 && raw_t.code_unit_at(0) != 32 && raw_t.code_unit_at(0) != 9 {
     (0, raw_t)
   } else {
@@ -471,12 +478,12 @@ fn start(line : Line, lines : Array[Line], rest : Int, columns : Array[Int]) -> 
 }
 
 ///| Whether a line carries on the paragraph or list item before it.
-fn continues(line : Line, in_item : Bool) -> Bool {
-  if is_blank(line) || is_setext(line.text) {
+fn continues(raw_t : String, in_item : Bool) -> Bool {
+  if is_blank(raw_t) || is_setext(raw_t) {
     return false
   }
-  let (width, text) = unindent(line.text)
-  match start(Line::{ start: line.start, end: line.end, text }, empty_lines, 0, empty_cols) {
+  let (width, text) = unindent(raw_t)
+  match start(text, empty_lines, 0, empty_cols) {
     // Outside a list only an item numbered 1 interrupts (CommonMark 5.3), as prose often wraps onto a number.
     Start::Item(_, _, kind, number, _) => kind == 3 && number != 1 && !in_item
     Start::Text => true
@@ -504,8 +511,8 @@ fn fence(text : String) -> Option[Start] {
   None
 }
 
-fn closes(line : Line, c : Int, length : Int) -> Bool {
-  let (width, text) = unindent(line.text)
+fn closes(raw_t : String, c : Int, length : Int) -> Bool {
+  let (width, text) = unindent(raw_t)
   if width >= 4 || text.length() < length || text.code_unit_at(0) != c {
     return false
   }
@@ -670,7 +677,7 @@ fn media(text : String) -> Option[Block] {
   Some(if is_video_src(src) { Block::Video(alt, src) } else { Block::Image(alt, src) })
 }
 
-fn raw(text : String, lines : Array[Line], rest : Int) -> Option[Start] {
+fn raw(text : String, lines : Lines, rest : Int) -> Option[Start] {
   if text.length() == 0 {
     return None
   }
@@ -706,20 +713,20 @@ fn is_tag(text : String) -> Bool {
   next == 32 || next == 62 || next == 47
 }
 
-fn is_table(text : String, lines : Array[Line], rest : Int) -> Bool {
-  if rest >= lines.length() || lines[rest].text.length() == 0 || !text.contains("|") {
+fn is_table(text : String, lines : Lines, rest : Int) -> Bool {
+  if rest >= lines.length() || lines.texts[rest].length() == 0 || !text.contains("|") {
     return false
   }
-  let marks = trim(lines[rest].text)
+  let marks = trim(lines.texts[rest])
   marks.contains("|") && marks.contains("-") && all_of(marks, "|-: \t")
 }
 
-fn unquoted(line : Line) -> String {
-  if line.text.starts_with("> ") {
-    drop_start(line.text, 2)
-  } else if line.text.starts_with(">") {
-    drop_start(line.text, 1)
+fn unquoted(text : String) -> String {
+  if text.starts_with("> ") {
+    drop_start(text, 2)
+  } else if text.starts_with(">") {
+    drop_start(text, 1)
   } else {
-    line.text
+    text
   }
 }

@@ -880,11 +880,13 @@ fn leading_island(bar : view::View, root : view::View, app : App, mobile_retry :
     // On desktop, unmount once faded out (`chrome=false`) so writing frames pay zero chrome traversal cost
     // (on phones keep its slot so the adjacent top-bar sync capsule never shifts horizontally).
     v.show(fn() { !app.drawer.get() && (bar.window_w() < 760.0 || app.chrome.get() || a() > 0.001) }, fn(slot : view::View) -> Unit {
-      <lg::BarPillGroup in={slot} label="Documents">
-        <lg::Button flat ghost height={lg::button_h} pad_x={7.0} label="Documents" on_press=>{ app.drawer.toggle() }>
+      lg::provide_dark_by(slot, fn() { Some(paper_of(app.theme.get()).dark) })
+      ignore(lg::BarPillGroup(slot, label="Documents", children=fn(g : view::View) -> Unit {
+        lg::provide_dark_by(g, fn() { Some(paper_of(app.theme.get()).dark) })
+        <lg::Button in={g} flat ghost height={lg::button_h} pad_x={7.0} label="Documents" on_press=>{ app.drawer.toggle() }>
           <lg::Icon kind={.Sidebar} size={16.0} />
         </lg::Button>
-      </lg::BarPillGroup>
+      }))
     }, at_once=true)
   })
   bar.show(fn() { bar.window_w() < 760.0 && !app.drawer.get() }, fn(slot : view::View) -> Unit {
@@ -905,7 +907,9 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
         (app.chrome.get() || a() > 0.001 || app.typography.get() || app.sharing.get() || app.doc_menu.get())
       },
       fn(slot : view::View) -> Unit {
+        lg::provide_dark_by(slot, fn() { Some(paper_of(app.theme.get()).dark) })
         ignore(lg::BarPillGroup(slot, label="Writing", children=fn(g : view::View) -> Unit {
+          lg::provide_dark_by(g, fn() { Some(paper_of(app.theme.get()).dark) })
           <lg::Button in={g} flat ghost height={lg::button_h} pad_x={7.0} label="Commands" on_press=>{
             app.palette.set(true)
             app.palette_at.set(0)

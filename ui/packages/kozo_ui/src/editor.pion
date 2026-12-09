@@ -544,6 +544,7 @@ fn doc_words_in(
   b : signals::Signal[kozo_core::EditBlock],
   key : String,
   placeholder~ : String = "",
+  soft~ : Bool = false,
 ) -> Unit {
   let sets = sets_of_pane(app, fn() { f_sig.get() }, b)
   ignore(ui::doc_block(
@@ -557,12 +558,7 @@ fn doc_words_in(
     placeholder=fn() { placeholder },
     colors=fn() {
       let p = paper_of(app.theme.get())
-      let ink = match b.get().block {
-        kozo_core::Block::Blockquote(_) => p.soft
-        kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => p.soft
-        _ => p.ink
-      }
-      (ink, p.faint, p.accent)
+      (if soft { p.soft } else { p.ink }, p.faint, p.accent)
     },
   ))
   w.fills_across(true)
@@ -761,6 +757,21 @@ fn text_block(
   doc_words_in(v, app, pane, f_sig, b, pane.key(id), placeholder~)
 }
 
+let marker_look_sans : view::WordsLook = view::WordsLook::of(type_sans.size, line=type_sans.line, tabular=Some(true))
+let marker_look_serif : view::WordsLook = view::WordsLook::of(type_serif.size, line=type_serif.line, tabular=Some(true))
+let marker_look_mono : view::WordsLook = view::WordsLook::of(type_mono.size, line=type_mono.line, tabular=Some(true))
+let bullet_even_runs : Array[text::Run] = [text::span("•")]
+let bullet_odd_runs : Array[text::Run] = [text::span("◦")]
+let empty_marker_runs : Array[text::Run] = [text::span("")]
+
+fn marker_look(f : kozo_core::FontPreset) -> view::WordsLook {
+  match f {
+    kozo_core::FontPreset::Sans => marker_look_sans
+    kozo_core::FontPreset::Serif => marker_look_serif
+    kozo_core::FontPreset::Mono => marker_look_mono
+  }
+}
+
 fn marker_list_block(
   v : view::View,
   app : App,
@@ -778,14 +789,14 @@ fn marker_list_block(
     (depth.to_double() * 26.0, 0.0, 0.0, 0.0)
   })
   v.box(fn(mark : view::View) -> Unit {
-    mark.width(30.0).shrink(0.0)
     // The marker set like the words beside it (same size and line), so their baselines meet.
-    mark.pick(fn() { f_sig.get() }, fn(mm : view::View, f : kozo_core::FontPreset) -> Unit {
-      let t = type_of(f)
-      mm
-      .words_runs(fn() { [list_marker(f, id, b.get().block)] }, look=view::WordsLook::of(t.size, line=t.line, tabular=Some(true)))
-      .ink(fn() { paper_of(app.theme.get()).faint })
-    }, at_once=true)
+    // Reactive `words_look` updates size/line in place with zero node teardown on font switch.
+    mark
+    .width(30.0)
+    .shrink(0.0)
+    .words_runs(fn() { list_marker_runs(f_sig, b.get().block) }, look=marker_look(f_sig.untracked()))
+    .words_look(fn() { marker_look(f_sig.get()) })
+    .ink(fn() { paper_of(app.theme.get()).faint })
   })
   v.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
@@ -828,15 +839,14 @@ fn check_list_block(
   })
 }
 
-fn list_marker(f : kozo_core::FontPreset, id : Int, block : kozo_core::Block) -> text::Run {
-  let t = type_of(f)
+fn list_marker_runs(f_sig : signals::Signal[kozo_core::FontPreset], block : kozo_core::Block) -> Array[text::Run] {
   match block {
-    kozo_core::Block::OrderedItem(_, n, _) => text::span("\{n}.", serif=t.serif, mono=t.mono, tabular=Some(true))
-    kozo_core::Block::BulletItem(d, _) => {
-      ignore(id)
-      text::span(if d % 2 == 0 { "•" } else { "◦" })
+    kozo_core::Block::OrderedItem(_, n, _) => {
+      let t = type_of(f_sig.get())
+      [text::span("\{n}.", serif=t.serif, mono=t.mono, tabular=Some(true))]
     }
-    _ => text::span("")
+    kozo_core::Block::BulletItem(d, _) => if d % 2 == 0 { bullet_even_runs } else { bullet_odd_runs }
+    _ => empty_marker_runs
   }
 }
 
@@ -884,7 +894,7 @@ fn quote_block(
   })
   v.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
-    doc_words_in(w, app, pane, f_sig, b, pane.key(b.untracked().id))
+    doc_words_in(w, app, pane, f_sig, b, pane.key(b.untracked().id), soft=true)
   })
 }
 
@@ -982,7 +992,7 @@ fn media_block(
   })
   v.box(fn(cap : view::View) -> Unit {
     cap.width_share(1.0)
-    doc_words_in(cap, app, pane, f_sig, b, pane.cap_key(id), placeholder="Caption")
+    doc_words_in(cap, app, pane, f_sig, b, pane.cap_key(id), placeholder="Caption", soft=true)
   })
 }
 
