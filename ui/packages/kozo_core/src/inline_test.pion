@@ -75,3 +75,13 @@ test "words are counted the way writers count them" {
   debug_assert(word_count("纸与字，Paper and ink") == 6, "mixed")
   debug_assert(word_count("don't stop") == 2, "apostrophe")
 }
+
+test "inline_spans fast path and delimiter edge cases" {
+  debug_assert(inline_spans("").length() == 0, "empty")
+  debug_assert(shape("纸面与墨水在安静的栏中沉淀，Paper and ink.") == "纸面与墨水在安静的栏中沉淀，Paper and ink./", "plain CJK+ASCII")
+  debug_assert(shape("__bold__ and _italic_") == "__/m|bold/b|__/m| and /|_/m|italic/i|_/m", "underscores")
+  debug_assert(shape("a__b__c") == "a__b__c/", "mid-word double underscore stays plain")
+  debug_assert(shape("![alt](a.png) and !bang") == "![/m|alt/l|](a.png)/m| and !bang/", "image and bang")
+  debug_assert(shape("trailing \\") == "trailing \\/", "trailing backslash")
+  debug_assert(shape("single ~tilde~") == "single ~tilde~/", "single tilde stays plain")
+}

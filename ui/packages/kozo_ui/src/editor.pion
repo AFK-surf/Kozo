@@ -15,17 +15,22 @@ import "view"
 ///| The face slot the serif preset's files are given in (kozo_web's kozo.js registers it).
 pub let serif_face : Int = 8
 
-///| How a block's words are set: size, line height, weight, and whether a face is the code one.
-struct Setting {
-  size : Double
-  line : Double
-  weight : Int
-  mono : Bool
-  italic : Bool
+fn block_font_size(block : kozo_core::Block, t : Type) -> Double {
+  match block {
+    kozo_core::Block::Heading(level, _) =>
+    match level {
+      1 => t.size * 1.82
+      2 => t.size * 1.42
+      3 => t.size * 1.18
+      _ => t.size
+    }
+    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 14.0
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 13.0
+    _ => t.size
+  }
 }
 
-fn setting_of(block : kozo_core::Block, t : Type) -> Setting {
-  let body = Setting::{ size: t.size, line: t.line, weight: 400, mono: t.mono, italic: false }
+fn block_line_height(block : kozo_core::Block, t : Type) -> Double {
   match block {
     kozo_core::Block::Heading(level, _) => {
       let size = match level {
@@ -34,21 +39,106 @@ fn setting_of(block : kozo_core::Block, t : Type) -> Setting {
         3 => t.size * 1.18
         _ => t.size
       }
-      Setting::{ size, line: size * 1.36, weight: if level <= 2 { 700 } else { 650 }, mono: t.mono, italic: false }
+      size * 1.36
     }
-    kozo_core::Block::CodeBlock(_, _) => Setting::{ size: 14.0, line: 14.0 * 1.62, weight: 400, mono: true, italic: false }
-    kozo_core::Block::RawBlock => Setting::{ size: 14.0, line: 14.0 * 1.62, weight: 400, mono: true, italic: false }
-    kozo_core::Block::Blockquote(_) => Setting::{ size: t.size, line: t.line, weight: 400, mono: t.mono, italic: false }
-    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) =>
-    Setting::{ size: 13.0, line: 13.0 * 1.5, weight: 400, mono: false, italic: false }
-    _ => body
+    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 14.0 * 1.62
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 13.0 * 1.5
+    _ => t.line
   }
+}
+
+fn block_is_mono(block : kozo_core::Block, t : Type) -> Bool {
+  match block {
+    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => true
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => false
+    _ => t.mono
+  }
+}
+
+struct U16Span {
+  from : Int
+  to : Int
+  bold : Bool
+  italic : Bool
+  code : Bool
+  strike : Bool
+  link : Bool
+  mark : Bool
+}
+
+struct ParsedSpans {
+  mode : Int
+  shown : String
+  total_u16 : Int
+  marks_u16 : Int
+  spans : Array[U16Span]
+}
+
+fn utf16_advance(s : String, byte_at : Int, u16_at : Int, target : Int) -> (Int, Int) {
+  let end = if target > s.length() { s.length() } else { target }
+  let mut i = byte_at
+  let mut u = u16_at
+  while i < end {
+    let c = s.code_unit_at(i)
+    if c < 0x80 {
+      i += 1
+      u += 1
+    } else if c < 0xE0 {
+      i += 2
+      u += 1
+    } else if c < 0xF0 {
+      i += 3
+      u += 1
+    } else {
+      i += 4
+      u += 2
+    }
+  }
+  (i, u)
+}
+
+fn parse_u16_spans(mode : Int, shown : String) -> ParsedSpans {
+  if mode == 1 {
+    let (_, total_u16) = utf16_advance(shown, 0, 0, shown.length())
+    return ParsedSpans::{ mode, shown, total_u16, marks_u16: 0, spans: [] }
+  }
+  let marks = if mode == 3 { kozo_core::heading_marks_length(shown) } else { 0 }
+  let mut bi = 0
+  let mut ui = 0
+  let marks_u16 = if marks > 0 {
+    let (nb, nu) = utf16_advance(shown, 0, 0, marks)
+    bi = nb
+    ui = nu
+    nu
+  } else {
+    0
+  }
+  let words = if marks == 0 { shown } else { shown.slice(marks, shown.length()) }
+  let raw = kozo_core::inline_spans(words)
+  let spans : Array[U16Span] = []
+  for sp in raw {
+    let (fb, fu) = utf16_advance(shown, bi, ui, marks + sp.from)
+    let (tb, tu) = utf16_advance(shown, fb, fu, marks + sp.to)
+    bi = tb
+    ui = tu
+    spans.push(U16Span::{
+      from: fu,
+      to: tu,
+      bold: sp.bold,
+      italic: sp.italic,
+      code: sp.code,
+      strike: sp.strike,
+      link: sp.link,
+      mark: sp.mark,
+    })
+  }
+  ParsedSpans::{ mode, shown, total_u16: ui, marks_u16, spans }
 }
 
 ///| The stretches of a block's words set apart from the rest, for its `ui::doc_block`: inline marks faint, bold, italic,
 ///| code, struck words, links; and the whole in the preset's face.
-///| Worked out again only as what they depend on changes (the words shown, the theme, the face, the block's kind and
-///| its check): the block asks for them every time it is laid out or drawn.
+///| Parsed spans (and their UTF-16 offsets) are cached independently of theme/font so theme/font switches never re-scan
+///| inline Markdown; final `WordsSet` arrays are cached by `(theme, font, kind, level, checked, shown)`.
 fn sets_of(app : App, b : signals::Signal[kozo_core::EditBlock]) -> (String) -> Array[ui::WordsSet] {
   sets_of_pane(app, fn() { pane_font(app, app.left) }, b)
 }
@@ -61,6 +151,9 @@ fn sets_of_pane(
   let last_key : signals::Ref[Int] = signals::ref_new(-1)
   let last_shown : signals::Ref[String] = signals::ref_new("")
   let last : signals::Ref[Array[ui::WordsSet]] = signals::ref_new([])
+  let cached_spans : signals::Ref[ParsedSpans] = signals::ref_new(
+    ParsedSpans::{ mode: 0, shown: "", total_u16: 0, marks_u16: 0, spans: [] },
+  )
   fn(shown : String) -> Array[ui::WordsSet] {
     let theme = app.theme.get()
     let font = font_of()
@@ -77,7 +170,19 @@ fn sets_of_pane(
     if key == last_key.v && shown == last_shown.v {
       return last.v
     }
-    let out = sets_made(paper_of(theme), type_of(font), block, shown)
+    let mode = match block {
+      kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 1
+      kozo_core::Block::Heading(_, _) => 3
+      _ => 2
+    }
+    let parsed = if cached_spans.v.mode == mode && cached_spans.v.shown == shown {
+      cached_spans.v
+    } else {
+      let p = parse_u16_spans(mode, shown)
+      cached_spans.v = p
+      p
+    }
+    let out = sets_from_parsed(paper_of(theme), type_of(font), block, checked, parsed)
     last_key.v = key
     last_shown.v = shown
     last.v = out
@@ -118,88 +223,77 @@ fn block_kind(block : kozo_core::Block) -> Int {
   }
 }
 
-fn sets_made(paper : Paper, t : Type, block : kozo_core::Block, shown : String) -> Array[ui::WordsSet] {
-  {
-    let s = setting_of(block, t)
-    let base_style = if s.mono {
-      hostapi::style_mono
-    } else if t.serif {
-      // Face 8 is the self-hosted serif where the page gives it (kozo_web); elsewhere the system's serif.
-      hostapi::style_serif | hostapi::style_face(serif_face)
-    } else {
-      0
-    }
-    let out : Array[ui::WordsSet] = []
-    let verbatim = match block {
-      kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => true
-      _ => false
-    }
-    if verbatim {
-      out.push(ui::WordsSet::{
-        from: 0,
-        to: kozo_core::utf16_of_byte(shown, shown.length()),
-        weight: 0,
-        style: hostapi::style_mono,
-        color: 0L,
-        ground: 0L,
-        strike: false,
-        leads: false,
-      })
-      return out
-    }
-    // A heading's `#` marks (and the space after them) faint, as inline marks are; its words set after them.
-    let marks = match block {
-      kozo_core::Block::Heading(_, _) => kozo_core::heading_marks_length(shown)
-      _ => 0
-    }
-    if marks > 0 {
-      out.push(ui::WordsSet::{
-        from: 0,
-        to: kozo_core::utf16_of_byte(shown, marks),
-        weight: 0,
-        style: base_style,
-        color: paper.faint,
-        ground: 0L,
-        strike: false,
-        leads: false,
-      })
-    }
-    let words = shown.slice(marks, shown.length())
-    let checked = match block {
-      kozo_core::Block::CheckItem(_, true, _) => true
-      _ => false
-    }
-    for sp in kozo_core::inline_spans(words) {
-      let mut style = base_style
-      if sp.italic {
-        style = style | hostapi::style_italic
-      }
-      if sp.code {
-        // Code is the code face whatever the preset (no serif bit, no named face).
-        style = hostapi::style_mono | (style & hostapi::style_italic)
-      }
-      let color = if sp.mark {
-        paper.faint
-      } else if sp.link {
-        paper.accent
-      } else if checked {
-        paper.soft
-      } else {
-        0L
-      }
-      out.push(ui::WordsSet::{
-        from: kozo_core::utf16_of_byte(shown, marks + sp.from),
-        to: kozo_core::utf16_of_byte(shown, marks + sp.to),
-        weight: if sp.bold { 700 } else { 0 },
-        style,
-        color,
-        ground: if sp.code && !sp.mark { paper.well } else { 0L },
-        strike: sp.strike || checked,
-        leads: false,
-      })
-    }
-    out
+fn sets_from_parsed(
+  paper : Paper,
+  t : Type,
+  block : kozo_core::Block,
+  checked : Bool,
+  parsed : ParsedSpans,
+) -> Array[ui::WordsSet] {
+  let out : Array[ui::WordsSet] = []
+  if parsed.mode == 1 {
+    out.push(ui::WordsSet::{
+      from: 0,
+      to: parsed.total_u16,
+      weight: 0,
+      style: hostapi::style_mono,
+      color: 0L,
+      ground: 0L,
+      strike: false,
+      leads: false,
+    })
+    return out
   }
+  let base_style = if block_is_mono(block, t) {
+    hostapi::style_mono
+  } else if t.serif {
+    // Face 8 is the self-hosted serif where the page gives it (kozo_web); elsewhere the system's serif.
+    hostapi::style_serif | hostapi::style_face(serif_face)
+  } else {
+    0
+  }
+  if parsed.marks_u16 > 0 {
+    out.push(ui::WordsSet::{
+      from: 0,
+      to: parsed.marks_u16,
+      weight: 0,
+      style: base_style,
+      color: paper.faint,
+      ground: 0L,
+      strike: false,
+      leads: false,
+    })
+  }
+  for sp in parsed.spans {
+    let mut style = base_style
+    if sp.italic {
+      style = style | hostapi::style_italic
+    }
+    if sp.code {
+      // Code is the code face whatever the preset (no serif bit, no named face).
+      style = hostapi::style_mono | (style & hostapi::style_italic)
+    }
+    let color = if sp.mark {
+      paper.faint
+    } else if sp.link {
+      paper.accent
+    } else if checked {
+      paper.soft
+    } else {
+      0L
+    }
+    out.push(ui::WordsSet::{
+      from: sp.from,
+      to: sp.to,
+      weight: if sp.bold { 700 } else { 0 },
+      style,
+      color,
+      ground: if sp.code && !sp.mark { paper.well } else { 0L },
+      strike: sp.strike || checked,
+      leads: false,
+    })
+  }
+  out
 }
 
 ///| How far under what covers the page's top a block brought into sight stands (ListPlace::bring's `offset`).
@@ -255,15 +349,18 @@ pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double)
       fn() { pane.ids.get() },
       fn(slot : view::View, id : Int) -> Unit {
         slot.padding(fn() { (side(), 0.0, side(), 0.0) }).align_items(view::Along::Middle)
-        margins(slot, app, pane, side)
         slot.box(fn(column : view::View) -> Unit {
           column.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
-          match pane.block_of.get(id) {
+          match pane.block_signal(id) {
             Some(b) => {
               pane.rows_made.set(id, column)
               column.on_leaving(fn() {
                 match pane.rows_made.get(id) {
-                  Some(v) if v.id() == column.id() => pane.rows_made.remove(id)
+                  Some(v) if v.id() == column.id() => {
+                    pane.rows_made.remove(id)
+                    pane.block_of.remove(id)
+                    pane.prev_kind_of.remove(id)
+                  }
                   _ => ()
                 }
               })
@@ -278,23 +375,29 @@ pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double)
       slop=ui::touch_slop(),
       bar=ui::tree_scroll_bar(),
       top_covered=fn() { top },
+      at_once=true,
       place=pane.page_place,
       head=fn(h : view::View) -> Unit {
         h.width_share(1.0).height(fn() { Some(top + if sheet.window_w() < 600.0 { 28.0 } else { 72.0 }) })
       },
       foot=fn(f : view::View) -> Unit { f.width_share(1.0).height(160.0) },
     ))
+    margins(sheet, app, pane, side)
   })
 }
 
-///| The paper beside a line's column, on either side (its side padding): a press there is off the words, and brings back
-///| the chrome writing hid, and in split view activates that pane.
-fn margins(slot : view::View, app : App, pane : Pane, side : () -> Double) -> Unit {
+///| The paper beside the column, on either side (its side padding): mounted once on the sheet so a press there is off
+///| the words, brings back the chrome writing hid, and in split view activates that pane, without duplicating two
+///| absolute nodes per mounted block. The right strip stops 12 pt short of the edge to leave the scrollbar clear.
+fn margins(sheet : view::View, app : App, pane : Pane, side : () -> Double) -> Unit {
   for left in [true, false] {
-    slot.box(fn(m : view::View) -> Unit {
+    sheet.box(fn(m : view::View) -> Unit {
       m
-      .over(true, edges=if left { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(0.0), Some(0.0)) })
-      .width(fn() { Some(side()) })
+      .over(true, edges=if left { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(12.0), Some(0.0)) })
+      .width(fn() {
+        let w = if left { side() } else { side() - 12.0 }
+        Some(if w > 0.0 { w } else { 0.0 })
+      })
       .as_ground()
       .on_press(fn() {
         if app.split.untracked() && app.active_pane.untracked() != pane.index {
@@ -325,39 +428,28 @@ fn space_before_pane(app : App, pane : Pane, prev : Option[kozo_core::Block], cu
 }
 
 fn space_before_font(font : kozo_core::FontPreset, prev : Option[kozo_core::Block], cur : kozo_core::Block) -> Double {
-  let prev = match prev {
-    Some(p) => p
-    None => return 0.0
+  let pk = match prev {
+    None => 0
+    Some(p) => block_prev_kind(p)
+  }
+  space_before_kind(font, pk, cur)
+}
+
+fn space_before_kind(font : kozo_core::FontPreset, prev_kind : Int, cur : kozo_core::Block) -> Double {
+  if prev_kind == 0 {
+    return 0.0
   }
   let t = type_of(font)
   // A paragraph space: most of a line, so a new paragraph reads as one at a glance beside the leading of its lines.
   let gap = t.line * 0.85
-  match (kozo_core::list_indent(prev), kozo_core::list_indent(cur)) {
-    (Some(_), Some(_)) => return t.line * 0.12
-    _ => ()
+  if prev_kind == 1 && kozo_core::list_indent(cur) is Some(_) {
+    return t.line * 0.12
   }
   match cur {
     kozo_core::Block::Heading(1, _) => gap * 1.9
     kozo_core::Block::Heading(_, _) => gap * 1.5
     kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) | kozo_core::Block::Divider => gap * 1.3
-    _ =>
-    match prev {
-      kozo_core::Block::Heading(_, _) => gap * 0.5
-      _ => gap
-    }
-  }
-}
-
-///| The block before block `id` as the view shows it (none for the first).
-fn block_before(pane : Pane, id : Int) -> Option[kozo_core::Block] {
-  ignore(pane.ids.get())
-  let i = pane.index_of(id)
-  if i <= 0 {
-    return None
-  }
-  match pane.block_of.get(pane.doc.blocks[i - 1].id) {
-    Some(p) => Some(p.get().block)
-    None => None
+    _ => if prev_kind == 2 { gap * 0.5 } else { gap }
   }
 }
 
@@ -366,7 +458,7 @@ fn block_view(slot : view::View, app : App, pane : Pane, b : signals::Signal[koz
   // Isolate font reads to 1 subscription per block so `pane.doc_font` / `app.font` never fans out >= 64 subscribers.
   let f_sig = signals::signal(signals::untracked(fn() { pane_font(app, pane) }))
   slot.reacts(fn() { pane_font(app, pane) }, fn(f : kozo_core::FontPreset) -> Unit { f_sig.set(f) }, at_start=false)
-  slot.padding(fn() { (0.0, space_before_font(f_sig.get(), block_before(pane, id), b.get().block), 0.0, 0.0) })
+  slot.padding(fn() { (0.0, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), 0.0, 0.0) })
   slot.pick(
     fn() { block_shape(b.get().block) },
     fn(v : view::View, shape : Int) -> Unit {
@@ -404,7 +496,40 @@ fn is_media(block : kozo_core::Block) -> Bool {
   }
 }
 
-///| A block's words on `pane`'s surface, under `key`.
+///| Attaches a block's words directly onto `w` (already a dedicated container view).
+fn doc_words_in(
+  w : view::View,
+  app : App,
+  pane : Pane,
+  f_sig : signals::Signal[kozo_core::FontPreset],
+  b : signals::Signal[kozo_core::EditBlock],
+  key : String,
+  placeholder~ : String = "",
+) -> Unit {
+  let sets = sets_of_pane(app, fn() { f_sig.get() }, b)
+  ignore(ui::doc_block(
+    w,
+    pane.doc_surface,
+    key,
+    fn() { b.get().edit_text() },
+    sets=fn() { sets(b.get().edit_text()) },
+    font_size=fn() { block_font_size(b.get().block, type_of(f_sig.get())) },
+    line=fn() { block_line_height(b.get().block, type_of(f_sig.get())) },
+    placeholder=fn() { placeholder },
+    colors=fn() {
+      let p = paper_of(app.theme.get())
+      let ink = match b.get().block {
+        kozo_core::Block::Blockquote(_) => p.soft
+        kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => p.soft
+        _ => p.ink
+      }
+      (ink, p.faint, p.accent)
+    },
+  ))
+  w.fills_across(true)
+}
+
+///| A block's words on `pane`'s surface, under `key`, inside a new child box (for blocks with siblings/padding on `parent`).
 fn doc_words(
   parent : view::View,
   app : App,
@@ -414,28 +539,8 @@ fn doc_words(
   key : String,
   placeholder~ : String = "",
 ) -> Unit {
-  let sets = sets_of_pane(app, fn() { f_sig.get() }, b)
   parent.box(fn(w : view::View) -> Unit {
-    ignore(ui::doc_block(
-      w,
-      pane.doc_surface,
-      key,
-      fn() { b.get().edit_text() },
-      sets=fn() { sets(b.get().edit_text()) },
-      font_size=fn() { setting_of(b.get().block, type_of(f_sig.get())).size },
-      line=fn() { setting_of(b.get().block, type_of(f_sig.get())).line },
-      placeholder=fn() { placeholder },
-      colors=fn() {
-        let p = paper_of(app.theme.get())
-        let ink = match b.get().block {
-          kozo_core::Block::Blockquote(_) => p.soft
-          kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => p.soft
-          _ => p.ink
-        }
-        (ink, p.faint, p.accent)
-      },
-    ))
-    w.fills_across(true)
+    doc_words_in(w, app, pane, f_sig, b, key, placeholder~)
   })
 }
 
@@ -614,7 +719,7 @@ fn text_block(
 ) -> Unit {
   let id = b.untracked().id
   let placeholder = if pane.index_of(id) == 0 && pane.doc.blocks.length() == 1 { "Start writing" } else { "" }
-  doc_words(v, app, pane, f_sig, b, pane.key(id), placeholder~)
+  doc_words_in(v, app, pane, f_sig, b, pane.key(id), placeholder~)
 }
 
 fn list_block(
@@ -661,7 +766,7 @@ fn list_block(
   })
   v.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
-    doc_words(w, app, pane, f_sig, b, pane.key(id))
+    doc_words_in(w, app, pane, f_sig, b, pane.key(id))
   })
 }
 
@@ -721,7 +826,7 @@ fn quote_block(
   })
   v.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
-    doc_words(w, app, pane, f_sig, b, pane.key(b.untracked().id))
+    doc_words_in(w, app, pane, f_sig, b, pane.key(b.untracked().id))
   })
 }
 
@@ -819,7 +924,7 @@ fn media_block(
   })
   v.box(fn(cap : view::View) -> Unit {
     cap.width_share(1.0)
-    doc_words(cap, app, pane, f_sig, b, pane.cap_key(id), placeholder="Caption")
+    doc_words_in(cap, app, pane, f_sig, b, pane.cap_key(id), placeholder="Caption")
   })
 }
 

@@ -27,8 +27,25 @@ let plain_style : Style = Style::{ bold: false, italic: false, code: false, stri
 
 ///| The stretches of `text` in order, covering it all; neighbours set alike are merged.
 pub fn inline_spans(text : String) -> Array[Inline] {
+  let n = text.length()
+  if n == 0 {
+    return []
+  }
+  let mut has_mark = false
+  let mut i = 0
+  while i < n {
+    let c = text.code_unit_at(i)
+    if c == 42 || c == 95 || c == 96 || c == 126 || c == 91 || c == 92 || c == 33 {
+      has_mark = true
+      break
+    }
+    i += 1
+  }
+  if !has_mark {
+    return [Inline::{ from: 0, to: n, bold: false, italic: false, code: false, strike: false, link: false, mark: false }]
+  }
   let out : Array[Inline] = []
-  scan(text, 0, text.length(), plain_style, out)
+  scan(text, 0, n, plain_style, out)
   out
 }
 
@@ -70,27 +87,56 @@ fn is_word_byte(c : Int) -> Bool {
   (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128
 }
 
-///| Where `delim` next closes in `[from, end)`, not right after a space; -1 when it does not.
-fn find_close(text : String, from : Int, end : Int, delim : String) -> Int {
+///| Where `dlen` copies of byte `dc` next close in `[from, end)`, not right after a space; -1 when it does not.
+fn find_close_byte(text : String, from : Int, end : Int, dc : Int, dlen : Int) -> Int {
   let mut i = from
-  while i + delim.length() <= end {
-    if text.code_unit_at(i) == 92 {
+  while i + dlen <= end {
+    let c = text.code_unit_at(i)
+    if c == 92 {
       i += 2
       continue
     }
-    if text.slice(i, i + delim.length()) == delim && i > from && !is_space_byte(text.code_unit_at(i - 1)) {
-      let c = delim.code_unit_at(0)
+    if c == dc && (dlen == 1 || text.code_unit_at(i + 1) == dc) && i > from && !is_space_byte(text.code_unit_at(i - 1)) {
       // `*` must not be the start of `**` when looking for a single one.
-      if delim.length() == 1 && i + 1 < end && at(text, i + 1, c) {
+      if dlen == 1 && i + 1 < end && text.code_unit_at(i + 1) == dc {
         i += 2
         continue
       }
       // A longer run closes with its last characters (`***` after `*x` closes `**` too).
       let mut j = i
-      while j + delim.length() < end && text.code_unit_at(j + delim.length()) == c {
+      while j + dlen < end && text.code_unit_at(j + dlen) == dc {
         j += 1
       }
       return j
+    }
+    i += 1
+  }
+  -1
+}
+
+fn try_delim(text : String, i : Int, end : Int, dc : Int, dlen : Int) -> Int {
+  if i + dlen > end {
+    return -1
+  }
+  if text.code_unit_at(i) != dc || (dlen == 2 && text.code_unit_at(i + 1) != dc) {
+    return -1
+  }
+  // `_` only opens at the start of a word (snake_case stays plain).
+  if dc == 95 && i > 0 && is_word_byte(text.code_unit_at(i - 1)) {
+    return -1
+  }
+  let inner = i + dlen
+  if inner >= end || is_space_byte(text.code_unit_at(inner)) {
+    return -1
+  }
+  find_close_byte(text, inner, end, dc, dlen)
+}
+
+fn find_byte(s : String, needle : Int, from : Int, end : Int) -> Int {
+  let mut i = from
+  while i < end {
+    if s.code_unit_at(i) == needle {
+      return i
     }
     i += 1
   }
@@ -144,23 +190,43 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
       i += n
       continue
     }
-    let pairs : Array[(String, Int)] = [("**", 0), ("__", 0), ("~~", 2), ("*", 1), ("_", 1)]
-    let mut matched = false
-    for p in pairs {
-      let (delim, kind) = p
-      if i + delim.length() <= end && text.slice(i, i + delim.length()) == delim {
-        // `_` only opens at the start of a word (snake_case stays plain).
-        if delim.code_unit_at(0) == 95 && i > 0 && is_word_byte(text.code_unit_at(i - 1)) {
-          continue
+    if c == 42 || c == 95 || c == 126 {
+      let mut dlen = 0
+      let mut kind = 0
+      let mut close = -1
+      if c == 42 {
+        close = try_delim(text, i, end, 42, 2)
+        if close >= 0 {
+          dlen = 2
+          kind = 0
+        } else {
+          close = try_delim(text, i, end, 42, 1)
+          if close >= 0 {
+            dlen = 1
+            kind = 1
+          }
         }
-        let inner = i + delim.length()
-        if inner >= end || is_space_byte(text.code_unit_at(inner)) {
-          continue
+      } else if c == 95 {
+        close = try_delim(text, i, end, 95, 2)
+        if close >= 0 {
+          dlen = 2
+          kind = 0
+        } else {
+          close = try_delim(text, i, end, 95, 1)
+          if close >= 0 {
+            dlen = 1
+            kind = 1
+          }
         }
-        let close = find_close(text, inner, end, delim)
-        if close < 0 {
-          continue
+      } else {
+        close = try_delim(text, i, end, 126, 2)
+        if close >= 0 {
+          dlen = 2
+          kind = 2
         }
+      }
+      if close >= 0 {
+        let inner = i + dlen
         push(out, plain_from, i, s, false)
         push(out, i, inner, s, true)
         let inner_style = match kind {
@@ -169,22 +235,18 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
           _ => with(s, strike=true)
         }
         scan(text, inner, close, inner_style, out)
-        push(out, close, close + delim.length(), s, true)
-        i = close + delim.length()
+        push(out, close, close + dlen, s, true)
+        i = close + dlen
         plain_from = i
-        matched = true
-        break
+        continue
       }
-    }
-    if matched {
-      continue
     }
     if c == 91 || (c == 33 && at(text, i + 1, 91)) {
       // [words](url) and ![alt](src): the words set as a link, the rest marks.
       let open = if c == 33 { i + 1 } else { i }
       let close = find_bracket(text, open + 1, end)
       if close >= 0 && at(text, close + 1, 40) {
-        let paren = index_from(text, ")", close + 2)
+        let paren = find_byte(text, 41, close + 2, end)
         if paren >= 0 && paren < end {
           push(out, plain_from, i, s, false)
           push(out, i, open + 1, s, true)

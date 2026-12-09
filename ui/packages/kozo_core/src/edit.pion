@@ -188,6 +188,12 @@ pub struct EditDoc {
   mut redo_steps : Array[Step]
   ///| Bumped by every change (the UI's signal follows it).
   pub mut version : Int
+  ///| Bumped only when `blocks` change (unchanged on frontmatter-only updates such as `set_font`).
+  pub mut blocks_version : Int
+  ///| Bumped whenever the whole document is replaced (`load`, `swap_with`, `take_from`).
+  pub mut load_version : Int
+  ///| When the latest `blocks_version` touched only a single block in place (same length & id), its index; else -1.
+  pub mut last_edited_block : Int
   ///| The version last saved (or loaded): `dirty` compares with it.
   pub mut saved_version : Int
 }
@@ -202,6 +208,9 @@ pub fn EditDoc::open(source : String) -> EditDoc {
     undo_steps: [],
     redo_steps: [],
     version: 0,
+    blocks_version: 0,
+    load_version: 0,
+    last_edited_block: -1,
     saved_version: 0,
   }
   doc.load(source)
@@ -224,6 +233,9 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
   self.redo_steps.clear()
   self.put(Caret::{ block: 0, offset: 0 })
   self.version += 1
+  self.blocks_version += 1
+  self.load_version += 1
+  self.last_edited_block = -1
   self.saved_version = self.version
 }
 
@@ -238,6 +250,8 @@ pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
   let un = self.undo_steps
   let re = self.redo_steps
   let ve = self.version
+  let bv = self.blocks_version
+  let lv = self.load_version
   let sv = self.saved_version
   self.frontmatter = other.frontmatter
   self.blocks = other.blocks
@@ -247,6 +261,9 @@ pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
   self.undo_steps = other.undo_steps
   self.redo_steps = other.redo_steps
   self.version = other.version
+  self.blocks_version = other.blocks_version + 1
+  self.load_version = other.load_version + 1
+  self.last_edited_block = -1
   self.saved_version = other.saved_version
   other.frontmatter = fm
   other.blocks = bl
@@ -256,6 +273,9 @@ pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
   other.undo_steps = un
   other.redo_steps = re
   other.version = ve
+  other.blocks_version = bv + 1
+  other.load_version = lv + 1
+  other.last_edited_block = -1
   other.saved_version = sv
 }
 
@@ -270,6 +290,9 @@ pub fn EditDoc::take_from(self : EditDoc, other : EditDoc) -> Unit {
   self.undo_steps = other.undo_steps
   self.redo_steps = other.redo_steps
   self.version = other.version
+  self.blocks_version = other.blocks_version + 1
+  self.load_version = other.load_version + 1
+  self.last_edited_block = -1
   self.saved_version = other.saved_version
   other.undo_steps = []
   other.redo_steps = []
@@ -510,6 +533,51 @@ fn list_item(columns : Array[Int], depth : Int, marker : String, t : String) -> 
 ///| Runs `change` on the blocks as one undo step. `typing` (a block index) lets steps typed in the same block within
 ///| `coalesce_ms` of each other merge into one.
 pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, now~ : Double = 0.0) -> Unit {
+  let n = self.undo_steps.length()
+  let can_merge = typing >= 0 &&
+  typing < self.blocks.length() &&
+  n > 0 &&
+  self.undo_steps[n - 1].typing == typing &&
+  now - self.undo_steps[n - 1].at <= coalesce_ms
+  if can_merge {
+    let old_len = self.blocks.length()
+    let old_block = self.blocks[typing]
+    let before_sel = self.sel()
+    change()
+    let same_len = self.blocks.length() == old_len
+    if same_len && self.blocks[typing] == old_block && before_sel == self.sel() {
+      return
+    }
+    self.redo_steps.clear()
+    let last = self.undo_steps[n - 1]
+    if same_len && last.after.length() == old_len {
+      last.after[typing] = self.blocks[typing]
+      self.undo_steps[n - 1] = Step::{
+        before: last.before,
+        before_sel: last.before_sel,
+        after: last.after,
+        after_sel: self.sel(),
+        typing,
+        at: now,
+      }
+      self.last_edited_block = if self.blocks[typing].id == old_block.id { typing } else { -1 }
+    } else {
+      self.undo_steps[n - 1] = Step::{
+        before: last.before,
+        before_sel: last.before_sel,
+        after: self.blocks.copy(),
+        after_sel: self.sel(),
+        typing,
+        at: now,
+      }
+      self.last_edited_block = -1
+    }
+    self.blocks_version += 1
+    self.version += 1
+    return
+  }
+  let old_len = self.blocks.length()
+  let old_id = if typing >= 0 && typing < old_len { self.blocks[typing].id } else { -1 }
   let before = self.blocks.copy()
   let before_sel = self.sel()
   change()
@@ -517,34 +585,23 @@ pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, n
     return
   }
   self.redo_steps.clear()
-  let n = self.undo_steps.length()
-  let merge = typing >= 0 &&
-  n > 0 &&
-  self.undo_steps[n - 1].typing == typing &&
-  now - self.undo_steps[n - 1].at <= coalesce_ms
-  if merge {
-    let last = self.undo_steps[n - 1]
-    self.undo_steps[n - 1] = Step::{
-      before: last.before,
-      before_sel: last.before_sel,
-      after: self.blocks.copy(),
-      after_sel: self.sel(),
-      typing,
-      at: now,
-    }
-  } else {
-    self.undo_steps.push(Step::{
-      before,
-      before_sel,
-      after: self.blocks.copy(),
-      after_sel: self.sel(),
-      typing,
-      at: now,
-    })
-    if self.undo_steps.length() > 500 {
-      arr_remove(self.undo_steps, 0)
-    }
+  self.undo_steps.push(Step::{
+    before,
+    before_sel,
+    after: self.blocks.copy(),
+    after_sel: self.sel(),
+    typing,
+    at: now,
+  })
+  if self.undo_steps.length() > 500 {
+    arr_remove(self.undo_steps, 0)
   }
+  self.last_edited_block = if typing >= 0 && self.blocks.length() == old_len && self.blocks[typing].id == old_id {
+    typing
+  } else {
+    -1
+  }
+  self.blocks_version += 1
   self.version += 1
 }
 
@@ -566,6 +623,8 @@ pub fn EditDoc::undo(self : EditDoc) -> Bool {
       self.blocks = step.before.copy()
       self.restore(step.before_sel)
       self.redo_steps.push(step)
+      self.blocks_version += 1
+      self.last_edited_block = -1
       self.version += 1
       true
     }
@@ -586,6 +645,8 @@ pub fn EditDoc::redo(self : EditDoc) -> Bool {
         typing: -1,
         at: step.at,
       })
+      self.blocks_version += 1
+      self.last_edited_block = -1
       self.version += 1
       true
     }
