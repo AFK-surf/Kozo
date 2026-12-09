@@ -183,7 +183,6 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
       .min_width(0.0)
       .height(fn() { Some(root.window_h()) })
       .clips(true)
-      .ground(fn() { paper_of(app.theme.get()).canvas })
       // Keep a lightweight bar-free outer scroll viewport (`list_ride` host group) around the page host so
       // `Damage::changed` stays on its O(1) `seg == seg_old` band-diff fast path on every keystroke/Enter, while
       // shedding `lg::PageShell`'s duplicate scrollbar, `content`/`inner`/`shell` wrappers, `surface_in` parent walk,
@@ -1083,7 +1082,7 @@ fn status_corner_body(c : view::View, app : App, fixed_pane : Option[Pane], shar
       .ground(fn() { paper_of(app.theme.get()).canvas })
       wc.box(fn(w : view::View) -> Unit {
         w
-        .words_runs(fn() { [text::span(word_label(get_pane().words.get()), tabular=Some(true))] }, look=view::WordsLook::of(12.0, weight=450))
+        .words(fn() { word_label(get_pane().words.get()) }, look=view::WordsLook::of(12.0, weight=450, tabular=Some(true)))
         .ink(fn() { paper_of(app.theme.get()).faint })
       })
     })

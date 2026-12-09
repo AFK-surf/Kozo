@@ -5,6 +5,7 @@
 // selection the one truth (`doc.selection`; the surface's is `App::doc_sel`).
 
 import "hostapi"
+import "icons"
 import "kozo_core"
 import "lg"
 import "signals"
@@ -962,9 +963,64 @@ fn text_block(
 let marker_look_sans : view::WordsLook = view::WordsLook::of(type_sans.size, line=type_sans.line, tabular=Some(true))
 let marker_look_serif : view::WordsLook = view::WordsLook::of(type_serif.size, line=type_serif.line, tabular=Some(true))
 let marker_look_mono : view::WordsLook = view::WordsLook::of(type_mono.size, line=type_mono.line, tabular=Some(true))
-let bullet_even_runs : Array[text::Run] = [text::span("•")]
-let bullet_odd_runs : Array[text::Run] = [text::span("◦")]
 let empty_marker_runs : Array[text::Run] = [text::span("")]
+
+fn ordered_marker_str(n : Int) -> String {
+  match n {
+    1 => "1."
+    2 => "2."
+    3 => "3."
+    4 => "4."
+    5 => "5."
+    6 => "6."
+    7 => "7."
+    8 => "8."
+    9 => "9."
+    10 => "10."
+    11 => "11."
+    12 => "12."
+    13 => "13."
+    14 => "14."
+    15 => "15."
+    16 => "16."
+    17 => "17."
+    18 => "18."
+    19 => "19."
+    20 => "20."
+    _ => "\{n}."
+  }
+}
+
+struct OrderedMarkerCache {
+  mut last_n : Int
+  mut last_font : kozo_core::FontPreset
+  mut last_runs : Array[text::Run]
+}
+
+fn OrderedMarkerCache::new() -> OrderedMarkerCache {
+  OrderedMarkerCache::{ last_n: -1, last_font: kozo_core::FontPreset::Sans, last_runs: empty_marker_runs }
+}
+
+fn ordered_marker_runs(
+  cache : OrderedMarkerCache,
+  font : kozo_core::FontPreset,
+  block : kozo_core::Block,
+) -> Array[text::Run] {
+  match block {
+    kozo_core::Block::OrderedItem(_, n, _) => {
+      if cache.last_n == n && cache.last_font == font {
+        return cache.last_runs
+      }
+      let t = type_of(font)
+      let runs = [text::span(ordered_marker_str(n), serif=t.serif, mono=t.mono, tabular=Some(true))]
+      cache.last_n = n
+      cache.last_font = font
+      cache.last_runs = runs
+      runs
+    }
+    _ => empty_marker_runs
+  }
+}
 
 fn marker_look(f : kozo_core::FontPreset) -> view::WordsLook {
   match f {
@@ -997,9 +1053,10 @@ fn marker_list_block(
     // Reactive `words_look` updates size/line in place with zero node teardown on font switch.
     mark.width(30.0).shrink(0.0)
     if is_bullet {
-      mark.words_runs(if depth % 2 == 0 { bullet_even_runs } else { bullet_odd_runs }, look=marker_look(f_sig.untracked()))
+      mark.words(if depth % 2 == 0 { "•" } else { "◦" }, look=marker_look(f_sig.untracked()))
     } else {
-      mark.words_runs(fn() { list_marker_runs(f_sig, b.get().block) }, look=marker_look(f_sig.untracked()))
+      let mcache = OrderedMarkerCache::new()
+      mark.words_runs(fn() { ordered_marker_runs(mcache, f_sig.get(), b.get().block) }, look=marker_look(f_sig.untracked()))
     }
     mark.words_look(fn() { marker_look(f_sig.get()) }).ink(fn() { paper_of(app.theme.get()).faint })
   })
@@ -1028,16 +1085,7 @@ fn check_list_block(
   })
   slot.box(fn(mark : view::View) -> Unit {
     mark.width(30.0).shrink(0.0).padding(fn() { (0.0, (type_of(f_sig.get()).line - 17.0) / 2.0, 0.0, 0.0) })
-    mark.pick(
-      fn() {
-        match b.get().block {
-          kozo_core::Block::CheckItem(_, c, _) => c
-          _ => false
-        }
-      },
-      fn(m : view::View, checked : Bool) -> Unit { check_box(m, app, pane, id, checked) },
-      at_once=true,
-    )
+    check_box(mark, app, pane, id, b)
   })
   slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
@@ -1045,18 +1093,17 @@ fn check_list_block(
   })
 }
 
-fn list_marker_runs(f_sig : signals::Signal[kozo_core::FontPreset], block : kozo_core::Block) -> Array[text::Run] {
+fn is_checked_block(block : kozo_core::Block) -> Bool {
   match block {
-    kozo_core::Block::OrderedItem(_, n, _) => {
-      let t = type_of(f_sig.get())
-      [text::span("\{n}.", serif=t.serif, mono=t.mono, tabular=Some(true))]
-    }
-    kozo_core::Block::BulletItem(d, _) => if d % 2 == 0 { bullet_even_runs } else { bullet_odd_runs }
-    _ => empty_marker_runs
+    kozo_core::Block::CheckItem(_, c, _) => c
+    _ => false
   }
 }
 
-fn check_box(m : view::View, app : App, pane : Pane, id : Int, checked : Bool) -> Unit {
+fn check_box(m : view::View, app : App, pane : Pane, id : Int, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+  let shapes_check = icons::icon_shapes("check", 12.0, 0x01010100L)
+  let shapes_empty = icons::icon_shapes("", 0.0, 0L)
+  let checked = fn() -> Bool { is_checked_block(b.get().block) }
   m.box(fn(box : view::View) -> Unit {
     box
     .width(17.0)
@@ -1064,15 +1111,15 @@ fn check_box(m : view::View, app : App, pane : Pane, id : Int, checked : Bool) -
     .radius(5.0)
     .ring(fn() {
       let p = paper_of(app.theme.get())
-      (if checked { 0.0 } else { 1.5 }, 0.0, p.faint)
+      (if checked() { 0.0 } else { 1.5 }, 0.0, p.faint)
     })
-    .ground(fn() { if checked { paper_of(app.theme.get()).accent } else { 0L } })
+    .ground(fn() { if checked() { paper_of(app.theme.get()).accent } else { 0L } })
     .align_items(view::Along::Middle)
     .lines_up(Some(view::Along::Middle))
     .says(fn() {
-      let i = pane.index_of(id)
-      let words = if i >= 0 { pane.doc.blocks[i].text() } else { "" }
-      Some(view::said(view::Role::Checkbox, label=if words == "" { "Task" } else { words }, check=if checked { view::Check::On } else { view::Check::Off }))
+      let eb = b.get()
+      let words = eb.text()
+      Some(view::said(view::Role::Checkbox, label=if words == "" { "Task" } else { words }, check=if is_checked_block(eb.block) { view::Check::On } else { view::Check::Off }))
     })
     .on_press(fn() {
       let i = pane.index_of(id)
@@ -1081,9 +1128,15 @@ fn check_box(m : view::View, app : App, pane : Pane, id : Int, checked : Bool) -
         app.refresh_pane(pane)
       }
     })
-    if checked {
-      <lg::Icon in={box} kind={.Check} size={12.0} color=>{paper_of(app.theme.get()).canvas} />
-    }
+    box.box(fn(ic : view::View) -> Unit {
+      ic
+      .width(12.0)
+      .height(12.0)
+      .shrink(0.0)
+      .points(false)
+      .shapes(fn() { if checked() { shapes_check } else { shapes_empty } })
+      .tint(fn() { paper_of(app.theme.get()).canvas })
+    })
   })
 }
 
