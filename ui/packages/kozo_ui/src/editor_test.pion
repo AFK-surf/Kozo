@@ -780,3 +780,25 @@ test "android_mbinput: ime_state typing over a cross-block selection replaces th
   lg::assert_apple_ui(t, label="kozo_android_mbinput_cross_block_replace")
   t.dispose()
 }
+
+test "a video's bytes asked of the program: the app's reader where it has one (Apple's player), else unreadable" {
+  let (app, _) = mock_app()
+  let url = "http://127.0.0.1:9/0123/media/assets/7a/7a3f.mp4"
+  let got : Array[String] = []
+  let answer = fn(b : Bytes, total : Double, more : Bool) { got.push("\{b.length()} \{total.to_int()} \{more}") }
+  // No reader (the web, Android: their hosts read the bytes themselves): said unreadable, at once.
+  let stop = video_read(app, url)(0.0, 10, answer)
+  stop()
+  debug_assert(got == ["0 -2 false"], got.join(","))
+  // iOS: the reader is asked for that range of that URL, its answers handed on as they come, and stopped.
+  let asked : Array[String] = []
+  app.media_read.v = Some(fn(u : String, at : Double, len : Int, a : (Bytes, Double, Bool) -> Unit) -> () -> Unit {
+    asked.push("\{u} \{at.to_int()} \{len}")
+    a(Bytes::new(4), 1000.0, true)
+    fn() { asked.push("stopped") }
+  })
+  let stop2 = video_read(app, url)(65536.0, 4096, answer)
+  stop2()
+  debug_assert(asked == ["\{url} 65536 4096", "stopped"], asked.join(","))
+  debug_assert(got == ["0 -2 false", "4 1000 true"], got.join(","))
+}

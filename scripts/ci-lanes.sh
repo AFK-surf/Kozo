@@ -58,7 +58,7 @@ ui_lane() {
   step python3 scripts/check-android-deps.py "$ROOT/android/invar/build.gradle.kts" "$INVAR_ROOT/scripts/fetch-android-compile-jars.py"
   export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
   local pkg fmt_pids=() pid
-  for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web kozo_android; do
+  for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web kozo_android kozo_ios; do
     step "$PIONC" fmt --check "ui/packages/$pkg" &
     fmt_pids+=("$!")
   done
@@ -80,6 +80,7 @@ ui_lane() {
   done
   step "$PIONC" check --locked --target wasm32 ui/packages/kozo_web
   step "$PIONC" check --locked --target android_arm64 ui/packages/kozo_android
+  step "$PIONC" check --locked --target ios_arm64 ui/packages/kozo_ios
   # The editor at 200 blocks and the drawer at 10,000 documents: the least of 5 samples of each frame bench, under its
   # budget. Its own build is most of its time: run beside the tests below (matching scripts/check-frame-bench.py's
   # parallel-with-tests calibration), checked after them.

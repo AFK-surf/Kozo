@@ -2,7 +2,7 @@
 
 ## 1. Product Goal
 Kozo is a minimalist, distraction-free, multi-tenant, agent-first writing app:
-- **Web frontend**: Pion + Invar (`wasm32` + WebGL2); the same program natively on Android (Invar's EGL/GLES3 host, `kozo-android.apk`)
+- **Web frontend**: Pion + Invar (`wasm32` + WebGL2); the same program natively on Android (Invar's EGL/GLES3 host, `kozo-android.apk`) and on iPhone and iPad (Invar's Metal host, TestFlight)
 - **Backend**: Gleam + `beamc` (`v2026.12.11` AOT native binary), **stateless process** (all state in the instance storage); the one optional service is a Redis index derived from the storage (listing and full-text search)
 - **Storage**: one instance storage per deployment: local filesystem, OTP native `ssh_sftp` (Linux, macOS, `rsync.net`) or an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) over OTP `httpc` + `ssl` with pure-Gleam SigV4
 - **Auth & Tenancy**: pluggable sign-in providers (GitHub today) + one instance password (on by default when no provider is configured) + multi-tenant Workspaces
@@ -33,8 +33,12 @@ ui/                     # Pion + Invar Web frontend (wasm32 + WebGL2)
     kozo_shots/         # Offscreen PNG evidence (film::picture)
     kozo_web/           # wasm32 entrypoint + self-hosted sliced WOFF2 fonts
     kozo_android/       # Android entrypoint (android_arm64/android_x64) + native/kozo_bridge.c (app calls -> Java)
+    kozo_ios/           # iOS entrypoint (ios_arm64/ios_sim_arm64): app calls -> ios/ (KozoBridge), invite links, AVPlayer's reads
 android/                # Gradle app surf.afk.kozo: Invar's Java host (pinned invar) + Kozo's bridge (surf.afk.kozo.net:
                         #   HTTP, cookies, 401 refresh, API token, SSE, streamed uploads, loopback media reader), tests
+ios/                    # Objective-C (ARC, no dependencies) beside Invar's Metal host: core/ (Foundation only, tested on the
+                        #   Mac by bridge-test.sh: the Android bridge's protocol 1:1), app/ (Keychain, pickers, login screen,
+                        #   NWPathMonitor), Info.plist, Assets.xcassets (Paper launch color; icons drawn by tools/make-icons.m)
 spec/
   markdown-golden/      # Shared Markdown <-> block-tree JSON corpus verified by both Gleam and Pion
 scripts/
@@ -48,6 +52,8 @@ scripts/
   fetch-fonts.sh        # Fetches the self-hosted font presets (pinned, SHA-256 checked) + fonts-css.py
   build-web.sh          # wasm32 web app + kozo.js page bridge + fonts
   build-android-apk.sh  # kozo-android.apk: pionc staticlibs -> NDK-linked libinvar_android.so x2 ABIs, Gradle, apksigner
+  build-ios-app.sh      # Kozo.app: pionc staticlib + ios/ bridge linked with clang, fonts, actool icons; simulator or device
+  ios-testflight.sh     # device app -> checked profile, signed, Kozo.ipa, App Store Connect (ios-testflight-asc.sh), TestFlight
   ci-lanes.sh           # The two CI lanes (server, ui)
   check-ci-policy.sh    # Enforces single-job <= 3m CI policy
 ```

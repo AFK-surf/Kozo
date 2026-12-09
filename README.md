@@ -8,7 +8,7 @@
 
 ![Kozo: a Chinese and English document on Light paper in the Serif preset, with only two small glass capsules of chrome](docs/screenshots/hero.png)
 
-Kozo (楮, the mulberry fibre of Japanese paper) is a self-hosted, multi-tenant writing app. Documents are plain Markdown files in a storage you choose; people write in a calm editor on the web or Android, and agents read and write the same files through MCP or REST. The server is one executable with no database.
+Kozo (楮, the mulberry fibre of Japanese paper) is a self-hosted, multi-tenant writing app. Documents are plain Markdown files in a storage you choose; people write in a calm editor on the web, Android, iPhone or iPad, and agents read and write the same files through MCP or REST. The server is one executable with no database.
 
 ## Why Kozo
 
@@ -103,7 +103,7 @@ Without it the server still works, but no request ever scans the storage in its 
 
 - **Password.** With no other sign-in provider configured, Kozo signs in with one instance password (`KOZO_PASSWORD`, else the generated `.kozo/password`). It signs in a single account, the instance owner. Setting `KOZO_PASSWORD` keeps password sign-in on beside other providers.
 - **GitHub.** Create an OAuth app (GitHub → Settings → Developer settings → OAuth Apps) with *Homepage URL* `KOZO_PUBLIC_URL` and *Authorization callback URL* `KOZO_PUBLIC_URL/auth/github/callback`, then set `KOZO_GITHUB_CLIENT_ID` and `KOZO_GITHUB_CLIENT_SECRET`. Optionally restrict which GitHub accounts can sign in with `KOZO_GITHUB_ALLOWED_USERS` (comma-separated GitHub usernames or `id:<numeric_id>`; prefer `id:<numeric_id>` in production so a renamed username cannot be reclaimed by someone else; removing an account only blocks future GitHub OAuth sign-ins while existing refresh sessions and PATs follow their normal lifetime or manual revocation). The first sign-in of an account creates its user and a personal workspace. Each way to sign in is one `AuthProvider` ([`server/src/kozo/auth/provider.gleam`](server/src/kozo/auth/provider.gleam)); nothing else in the server knows which providers exist.
-- **Workspaces.** A user can own or join any number of workspaces, each with members in the roles `owner`, `admin` and `member`. Owners and admins invite people with single-use links that expire; the link works for anyone who signs in to the server, on the web or in the Android app.
+- **Workspaces.** A user can own or join any number of workspaces, each with members in the roles `owner`, `admin` and `member`. Owners and admins invite people with single-use links that expire; the link works for anyone who signs in to the server, on the web or in the Android and iOS apps.
 - **Sessions and tokens.** The web app uses a 15-minute signed access token and a rotating 30-day refresh token (reusing a rotated one revokes its whole family). Agents use personal access tokens (`kozo_pat_…`) with the scopes `read`, `write`, `share` and `admin`; only their SHA-256 is stored.
 - **Sharing.** A single document can be published at `/s/<token>` as a static page (or raw Markdown) and revoked at any time.
 
@@ -141,6 +141,18 @@ Sessions and tokens are encrypted with a key from the Android Keystore. *Change 
 
 Releases are signed with the project's key. Your own builds are signed with `android/kozo-selfhosted.jks`, a key that is public on purpose (password `kozo-selfhosted`), so self-hosted builds can upgrade one another without impersonating an official release.
 
+## iPhone and iPad
+
+Kozo for iOS and iPadOS 17+ is the same program again, drawn natively with Pion + Invar on Metal (no web view), with a small Objective-C bridge for HTTP, the Keychain and the system's pickers. It ships through TestFlight (`.github/workflows/ios-testflight.yml`, run by hand). Sign in as on Android: a server's address or an invite link, then its password, GitHub or an API token. Sessions and tokens are kept in the Keychain on this device only. Photos and Files add images and videos; Files imports Markdown and ZIP; an export is saved to Files. Videos play in the system's player. Invite links open the app as `kozo://invite?server=<origin>&invite=<secret>`. iOS lets the app reach a server over `https://`, or over plain `http://` only on your local network (`http://192.168.1.20:8080`, `http://kozo.local`).
+
+To build it yourself on a Mac with Xcode:
+
+```sh
+scripts/build-ios-app.sh                      # dist/ios-iphonesimulator/Kozo.app for the iOS Simulator
+xcrun simctl install booted dist/ios-iphonesimulator/Kozo.app
+scripts/build-ios-app.sh --sdk iphoneos       # the device app, unsigned: scripts/ios-testflight.sh signs and uploads it
+```
+
 ## Configuration
 
 All configuration is environment variables, read once at start.
@@ -176,6 +188,7 @@ There are no signing-key or encryption-key variables: the instance signing key i
 | Server | Gleam on OTP 29 (mist, wisp), compiled to one native executable by `beamc`; storage over OTP `ssh_sftp` and `httpc` |
 | Web app | [Pion](https://github.com/AFK-surf/pion) + [Invar](https://github.com/AFK-surf/invar) compiled to `wasm32`, drawn with WebGL2 |
 | Android | the same Pion program on Invar's native GLES3 host, with a small Java bridge for HTTP and the Keystore |
+| iOS / iPadOS | the same Pion program on Invar's native Metal host, with a small Objective-C bridge for HTTP and the Keychain |
 | Markdown | one closed set of 11 block types, parsed identically in Gleam and Pion against the shared corpus in [`spec/markdown-golden/`](spec/markdown-golden) |
 
 [`DESIGN.md`](DESIGN.md) describes the architecture and its decisions; [`AGENTS.md`](AGENTS.md) holds the rules every change follows.
@@ -193,6 +206,9 @@ KOZO_SHOTS_OUT=/tmp/shots $PIONC run ui/packages/kozo_shots   # offscreen PNGs (
 python3 scripts/readme-screenshots.py /tmp/shots docs/screenshots   # the images in this README (Pillow)
 android/bridge-test.sh                                   # the Android bridge's Java tests (JDK 17+)
 scripts/build-android-apk.sh dist/kozo-android.apk       # the APK (Android SDK + NDK r27, JDK 17+)
+ios/bridge-test.sh                                       # the iOS bridge's Objective-C tests (macOS, Xcode)
+ios/testflight-script-test.sh                            # the TestFlight scripts, offline
+scripts/build-ios-app.sh [--sdk iphonesimulator|iphoneos]  # Kozo.app (macOS, Xcode)
 bash scripts/ci-lanes.sh                                 # everything CI runs
 ```
 

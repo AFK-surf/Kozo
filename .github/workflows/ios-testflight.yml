@@ -1,0 +1,89 @@
+name: ios-testflight
+
+# Kozo for iPhone and iPad to TestFlight, by hand only: scripts/build-ios-app.sh --sdk iphoneos builds the device app,
+# scripts/ios-testflight.sh checks the App Store profile, signs it in a keychain of its own, packs Kozo.ipa, checks App
+# Store Connect first (scripts/ios-testflight-asc.sh: the app's bundle id, a build number not used yet), uploads it and,
+# once processed, adds it to the beta group Internal Testers.
+#
+# Repository variables: IOS_TEAM_ID, IOS_ASC_APP_ID (IOS_BUNDLE_ID: default surf.afk.kozo). Secrets of the
+# `ios-testflight` environment: IOS_DISTRIBUTION_P12_B64, IOS_DISTRIBUTION_P12_PASSWORD, IOS_SIGNING_SHA1,
+# IOS_APP_PROFILE_B64, ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY_B64.
+#
+# A release, not CI: never on pull requests or branch pushes, AFK-surf/Kozo's main alone (no other branch's code reaches
+# the signing secrets), one at a time and never cancelled midway (an upload half done), checked by
+# scripts/ci-policy/kozo_rules.py instead of the Pion CI linter.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, vYYYY.M.N (CFBundleShortVersionString YYYY.M.N)"
+        type: string
+        default: "v2026.12.2"
+      build:
+        description: "Build number (CFBundleVersion); empty: the version's number and this run's"
+        type: string
+        default: ""
+      wait:
+        description: "Wait for App Store Connect's processing and add the build to Internal Testers"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: false
+
+jobs:
+  testflight:
+    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    environment: ios-testflight
+    timeout-minutes: 60
+    env:
+      KOZO_VERSION: ${{ inputs.version }}
+      IOS_TEAM_ID: ${{ vars.IOS_TEAM_ID }}
+      IOS_ASC_APP_ID: ${{ vars.IOS_ASC_APP_ID }}
+      IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'surf.afk.kozo' }}
+      IOS_TESTFLIGHT_WAIT: ${{ inputs.wait && '1' || '0' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Restore pionc and invar
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/kozo/pion-*
+            ~/.cache/kozo/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      - name: Build number
+        env:
+          BUILD_INPUT: ${{ inputs.build }}
+        run: |
+          [[ "$KOZO_VERSION" =~ ^v([0-9]{4})\.([0-9]{1,2})\.([0-9]{1,2})$ ]] || { echo "version is vYYYY.M.N" >&2; exit 1; }
+          code=$(( 10#${BASH_REMATCH[1]} * 10000 + 10#${BASH_REMATCH[2]} * 100 + 10#${BASH_REMATCH[3]} ))
+          echo "KOZO_IOS_BUILD=${BUILD_INPUT:-$code.$GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+
+      - name: The bridge's tests and the scripts' own
+        run: |
+          ios/bridge-test.sh
+          ios/testflight-script-test.sh
+
+      - name: Build Kozo.app (iphoneos)
+        run: scripts/build-ios-app.sh --sdk iphoneos --out dist/ios-iphoneos
+
+      - name: Sign and upload to TestFlight
+        env:
+          IOS_DISTRIBUTION_P12_B64: ${{ secrets.IOS_DISTRIBUTION_P12_B64 }}
+          IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
+          IOS_SIGNING_SHA1: ${{ secrets.IOS_SIGNING_SHA1 }}
+          IOS_APP_PROFILE_B64: ${{ secrets.IOS_APP_PROFILE_B64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
+        run: scripts/ios-testflight.sh --app dist/ios-iphoneos/Kozo.app --out dist/ios-testflight

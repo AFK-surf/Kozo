@@ -1,8 +1,10 @@
 // A video block: a still poster at the file's aspect until it is played, then the system's player (player::Media
-// over ui::NativeView::video), streamed by the host straight from the server's Range-served asset URL.
+// over ui::NativeView::video), streamed by the host straight from the server's Range-served asset URL, or (Apple's
+// player, which asks the program for its bytes) through the app's reader, App::media_read.
 
 import "icons"
 import "kozo_core"
+import "lg"
 import "player"
 import "signals"
 import "ui"
@@ -16,8 +18,14 @@ fn video_poster(f : view::View, app : App, b : signals::Signal[kozo_core::EditBl
     fn() { playing.get() },
     fn(v : view::View, on : Bool) -> Unit {
       if on {
+        // The player's view covers the frame, its corners the frame's: a native view takes the size of its node, and
+        // one of none shows nothing.
+        v.over(true)
         match media.native() {
-          Some(n) => ignore(ui::native(v, n))
+          Some(n) => {
+            let r = lg::r_block
+            ignore(ui::native(v, n, corners=fn() { (r, r, r, r) }).fill())
+          }
           None => ()
         }
       } else {
@@ -42,11 +50,9 @@ fn video_poster(f : view::View, app : App, b : signals::Signal[kozo_core::EditBl
                 name: src,
                 mime: video_mime(src),
                 audio: false,
-                // The host reads the bytes itself (`direct`); a host without its own reader is told it cannot.
-                read: fn(_at : Double, _len : Int, answer : (Bytes, Double, Bool) -> Unit) -> () -> Unit {
-                  answer(Bytes::new(0), -2.0, false)
-                  fn() { () }
-                },
+                // The host reads the bytes itself (`direct`), or asks the app's reader for them (`media_read`: Apple's
+                // player); a host with neither is told it cannot.
+                read: video_read(app, url),
                 direct: url,
               },
               play=true,
@@ -62,6 +68,20 @@ fn video_poster(f : view::View, app : App, b : signals::Signal[kozo_core::EditBl
     },
     at_once=true,
   )
+}
+
+///| How a video's bytes are read where the host asks the program for them: the app's reader (App::media_read), else
+///| none (-2: it could not be read).
+pub fn video_read(app : App, url : String) -> (Double, Int, (Bytes, Double, Bool) -> Unit) -> () -> Unit {
+  fn(at : Double, len : Int, answer : (Bytes, Double, Bool) -> Unit) -> () -> Unit {
+    match app.media_read.v {
+      Some(read) => read(url, at, len, answer)
+      None => {
+        answer(Bytes::new(0), -2.0, false)
+        fn() { () }
+      }
+    }
+  }
 }
 
 fn video_mime(src : String) -> String {
