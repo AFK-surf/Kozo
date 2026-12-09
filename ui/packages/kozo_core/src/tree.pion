@@ -542,6 +542,252 @@ fn FolderTree::rows_of(self : FolderTree, folder : String, depth : Int, out : Ar
   }
 }
 
+///| Number of visible lines `rows()` would produce, computed in O(open folders) without iterating individual documents.
+pub fn FolderTree::visible_count(self : FolderTree) -> Int {
+  self.count_of("")
+}
+
+fn FolderTree::count_of(self : FolderTree, folder : String) -> Int {
+  let n = match self.nodes.get(folder) {
+    Some(n) => n
+    None => return 0
+  }
+  let mut total = n.docs.length() + (if n.has_more { 1 } else { 0 })
+  for f in n.folders {
+    total += 1
+    match self.nodes.get(f.path) {
+      Some(c) if c.expanded => total += self.count_of(f.path)
+      _ => ()
+    }
+  }
+  total
+}
+
+///| Materializes only the visible slice `[from, to)` of `rows()` in display order, skipping documents in folders
+///| before `from` in O(1) per folder and stopping immediately once `to` is reached.
+pub fn FolderTree::rows_window(self : FolderTree, from : Int, to : Int) -> Array[TreeRow] {
+  if to <= from || to <= 0 {
+    return []
+  }
+  let start = if from < 0 { 0 } else { from }
+  let out : Array[TreeRow] = Array::with_capacity(to - start)
+  ignore(self.window_of_folder("", 0, 0, start, to, out))
+  out
+}
+
+fn FolderTree::window_of_folder(
+  self : FolderTree,
+  folder : String,
+  depth : Int,
+  pos : Int,
+  from : Int,
+  to : Int,
+  out : Array[TreeRow],
+) -> Int {
+  if pos >= to {
+    return pos
+  }
+  let n = match self.nodes.get(folder) {
+    Some(n) => n
+    None => return pos
+  }
+  let mut cur = pos
+  for f in n.folders {
+    if cur >= to {
+      return cur
+    }
+    let child = self.nodes.get(f.path)
+    let (open, loading) = match child {
+      Some(c) => (c.expanded, c.expanded && c.loading && !c.loaded)
+      None => (false, false)
+    }
+    if cur >= from {
+      out.push(TreeRow::FolderRow(f.path, f.name, depth, open, loading))
+    }
+    cur += 1
+    if open && cur < to {
+      cur = self.window_of_folder(f.path, depth + 1, cur, from, to, out)
+    }
+  }
+  let ndocs = n.docs.length()
+  if cur < to && cur + ndocs > from {
+    let lo = if from > cur { from - cur } else { 0 }
+    let hi = if to - cur < ndocs { to - cur } else { ndocs }
+    for i in lo..<hi {
+      let d = n.docs[i]
+      out.push(TreeRow::DocRow(d, depth, d.path == self.active))
+    }
+  }
+  cur += ndocs
+  if n.has_more {
+    if cur >= from && cur < to {
+      out.push(TreeRow::MoreRow(folder, depth, n.loading))
+    }
+    cur += 1
+  }
+  cur
+}
+
+///| Display index of canonical row `key` ("f:<path>", "d:<path>", "m:<folder>") in `rows()`, or `-1` if hidden/absent.
+///| Skips non-matching folders' documents in O(1) per folder.
+pub fn FolderTree::index_of_key(self : FolderTree, key : String) -> Int {
+  if key.length() < 2 || key.code_unit_at(1) != 58 {
+    return -1
+  }
+  let tag = key.code_unit_at(0)
+  let path = key.slice(2, key.length())
+  let target_parent = if tag == 109 { path } else { folder_of(path) }
+  let (found, _) = self.find_index_in("", tag, path, target_parent, 0)
+  found
+}
+
+fn FolderTree::find_index_in(
+  self : FolderTree,
+  folder : String,
+  tag : Int,
+  path : String,
+  target_parent : String,
+  pos : Int,
+) -> (Int, Int) {
+  let n = match self.nodes.get(folder) {
+    Some(n) => n
+    None => return (-1, pos)
+  }
+  let mut cur = pos
+  for f in n.folders {
+    if tag == 102 && folder == target_parent && f.path == path {
+      return (cur, cur)
+    }
+    cur += 1
+    match self.nodes.get(f.path) {
+      Some(c) if c.expanded => {
+        let (found, next_cur) = self.find_index_in(f.path, tag, path, target_parent, cur)
+        if found >= 0 {
+          return (found, next_cur)
+        }
+        cur = next_cur
+      }
+      _ => ()
+    }
+  }
+  if tag == 100 && folder == target_parent {
+    for i in 0..<n.docs.length() {
+      if n.docs[i].path == path {
+        return (cur + i, cur + i)
+      }
+    }
+  }
+  cur += n.docs.length()
+  if n.has_more {
+    if tag == 109 && folder == target_parent {
+      return (cur, cur)
+    }
+    cur += 1
+  }
+  (-1, cur)
+}
+
+fn has_listed_folder(n : FolderNode, path : String) -> Bool {
+  for f in n.folders {
+    if f.path == path {
+      return true
+    }
+  }
+  false
+}
+
+///| Depth of items directly inside `folder` if `folder` and every ancestor above it is currently unfolded in `rows()`.
+fn FolderTree::visible_children_depth(self : FolderTree, folder : String) -> Option[Int] {
+  if self.nodes.get("") is None {
+    return None
+  }
+  if folder == "" {
+    return Some(0)
+  }
+  let mut parent_path = ""
+  let mut depth = 0
+  let mut i = 0
+  let len = folder.length()
+  while i < len {
+    let mut j = i
+    while j < len && folder.code_unit_at(j) != 47 {
+      j += 1
+    }
+    let cur_path = folder.slice(0, j)
+    match self.nodes.get(parent_path) {
+      Some(pn) => if !has_listed_folder(pn, cur_path) { return None }
+      None => return None
+    }
+    match self.nodes.get(cur_path) {
+      Some(cn) => if !cn.expanded { return None }
+      None => return None
+    }
+    parent_path = cur_path
+    depth += 1
+    i = j + 1
+  }
+  Some(depth)
+}
+
+///| Materializes the single visible `TreeRow` for canonical `key` directly from `self.nodes`, or `None` if hidden/absent.
+pub fn FolderTree::row_for_key(self : FolderTree, key : String) -> Option[TreeRow] {
+  if key.length() < 2 || key.code_unit_at(1) != 58 {
+    return None
+  }
+  let tag = key.code_unit_at(0)
+  let path = key.slice(2, key.length())
+  if tag == 102 {
+    let parent = folder_of(path)
+    let depth = match self.visible_children_depth(parent) {
+      Some(d) => d
+      None => return None
+    }
+    match self.nodes.get(parent) {
+      Some(pn) => {
+        for f in pn.folders {
+          if f.path == path {
+            let (open, loading) = match self.nodes.get(path) {
+              Some(c) => (c.expanded, c.expanded && c.loading && !c.loaded)
+              None => (false, false)
+            }
+            return Some(TreeRow::FolderRow(f.path, f.name, depth, open, loading))
+          }
+        }
+        None
+      }
+      None => None
+    }
+  } else if tag == 100 {
+    let parent = folder_of(path)
+    let depth = match self.visible_children_depth(parent) {
+      Some(d) => d
+      None => return None
+    }
+    match self.nodes.get(parent) {
+      Some(pn) => {
+        for d in pn.docs {
+          if d.path == path {
+            return Some(TreeRow::DocRow(d, depth, d.path == self.active))
+          }
+        }
+        None
+      }
+      None => None
+    }
+  } else if tag == 109 {
+    let depth = match self.visible_children_depth(path) {
+      Some(d) => d
+      None => return None
+    }
+    match self.nodes.get(path) {
+      Some(n) if n.has_more => Some(TreeRow::MoreRow(path, depth, n.loading))
+      _ => None
+    }
+  } else {
+    None
+  }
+}
+
 ///| The loaded folders and documents whose name, title or path holds every word of `query` (any case), at most
 ///| `most`: documents first, by path; then folders.
 pub fn FolderTree::filter(self : FolderTree, query : String, most~ : Int = 500) -> Array[TreeRow] {

@@ -86,7 +86,7 @@ test "10,000 documents in 250 folders: every one a row, only those in sight moun
     let (t, app, _) = drawer_tester(size.0, size.1)
     open_all(t, app)
     t.frames(20)
-    let rows = app.shown.v.list.length()
+    let rows = app.row_count()
     debug_assert(rows >= 10250, "every document and folder a row: \{rows}")
     let first = mounted_notes(t)
     debug_assert(first >= 3 && first <= 60, "rows mounted at the top: \{first}")
@@ -129,7 +129,7 @@ test "a folder of 250 opens a page at a time, and filtering finds what is loaded
   // A filter narrows what is loaded as it is typed.
   app.query.set("page-112")
   t.frames(20)
-  let found = app.shown.v.list.length()
+  let found = app.row_count()
   debug_assert(found == 10, "page-1120 … page-1129: \{found}")
   lg::assert_apple_ui(t, label="kozo_tree_filtered", allow_large_overlay=true)
   app.query.set("")

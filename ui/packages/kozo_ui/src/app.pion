@@ -62,9 +62,9 @@ pub enum SheetKind {
   LeaveUnsent
 }
 
-///| The drawer's rows as shown now, and where each is by its key.
-pub struct Rows {
-  pub list : Array[kozo_core::TreeRow]
+///| Filtered drawer rows when the sidebar search query is non-empty (at most ~500 entries).
+struct FilteredRows {
+  list : Array[kozo_core::TreeRow]
   at : Map[String, Int]
 }
 
@@ -174,12 +174,12 @@ pub struct App {
   pub tree : kozo_core::FolderTree
   ///| Bumped as `tree` changes: what the drawer's rows follow.
   pub tree_rev : signals::Signal[Int]
-  ///| The drawer's rows: the tree unfolded, or what the query finds (`refresh_rows`).
-  pub shown : signals::Ref[Rows]
-  ///| Their keys, in order: what the drawer's list follows.
-  keys_shown : signals::Signal[Array[String]]
-  ///| Each row asked for by a line of the list, by its key: a change reaches only the lines whose rows it changes.
-  row_said : Map[String, signals::Signal[Option[kozo_core::TreeRow]]]
+  ///| Filtered drawer rows when the sidebar search query is non-empty (`None` in unfiltered tree mode).
+  filtered_rows : signals::Ref[Option[FilteredRows]]
+  ///| Total number of visible drawer rows (O(open folders) in unfiltered mode, never allocates a 10k row list).
+  tree_count : signals::Ref[Int]
+  ///| Monotonic revision bumped whenever the drawer's visible rows or active state may have changed.
+  tree_list_rev : signals::Signal[Int]
   ///| The document to open first, once the workspace's top is listed ("": its first; a host's, or a link's).
   pub open_first : signals::Ref[String]
   ///| The workspace to open first, once workspaces are listed ("": last session's or the first; a link's).
@@ -188,8 +188,11 @@ pub struct App {
   seeking : signals::Ref[String]
   ///| What a folder sheet acts on: the folder a new one goes in, the folder moved or deleted.
   pub folder_target : signals::Signal[String]
-  ///| The drawer list's place: what brings a row into sight.
-  pub tree_place : view::ListPlace[String]
+  ///| Scroll handles for the fixed-height virtualized folder tree (docked desktop sidebar & narrow slide-over drawer).
+  pub tree_scroll_docked : view::Scroll
+  pub tree_scroll_drawer : view::Scroll
+  ///| Last laid-out viewport height of the drawer tree scroller (for centering `bring_next` even while closed).
+  tree_view_h : signals::Ref[Double]
   ///| The row to bring into sight once it is listed (the document just opened; "" none).
   bring_next : signals::Ref[String]
   ///| A new folder's name, or a folder's new path.
@@ -357,14 +360,16 @@ pub fn App::new(
     workspace: signals::signal(""),
     tree,
     tree_rev,
-    shown: signals::ref_new(Rows::{ list: [], at: Map::new() }),
-    keys_shown: signals::signal([]),
-    row_said: Map::new(),
+    filtered_rows: signals::ref_new(None),
+    tree_count: signals::ref_new(0),
+    tree_list_rev: signals::signal(0),
     open_first: signals::ref_new(""),
     open_workspace: signals::ref_new(""),
     seeking: signals::ref_new(""),
     folder_target: signals::signal(""),
-    tree_place: view::ListPlace::new(),
+    tree_scroll_docked: view::Scroll::list(),
+    tree_scroll_drawer: view::Scroll::list(),
+    tree_view_h: signals::ref_new(0.0),
     bring_next: signals::ref_new(""),
     folder_field: ui::Field::new(),
     trash: signals::signal([]),
@@ -2148,8 +2153,11 @@ pub fn App::route_path(self : App) -> String {
 
 ///| Whether a document can be opened now: any with a server in reach, else those the device has.
 pub fn App::available(self : App, path : String) -> Bool {
+  if !self.offline.get() {
+    return true
+  }
   ignore(self.kept_rev.get())
-  !self.offline.get() || self.sync.v.has(self.workspace.get(), path)
+  self.sync.v.has(self.workspace.get(), path)
 }
 
 // --- the folder tree -----------------------------------------------------------
@@ -2159,61 +2167,72 @@ fn App::bump(self : App) -> Unit {
   self.refresh_rows()
 }
 
-///| The drawer's rows anew, from the tree and the query: the tree unfolded; or what the query finds among what is
-///| loaded, at once, then what the server's search found beyond it. Only the lines whose rows changed are told.
+///| Refreshes the drawer's visible row count (O(open folders) with zero per-document allocation when unfiltered;
+///| filtered list + lookup map only when the search query is non-empty). The fixed-height virtualized scroller in
+///| `overlays.pion` tracks `tree_list_rev` and materializes only the visible slice `[from, to)` on demand.
 pub fn App::refresh_rows(self : App) -> Unit {
   let q = kozo_core::trim(signals::untracked(fn() { self.query.text() }))
-  let list = if q == "" {
-    self.tree.rows()
+  if q == "" {
+    self.filtered_rows.v = None
+    self.tree_count.v = self.tree.visible_count()
   } else {
     let found = self.tree.filter(q)
-    let seen : Map[String, Bool] = Map::new()
+    let seen : Map[String, Bool] = Map::with_capacity(found.length() + 16)
     for r in found {
       seen.set(r.key(), true)
     }
     for h in self.hits.untracked() {
-      if !seen.contains("d:" + h.doc.path) {
-        seen.set("d:" + h.doc.path, true)
+      let k = "d:" + h.doc.path
+      if !seen.contains(k) {
+        seen.set(k, true)
         found.push(kozo_core::TreeRow::DocRow(h.doc, 0, h.doc.path == self.tree.active))
       }
     }
-    found
+    let at : Map[String, Int] = Map::with_capacity(found.length())
+    for i in 0..<found.length() {
+      at.set(found[i].key(), i)
+    }
+    self.filtered_rows.v = Some(FilteredRows::{ list: found, at })
+    self.tree_count.v = found.length()
   }
-  let at : Map[String, Int] = Map::new()
-  let keys : Array[String] = []
-  for i in 0..<list.length() {
-    let k = list[i].key()
-    at.set(k, i)
-    keys.push(k)
-  }
-  self.shown.v = Rows::{ list, at }
-  // The document just opened, in the middle of the drawer's list once its folders are listed.
+  // The document just opened, centred in the drawer's fixed-height scroller once its folders are listed.
   let bring = self.bring_next.v
-  if bring != "" && at.contains(bring) {
-    self.bring_next.v = ""
-    self.tree_place.centre(bring)
-  }
-  signals::batch(fn() {
-    self.keys_shown.set(keys)
-    let gone : Array[String] = []
-    for k in self.row_said.keys() {
-      match self.row_said.get(k) {
-        Some(s) =>
-        if s.watched() {
-          s.set(match at.get(k) {
-            Some(i) => Some(list[i])
-            None => None
-          })
-        } else {
-          gone.push(k)
-        }
-        None => ()
+  if bring != "" {
+    let found_idx = match self.filtered_rows.v {
+      Some(f) =>
+      match f.at.get(bring) {
+        Some(i) => i
+        None => -1
       }
+      None => self.tree.index_of_key(bring)
     }
-    for k in gone {
-      self.row_said.remove(k)
+    if found_idx >= 0 {
+      self.bring_next.v = ""
+      let vh = if self.tree_view_h.v > 0.0 { self.tree_view_h.v } else { 600.0 }
+      let y = found_idx.to_double() * tree_row_h - vh * 0.5 + tree_row_h * 0.5
+      let clamped = if y < 0.0 { 0.0 } else { y }
+      self.tree_scroll_docked.put(clamped)
+      self.tree_scroll_drawer.put(clamped)
     }
-  })
+  }
+  self.tree_list_rev.set(self.tree_list_rev.untracked() + 1)
+}
+
+///| Materializes only the visible slice `[from, to)` of drawer rows in display order.
+pub fn App::rows_window(self : App, from : Int, to : Int) -> Array[kozo_core::TreeRow] {
+  match self.filtered_rows.v {
+    Some(f) => {
+      let n = f.list.length()
+      let a = if from < 0 { 0 } else if from > n { n } else { from }
+      let b = if to < a { a } else if to > n { n } else { to }
+      let out : Array[kozo_core::TreeRow] = Array::with_capacity(b - a)
+      for i in a..<b {
+        out.push(f.list[i])
+      }
+      out
+    }
+    None => self.tree.rows_window(from, to)
+  }
 }
 
 ///| Asks for a page of `folder` (its first, or with `more` the next), unless one is on its way.
@@ -2297,26 +2316,22 @@ pub fn App::reveal_path(self : App, path : String) -> Unit {
   self.bump()
 }
 
-///| The drawer's row for `key` as shown now (followed: by this key alone).
+///| The drawer's row for canonical `key` ("f:...", "d:...", "m:...") as shown now.
 pub fn App::row_of(self : App, key : String) -> Option[kozo_core::TreeRow] {
-  let s = match self.row_said.get(key) {
-    Some(s) => s
-    None => {
-      let r = self.shown.v
-      let s = signals::signal(match r.at.get(key) {
-        Some(i) => Some(r.list[i])
-        None => None
-      })
-      self.row_said.set(key, s)
-      s
+  ignore(self.tree_list_rev.get())
+  match self.filtered_rows.v {
+    Some(f) =>
+    match f.at.get(key) {
+      Some(i) => Some(f.list[i])
+      None => None
     }
+    None => self.tree.row_for_key(key)
   }
-  s.get()
 }
 
-///| The keys of the drawer's rows, in order.
-pub fn App::row_keys(self : App) -> Array[String] {
-  self.keys_shown.get()
+///| The number of drawer rows currently shown (untracked).
+pub fn App::row_count(self : App) -> Int {
+  self.tree_count.v
 }
 
 ///| Every document the drawer has loaded (the palette's).
