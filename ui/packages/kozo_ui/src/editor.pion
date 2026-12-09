@@ -348,27 +348,11 @@ pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double)
       pane.page_scroll,
       fn() { pane.ids.get() },
       fn(slot : view::View, id : Int) -> Unit {
-        slot.padding(fn() { (side(), 0.0, side(), 0.0) }).align_items(view::Along::Middle)
-        slot.box(fn(column : view::View) -> Unit {
-          column.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
-          match pane.block_signal(id) {
-            Some(b) => {
-              pane.rows_made.set(id, column)
-              column.on_leaving(fn() {
-                match pane.rows_made.get(id) {
-                  Some(v) if v.id() == column.id() => {
-                    pane.rows_made.remove(id)
-                    pane.block_of.remove(id)
-                    pane.prev_kind_of.remove(id)
-                  }
-                  _ => ()
-                }
-              })
-              block_view(column, app, pane, b)
-            }
-            None => ()
-          }
-        })
+        slot.align_items(view::Along::Middle)
+        match pane.block_signal(id) {
+          Some(b) => block_view(slot, app, pane, side, b)
+          None => ()
+        }
       },
       est=block_est,
       heights_version=fn() { font_key(pane_font(app, pane)) * 10 + measure_key(app.measure.get()) },
@@ -453,22 +437,46 @@ fn space_before_kind(font : kozo_core::FontPreset, prev_kind : Int, cur : kozo_c
   }
 }
 
-fn block_view(slot : view::View, app : App, pane : Pane, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
+fn block_view(
+  slot : view::View,
+  app : App,
+  pane : Pane,
+  side : () -> Double,
+  b : signals::Signal[kozo_core::EditBlock],
+) -> Unit {
   let id = b.untracked().id
   // Isolate font reads to 1 subscription per block so `pane.doc_font` / `app.font` never fans out >= 64 subscribers.
   let f_sig = signals::signal(signals::untracked(fn() { pane_font(app, pane) }))
   slot.reacts(fn() { pane_font(app, pane) }, fn(f : kozo_core::FontPreset) -> Unit { f_sig.set(f) }, at_start=false)
-  slot.padding(fn() { (0.0, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), 0.0, 0.0) })
+  slot.padding(fn() {
+    let s = side()
+    (s, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), s, 0.0)
+  })
+  let cur_v : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  slot.on_leaving(fn() {
+    match (cur_v.v, pane.rows_made.get(id)) {
+      (Some(mine), Some(v)) if v.id() == mine.id() => {
+        pane.rows_made.remove(id)
+        pane.block_of.remove(id)
+        pane.prev_kind_of.remove(id)
+      }
+      _ => ()
+    }
+  })
   slot.pick(
     fn() { block_shape(b.get().block) },
     fn(v : view::View, shape : Int) -> Unit {
+      cur_v.v = Some(v)
+      pane.rows_made.set(id, v)
+      v.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
       match shape {
         0 => text_block(v, app, pane, f_sig, b)
-        1 => list_block(v, app, pane, f_sig, b)
-        2 => quote_block(v, app, pane, f_sig, b)
-        3 => code_block(v, app, pane, f_sig, b)
-        4 => divider_block(v, app, pane, id)
-        5 => media_block(v, app, pane, f_sig, b)
+        1 => marker_list_block(v, app, pane, f_sig, b)
+        2 => check_list_block(v, app, pane, f_sig, b)
+        3 => quote_block(v, app, pane, f_sig, b)
+        4 => code_block(v, app, pane, f_sig, b)
+        5 => divider_block(v, app, pane, id)
+        6 => media_block(v, app, pane, f_sig, b)
         _ => raw_block(v, app, pane, f_sig, b)
       }
     },
@@ -476,16 +484,17 @@ fn block_view(slot : view::View, app : App, pane : Pane, b : signals::Signal[koz
   )
 }
 
-///| What a block is drawn as: words, a list item, a quote, code, a rule, media, raw Markdown.
+///| What a block is drawn as: words, a bullet/ordered item, a task item, a quote, code, a rule, media, raw Markdown.
 fn block_shape(block : kozo_core::Block) -> Int {
   match block {
     kozo_core::Block::Paragraph(_) | kozo_core::Block::Heading(_, _) => 0
-    kozo_core::Block::BulletItem(_, _) | kozo_core::Block::OrderedItem(_, _, _) | kozo_core::Block::CheckItem(_, _, _) => 1
-    kozo_core::Block::Blockquote(_) => 2
-    kozo_core::Block::CodeBlock(_, _) => 3
-    kozo_core::Block::Divider => 4
-    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 5
-    kozo_core::Block::RawBlock => 6
+    kozo_core::Block::BulletItem(_, _) | kozo_core::Block::OrderedItem(_, _, _) => 1
+    kozo_core::Block::CheckItem(_, _, _) => 2
+    kozo_core::Block::Blockquote(_) => 3
+    kozo_core::Block::CodeBlock(_, _) => 4
+    kozo_core::Block::Divider => 5
+    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 6
+    kozo_core::Block::RawBlock => 7
   }
 }
 
@@ -722,7 +731,7 @@ fn text_block(
   doc_words_in(v, app, pane, f_sig, b, pane.key(id), placeholder~)
 }
 
-fn list_block(
+fn marker_list_block(
   v : view::View,
   app : App,
   pane : Pane,
@@ -740,27 +749,46 @@ fn list_block(
   })
   v.box(fn(mark : view::View) -> Unit {
     mark.width(30.0).shrink(0.0)
+    // The marker set like the words beside it (same size and line), so their baselines meet.
+    mark.pick(fn() { f_sig.get() }, fn(mm : view::View, f : kozo_core::FontPreset) -> Unit {
+      let t = type_of(f)
+      mm
+      .words_runs(fn() { [list_marker(f, id, b.get().block)] }, look=view::WordsLook::of(t.size, line=t.line, tabular=Some(true)))
+      .ink(fn() { paper_of(app.theme.get()).faint })
+    }, at_once=true)
+  })
+  v.box(fn(w : view::View) -> Unit {
+    w.grow(1.0).min_width(0.0)
+    doc_words_in(w, app, pane, f_sig, b, pane.key(id))
+  })
+}
+
+fn check_list_block(
+  v : view::View,
+  app : App,
+  pane : Pane,
+  f_sig : signals::Signal[kozo_core::FontPreset],
+  b : signals::Signal[kozo_core::EditBlock],
+) -> Unit {
+  let id = b.untracked().id
+  v.row(true).align_items(view::Along::Start)
+  v.padding(fn() {
+    let depth = match kozo_core::list_indent(b.get().block) {
+      Some(d) => d
+      None => 0
+    }
+    (depth.to_double() * 26.0, 0.0, 0.0, 0.0)
+  })
+  v.box(fn(mark : view::View) -> Unit {
+    mark.width(30.0).shrink(0.0).padding(fn() { (0.0, (type_of(f_sig.get()).line - 17.0) / 2.0, 0.0, 0.0) })
     mark.pick(
       fn() {
         match b.get().block {
-          kozo_core::Block::CheckItem(_, c, _) => if c { 2 } else { 1 }
-          _ => 0
+          kozo_core::Block::CheckItem(_, c, _) => c
+          _ => false
         }
       },
-      fn(m : view::View, kind : Int) -> Unit {
-        if kind == 0 {
-          // The marker set like the words beside it (same size and line), so their baselines meet.
-          m.pick(fn() { f_sig.get() }, fn(mm : view::View, f : kozo_core::FontPreset) -> Unit {
-            let t = type_of(f)
-            mm
-            .words_runs(fn() { [list_marker(f, id, b.get().block)] }, look=view::WordsLook::of(t.size, line=t.line, tabular=Some(true)))
-            .ink(fn() { paper_of(app.theme.get()).faint })
-          }, at_once=true)
-        } else {
-          m.padding(fn() { (0.0, (type_of(f_sig.get()).line - 17.0) / 2.0, 0.0, 0.0) })
-          check_box(m, app, pane, id, kind == 2)
-        }
-      },
+      fn(m : view::View, checked : Bool) -> Unit { check_box(m, app, pane, id, checked) },
       at_once=true,
     )
   })

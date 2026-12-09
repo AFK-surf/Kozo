@@ -122,8 +122,8 @@ fn build_docked_sidebar(parent : view::View, host : view::View, app : App) -> Un
   })
 }
 
-///| Narrow (`< 900 pt`): slide-over `lg::Drawer` with backdrop click-to-close. Also hosts the live search query watcher.
-fn build_drawer(root : view::View, app : App) -> Unit {
+///| Watches the sidebar search query on `root` even while the narrow drawer is closed.
+fn watch_drawer_query(root : view::View, app : App) -> Unit {
   root.reacts(fn() { app.query.text() }, fn(q : String) -> Unit {
     app.refresh_rows()
     if kozo_core::trim(q) == "" {
@@ -132,9 +132,13 @@ fn build_drawer(root : view::View, app : App) -> Unit {
       app.send(kozo_core::ApiCmd::Search(app.workspace.get(), q))
     }
   }, at_start=false)
+}
+
+///| Narrow (`< 900 pt`): slide-over `lg::Drawer` with backdrop click-to-close (mounted lazily while open).
+fn build_drawer_overlay(slot : view::View, host : view::View, app : App) -> Unit {
   <lg::Drawer
-    in={root}
-    open_by=>{app.drawer.get() && root.window_w() < sidebar_min_w}
+    in={slot}
+    open_by=>{app.drawer.get() && slot.window_w() < sidebar_min_w}
     on_close=>{
       app.ws_menu.set(false)
       app.drawer.set(false)
@@ -145,7 +149,7 @@ fn build_drawer(root : view::View, app : App) -> Unit {
       sidebar_footer(f, app, docked=false)
     }}
   >
-    <MobileDrawerBody app={app} root={root} />
+    <MobileDrawerBody app={app} root={host} />
   </lg::Drawer>
 }
 
@@ -1431,6 +1435,7 @@ pub fn token_detail(t : kozo_core::Token) -> String {
 fn build_tokens_sheet(root : view::View, app : App) -> Unit {
   // As tall as the window allows, so the one-time secret and its configuration never scroll out of reach.
   root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) -> Unit {
+    slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
     <lg::Sheet
       in={slot}
       open_by=>{app.sheet.get() == SheetKind::Tokens}
@@ -1500,6 +1505,7 @@ fn TokensBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
 
 fn build_members_sheet(root : view::View, app : App) -> Unit {
   root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) -> Unit {
+    slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
     <lg::Sheet
       in={slot}
       open_by=>{app.sheet.get() == SheetKind::Members}
@@ -1617,12 +1623,39 @@ fn forget_once_gone(root : view::View, open : () -> Bool, forget : () -> Unit) -
   }, at_start=false)
 }
 
+///| Keeps one-time secret cleanup anchored on `root` even though modal sheet views mount lazily.
+fn watch_secret_sheets(root : view::View, app : App) -> Unit {
+  forget_once_gone(root, fn() { app.sheet.get() == SheetKind::TokenIssued }, fn() { app.issued.set(None) })
+  forget_once_gone(root, fn() { app.sheet.get() == SheetKind::InviteLink }, fn() { app.invite_link.set("") })
+}
+
+///| Builds only the currently active modal sheet inside the lazy overlay host.
+fn build_sheet_for(slot : view::View, app : App, kind : SheetKind) -> Unit {
+  match kind {
+    SheetKind::NoSheet => ()
+    SheetKind::NewWorkspace => build_new_workspace_sheet(slot, app)
+    SheetKind::Members => build_members_sheet(slot, app)
+    SheetKind::Tokens => build_tokens_sheet(slot, app)
+    SheetKind::TokenIssued => build_issued_sheet(slot, app)
+    SheetKind::InviteLink => build_invite_sheet(slot, app)
+    SheetKind::Move => build_move_sheet(slot, app)
+    SheetKind::RenameDoc => build_rename_doc_sheet(slot, app)
+    SheetKind::DocActions => build_doc_actions_sheet(slot, app)
+    SheetKind::FolderActions => build_folder_actions_sheet(slot, app)
+    SheetKind::NewFolder => build_new_folder_sheet(slot, app)
+    SheetKind::RenameFolder => build_rename_folder_sheet(slot, app)
+    SheetKind::MoveFolder => build_move_folder_sheet(slot, app)
+    SheetKind::DeleteFolder => build_delete_folder_sheet(slot, app)
+    SheetKind::LeaveUnsent => build_leave_sheet(slot, app)
+  }
+}
+
 ///| The token just issued, on a sheet of its own: its secret, once, and the MCP configuration that uses it. Closing
 ///| it forgets the secret for good.
 fn build_issued_sheet(root : view::View, app : App) -> Unit {
-  forget_once_gone(root, fn() { app.sheet.get() == SheetKind::TokenIssued }, fn() { app.issued.set(None) })
   let done = fn() { app.open_sheet(SheetKind::Tokens) }
   root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) -> Unit {
+    slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
     <lg::Sheet
       in={slot}
       open_by=>{app.sheet.get() == SheetKind::TokenIssued}
@@ -1666,7 +1699,6 @@ fn IssuedBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View
 
 ///| The invite link just made, on a sheet of its own (its secret is in it, shown once).
 fn build_invite_sheet(root : view::View, app : App) -> Unit {
-  forget_once_gone(root, fn() { app.sheet.get() == SheetKind::InviteLink }, fn() { app.invite_link.set("") })
   let done = fn() { app.open_sheet(SheetKind::Members) }
   <lg::Sheet
     in={root}
@@ -2341,7 +2373,7 @@ fn can_move_folder(app : App) -> Bool {
   dest != cur_parent && dest != from && !dest.starts_with(from + "/")
 }
 
-fn build_folder_sheets(root : view::View, app : App) -> Unit {
+fn build_folder_actions_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
     open_by=>{app.sheet.get() == SheetKind::FolderActions}
@@ -2356,6 +2388,9 @@ fn build_folder_sheets(root : view::View, app : App) -> Unit {
   >
     <FolderActionsBody app={app} />
   </lg::Sheet>
+}
+
+fn build_new_folder_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
     open_by=>{app.sheet.get() == SheetKind::NewFolder}
@@ -2372,6 +2407,9 @@ fn build_folder_sheets(root : view::View, app : App) -> Unit {
   >
     <FolderNameBody app={app} placeholder="Folder name" hint=>{ where_label(app.folder_target.get()) } on_enter=>{ app.create_folder() } />
   </lg::Sheet>
+}
+
+fn build_rename_folder_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
     open_by=>{app.sheet.get() == SheetKind::RenameFolder}
@@ -2394,6 +2432,9 @@ fn build_folder_sheets(root : view::View, app : App) -> Unit {
       on_enter=>{ if can_rename_folder(app) { app.rename_folder() } }
     />
   </lg::Sheet>
+}
+
+fn build_move_folder_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
     open_by=>{app.sheet.get() == SheetKind::MoveFolder}
@@ -2414,6 +2455,9 @@ fn build_folder_sheets(root : view::View, app : App) -> Unit {
   >
     <MoveFolderBody app={app} />
   </lg::Sheet>
+}
+
+fn build_delete_folder_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
     open_by=>{app.sheet.get() == SheetKind::DeleteFolder}
