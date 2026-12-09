@@ -30,6 +30,7 @@ pub struct FolderNode {
 
 ///| One line of the drawer's list.
 #derive(Eq)
+#derive(Eq)
 pub enum TreeRow {
   ///| Path, name, depth, open, its first page on the way.
   FolderRow(String, String, Int, Bool, Bool)
