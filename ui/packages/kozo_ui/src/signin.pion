@@ -81,7 +81,7 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
     foot.over(true, edges=(Some(0.0), None, Some(0.0), Some(28.0))).align_items(view::Along::Middle).points(false)
     foot.box(fn(w : view::View) -> Unit {
       w
-      .words_runs([text::span("Every page is a plain Markdown file.", tabular=Some(true))], look=view::WordsLook::of(12.0, line=16.0))
+      .words("Every page is a plain Markdown file.", look=view::WordsLook::of(12.0, line=16.0, tabular=Some(true)))
       .ink(fn() { paper_of(app.theme.get()).faint })
     })
   })

@@ -686,7 +686,7 @@ fn sidebar_util_row(
         b.box(fn(w : view::View) -> Unit {
           w
           .points(false)
-          .words_runs(fn() { [text::span(badge(), tabular=Some(true))] }, look=view::WordsLook::of(11.5, weight=500, wrap=false))
+          .words(badge, look=view::WordsLook::of(11.5, weight=500, wrap=false, tabular=Some(true)))
           .ink(fn() { paper_of(app.theme.get()).soft })
         })
       }, at_once=true)
@@ -1451,13 +1451,13 @@ fn item_row(
       })
       words.box(fn(w : view::View) -> Unit {
         w
-        .words_runs([text::span(detail, tabular=Some(true))], look=lg::words_at(12.0, wrap=true))
+        .words(detail, look=view::WordsLook::{ ..lg::words_at(12.0, wrap=true), tabular: Some(true) })
         .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
       })
       if note != "" {
         words.box(fn(w : view::View) -> Unit {
           w
-          .words_runs([text::span(note, tabular=Some(true))], look=lg::words_at(11.5, wrap=true))
+          .words(note, look=view::WordsLook::{ ..lg::words_at(11.5, wrap=true), tabular: Some(true) })
           .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.42) })
         })
       }
