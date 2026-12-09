@@ -39,6 +39,21 @@ pub fn is_split_shown(app : App, w : Double) -> Bool {
   app.split.get() && canvas_width(app, w) >= split_min_w
 }
 
+///| Exact width (pt) of pane `pane_index` (0 = left/sole, 1 = right), matching `build_split_panes`.
+pub fn pane_width(app : App, pane_index : Int, win_w : Double) -> Double {
+  let w = canvas_width(app, win_w)
+  if !is_split_shown(app, win_w) {
+    return w
+  }
+  let min_pane = 340.0
+  let avail = w - 9.0
+  let raw = (avail * app.split_ratio.get()).floor()
+  let lo = if avail >= min_pane * 2.0 { min_pane } else { (avail * 0.5).floor() }
+  let hi = avail - lo
+  let lw = if raw < lo { lo } else if raw > hi { hi } else { raw }
+  if pane_index == 0 { lw } else { avail - lw }
+}
+
 pub fn build_app(root : view::View, app : App) -> Unit {
   lg::provide_dark_by(root, fn() { Some(paper_of(app.theme.get()).dark) })
   root.ground(fn() { paper_of(app.theme.get()).canvas })
@@ -170,7 +185,7 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
         leading={fn(bar : view::View) -> Unit { leading_island(bar, host, app, mobile_retry) }}
         trailing={fn(bar : view::View) -> Unit { trailing_island(bar, host, app) }}
       >
-        <Page app={app} />
+        <Page app={app} side_shown={fn() { side_w.shown(shell_row) }} />
       </lg::PageShell>
       top_edge(canvas, app, mobile_retry)
       status_corner(canvas, app)
@@ -568,7 +583,7 @@ fn keep_ms(app : App) -> Double {
   if w > 10000 { 1000.0 } else { 300.0 }
 }
 
-fn Page(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+fn Page(parent : view::View, app~ : App, side_shown~ : () -> Double, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(v : view::View) -> Unit {
     v.width_share(1.0)
     v.pick(
@@ -586,7 +601,7 @@ fn Page(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
         if mode == -1 {
           build_split_panes(slot, app, header)
         } else {
-          build_page_for(slot, app, app.pane(mode), header)
+          build_page_for(slot, app, app.pane(mode), header, live_width=Some(fn() { slot.window_w() - side_shown() }))
         }
       },
       at_once=true,
@@ -605,14 +620,7 @@ fn build_split_panes(parent : view::View, app : App, top : Double) -> Unit {
     .width_share(1.0)
     .height(fn() { Some(row.window_h()) })
     .ground(fn() { paper_of(app.theme.get()).canvas })
-    let min_pane = 340.0
-    let left_w = fn() -> Double {
-      let avail = canvas_width(app, row.window_w()) - 9.0
-      let raw = (avail * app.split_ratio.get()).floor()
-      let lo = if avail >= min_pane * 2.0 { min_pane } else { (avail * 0.5).floor() }
-      let hi = avail - lo
-      if raw < lo { lo } else if raw > hi { hi } else { raw }
-    }
+    let left_w = fn() -> Double { pane_width(app, 0, row.window_w()) }
     // Left pane
     row.box(fn(left_box : view::View) -> Unit {
       left_box

@@ -396,7 +396,7 @@ test "lines pasted in a heading, a quote or a list item: the first keeps that ki
   h.paste(0, "# Title".length(), "# Title".length(), " one\ntwo")
   debug_assert(texts(h) == "heading:# Title one|paragraph:two", texts(h))
   let empty_h = EditDoc::open("## \n")
-  empty_h.blocks[0] = EditBlock::{ id: empty_h.blocks[0].id, block: Block::Heading(2, ""), raw_text: "", source: None }
+  empty_h.blocks[0] = edited_block(empty_h.blocks[0].id, Block::Heading(2, ""), "")
   empty_h.paste(0, 3, 3, "甲\n乙")
   debug_assert(texts(empty_h) == "heading:## 甲|paragraph:乙", texts(empty_h))
   let q = EditDoc::open("> quoted\n")
@@ -473,7 +473,7 @@ test "a soft break typed, a character typed beside one, and words without a line
 
 test "words pasted that make a paragraph open with # marks make it the heading it reads as once saved" {
   let doc = EditDoc::open("x\n")
-  doc.blocks[0] = EditBlock::{ id: doc.blocks[0].id, block: Block::Paragraph("#"), raw_text: "", source: None }
+  doc.blocks[0] = edited_block(doc.blocks[0].id, Block::Paragraph("#"), "")
   doc.paste(0, 1, 1, " Title\nnext")
   debug_assert(texts(doc) == "heading:# Title|paragraph:next", texts(doc))
   debug_assert(md_of(doc) == "# Title\n\nnext\n", md_of(doc))

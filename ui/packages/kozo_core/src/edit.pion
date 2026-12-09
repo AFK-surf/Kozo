@@ -4,18 +4,33 @@
 ///| Every change goes through `EditDoc::apply`, which records undo steps: consecutive typing in one block within
 ///| `coalesce_ms` is one step (as a text editor's typing burst is).
 
-///| A block being edited. `source` is what it was read from (its `raw`, blank lines after it included) while it is
-///| unedited; `raw_text` is the source a `RawBlock` is edited as.
+///| A block being edited. While unedited (`source_to >= 0`), `source_doc[source_from..<source_to]` is the exact raw
+///| Markdown it was read from (blank lines after it included), sliced lazily on serialization; `raw_text` is the source
+///| a `RawBlock` is edited as.
 #derive(Eq)
 pub struct EditBlock {
   pub id : Int
   pub block : Block
   pub raw_text : String
-  pub source : Option[String]
+  source_doc : String
+  source_from : Int
+  source_to : Int
 }
 
 pub fn EditBlock::is_edited(self : EditBlock) -> Bool {
-  self.source is None
+  self.source_to < 0
+}
+
+pub fn EditBlock::source_str(self : EditBlock) -> Option[String] {
+  if self.source_to < 0 {
+    None
+  } else {
+    Some(raw_slice(self.source_doc, self.source_from, self.source_to))
+  }
+}
+
+fn edited_block(id : Int, block : Block, raw_text : String) -> EditBlock {
+  EditBlock::{ id, block, raw_text, source_doc: "", source_from: 0, source_to: -1 }
 }
 
 ///| The words a person edits in a block: its `text` (inline Markdown), a raw block's source, an image's alt text.
@@ -225,26 +240,29 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
   let blocks : Array[EditBlock] = []
   self.frontmatter = parse_into(
     source,
-    fn(block, raw) {
+    fn(block, raw_from, raw_to) {
       let id = self.next_id
       self.next_id += 1
       let raw_text = match block {
-        Block::RawBlock => strip_blank_tail(raw)
+        Block::RawBlock => strip_blank_tail(raw_slice(source, raw_from, raw_to))
         _ => ""
       }
-      blocks.push(EditBlock::{ id, block, raw_text, source: Some(raw) })
+      blocks.push(EditBlock::{ id, block, raw_text, source_doc: source, source_from: raw_from, source_to: raw_to })
     },
-    fn(leading) {
+    fn(leading_from, _leading_to) {
       let b0 = blocks[0]
-      let next_src = match b0.source {
-        Some(r) => leading + r
-        None => leading
-      }
       let raw_text = match b0.block {
-        Block::RawBlock => strip_blank_tail(next_src)
+        Block::RawBlock => strip_blank_tail(raw_slice(source, leading_from, b0.source_to))
         _ => b0.raw_text
       }
-      blocks[0] = EditBlock::{ id: b0.id, block: b0.block, raw_text, source: Some(next_src) }
+      blocks[0] = EditBlock::{
+        id: b0.id,
+        block: b0.block,
+        raw_text,
+        source_doc: b0.source_doc,
+        source_from: leading_from,
+        source_to: b0.source_to,
+      }
     },
   )
   if blocks.length() == 0 {
@@ -329,14 +347,14 @@ fn EditDoc::sourced(self : EditDoc, b : SourcedBlock) -> EditBlock {
     Block::RawBlock => strip_blank_tail(b.raw)
     _ => ""
   }
-  EditBlock::{ id, block: b.block, raw_text, source: Some(b.raw) }
+  EditBlock::{ id, block: b.block, raw_text, source_doc: b.raw, source_from: 0, source_to: b.raw.length() }
 }
 
 ///| A new, edited block.
 pub fn EditDoc::fresh(self : EditDoc, block : Block) -> EditBlock {
   let id = self.next_id
   self.next_id += 1
-  EditBlock::{ id, block, raw_text: "", source: None }
+  edited_block(id, block, "")
 }
 
 pub fn EditDoc::dirty(self : EditDoc) -> Bool {
@@ -383,7 +401,7 @@ pub fn EditDoc::block_sources(self : EditDoc) -> Array[String] {
   for i in 0..<n {
     let b = live[i]
     let next = if i + 1 < n { Some(live[i + 1]) } else { None }
-    let text = match b.source {
+    let text = match b.source_str() {
       Some(raw) => {
         // An unedited block keeps its bytes, unless the block after it is new or edited and would run into it.
         match next {
@@ -806,7 +824,7 @@ fn EditDoc::replace(self : EditDoc, i : Int, block : Block) -> Unit {
   if b.block == block {
     return
   }
-  self.blocks[i] = EditBlock::{ id: b.id, block, raw_text: b.raw_text, source: None }
+  self.blocks[i] = edited_block(b.id, block, b.raw_text)
 }
 
 fn EditDoc::replace_raw(self : EditDoc, i : Int, text : String) -> Unit {
@@ -814,7 +832,7 @@ fn EditDoc::replace_raw(self : EditDoc, i : Int, text : String) -> Unit {
   if b.raw_text == text {
     return
   }
-  self.blocks[i] = EditBlock::{ id: b.id, block: Block::RawBlock, raw_text: text, source: None }
+  self.blocks[i] = edited_block(b.id, Block::RawBlock, text)
 }
 
 fn clamp(v : Int, lo : Int, hi : Int) -> Int {
@@ -872,7 +890,7 @@ fn with_words(b : EditBlock, text : String) -> EditBlock {
     return if b.raw_text == text {
       b
     } else {
-      EditBlock::{ id: b.id, block: Block::RawBlock, raw_text: text, source: None }
+      edited_block(b.id, Block::RawBlock, text)
     }
     Block::Divider => return b
     Block::Paragraph(_) | Block::Heading(_, _) =>
@@ -886,7 +904,7 @@ fn with_words(b : EditBlock, text : String) -> EditBlock {
   if block == b.block {
     b
   } else {
-    EditBlock::{ id: b.id, block, raw_text: b.raw_text, source: None }
+    edited_block(b.id, block, b.raw_text)
   }
 }
 
@@ -1019,7 +1037,7 @@ fn EditDoc::paste_in(self : EditDoc, i : Int, lo : Int, hi : Int, pasted : Strin
       self.next_id += 1
       n
     }
-    arr_insert(self.blocks, i + k, EditBlock::{ id, block, raw_text, source: None })
+    arr_insert(self.blocks, i + k, edited_block(id, block, raw_text))
   }
   let end = self.blocks[i + at].span()
   self.put(Caret::{ block: i + at, offset: clamp(end - back, 0, end) })
@@ -1622,7 +1640,7 @@ fn cut_words(b : EditBlock, from : Int, to : Int) -> EditBlock {
 
 ///| A whole block as Markdown, as it would be saved (an unedited one byte for byte), without the blank lines after it.
 fn whole_markdown(b : EditBlock, columns : Array[Int]) -> String {
-  let text = match b.source {
+  let text = match b.source_str() {
     Some(raw) => strip_blank_tail(raw)
     None => markdown_of(b, columns)
   }
@@ -1707,7 +1725,7 @@ fn EditDoc::delete_range(self : EditDoc, lo : Caret, hi : Caret) -> Unit {
       Block::Image(_, _) | Block::Video(_, _) =>
       // (its frame selected: what is left of its caption stays as words)
       if tail != "" {
-        out.push(EditBlock::{ id: last.id, block: Block::Paragraph(tail), raw_text: "", source: None })
+        out.push(edited_block(last.id, Block::Paragraph(tail), ""))
         at = Caret::{ block: out.length() - 1, offset: 0 }
       }
       _ => {
@@ -1717,7 +1735,7 @@ fn EditDoc::delete_range(self : EditDoc, lo : Caret, hi : Caret) -> Unit {
     }
   } else if !tail_put && first_goes && tail != "" {
     // (one media block whose frame was selected: what is left of its caption stays as words)
-    out.push(EditBlock::{ id: last.id, block: Block::Paragraph(tail), raw_text: "", source: None })
+    out.push(edited_block(last.id, Block::Paragraph(tail), ""))
   }
   for k in (hi.block + 1)..<self.blocks.length() {
     out.push(self.blocks[k])
