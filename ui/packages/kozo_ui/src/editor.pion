@@ -444,24 +444,31 @@ pub fn build_page_for(
 ///| the words, brings back the chrome writing hid, and in split view activates that pane, without duplicating two
 ///| absolute nodes per mounted block. The right strip stops 12 pt short of the edge to leave the scrollbar clear.
 fn margins(sheet : view::View, app : App, pane : Pane, side : () -> Double) -> Unit {
-  for left in [true, false] {
-    sheet.box(fn(m : view::View) -> Unit {
-      m
-      .over(true, edges=if left { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(12.0), Some(0.0)) })
-      .width(fn() {
-        let w = if left { side() } else { side() - 12.0 }
-        Some(if w > 0.0 { w } else { 0.0 })
-      })
-      .as_ground()
-      .on_press(fn() {
-        if app.split.untracked() && app.active_pane.untracked() != pane.index {
-          app.active_pane.set(pane.index)
-          app.sync_tree_active()
-        }
-        app.reveal_if_away()
-      })
-    })
-  }
+  sheet.show(
+    fn() { !app.chrome.get() || app.split.get() },
+    fn(host : view::View) -> Unit {
+      host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+      for left in [true, false] {
+        host.box(fn(m : view::View) -> Unit {
+          m
+          .over(true, edges=if left { (Some(0.0), Some(0.0), None, Some(0.0)) } else { (None, Some(0.0), Some(12.0), Some(0.0)) })
+          .width(fn() {
+            let w = if left { side() } else { side() - 12.0 }
+            Some(if w > 0.0 { w } else { 0.0 })
+          })
+          .as_ground()
+          .on_press(fn() {
+            if app.split.untracked() && app.active_pane.untracked() != pane.index {
+              app.active_pane.set(pane.index)
+              app.sync_tree_active()
+            }
+            app.reveal_if_away()
+          })
+        })
+      }
+    },
+    at_once=true,
+  )
 }
 
 fn measure_key(m : Measure) -> Int {
@@ -486,23 +493,23 @@ fn space_before_font(font : kozo_core::FontPreset, prev : Option[kozo_core::Bloc
     None => 0
     Some(p) => block_prev_kind(p)
   }
-  space_before_kind(font, pk, cur)
+  space_before_shape(font, pk, block_shape(cur))
 }
 
-fn space_before_kind(font : kozo_core::FontPreset, prev_kind : Int, cur : kozo_core::Block) -> Double {
+fn space_before_shape(font : kozo_core::FontPreset, prev_kind : Int, shape : Int) -> Double {
   if prev_kind == 0 {
     return 0.0
   }
   let t = type_of(font)
   // A paragraph space: most of a line, so a new paragraph reads as one at a glance beside the leading of its lines.
   let gap = t.line * 0.85
-  if prev_kind == 1 && kozo_core::list_indent(cur) is Some(_) {
+  if prev_kind == 1 && shape >= 100 {
     return t.line * 0.12
   }
-  match cur {
-    kozo_core::Block::Heading(1, _) => gap * 1.9
-    kozo_core::Block::Heading(_, _) => gap * 1.5
-    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) | kozo_core::Block::Divider => gap * 1.3
+  match shape {
+    8 => gap * 1.9
+    9 => gap * 1.5
+    5 | 6 => gap * 1.3
     _ => if prev_kind == 2 { gap * 0.5 } else { gap }
   }
 }
@@ -517,26 +524,28 @@ fn block_view(
 ) -> Unit {
   let id = b.untracked().id
   let shape = block_shape(b.untracked().block)
-  let tracked = match shape {
-    1 => marker_list_block(slot, app, pane, col_pad, f_sig, b)
-    2 => check_list_block(slot, app, pane, col_pad, f_sig, b)
-    3 => quote_block(slot, app, pane, col_pad, f_sig, b)
-    _ => {
-      slot.padding(fn() {
-        let p = col_pad()
-        (p, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), p, 0.0)
-      })
-      slot.box(fn(v : view::View) -> Unit {
-        v.width_share(1.0)
-        match shape {
-          0 => text_block(v, app, pane, f_sig, b)
-          4 => code_block(v, app, pane, f_sig, b)
-          5 => divider_block(v, app, pane, id)
-          6 => media_block(v, app, pane, f_sig, b)
-          _ => raw_block(v, app, pane, f_sig, b)
-        }
-      })
-    }
+  let tracked = if shape >= 200 {
+    check_list_block(slot, app, pane, col_pad, f_sig, b, shape, shape - 200)
+  } else if shape >= 100 {
+    let off = shape - 100
+    marker_list_block(slot, app, pane, col_pad, f_sig, b, shape, off / 2, (off & 1) == 0)
+  } else if shape == 3 {
+    quote_block(slot, app, pane, col_pad, f_sig, b, shape)
+  } else {
+    slot.padding(fn() {
+      let p = col_pad()
+      (p, space_before_shape(f_sig.get(), pane.prev_kind(id), shape), p, 0.0)
+    })
+    slot.box(fn(v : view::View) -> Unit {
+      v.width_share(1.0)
+      match shape {
+        0 | 8 | 9 => text_block(v, app, pane, f_sig, b)
+        4 => code_block(v, app, pane, f_sig, b)
+        5 => divider_block(v, app, pane, id)
+        6 => media_block(v, app, pane, f_sig, b)
+        _ => raw_block(v, app, pane, f_sig, b)
+      }
+    })
   }
   pane.rows_made.set(id, tracked)
   slot.on_leaving(fn() {
@@ -551,12 +560,16 @@ fn block_view(
   })
 }
 
-///| What a block is drawn as: words, a bullet/ordered item, a task item, a quote, code, a rule, media, raw Markdown.
+///| Layout shape & padding class of a block: encoding heading level class (`8`=H1, `9`=H2–6) and list indent
+///| (`100+2*depth`=bullet, `101+2*depth`=ordered, `200+depth`=check) keeps `slot.padding` free of `b.get()` reads.
 fn block_shape(block : kozo_core::Block) -> Int {
   match block {
-    kozo_core::Block::Paragraph(_) | kozo_core::Block::Heading(_, _) => 0
-    kozo_core::Block::BulletItem(_, _) | kozo_core::Block::OrderedItem(_, _, _) => 1
-    kozo_core::Block::CheckItem(_, _, _) => 2
+    kozo_core::Block::Paragraph(_) => 0
+    kozo_core::Block::Heading(1, _) => 8
+    kozo_core::Block::Heading(_, _) => 9
+    kozo_core::Block::BulletItem(d, _) => 100 + d * 2
+    kozo_core::Block::OrderedItem(d, _, _) => 101 + d * 2
+    kozo_core::Block::CheckItem(d, _, _) => 200 + d
     kozo_core::Block::Blockquote(_) => 3
     kozo_core::Block::CodeBlock(_, _) => 4
     kozo_core::Block::Divider => 5
@@ -813,27 +826,27 @@ fn marker_list_block(
   col_pad : () -> Double,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
+  shape : Int,
+  depth : Int,
+  is_bullet : Bool,
 ) -> view::View {
   let id = b.untracked().id
+  let indent_px = depth.to_double() * 26.0
   slot.row(true).align_items(view::Along::Start)
   slot.padding(fn() {
-    let blk = b.get().block
-    let depth = match kozo_core::list_indent(blk) {
-      Some(d) => d
-      None => 0
-    }
     let p = col_pad()
-    (p + depth.to_double() * 26.0, space_before_kind(f_sig.get(), pane.prev_kind(id), blk), p, 0.0)
+    (p + indent_px, space_before_shape(f_sig.get(), pane.prev_kind(id), shape), p, 0.0)
   })
   slot.box(fn(mark : view::View) -> Unit {
     // The marker set like the words beside it (same size and line), so their baselines meet.
     // Reactive `words_look` updates size/line in place with zero node teardown on font switch.
-    mark
-    .width(30.0)
-    .shrink(0.0)
-    .words_runs(fn() { list_marker_runs(f_sig, b.get().block) }, look=marker_look(f_sig.untracked()))
-    .words_look(fn() { marker_look(f_sig.get()) })
-    .ink(fn() { paper_of(app.theme.get()).faint })
+    mark.width(30.0).shrink(0.0)
+    if is_bullet {
+      mark.words_runs(if depth % 2 == 0 { bullet_even_runs } else { bullet_odd_runs }, look=marker_look(f_sig.untracked()))
+    } else {
+      mark.words_runs(fn() { list_marker_runs(f_sig, b.get().block) }, look=marker_look(f_sig.untracked()))
+    }
+    mark.words_look(fn() { marker_look(f_sig.get()) }).ink(fn() { paper_of(app.theme.get()).faint })
   })
   slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
@@ -848,17 +861,15 @@ fn check_list_block(
   col_pad : () -> Double,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
+  shape : Int,
+  depth : Int,
 ) -> view::View {
   let id = b.untracked().id
+  let indent_px = depth.to_double() * 26.0
   slot.row(true).align_items(view::Along::Start)
   slot.padding(fn() {
-    let blk = b.get().block
-    let depth = match kozo_core::list_indent(blk) {
-      Some(d) => d
-      None => 0
-    }
     let p = col_pad()
-    (p + depth.to_double() * 26.0, space_before_kind(f_sig.get(), pane.prev_kind(id), blk), p, 0.0)
+    (p + indent_px, space_before_shape(f_sig.get(), pane.prev_kind(id), shape), p, 0.0)
   })
   slot.box(fn(mark : view::View) -> Unit {
     mark.width(30.0).shrink(0.0).padding(fn() { (0.0, (type_of(f_sig.get()).line - 17.0) / 2.0, 0.0, 0.0) })
@@ -928,12 +939,13 @@ fn quote_block(
   col_pad : () -> Double,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
+  shape : Int,
 ) -> view::View {
   let id = b.untracked().id
   slot.row(true)
   slot.padding(fn() {
     let p = col_pad()
-    (p, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), p, 0.0)
+    (p, space_before_shape(f_sig.get(), pane.prev_kind(id), shape), p, 0.0)
   })
   slot.box(fn(bar : view::View) -> Unit {
     bar.width(2.5).radius(1.25).fills_across(true).ground(fn() { paper_of(app.theme.get()).rule })

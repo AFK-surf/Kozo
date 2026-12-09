@@ -177,18 +177,78 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
       build_docked_sidebar(side_slot, host, app)
     }, at_once=true)
     shell_row.box(fn(canvas : view::View) -> Unit {
-      canvas.grow(1.0).basis(0.0).min_width(0.0).height(fn() { Some(root.window_h()) }).clips(true)
-      <lg::PageShell
-        in={canvas}
-        header_height={header}
-        top_inset={0.0}
-        leading={fn(bar : view::View) -> Unit { leading_island(bar, host, app, mobile_retry) }}
-        trailing={fn(bar : view::View) -> Unit { trailing_island(bar, host, app) }}
-      >
-        <Page app={app} side_shown={fn() { side_w.shown(shell_row) }} />
-      </lg::PageShell>
+      canvas
+      .grow(1.0)
+      .basis(0.0)
+      .min_width(0.0)
+      .height(fn() { Some(root.window_h()) })
+      .clips(true)
+      .ground(fn() { paper_of(app.theme.get()).canvas })
+      // Keep a lightweight bar-free outer scroll viewport (`list_ride` host group) around the page host so
+      // `Damage::changed` stays on its O(1) `seg == seg_old` band-diff fast path on every keystroke/Enter, while
+      // shedding `lg::PageShell`'s duplicate scrollbar, `content`/`inner`/`shell` wrappers, `surface_in` parent walk,
+      // and 0-height scroll-edge veil.
+      let host_scroll = view::Scroll::new()
+      canvas.box(fn(vp : view::View) -> Unit {
+        ignore(
+          vp.scrolls(
+            host_scroll,
+            fn(content : view::View) -> Unit { build_page_host(content, app, fn() { side_w.shown(shell_row) }) },
+            fill=false,
+          ),
+        )
+        vp.fill()
+      })
+      let bar_way = chrome_alpha_way(canvas, app)
+      // Mount floating header overlay directly on `canvas` (no redundant PageShell scroll_box/veil) and unmount
+      // completely on desktop once chrome fades out (`chrome=false && alpha <= 0.001`), keeping phone mounted for
+      // the top-bar sync capsule and `sizes_steady`.
+      canvas.show(
+        fn() {
+          canvas.window_w() < 760.0 ||
+          app.chrome.get() ||
+          bar_way.shown(canvas) > 0.001 ||
+          app.typography.get() ||
+          app.sharing.get() ||
+          app.doc_menu.get()
+        },
+        fn(top_overlay : view::View) -> Unit {
+          top_overlay
+          .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), None))
+          .points(false)
+          .padding((14.0, 10.0, 14.0, 0.0))
+          top_overlay.box(fn(bar : view::View) -> Unit {
+            bar
+            .row(true)
+            .height(header)
+            .align_items(view::Along::Middle)
+            .justify(view::Lies::Between)
+            .gap(10.0)
+            .points(false)
+            bar.box(fn(l_slot : view::View) -> Unit {
+              l_slot
+              .row(true)
+              .align_items(view::Along::Middle)
+              .gap(8.0)
+              .shrink(0.0)
+              .points(false)
+              leading_island(l_slot, host, app, mobile_retry, bar_way)
+            })
+            bar.box(fn(r_slot : view::View) -> Unit {
+              r_slot
+              .row(true)
+              .align_items(view::Along::Middle)
+              .gap(6.0)
+              .shrink(0.0)
+              .points(false)
+              trailing_island(r_slot, host, app, bar_way)
+            })
+          })
+        },
+        at_once=true,
+      )
       top_edge(canvas, app, mobile_retry)
-      status_corner(canvas, app)
+      status_corner(canvas, app, bar_way)
     })
   })
   reveal_by_hand(root, app)
@@ -583,30 +643,27 @@ fn keep_ms(app : App) -> Double {
   if w > 10000 { 1000.0 } else { 300.0 }
 }
 
-fn Page(parent : view::View, app~ : App, side_shown~ : () -> Double, loc~ : String = "") -> view::View {
-  parent.box(loc=loc, fn(v : view::View) -> Unit {
-    v.width_share(1.0)
-    v.pick(
-      fn() {
-        if is_split_shown(app, v.window_w()) {
-          -1
-        } else if app.split.get() {
-          app.active_pane.get()
-        } else {
-          0
-        }
-      },
-      fn(slot : view::View, mode : Int) -> Unit {
-        slot.width_share(1.0)
-        if mode == -1 {
-          build_split_panes(slot, app, header)
-        } else {
-          build_page_for(slot, app, app.pane(mode), header, live_width=Some(fn() { slot.window_w() - side_shown() }))
-        }
-      },
-      at_once=true,
-    )
-  })
+fn build_page_host(parent : view::View, app : App, side_shown : () -> Double) -> Unit {
+  parent.pick(
+    fn() {
+      if is_split_shown(app, parent.window_w()) {
+        -1
+      } else if app.split.get() {
+        app.active_pane.get()
+      } else {
+        0
+      }
+    },
+    fn(slot : view::View, mode : Int) -> Unit {
+      slot.width_share(1.0)
+      if mode == -1 {
+        build_split_panes(slot, app, header)
+      } else {
+        build_page_for(slot, app, app.pane(mode), header, live_width=Some(fn() { slot.window_w() - side_shown() }))
+      }
+    },
+    at_once=true,
+  )
 }
 
 ///| Side-by-side split view on desktop (`>= 900 pt`): two solid paper columns separated by a 1 pt hairline rule
@@ -871,18 +928,29 @@ fn app_shortcut(app : App, code : Int, mods : Int) -> Bool {
 }
 
 ///| The chrome's presence, 0 → 1, eased.
-fn chrome_alpha(v : view::View, app : App) -> () -> Double {
+fn chrome_alpha_way(v : view::View, app : App) -> motion::NodeWay {
   let way = motion::NodeWay::new(if app.chrome.untracked() { 1.0 } else { 0.0 })
   v.reacts(fn() { app.chrome.get() }, fn(on : Bool) -> Unit {
     way.go(v, if on { 1.0 } else { 0.0 }, motion::move_damped)
   }, at_start=false)
+  way
+}
+
+fn chrome_alpha(v : view::View, app : App) -> () -> Double {
+  let way = chrome_alpha_way(v, app)
   fn() { way.shown(v) }
 }
 
-fn leading_island(bar : view::View, root : view::View, app : App, mobile_retry : signals::Ref[Option[view::View]]) -> Unit {
+fn leading_island(
+  bar : view::View,
+  root : view::View,
+  app : App,
+  mobile_retry : signals::Ref[Option[view::View]],
+  bar_way : motion::NodeWay,
+) -> Unit {
   ignore(root)
   bar.box(fn(v : view::View) -> Unit {
-    let a = chrome_alpha(v, app)
+    let a = fn() { bar_way.shown(v) }
     v.alpha(a).points(fn() { app.chrome.get() })
     // The drawer slides over where this island is: it steps aside (never glass over glass).
     // On desktop, unmount once faded out (`chrome=false`) so writing frames pay zero chrome traversal cost
@@ -903,9 +971,9 @@ fn leading_island(bar : view::View, root : view::View, app : App, mobile_retry :
   }, at_once=true)
 }
 
-fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
+fn trailing_island(bar : view::View, root : view::View, app : App, bar_way : motion::NodeWay) -> Unit {
   bar.box(fn(v : view::View) -> Unit {
-    let a = chrome_alpha(v, app)
+    let a = fn() { bar_way.shown(v) }
     v.alpha(a).points(fn() { app.chrome.get() })
     // Where the drawer would reach it (a narrow window), it steps aside too.
     // Unmount once faded out (unless a popover is open) so writing frames skip chrome glass/button walks.
@@ -960,16 +1028,16 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
 
 ///| Single-pane desktop sync status indicator and word count (hidden when split view is shown, where each pane renders
 ///| its own `pane_status_corner`).
-fn status_corner(root : view::View, app : App) -> Unit {
+fn status_corner(root : view::View, app : App, bar_way : motion::NodeWay) -> Unit {
   root.show(fn() { root.window_w() >= 760.0 && !is_split_shown(app, root.window_w()) }, fn(c : view::View) -> Unit {
-    status_corner_body(c, app, None)
+    status_corner_body(c, app, None, Some(bar_way))
   }, at_once=true)
 }
 
 ///| Per-pane bottom-right status corner used inside each split pane.
 fn pane_status_corner(parent : view::View, app : App, pane : Pane) -> Unit {
   parent.box(fn(c : view::View) -> Unit {
-    status_corner_body(c, app, Some(pane))
+    status_corner_body(c, app, Some(pane), None)
   })
 }
 
@@ -980,7 +1048,7 @@ fn is_long_save_status(s : SaveState) -> Bool {
   }
 }
 
-fn status_corner_body(c : view::View, app : App, fixed_pane : Option[Pane]) -> Unit {
+fn status_corner_body(c : view::View, app : App, fixed_pane : Option[Pane], shared_way : Option[motion::NodeWay]) -> Unit {
   let status_h = 26.0
   let get_pane = fn() -> Pane {
     match fixed_pane {
@@ -995,12 +1063,15 @@ fn status_corner_body(c : view::View, app : App, fixed_pane : Option[Pane]) -> U
   .row(true)
   .gap(8.0)
   .align_items(view::Along::Middle)
-  let a = chrome_alpha(c, app)
-  c.show(fn() { !is_long_save_status(get_pane().save.get()) && (app.chrome.get() || a() > 0.001) }, fn(wc_slot : view::View) -> Unit {
+  let way = match shared_way {
+    Some(w) => w
+    None => chrome_alpha_way(c, app)
+  }
+  c.show(fn() { !is_long_save_status(get_pane().save.get()) && (app.chrome.get() || way.shown(c) > 0.001) }, fn(wc_slot : view::View) -> Unit {
     wc_slot.points(false)
     wc_slot.box(fn(wc : view::View) -> Unit {
       wc
-      .alpha(fn() { a() * 0.92 })
+      .alpha(fn() { way.shown(wc) * 0.92 })
       .points(false)
       .row(true)
       .align_items(view::Along::Middle)
