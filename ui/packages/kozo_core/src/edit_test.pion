@@ -510,3 +510,39 @@ test "coalesced single-block typing preserves undo/redo parity, blocks_version, 
   debug_assert(d2.undo() && d2.blocks.length() == 2 && d2.blocks[1].text() == "-", "undo divider burst")
   debug_assert(d2.redo() && d2.blocks.length() == 3 && d2.blocks[1].block == Block::Divider, "redo divider burst")
 }
+
+test "range-patch undo/redo across split, backspace merge, heading split, and forward delete" {
+  let orig = "# Title\n\nFirst paragraph.\n\n- item one\n\nSecond paragraph.\n"
+  let doc = EditDoc::open(orig)
+  let s0 = doc.to_markdown()
+  // Split block 1 in the middle
+  doc.set_caret(1, 6)
+  doc.split_at_selection(now=100.0)
+  let s1 = doc.to_markdown()
+  debug_assert(doc.blocks.length() == 5, "split increased length to 5")
+  // Backspace merge block 2 back into block 1
+  ignore(doc.delete_by(Deletion::CharBack, now=200.0))
+  let s2 = doc.to_markdown()
+  debug_assert(doc.blocks.length() == 4 && s2 == s0, "merge restored text: \{s2}")
+  // Split heading before its `# ` marks (inserts empty paragraph above block 0)
+  doc.set_caret(0, 0)
+  doc.split_at_selection(now=300.0)
+  let s3 = doc.to_markdown()
+  debug_assert(doc.blocks.length() == 5 && doc.blocks[1].block == Block::Heading(1, "Title"), "heading shifted to 1")
+  // Forward delete at end of paragraph 0 joins heading into it
+  doc.set_caret(0, 0)
+  ignore(doc.delete_by(Deletion::CharOn, now=400.0))
+  let s4 = doc.to_markdown()
+  debug_assert(doc.blocks.length() == 4, "forward delete merged heading")
+  // Walk all the way back with undo and forward again with redo
+  debug_assert(doc.undo() && doc.to_markdown() == s3, "undo 4 -> 3")
+  debug_assert(doc.undo() && doc.to_markdown() == s2, "undo 3 -> 2")
+  debug_assert(doc.undo() && doc.to_markdown() == s1, "undo 2 -> 1")
+  debug_assert(doc.undo() && doc.to_markdown() == s0, "undo 1 -> 0")
+  debug_assert(!doc.undo(), "no more undo")
+  debug_assert(doc.redo() && doc.to_markdown() == s1, "redo 0 -> 1")
+  debug_assert(doc.redo() && doc.to_markdown() == s2, "redo 1 -> 2")
+  debug_assert(doc.redo() && doc.to_markdown() == s3, "redo 2 -> 3")
+  debug_assert(doc.redo() && doc.to_markdown() == s4, "redo 3 -> 4")
+  debug_assert(!doc.redo(), "no more redo")
+}

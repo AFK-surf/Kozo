@@ -163,15 +163,17 @@ pub fn EditBlock::span(self : EditBlock) -> Int {
   self.lead() + self.edit_text().length()
 }
 
-///| One undo step: the blocks and the selection before it, and after it.
+///| One undo step stored as a minimal range patch over `blocks` (`removed` at `[at, at + removed.length())` replaced
+///| by `inserted`), plus the selections before and after it.
 struct Step {
-  before : Array[EditBlock]
+  at : Int
+  removed : Array[EditBlock]
+  inserted : Array[EditBlock]
   before_sel : Selection
-  after : Array[EditBlock]
   after_sel : Selection
   ///| The block typed in, for coalescing (-1: not typing).
   typing : Int
-  at : Double
+  at_time : Double
 }
 
 pub let coalesce_ms : Double = 1000.0
@@ -550,45 +552,112 @@ fn list_item(columns : Array[Int], depth : Int, marker : String, t : String) -> 
 
 // --- changes -----------------------------------------------------------------
 
-///| Runs `change` on the blocks as one undo step. `typing` (a block index) lets steps typed in the same block within
-///| `coalesce_ms` of each other merge into one.
-pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, now~ : Double = 0.0) -> Unit {
+fn slice_blocks(src : Array[EditBlock], from : Int, to : Int) -> Array[EditBlock] {
+  let out : Array[EditBlock] = []
+  for i in from..<to {
+    out.push(src[i])
+  }
+  out
+}
+
+fn slices_equal(removed : Array[EditBlock], cur : Array[EditBlock], at : Int) -> Bool {
+  let n = removed.length()
+  for i in 0..<n {
+    if removed[i] != cur[at + i] {
+      return false
+    }
+  }
+  true
+}
+
+fn EditDoc::splice_blocks(self : EditDoc, at : Int, delete_count : Int, insert : Array[EditBlock]) -> Unit {
+  let ilen = insert.length()
+  if delete_count == ilen {
+    for i in 0..<ilen {
+      self.blocks[at + i] = insert[i]
+    }
+    return
+  }
+  let old = self.blocks
+  let old_len = old.length()
+  let out : Array[EditBlock] = []
+  for i in 0..<at {
+    out.push(old[i])
+  }
+  for b in insert {
+    out.push(b)
+  }
+  for i in (at + delete_count)..<old_len {
+    out.push(old[i])
+  }
+  self.blocks = out
+}
+
+fn EditDoc::push_step(self : EditDoc, step : Step) -> Unit {
+  self.undo_steps.push(step)
+  if self.undo_steps.length() > 500 {
+    arr_remove(self.undo_steps, 0)
+  }
+}
+
+///| Runs `change` knowing it only mutates/inserts/deletes within `blocks[from ..< from + count]`.
+///| Snapshots only those 1-2 blocks instead of copying the entire document twice.
+fn EditDoc::apply_span(
+  self : EditDoc,
+  from : Int,
+  count : Int,
+  change : () -> Unit,
+  typing~ : Int = -1,
+  now~ : Double = 0.0,
+) -> Unit {
+  let old_len = self.blocks.length()
+  if from < 0 || count < 0 || from + count > old_len {
+    self.apply(change, typing~, now~)
+    return
+  }
   let n = self.undo_steps.length()
   let can_merge = typing >= 0 &&
-  typing < self.blocks.length() &&
+  typing == from &&
+  count == 1 &&
   n > 0 &&
   self.undo_steps[n - 1].typing == typing &&
-  now - self.undo_steps[n - 1].at <= coalesce_ms
+  self.undo_steps[n - 1].at == typing &&
+  self.undo_steps[n - 1].inserted.length() == 1 &&
+  now - self.undo_steps[n - 1].at_time <= coalesce_ms
   if can_merge {
-    let old_len = self.blocks.length()
     let old_block = self.blocks[typing]
     let before_sel = self.sel()
     change()
-    let same_len = self.blocks.length() == old_len
+    let new_len = self.blocks.length()
+    let same_len = new_len == old_len
     if same_len && self.blocks[typing] == old_block && before_sel == self.sel() {
       return
     }
     self.redo_steps.clear()
     let last = self.undo_steps[n - 1]
-    if same_len && last.after.length() == old_len {
-      last.after[typing] = self.blocks[typing]
+    if same_len {
+      last.inserted[0] = self.blocks[typing]
       self.undo_steps[n - 1] = Step::{
-        before: last.before,
+        at: last.at,
+        removed: last.removed,
+        inserted: last.inserted,
         before_sel: last.before_sel,
-        after: last.after,
         after_sel: self.sel(),
         typing,
-        at: now,
+        at_time: now,
       }
       self.last_edited_block = if self.blocks[typing].id == old_block.id { typing } else { -1 }
     } else {
+      let new_count = 1 + (new_len - old_len)
+      let inserted = slice_blocks(self.blocks, typing, typing + new_count)
       self.undo_steps[n - 1] = Step::{
-        before: last.before,
+        at: last.at,
+        removed: last.removed,
+        inserted,
         before_sel: last.before_sel,
-        after: self.blocks.copy(),
         after_sel: self.sel(),
-        typing,
-        at: now,
+        typing: -1,
+        at_time: now,
       }
       self.last_edited_block = -1
     }
@@ -596,27 +665,39 @@ pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, n
     self.version += 1
     return
   }
-  let old_len = self.blocks.length()
   let old_id = if typing >= 0 && typing < old_len { self.blocks[typing].id } else { -1 }
-  let before = self.blocks.copy()
+  let removed = slice_blocks(self.blocks, from, from + count)
   let before_sel = self.sel()
   change()
-  if blocks_equal(before, self.blocks) && before_sel == self.sel() {
+  let new_len = self.blocks.length()
+  let new_count = count + (new_len - old_len)
+  if new_count == count && slices_equal(removed, self.blocks, from) && before_sel == self.sel() {
     return
   }
   self.redo_steps.clear()
-  self.undo_steps.push(Step::{
-    before,
-    before_sel,
-    after: self.blocks.copy(),
-    after_sel: self.sel(),
-    typing,
-    at: now,
-  })
-  if self.undo_steps.length() > 500 {
-    arr_remove(self.undo_steps, 0)
+  let mut p = 0
+  while p < count && p < new_count && removed[p] == self.blocks[from + p] {
+    p += 1
   }
-  self.last_edited_block = if typing >= 0 && self.blocks.length() == old_len && self.blocks[typing].id == old_id {
+  let mut r_end = count
+  let mut i_end = new_count
+  while r_end > p && i_end > p && removed[r_end - 1] == self.blocks[from + i_end - 1] {
+    r_end -= 1
+    i_end -= 1
+  }
+  let trimmed_removed = if p == 0 && r_end == count { removed } else { slice_blocks(removed, p, r_end) }
+  let trimmed_inserted = slice_blocks(self.blocks, from + p, from + i_end)
+  let can_coalesce = typing >= 0 && new_len == old_len && from + p == typing && trimmed_inserted.length() == 1
+  self.push_step(Step::{
+    at: from + p,
+    removed: trimmed_removed,
+    inserted: trimmed_inserted,
+    before_sel,
+    after_sel: self.sel(),
+    typing: if can_coalesce { typing } else { -1 },
+    at_time: now,
+  })
+  self.last_edited_block = if typing >= 0 && new_len == old_len && self.blocks[typing].id == old_id {
     typing
   } else {
     -1
@@ -625,22 +706,50 @@ pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, n
   self.version += 1
 }
 
-fn blocks_equal(a : Array[EditBlock], b : Array[EditBlock]) -> Bool {
-  if a.length() != b.length() {
-    return false
+///| Runs `change` on the blocks as one undo step. `typing` (a block index) lets steps typed in the same block within
+///| `coalesce_ms` of each other merge into one.
+pub fn EditDoc::apply(self : EditDoc, change : () -> Unit, typing~ : Int = -1, now~ : Double = 0.0) -> Unit {
+  if typing >= 0 && typing < self.blocks.length() {
+    self.apply_span(typing, 1, change, typing~, now~)
+    return
   }
-  for i in 0..<a.length() {
-    if a[i] != b[i] {
-      return false
-    }
+  let old_len = self.blocks.length()
+  let before = self.blocks.copy()
+  let before_sel = self.sel()
+  change()
+  let new_len = self.blocks.length()
+  let mut p = 0
+  while p < old_len && p < new_len && before[p] == self.blocks[p] {
+    p += 1
   }
-  true
+  let mut b_end = old_len
+  let mut n_end = new_len
+  while b_end > p && n_end > p && before[b_end - 1] == self.blocks[n_end - 1] {
+    b_end -= 1
+    n_end -= 1
+  }
+  if p == old_len && p == new_len && before_sel == self.sel() {
+    return
+  }
+  self.redo_steps.clear()
+  self.push_step(Step::{
+    at: p,
+    removed: slice_blocks(before, p, b_end),
+    inserted: slice_blocks(self.blocks, p, n_end),
+    before_sel,
+    after_sel: self.sel(),
+    typing: -1,
+    at_time: now,
+  })
+  self.last_edited_block = -1
+  self.blocks_version += 1
+  self.version += 1
 }
 
 pub fn EditDoc::undo(self : EditDoc) -> Bool {
   match self.undo_steps.pop() {
     Some(step) => {
-      self.blocks = step.before.copy()
+      self.splice_blocks(step.at, step.inserted.length(), step.removed)
       self.restore(step.before_sel)
       self.redo_steps.push(step)
       self.blocks_version += 1
@@ -655,15 +764,16 @@ pub fn EditDoc::undo(self : EditDoc) -> Bool {
 pub fn EditDoc::redo(self : EditDoc) -> Bool {
   match self.redo_steps.pop() {
     Some(step) => {
-      self.blocks = step.after.copy()
+      self.splice_blocks(step.at, step.removed.length(), step.inserted)
       self.restore(step.after_sel)
       self.undo_steps.push(Step::{
-        before: step.before,
+        at: step.at,
+        removed: step.removed,
+        inserted: step.inserted,
         before_sel: step.before_sel,
-        after: step.after,
         after_sel: step.after_sel,
         typing: -1,
-        at: step.at,
+        at_time: step.at_time,
       })
       self.blocks_version += 1
       self.last_edited_block = -1
@@ -680,12 +790,13 @@ pub fn EditDoc::break_undo(self : EditDoc) -> Unit {
   if n > 0 {
     let last = self.undo_steps[n - 1]
     self.undo_steps[n - 1] = Step::{
-      before: last.before,
+      at: last.at,
+      removed: last.removed,
+      inserted: last.inserted,
       before_sel: last.before_sel,
-      after: last.after,
       after_sel: last.after_sel,
       typing: -1,
-      at: last.at,
+      at_time: last.at_time,
     }
   }
 }
@@ -1108,7 +1219,7 @@ pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1,
   if i < 0 || i >= self.blocks.length() {
     return
   }
-  self.apply(fn() { self.enter_in(i, offset, anchor) }, now~)
+  self.apply_span(i, 1, fn() { self.enter_in(i, offset, anchor) }, now~)
 }
 
 ///| `enter`'s change, within a step of the caller's.
@@ -1214,7 +1325,7 @@ pub fn EditDoc::leave(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0
     Block::CodeBlock(_, _) | Block::RawBlock => ()
     _ => return self.enter(i, offset, now~)
   }
-  self.apply(fn() {
+  self.apply_span(i, 1, fn() {
     let b = self.blocks[i]
     let text = b.text()
     if text.ends_with("\n") {
@@ -1235,7 +1346,9 @@ pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0)
   if i < 0 || i >= self.blocks.length() {
     return
   }
-  self.apply(fn() {
+  let from = if i > 0 { i - 1 } else { 0 }
+  let count = if i > 0 { 2 } else { 1 }
+  self.apply_span(from, count, fn() {
     let b = self.blocks[i]
     match b.block {
       Block::BulletItem(d, t) | Block::OrderedItem(d, _, t) | Block::CheckItem(d, _, t) => {
@@ -1302,7 +1415,7 @@ pub fn EditDoc::indent(self : EditDoc, i : Int, by : Int, now~ : Double = 0.0) -
       if to == d {
         return true
       }
-      self.apply(fn() { self.replace(i, with_indent(self.blocks[i].block, to)) }, now~)
+      self.apply_span(i, 1, fn() { self.replace(i, with_indent(self.blocks[i].block, to)) }, now~)
       true
     }
   }
@@ -1313,7 +1426,7 @@ pub fn EditDoc::set_kind(self : EditDoc, i : Int, kind : Block, now~ : Double = 
   if i < 0 || i >= self.blocks.length() {
     return
   }
-  self.apply(fn() {
+  self.apply_span(i, 1, fn() {
     let b = self.blocks[i]
     let text = b.text()
     match kind {
@@ -1329,7 +1442,7 @@ pub fn EditDoc::toggle_check(self : EditDoc, i : Int, now~ : Double = 0.0) -> Un
     return
   }
   match self.blocks[i].block {
-    Block::CheckItem(d, c, t) => self.apply(fn() { self.replace(i, Block::CheckItem(d, !c, t)) }, now~)
+    Block::CheckItem(d, c, t) => self.apply_span(i, 1, fn() { self.replace(i, Block::CheckItem(d, !c, t)) }, now~)
     _ => ()
   }
 }
@@ -1698,7 +1811,7 @@ pub fn EditDoc::paste_at_selection(self : EditDoc, pasted : String, now~ : Doubl
 ///| (`enter`). On a rule, or before a media frame, an empty paragraph goes before it (the caret before it) or after it.
 pub fn EditDoc::split_at_selection(self : EditDoc, now~ : Double = 0.0) -> Unit {
   let (lo, hi) = self.ends()
-  self.apply(fn() {
+  let run = fn() {
     self.delete_range(lo, hi)
     let c = self.placed(self.caret)
     let b = self.blocks[c.block]
@@ -1718,7 +1831,12 @@ pub fn EditDoc::split_at_selection(self : EditDoc, now~ : Double = 0.0) -> Unit 
     } else {
       self.enter_in(c.block, c.offset - b.lead(), -1)
     }
-  }, now~)
+  }
+  if lo == hi {
+    self.apply_span(lo.block, 1, run, now~)
+  } else {
+    self.apply(run, now~)
+  }
 }
 
 ///| What a delete key takes (`ui::DocDelete`'s kinds): the selection, or a character, a word or to the line's end on
@@ -1851,7 +1969,7 @@ pub fn EditDoc::delete_by(self : EditDoc, kind : Deletion, now~ : Double = 0.0) 
     Block::RawBlock => next.raw_text
     _ => next.text()
   }
-  self.apply(fn() {
+  self.apply_span(i, 2, fn() {
     self.set_words(i, words + more)
     arr_remove(self.blocks, i + 1)
     self.put(self.placed(Caret::{ block: i, offset: c.offset }))
