@@ -120,12 +120,21 @@ pub fn Pane::is_empty(self : Pane) -> Bool {
 
 pub fn Pane::index_of(self : Pane, id : Int) -> Int {
   let blocks = self.doc.blocks
+  let n = blocks.length()
+  if n == 0 {
+    return -1
+  }
+  // Consecutive IDs from `EditDoc::load`: O(1) lookup with zero Map access.
+  let guess = id - blocks[0].id
+  if guess >= 0 && guess < n && blocks[guess].id == id {
+    return guess
+  }
   match self.at_hint.get(id) {
-    Some(i) => if i >= 0 && i < blocks.length() && blocks[i].id == id { return i }
+    Some(i) => if i >= 0 && i < n && blocks[i].id == id { return i }
     None => ()
   }
   let mut found = -1
-  for i in 0..<blocks.length() {
+  for i in 0..<n {
     let bid = blocks[i].id
     self.at_hint.set(bid, i)
     if bid == id {
@@ -328,10 +337,12 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
     let was = self.ids.untracked()
     if was.length() == blen && was[edited] == b.id {
       let mut rekeyed = false
+      let mut old_text : Option[String] = None
       match self.block_of.get(b.id) {
         Some(sig) => {
           let old = sig.untracked()
           if old != b {
+            old_text = Some(old.text())
             if is_media(old.block) != is_media(b.block) {
               rekeyed = true
             }
@@ -355,10 +366,22 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
           self.word_of.set(b.id, (words, nc))
           self.word_total.v = self.word_total.v - c + nc
         }
-        None => {
-          let nc = kozo_core::word_count(words)
-          self.word_of.set(b.id, (words, nc))
-          self.word_total.v = self.word_total.v + nc
+        None =>
+        match old_text {
+          Some(ot) => {
+            let oc = kozo_core::word_count(ot)
+            let nc = kozo_core::word_count(words)
+            self.word_of.set(b.id, (words, nc))
+            self.word_total.v = self.word_total.v - oc + nc
+          }
+          None => {
+            let mut total = 0
+            for blk in blocks {
+              total += kozo_core::word_count(blk.text())
+            }
+            self.word_of.set(b.id, (words, kozo_core::word_count(words)))
+            self.word_total.v = total
+          }
         }
       }
       if rekeyed {
@@ -379,12 +402,12 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
   let mut n = 0
   let was = self.ids.untracked()
   let mut moved = blen != was.length()
-  let mut rekeyed = moved
+  let mut rekeyed = false
   let mut prev_pk = 0
   let has_watched_blocks = self.block_of.length() > 0
   let has_watched_prev = self.prev_kind_of.length() > 0
   // Exact full document replacement (`load`/`swap_with`/`take_from`): clear stale maps in O(1)
-  // without allocating a 200-entry `keep` Map.
+  // without populating 200-entry `at_hint`/`word_of` Maps.
   let full_replace = self.synced_load_ver.v != self.doc.load_version
   if full_replace {
     self.block_of.clear()
@@ -395,13 +418,13 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
     moved = true
     rekeyed = true
   }
+  let has_word_cache = !full_replace && self.word_of.length() > 0
   for i in 0..<blen {
     let b = blocks[i]
     ids.push(b.id)
     if !moved && was[i] != b.id {
       moved = true
     }
-    self.at_hint.set(b.id, i)
     if !full_replace {
       if has_watched_blocks {
         match self.block_of.get(b.id) {
@@ -423,49 +446,115 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
       prev_pk = block_prev_kind(b.block)
     }
     let words = b.text()
-    let count = if full_replace {
-      let c = kozo_core::word_count(words)
-      self.word_of.set(b.id, (words, c))
-      c
+    let count = if !has_word_cache {
+      kozo_core::word_count(words)
     } else {
       match self.word_of.get(b.id) {
         Some((w, c)) if w == words => c
-        _ => {
+        Some(_) => {
           let c = kozo_core::word_count(words)
           self.word_of.set(b.id, (words, c))
           c
         }
+        None => kozo_core::word_count(words)
       }
     }
     n += count
   }
   if moved {
-    if !full_replace && (self.block_of.length() > 0 || self.word_of.length() > ids.length()) {
-      let keep : Map[Int, Bool] = Map::new()
-      for id in ids {
-        keep.set(id, true)
-      }
-      for id in self.block_of.keys() {
-        if !keep.contains(id) {
-          self.block_of.remove(id)
+    let mut next_keys : Option[Array[String]] = None
+    if !full_replace {
+      self.at_hint.clear()
+      let wlen = was.length()
+      let prev_keys = self.doc_keys.untracked()
+      let mut pruned = false
+      if blen == wlen + 1 {
+        let mut p = 0
+        while p < wlen && was[p] == ids[p] {
+          p += 1
+        }
+        let mut s = p
+        while s < wlen && was[s] == ids[s + 1] {
+          s += 1
+        }
+        if s == wlen {
+          // Single insertion (e.g. Enter): no existing block was removed, so nothing to prune.
+          pruned = true
+          if !rekeyed && prev_keys.length() == wlen && !is_media(blocks[p].block) {
+            let ks : Array[String] = []
+            for i in 0..<p {
+              ks.push(prev_keys[i])
+            }
+            ks.push(self.key(blocks[p].id))
+            for i in p..<wlen {
+              ks.push(prev_keys[i])
+            }
+            next_keys = Some(ks)
+          }
+        }
+      } else if blen + 1 == wlen {
+        let mut p = 0
+        while p < blen && was[p] == ids[p] {
+          p += 1
+        }
+        let mut s = p
+        while s < blen && was[s + 1] == ids[s] {
+          s += 1
+        }
+        if s == blen {
+          // Single removal (e.g. Backspace merge): remove only that single ID in O(1).
+          let removed = was[p]
+          self.block_of.remove(removed)
+          self.prev_kind_of.remove(removed)
+          self.word_of.remove(removed)
+          self.rows_made.remove(removed)
+          pruned = true
+          if !rekeyed && prev_keys.length() == wlen {
+            let ks : Array[String] = []
+            for i in 0..<p {
+              ks.push(prev_keys[i])
+            }
+            for i in (p + 1)..<wlen {
+              ks.push(prev_keys[i])
+            }
+            next_keys = Some(ks)
+          }
         }
       }
-      for id in self.prev_kind_of.keys() {
-        if !keep.contains(id) {
-          self.prev_kind_of.remove(id)
+      if !pruned &&
+      (self.block_of.length() > 0 || self.prev_kind_of.length() > 0 || self.word_of.length() > 0 || self.rows_made.length() > 0) {
+        let keep : Map[Int, Bool] = Map::new()
+        for id in ids {
+          keep.set(id, true)
         }
-      }
-      for id in self.word_of.keys() {
-        if !keep.contains(id) {
-          self.word_of.remove(id)
-          self.at_hint.remove(id)
-          self.rows_made.remove(id)
+        for id in self.block_of.keys() {
+          if !keep.contains(id) {
+            self.block_of.remove(id)
+          }
+        }
+        for id in self.prev_kind_of.keys() {
+          if !keep.contains(id) {
+            self.prev_kind_of.remove(id)
+          }
+        }
+        for id in self.word_of.keys() {
+          if !keep.contains(id) {
+            self.word_of.remove(id)
+          }
+        }
+        for id in self.rows_made.keys() {
+          if !keep.contains(id) {
+            self.rows_made.remove(id)
+          }
         }
       }
     }
     self.ids.set(ids)
-  }
-  if moved || rekeyed {
+    match next_keys {
+      Some(ks) => self.doc_keys.set(ks)
+      None => self.doc_keys.set(self.keys_for(blocks))
+    }
+  } else if rekeyed {
     self.doc_keys.set(self.keys_for(blocks))
   }
   let next_font = self.doc.font()

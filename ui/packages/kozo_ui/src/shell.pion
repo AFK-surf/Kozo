@@ -76,6 +76,27 @@ fn try_later(root : view::View, app : App) -> Unit {
   }))
 }
 
+fn schedule_flush(
+  root : view::View,
+  app : App,
+  flushing : signals::Ref[Bool],
+  flush_at : signals::Ref[Double],
+  flush_rev : signals::Ref[Int],
+  delay : Double,
+) -> Unit {
+  ignore(ui::after(root, delay, fn() {
+    let rem = flush_at.v - ui::clock_now()
+    if rem > 1.0 {
+      schedule_flush(root, app, flushing, flush_at, flush_rev, rem)
+    } else {
+      flushing.v = false
+      if app.left.rev.untracked() + app.right.rev.untracked() == flush_rev.v {
+        app.flush()
+      }
+    }
+  }))
+}
+
 ///| `host`: the window's root, where popovers are placed.
 fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
   // ⌘S, ⌘\, ⌘⇧\, ⌘⌥←, ⌘⌥→ wherever the focus is (a focused field keeps keys from `on_key`).
@@ -91,11 +112,18 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
     mine && app_key(app, k)
   })
   // Typing in either pane hides the chrome after a moment; any change is kept and flushed.
+  // Coalesce fade, keep, and autosave timers so continuous typing does not pile up timer entries.
+  let fading = signals::ref_new(false)
   let keeping = signals::ref_new(false)
+  let flushing = signals::ref_new(false)
+  let flush_at = signals::ref_new(0.0)
+  let flush_rev = signals::ref_new(0)
   root.reacts(fn() { app.left.rev.get() + app.right.rev.get() }, fn(rev : Int) -> Unit {
-    if app.chrome.get() && app.typed_at.v > 0.0 {
+    if !fading.v && app.chrome.untracked() && app.typed_at.v > 0.0 {
+      fading.v = true
       let typed = app.typed_at.v
       ignore(ui::after(root, chrome_fade_ms, fn() {
+        fading.v = false
         if app.typed_at.v >= typed && !app.any_overlay() {
           app.chrome.set(false)
         }
@@ -108,11 +136,12 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
         app.keep()
       }))
     }
-    ignore(ui::after(root, autosave_ms, fn() {
-      if app.left.rev.get() + app.right.rev.get() == rev {
-        app.flush()
-      }
-    }))
+    flush_rev.v = rev
+    flush_at.v = ui::clock_now() + autosave_ms
+    if !flushing.v {
+      flushing.v = true
+      schedule_flush(root, app, flushing, flush_at, flush_rev, autosave_ms)
+    }
   }, at_start=false)
   let mobile_retry : signals::Ref[Option[view::View]] = signals::ref_new(None)
   // Desktop (`>= 900 pt`): docked solid-paper left sidebar (`252 pt`) side-by-side with the writing canvas,
@@ -148,30 +177,91 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
     })
   })
   reveal_by_hand(root, app)
-  build_drawer(root, app)
-  build_palette(root, app)
-  build_new_workspace_sheet(root, app)
-  build_members_sheet(root, app)
-  build_tokens_sheet(root, app)
-  build_issued_sheet(root, app)
-  build_invite_sheet(root, app)
-  build_move_sheet(root, app)
-  build_rename_doc_sheet(root, app)
-  build_doc_actions_sheet(root, app)
-  build_folder_sheets(root, app)
-  build_leave_sheet(root, app)
-  build_notice(root, app)
+  watch_drawer_query(root, app)
+  watch_secret_sheets(root, app)
+  let notice_said = watch_notice(root, app)
+  let active_sheet : signals::Ref[SheetKind] = signals::ref_new(SheetKind::NoSheet)
+  // Lazy-mount all closed overlays (mobile drawer, palette, 14 modal sheets, notices, and optical loupe)
+  // behind a single gate so idle writing frames pay zero absolute-overlay layout/walk cost.
+  root.show(
+    fn() {
+      app.sheet.get() != SheetKind::NoSheet ||
+      app.palette.get() ||
+      (app.drawer.get() && root.window_w() < sidebar_min_w) ||
+      app.notice.get() != "" ||
+      (ui::field_menu_now() is None && ui::finger_reads() is Some(_))
+    },
+    fn(ov : view::View) -> Unit {
+      ov.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+      ov.show(
+        fn() { app.drawer.get() && ov.window_w() < sidebar_min_w },
+        fn(slot : view::View) -> Unit {
+          slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+          build_drawer_overlay(slot, root, app)
+        },
+        leave=sheet_gone_ms,
+        at_once=true,
+      )
+      ov.show(
+        fn() { app.palette.get() },
+        fn(slot : view::View) -> Unit {
+          slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+          build_palette(slot, app)
+        },
+        leave=sheet_gone_ms,
+        at_once=true,
+      )
+      ov.show(
+        fn() { app.sheet.get() != SheetKind::NoSheet },
+        fn(slot : view::View) -> Unit {
+          slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+          slot.pick(
+            fn() {
+              let k = app.sheet.get()
+              if k != SheetKind::NoSheet {
+                active_sheet.v = k
+              }
+              active_sheet.v
+            },
+            fn(v : view::View, kind : SheetKind) -> Unit {
+              v.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+              build_sheet_for(v, app, kind)
+            },
+            at_once=true,
+          )
+        },
+        leave=sheet_gone_ms,
+        at_once=true,
+      )
+      ov.show(
+        fn() { app.notice.get() != "" },
+        fn(slot : view::View) -> Unit {
+          slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+          build_notice_overlays(slot, app, notice_said)
+        },
+        leave=sheet_gone_ms,
+        at_once=true,
+      )
+      ov.show(
+        fn() { ui::field_menu_now() is None && ui::finger_reads() is Some(_) },
+        fn(loupe_host : view::View) -> Unit {
+          loupe_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
+          glass::liquid_loupe_node(
+            loupe_host,
+            fn() { ui::finger_reads() is Some(_) },
+            ui::finger_reads,
+            bg=fn() { paper_of(app.theme.get()).canvas },
+            solid=fn() { paper_of(app.theme.get()).canvas },
+          )
+        },
+        leave=sheet_gone_ms,
+        at_once=true,
+      )
+    },
+    leave=sheet_gone_ms,
+    at_once=true,
+  )
   build_edit_bar(root, app)
-  root.show(fn() { ui::field_menu_now() is None }, fn(loupe_host : view::View) -> Unit {
-    loupe_host.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
-    glass::liquid_loupe_node(
-      loupe_host,
-      fn() { ui::finger_reads() is Some(_) },
-      ui::finger_reads,
-      bg=fn() { paper_of(app.theme.get()).canvas },
-      solid=fn() { paper_of(app.theme.get()).canvas },
-    )
-  }, at_once=true)
 }
 
 ///| Single-layer Liquid Glass floating editing bar for touch selection and caret (`ui::field_menu_now()`).
@@ -418,9 +508,8 @@ fn reveal_by_hand(root : view::View, app : App) -> Unit {
 ///| How long a notice stays.
 let notice_ms : Double = 8000.0
 
-///| What the app has to say: a toast over the foot of the page (which it never moves), gone by itself after a while (but for what is
-///| said of a person's own words: a conflict, a document gone under them).
-fn build_notice(root : view::View, app : App) -> Unit {
+///| Watches `app.notice` on `root` so auto-dismiss and last-message latch work even while toast views are unmounted.
+fn watch_notice(root : view::View, app : App) -> signals::Signal[String] {
   // (the words stay while it goes)
   let said = signals::signal("")
   root.reacts(fn() { app.notice.get() }, fn(words : String) -> Unit {
@@ -437,6 +526,12 @@ fn build_notice(root : view::View, app : App) -> Unit {
       app.lasting.v = false
     }
   })
+  said
+}
+
+///| What the app has to say: a toast over the foot of the page (which it never moves), gone by itself after a while (but for what is
+///| said of a person's own words: a conflict, a document gone under them).
+fn build_notice_overlays(root : view::View, app : App, said : signals::Signal[String]) -> Unit {
   // At the foot, above the corner where the save state is. A sheet comes up from there: while one is, what it is about (a
   // name that is taken) is said at the top, and what can wait waits.
   let sheet = fn() -> Bool { app.sheet.get() != SheetKind::NoSheet }
