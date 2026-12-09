@@ -323,7 +323,9 @@ pub fn Pane::pos_of(self : Pane, c : kozo_core::Caret) -> ui::DocPos {
 
 pub fn Pane::sync_sel(self : Pane) -> Unit {
   let s = self.doc.sel()
-  self.doc_sel.set(Some(ui::DocSelection::range(self.pos_of(s.anchor), self.pos_of(s.head))))
+  let a = self.pos_of(s.anchor)
+  let h = if s.anchor == s.head { a } else { self.pos_of(s.head) }
+  self.doc_sel.set(Some(ui::DocSelection::range(a, h)))
 }
 
 pub fn Pane::select(self : Pane, sel : ui::DocSelection) -> Unit {

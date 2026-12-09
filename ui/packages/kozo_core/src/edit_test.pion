@@ -546,3 +546,36 @@ test "range-patch undo/redo across split, backspace merge, heading split, and fo
   debug_assert(doc.redo() && doc.to_markdown() == s4, "redo 3 -> 4")
   debug_assert(!doc.redo(), "no more redo")
 }
+
+test "set_field byte-range replace/insert/CRLF and has_inline_mark" {
+  // Replace existing key (LF)
+  let r1 = set_field("---\ntitle: Hi\nfont: sans\n---\n\n", "font", "serif")
+  debug_assert(r1 == "---\ntitle: Hi\nfont: serif\n---\n\n", "replace existing font LF")
+  // Insert missing key before closing ---
+  let r2 = set_field("---\ntitle: Hi\n---\n\n", "font", "mono")
+  debug_assert(r2 == "---\ntitle: Hi\nfont: mono\n---\n\n", "insert font before ---")
+  // CRLF frontmatter replace and insert
+  let r3 = set_field("---\r\ntitle: Hi\r\nfont: sans\r\n---\r\n\r\n", "font", "serif")
+  debug_assert(r3 == "---\r\ntitle: Hi\r\nfont: serif\n---\r\n\r\n", "replace existing font CRLF")
+  let r4 = set_field("---\r\ntitle: Hi\r\n---\r\n", "font", "mono")
+  debug_assert(r4 == "---\r\ntitle: Hi\r\nfont: mono\n---\r\n", "insert font CRLF")
+  // EditDoc::set_font preserves id/title/tags without reparsing
+  let doc = EditDoc::open("---\nid: d1\ntitle: Note\ntags: [a, b]\n---\n\nHello\n")
+  doc.set_font(FontPreset::Serif)
+  match doc.frontmatter {
+    Some(fm) => {
+      debug_assert(fm.id == Some("d1"), "id kept")
+      debug_assert(fm.title == Some("Note"), "title kept")
+      debug_assert(fm.font == Some(FontPreset::Serif), "font updated")
+      debug_assert(fm.tags == ["a", "b"], "tags kept")
+    }
+    None => debug_assert(false, "frontmatter expected")
+  }
+  doc.set_font(FontPreset::Mono)
+  debug_assert(doc.font() == Some(FontPreset::Mono), "font updated second time")
+  // has_inline_mark parity
+  debug_assert(!has_inline_mark("Plain prose with 汉字 and 123."), "plain prose has no mark")
+  debug_assert(has_inline_mark("Hello *world*"), "star detected")
+  debug_assert(has_inline_mark("## Title with `code`", from=3), "backtick after marks detected")
+  debug_assert(!has_inline_mark("*bold* plain tail", from=7), "from offset skips earlier mark")
+}

@@ -15,34 +15,25 @@ import "view"
 ///| The face slot the serif preset's files are given in (kozo_web's kozo.js registers it).
 pub let serif_face : Int = 8
 
-fn block_font_size(block : kozo_core::Block, t : Type) -> Double {
-  match block {
-    kozo_core::Block::Heading(level, _) =>
-    match level {
-      1 => t.size * 1.82
-      2 => t.size * 1.42
-      3 => t.size * 1.18
-      _ => t.size
-    }
-    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 14.0
-    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 13.0
+fn shape_font_size(shape : Int, t : Type) -> Double {
+  match shape {
+    8 => t.size * 1.82
+    9 => t.size * 1.42
+    10 => t.size * 1.18
+    4 | 7 => 14.0
+    6 => 13.0
     _ => t.size
   }
 }
 
-fn block_line_height(block : kozo_core::Block, t : Type) -> Double {
-  match block {
-    kozo_core::Block::Heading(level, _) => {
-      let size = match level {
-        1 => t.size * 1.82
-        2 => t.size * 1.42
-        3 => t.size * 1.18
-        _ => t.size
-      }
-      size * 1.36
-    }
-    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 14.0 * 1.62
-    kozo_core::Block::Image(_, _) | kozo_core::Block::Video(_, _) => 13.0 * 1.5
+fn shape_line_height(shape : Int, t : Type) -> Double {
+  match shape {
+    8 => t.size * 1.82 * 1.36
+    9 => t.size * 1.42 * 1.36
+    10 => t.size * 1.18 * 1.36
+    11 => t.size * 1.36
+    4 | 7 => 14.0 * 1.62
+    6 => 13.0 * 1.5
     _ => t.line
   }
 }
@@ -76,6 +67,44 @@ struct ParsedSpans {
   uses_theme : Bool
   has_style : Bool
   spans : Array[U16Span]
+}
+
+struct SetsCache {
+  mut last_key : Int
+  mut last_shown : String
+  mut last : Array[ui::WordsSet]
+  mut parsed : Option[ParsedSpans]
+  mut heading_level : Int
+  mut heading_raw : String
+  mut heading_shown : String
+}
+
+fn SetsCache::new() -> SetsCache {
+  SetsCache::{
+    last_key: -1,
+    last_shown: "",
+    last: empty_words_sets,
+    parsed: None,
+    heading_level: 0,
+    heading_raw: "",
+    heading_shown: "",
+  }
+}
+
+fn heading_edit_text(cache : SetsCache, eb : kozo_core::EditBlock) -> String {
+  match eb.block {
+    kozo_core::Block::Heading(level, t) =>
+    if cache.heading_level == level && cache.heading_raw == t {
+      cache.heading_shown
+    } else {
+      let s = kozo_core::heading_marks(level) + t
+      cache.heading_level = level
+      cache.heading_raw = t
+      cache.heading_shown = s
+      s
+    }
+    _ => eb.edit_text()
+  }
 }
 
 fn utf16_advance(s : String, byte_at : Int, u16_at : Int, target : Int) -> (Int, Int) {
@@ -149,60 +178,144 @@ fn parse_u16_spans(mode : Int, shown : String) -> ParsedSpans {
 
 ///| The stretches of a block's words set apart from the rest, for its `ui::doc_block`: inline marks faint, bold, italic,
 ///| code, struck words, links; and the whole in the preset's face.
-///| Parsed spans (and their UTF-16 offsets) are cached independently of theme/font so theme/font switches never re-scan
-///| inline Markdown; theme is only subscribed when a block actually has theme-colored spans, and plain Sans blocks
-///| return `empty_words_sets` so Invar uses its cached plain `shape()` fast path.
+///| Plain text without inline Markdown marks bypasses `inline_spans`, `U16Span`, and `ParsedSpans` completely
+///| (0 allocations in Sans); parsed spans and UTF-16 offsets are cached in a single `SetsCache` per block.
 fn sets_of(app : App, b : signals::Signal[kozo_core::EditBlock]) -> (String) -> Array[ui::WordsSet] {
-  sets_of_pane(app, fn() { pane_font(app, app.left) }, b)
+  let cache = SetsCache::new()
+  fn(shown : String) -> Array[ui::WordsSet] {
+    sets_eval(app, pane_font(app, app.left), b.get().block, cache, shown)
+  }
 }
 
-fn sets_of_pane(
+fn sets_eval(
   app : App,
-  font_of : () -> kozo_core::FontPreset,
-  b : signals::Signal[kozo_core::EditBlock],
-) -> (String) -> Array[ui::WordsSet] {
-  let last_key : signals::Ref[Int] = signals::ref_new(-1)
-  let last_shown : signals::Ref[String] = signals::ref_new("")
-  let last : signals::Ref[Array[ui::WordsSet]] = signals::ref_new(empty_words_sets)
-  let cached_spans : signals::Ref[ParsedSpans] = signals::ref_new(
-    ParsedSpans::{ mode: 0, shown: "", total_u16: 0, marks_u16: 0, uses_theme: false, has_style: false, spans: [] },
-  )
-  fn(shown : String) -> Array[ui::WordsSet] {
-    let font = font_of()
-    let block = b.get().block
-    let checked = match block {
-      kozo_core::Block::CheckItem(_, true, _) => true
-      _ => false
+  font : kozo_core::FontPreset,
+  block : kozo_core::Block,
+  cache : SetsCache,
+  shown : String,
+) -> Array[ui::WordsSet] {
+  let checked = match block {
+    kozo_core::Block::CheckItem(_, true, _) => true
+    _ => false
+  }
+  let level = match block {
+    kozo_core::Block::Heading(l, _) => l
+    _ => 0
+  }
+  let mode = match block {
+    kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 1
+    kozo_core::Block::Heading(_, _) => 3
+    _ => 2
+  }
+  let t = type_of(font)
+  let base_style = if block_is_mono(block, t) {
+    hostapi::style_mono
+  } else if t.serif {
+    hostapi::style_serif | hostapi::style_face(serif_face)
+  } else {
+    0
+  }
+  // Zero-alloc fast path for plain prose (no inline Markdown marks, unchecked): skips `inline_spans` & `ParsedSpans`.
+  if mode == 2 && !checked && !kozo_core::has_inline_mark(shown) {
+    if base_style == 0 || shown.length() == 0 {
+      return empty_words_sets
     }
-    let level = match block {
-      kozo_core::Block::Heading(l, _) => l
-      _ => 0
+    let key = 300000 + font_key(font) * 10000 + block_kind(block) * 100
+    if key == cache.last_key && shown == cache.last_shown {
+      return cache.last
     }
-    let mode = match block {
-      kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 1
-      kozo_core::Block::Heading(_, _) => 3
-      _ => 2
-    }
-    let parsed = if cached_spans.v.mode == mode && cached_spans.v.shown == shown {
-      cached_spans.v
+    let (_, total_u16) = utf16_advance(shown, 0, 0, shown.length())
+    let out = if total_u16 == 0 {
+      empty_words_sets
     } else {
+      [
+        ui::WordsSet::{
+          from: 0,
+          to: total_u16,
+          weight: 0,
+          style: base_style,
+          color: 0L,
+          ground: 0L,
+          strike: false,
+          leads: false,
+        },
+      ]
+    }
+    cache.last_key = key
+    cache.last_shown = shown
+    cache.last = out
+    return out
+  }
+  // Fast path for plain headings (no inline Markdown marks after leading `# `): skips `inline_spans` & `ParsedSpans`.
+  if mode == 3 {
+    let marks = kozo_core::heading_marks_length(shown)
+    if !kozo_core::has_inline_mark(shown, from=marks) {
+      let needs_theme = marks > 0
+      let theme = if needs_theme { app.theme.get() } else { kozo_core::PaperTheme::Light }
+      let tkey = if needs_theme { theme_key(theme) } else { 3 }
+      let key = tkey * 100000 + font_key(font) * 10000 + 100 + level * 10
+      if key == cache.last_key && shown == cache.last_shown {
+        return cache.last
+      }
+      let out : Array[ui::WordsSet] = if marks == 0 && base_style == 0 {
+        empty_words_sets
+      } else {
+        let arr : Array[ui::WordsSet] = []
+        if marks > 0 {
+          arr.push(ui::WordsSet::{
+            from: 0,
+            to: marks,
+            weight: 0,
+            style: base_style,
+            color: paper_of(theme).faint,
+            ground: 0L,
+            strike: false,
+            leads: false,
+          })
+        }
+        if base_style != 0 && shown.length() > marks {
+          let (_, total_u16) = utf16_advance(shown, marks, marks, shown.length())
+          if total_u16 > marks {
+            arr.push(ui::WordsSet::{
+              from: marks,
+              to: total_u16,
+              weight: 0,
+              style: base_style,
+              color: 0L,
+              ground: 0L,
+              strike: false,
+              leads: false,
+            })
+          }
+        }
+        if arr.is_empty() { empty_words_sets } else { arr }
+      }
+      cache.last_key = key
+      cache.last_shown = shown
+      cache.last = out
+      return out
+    }
+  }
+  let parsed = match cache.parsed {
+    Some(p) if p.mode == mode && p.shown == shown => p
+    _ => {
       let p = parse_u16_spans(mode, shown)
-      cached_spans.v = p
+      cache.parsed = Some(p)
       p
     }
-    let needs_theme = parsed.uses_theme || checked
-    let theme = if needs_theme { app.theme.get() } else { kozo_core::PaperTheme::Light }
-    let tkey = if needs_theme { theme_key(theme) } else { 3 }
-    let key = tkey * 100000 + font_key(font) * 10000 + block_kind(block) * 100 + level * 10 + (if checked { 1 } else { 0 })
-    if key == last_key.v && shown == last_shown.v {
-      return last.v
-    }
-    let out = sets_from_parsed(paper_of(theme), type_of(font), block, checked, parsed)
-    last_key.v = key
-    last_shown.v = shown
-    last.v = out
-    out
   }
+  let needs_theme = parsed.uses_theme || checked
+  let theme = if needs_theme { app.theme.get() } else { kozo_core::PaperTheme::Light }
+  let tkey = if needs_theme { theme_key(theme) } else { 3 }
+  let key = tkey * 100000 + font_key(font) * 10000 + block_kind(block) * 100 + level * 10 + (if checked { 1 } else { 0 })
+  if key == cache.last_key && shown == cache.last_shown {
+    return cache.last
+  }
+  let out = sets_from_parsed(paper_of(theme), t, block, checked, parsed)
+  cache.last_key = key
+  cache.last_shown = shown
+  cache.last = out
+  out
 }
 
 fn theme_key(t : kozo_core::PaperTheme) -> Int {
@@ -508,7 +621,7 @@ fn space_before_shape(font : kozo_core::FontPreset, prev_kind : Int, shape : Int
   }
   match shape {
     8 => gap * 1.9
-    9 => gap * 1.5
+    9 | 10 | 11 => gap * 1.5
     5 | 6 => gap * 1.3
     _ => if prev_kind == 2 { gap * 0.5 } else { gap }
   }
@@ -539,7 +652,7 @@ fn block_view(
     slot.box(fn(v : view::View) -> Unit {
       v.width_share(1.0)
       match shape {
-        0 | 8 | 9 => text_block(v, app, pane, f_sig, b)
+        0 | 8 | 9 | 10 | 11 => text_block(v, app, pane, f_sig, b, shape)
         4 => code_block(v, app, pane, f_sig, b)
         5 => divider_block(v, app, pane, id)
         6 => media_block(v, app, pane, f_sig, b)
@@ -560,13 +673,16 @@ fn block_view(
   })
 }
 
-///| Layout shape & padding class of a block: encoding heading level class (`8`=H1, `9`=H2–6) and list indent
-///| (`100+2*depth`=bullet, `101+2*depth`=ordered, `200+depth`=check) keeps `slot.padding` free of `b.get()` reads.
+///| Layout shape & typography/padding class of a block: encoding heading typography classes
+///| (`8`=H1, `9`=H2, `10`=H3, `11`=H4–6) and list indent (`100+2*depth`=bullet, `101+2*depth`=ordered,
+///| `200+depth`=check) keeps `slot.padding`, `font_size`, and `line` free of `b.get()` reads.
 fn block_shape(block : kozo_core::Block) -> Int {
   match block {
     kozo_core::Block::Paragraph(_) => 0
     kozo_core::Block::Heading(1, _) => 8
-    kozo_core::Block::Heading(_, _) => 9
+    kozo_core::Block::Heading(2, _) => 9
+    kozo_core::Block::Heading(3, _) => 10
+    kozo_core::Block::Heading(_, _) => 11
     kozo_core::Block::BulletItem(d, _) => 100 + d * 2
     kozo_core::Block::OrderedItem(d, _, _) => 101 + d * 2
     kozo_core::Block::CheckItem(d, _, _) => 200 + d
@@ -585,6 +701,11 @@ fn is_media(block : kozo_core::Block) -> Bool {
   }
 }
 
+let const_fs_code : () -> Double = fn() { 14.0 }
+let const_lh_code : () -> Double = fn() { 14.0 * 1.62 }
+let const_fs_cap : () -> Double = fn() { 13.0 }
+let const_lh_cap : () -> Double = fn() { 13.0 * 1.5 }
+
 ///| Attaches a block's words directly onto `w` (already a dedicated container view).
 fn doc_words_in(
   w : view::View,
@@ -593,18 +714,50 @@ fn doc_words_in(
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
   key : String,
+  shape : Int,
   placeholder~ : String = "",
   soft~ : Bool = false,
 ) -> Unit {
-  let sets = sets_of_pane(app, fn() { f_sig.get() }, b)
+  let cache = SetsCache::new()
+  let is_heading = shape >= 8 && shape <= 11
+  let text_fn = if is_heading {
+    fn() { heading_edit_text(cache, b.get()) }
+  } else {
+    fn() { b.get().text() }
+  }
+  let sets_fn = if is_heading {
+    fn() {
+      let eb = b.get()
+      sets_eval(app, f_sig.get(), eb.block, cache, heading_edit_text(cache, eb))
+    }
+  } else {
+    fn() {
+      let eb = b.get()
+      sets_eval(app, f_sig.get(), eb.block, cache, eb.text())
+    }
+  }
+  let font_size_fn = if shape == 4 || shape == 7 {
+    const_fs_code
+  } else if shape == 6 {
+    const_fs_cap
+  } else {
+    fn() { shape_font_size(shape, type_of(f_sig.get())) }
+  }
+  let line_fn = if shape == 4 || shape == 7 {
+    const_lh_code
+  } else if shape == 6 {
+    const_lh_cap
+  } else {
+    fn() { shape_line_height(shape, type_of(f_sig.get())) }
+  }
   ignore(ui::doc_block(
     w,
     pane.doc_surface,
     key,
-    fn() { b.get().edit_text() },
-    sets=fn() { sets(b.get().edit_text()) },
-    font_size=fn() { block_font_size(b.get().block, type_of(f_sig.get())) },
-    line=fn() { block_line_height(b.get().block, type_of(f_sig.get())) },
+    text_fn,
+    sets=sets_fn,
+    font_size=font_size_fn,
+    line=line_fn,
     placeholder=fn() { placeholder },
     colors=fn() { paper_colors(app.theme.get(), soft) },
   ))
@@ -619,10 +772,11 @@ fn doc_words(
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
   key : String,
+  shape : Int,
   placeholder~ : String = "",
 ) -> Unit {
   parent.box(fn(w : view::View) -> Unit {
-    doc_words_in(w, app, pane, f_sig, b, key, placeholder~)
+    doc_words_in(w, app, pane, f_sig, b, key, shape, placeholder~)
   })
 }
 
@@ -798,10 +952,11 @@ fn text_block(
   pane : Pane,
   f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
+  shape : Int,
 ) -> Unit {
   let id = b.untracked().id
   let placeholder = if pane.index_of(id) == 0 && pane.doc.blocks.length() == 1 { "Start writing" } else { "" }
-  doc_words_in(v, app, pane, f_sig, b, pane.key(id), placeholder~)
+  doc_words_in(v, app, pane, f_sig, b, pane.key(id), shape, placeholder~)
 }
 
 let marker_look_sans : view::WordsLook = view::WordsLook::of(type_sans.size, line=type_sans.line, tabular=Some(true))
@@ -850,7 +1005,7 @@ fn marker_list_block(
   })
   slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
-    doc_words_in(w, app, pane, f_sig, b, pane.key(id))
+    doc_words_in(w, app, pane, f_sig, b, pane.key(id), shape)
   })
 }
 
@@ -886,7 +1041,7 @@ fn check_list_block(
   })
   slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0)
-    doc_words_in(w, app, pane, f_sig, b, pane.key(id))
+    doc_words_in(w, app, pane, f_sig, b, pane.key(id), shape)
   })
 }
 
@@ -952,7 +1107,7 @@ fn quote_block(
   })
   slot.box(fn(w : view::View) -> Unit {
     w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
-    doc_words_in(w, app, pane, f_sig, b, pane.key(id), soft=true)
+    doc_words_in(w, app, pane, f_sig, b, pane.key(id), shape, soft=true)
   })
 }
 
@@ -978,7 +1133,7 @@ fn code_block(
     }, look=view::WordsLook::of(11.5, weight=500))
     .ink(fn() { paper_of(app.theme.get()).faint })
   })
-  doc_words(v, app, pane, f_sig, b, pane.key(b.untracked().id))
+  doc_words(v, app, pane, f_sig, b, pane.key(b.untracked().id), 4)
 }
 
 fn raw_block(
@@ -992,7 +1147,7 @@ fn raw_block(
   .ring(fn() { (1.0, 0.0, paper_of(app.theme.get()).rule) })
   .radius(lg::r_block)
   .padding((16.0, 12.0, 16.0, 12.0))
-  doc_words(v, app, pane, f_sig, b, pane.key(b.untracked().id))
+  doc_words(v, app, pane, f_sig, b, pane.key(b.untracked().id), 7)
 }
 
 ///| A rule: an atom of the page's surface, selected whole.
@@ -1050,7 +1205,7 @@ fn media_block(
   })
   v.box(fn(cap : view::View) -> Unit {
     cap.width_share(1.0)
-    doc_words_in(cap, app, pane, f_sig, b, pane.cap_key(id), placeholder="Caption", soft=true)
+    doc_words_in(cap, app, pane, f_sig, b, pane.cap_key(id), 6, placeholder="Caption", soft=true)
   })
 }
 

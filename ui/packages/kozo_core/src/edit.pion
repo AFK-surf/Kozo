@@ -2238,34 +2238,56 @@ pub fn EditDoc::font(self : EditDoc) -> Option[FontPreset] {
 
 ///| Sets the document's font in its frontmatter (made if there is none), keeping every other line of it as it was.
 pub fn EditDoc::set_font(self : EditDoc, font : FontPreset) -> Unit {
-  let raw = match self.frontmatter {
-    Some(f) => set_field(f.raw, "font", font.name())
-    None => "---\nfont: \{font.name()}\n---\n\n"
+  self.frontmatter = match self.frontmatter {
+    Some(f) =>
+    Some(Frontmatter::{ id: f.id, title: f.title, font: Some(font), tags: f.tags, raw: set_field(f.raw, "font", font.name()) })
+    None =>
+    Some(Frontmatter::{ id: None, title: None, font: Some(font), tags: [], raw: "---\nfont: \{font.name()}\n---\n\n" })
   }
-  let fields = parse(raw).frontmatter
-  self.frontmatter = fields
   self.version += 1
 }
 
 ///| `raw` (a frontmatter block) with `key: value`: the line for `key` replaced, or added before the closing `---`.
 pub fn set_field(raw : String, key : String, value : String) -> String {
-  let lines = raw.split("\n")
-  let mut replaced = false
-  let mut close = -1
-  for i in 1..<lines.length() {
-    let l = if lines[i].ends_with("\r") { lines[i].slice(0, lines[i].length() - 1) } else { lines[i] }
-    if close < 0 && l == "---" {
-      close = i
+  let n = raw.length()
+  let klen = key.length()
+  let mut i = 0
+  while i < n && raw.code_unit_at(i) != 10 {
+    i += 1
+  }
+  if i < n {
+    i += 1
+  }
+  while i < n {
+    let line_start = i
+    while i < n && raw.code_unit_at(i) != 10 {
+      i += 1
     }
-    if close < 0 && !replaced && l.starts_with(key + ":") {
-      lines[i] = "\{key}: \{value}"
-      replaced = true
+    let line_end = i
+    let text_end = if line_end > line_start && raw.code_unit_at(line_end - 1) == 13 { line_end - 1 } else { line_end }
+    if text_end - line_start == 3 &&
+    raw.code_unit_at(line_start) == 45 &&
+    raw.code_unit_at(line_start + 1) == 45 &&
+    raw.code_unit_at(line_start + 2) == 45 {
+      return raw.slice(0, line_start) + "\{key}: \{value}\n" + raw.slice(line_start, n)
+    }
+    if text_end - line_start > klen && raw.code_unit_at(line_start + klen) == 58 {
+      let mut matches = true
+      for j in 0..<klen {
+        if raw.code_unit_at(line_start + j) != key.code_unit_at(j) {
+          matches = false
+          break
+        }
+      }
+      if matches {
+        return raw.slice(0, line_start) + "\{key}: \{value}" + raw.slice(line_end, n)
+      }
+    }
+    if i < n {
+      i += 1
     }
   }
-  if !replaced && close > 0 {
-    arr_insert(lines, close, "\{key}: \{value}")
-  }
-  lines.join("\n")
+  raw
 }
 
 // --- arrays ------------------------------------------------------------------
