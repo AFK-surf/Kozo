@@ -877,7 +877,9 @@ fn leading_island(bar : view::View, root : view::View, app : App, mobile_retry :
     let a = chrome_alpha(v, app)
     v.alpha(a).points(fn() { app.chrome.get() })
     // The drawer slides over where this island is: it steps aside (never glass over glass).
-    v.show(fn() { !app.drawer.get() }, fn(slot : view::View) -> Unit {
+    // On desktop, unmount once faded out (`chrome=false`) so writing frames pay zero chrome traversal cost
+    // (on phones keep its slot so the adjacent top-bar sync capsule never shifts horizontally).
+    v.show(fn() { !app.drawer.get() && (bar.window_w() < 760.0 || app.chrome.get() || a() > 0.001) }, fn(slot : view::View) -> Unit {
       <lg::BarPillGroup in={slot} label="Documents">
         <lg::Button flat ghost height={lg::button_h} pad_x={7.0} label="Documents" on_press=>{ app.drawer.toggle() }>
           <lg::Icon kind={.Sidebar} size={16.0} />
@@ -896,43 +898,51 @@ fn trailing_island(bar : view::View, root : view::View, app : App) -> Unit {
     let a = chrome_alpha(v, app)
     v.alpha(a).points(fn() { app.chrome.get() })
     // Where the drawer would reach it (a narrow window), it steps aside too.
-    v.show(fn() { !app.drawer.get() || v.window_w() >= 760.0 }, fn(slot : view::View) -> Unit {
-      ignore(lg::BarPillGroup(slot, label="Writing", children=fn(g : view::View) -> Unit {
-        <lg::Button in={g} flat ghost height={lg::button_h} pad_x={7.0} label="Commands" on_press=>{
-          app.palette.set(true)
-          app.palette_at.set(0)
-          app.palette_query.set("")
-          app.palette_query.focus()
-        }>
-        <lg::Icon kind={.Search} size={15.0} />
-        </lg::Button>
-        let want_split = fn() -> Bool { canvas_width(app, g.window_w()) >= split_min_w }
-        let split_shown = signals::signal(signals::untracked(want_split))
-        g.reacts(at_start=false, want_split, fn(on : Bool) -> Unit {
-          view::transition(within=g, fn() { split_shown.set(on) })
-        })
-        g.show(fn() { split_shown.get() }, fn(sp : view::View) -> Unit {
-          sp.shrink(0.0)
-          ignore(lg::Button(
-            sp,
-            label_by=fn() { if app.split.get() { "Close split view" } else { "Split view" } },
-            on_press=fn() { app.toggle_split() },
-            flat=true,
-            ghost=true,
-            height=lg::button_h,
-            pad_x=7.0,
-            children=fn(c : view::View) -> Unit {
-              ignore(icons::icon_node(c, "panel-right", size=16.0, ink=fn() {
-                if app.split.get() { lg::colors_in(c).accent } else { lg::colors_in(c).content }
-              }))
-            },
-          ))
-        }, along_row=true)
-        typography_button(g, root, app)
-        share_button(g, root, app)
-        document_button(g, root, app)
-      }))
-    }, at_once=true)
+    // Unmount once faded out (unless a popover is open) so writing frames skip chrome glass/button walks.
+    v.show(
+      fn() {
+        (!app.drawer.get() || v.window_w() >= 760.0) &&
+        (app.chrome.get() || a() > 0.001 || app.typography.get() || app.sharing.get() || app.doc_menu.get())
+      },
+      fn(slot : view::View) -> Unit {
+        ignore(lg::BarPillGroup(slot, label="Writing", children=fn(g : view::View) -> Unit {
+          <lg::Button in={g} flat ghost height={lg::button_h} pad_x={7.0} label="Commands" on_press=>{
+            app.palette.set(true)
+            app.palette_at.set(0)
+            app.palette_query.set("")
+            app.palette_query.focus()
+          }>
+          <lg::Icon kind={.Search} size={15.0} />
+          </lg::Button>
+          let want_split = fn() -> Bool { canvas_width(app, g.window_w()) >= split_min_w }
+          let split_shown = signals::signal(signals::untracked(want_split))
+          g.reacts(at_start=false, want_split, fn(on : Bool) -> Unit {
+            view::transition(within=g, fn() { split_shown.set(on) })
+          })
+          g.show(fn() { split_shown.get() }, fn(sp : view::View) -> Unit {
+            sp.shrink(0.0)
+            ignore(lg::Button(
+              sp,
+              label_by=fn() { if app.split.get() { "Close split view" } else { "Split view" } },
+              on_press=fn() { app.toggle_split() },
+              flat=true,
+              ghost=true,
+              height=lg::button_h,
+              pad_x=7.0,
+              children=fn(c : view::View) -> Unit {
+                ignore(icons::icon_node(c, "panel-right", size=16.0, ink=fn() {
+                  if app.split.get() { lg::colors_in(c).accent } else { lg::colors_in(c).content }
+                }))
+              },
+            ))
+          }, along_row=true)
+          typography_button(g, root, app)
+          share_button(g, root, app)
+          document_button(g, root, app)
+        }))
+      },
+      at_once=true,
+    )
   })
 }
 
@@ -974,7 +984,7 @@ fn status_corner_body(c : view::View, app : App, fixed_pane : Option[Pane]) -> U
   .gap(8.0)
   .align_items(view::Along::Middle)
   let a = chrome_alpha(c, app)
-  c.show(fn() { !is_long_save_status(get_pane().save.get()) }, fn(wc_slot : view::View) -> Unit {
+  c.show(fn() { !is_long_save_status(get_pane().save.get()) && (app.chrome.get() || a() > 0.001) }, fn(wc_slot : view::View) -> Unit {
     wc_slot.points(false)
     wc_slot.box(fn(wc : view::View) -> Unit {
       wc

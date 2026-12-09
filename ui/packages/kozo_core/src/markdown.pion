@@ -25,6 +25,18 @@ enum Start {
 }
 
 pub fn parse(source : String) -> Document {
+  let blocks : Array[SourcedBlock] = []
+  let frontmatter = parse_into(source, fn(block, raw) { blocks.push(SourcedBlock::{ block, raw }) }, fn(leading) {
+    blocks[0] = SourcedBlock::{ block: blocks[0].block, raw: leading + blocks[0].raw }
+  })
+  Document::{ frontmatter, blocks }
+}
+
+fn parse_into(
+  source : String,
+  emit : (Block, String) -> Unit,
+  prepend_first_raw : (String) -> Unit,
+) -> Option[Frontmatter] {
   let all = split_lines(source)
   let (frontmatter, body_at) = take_frontmatter(source, all)
   let mut first = body_at
@@ -32,18 +44,17 @@ pub fn parse(source : String) -> Document {
     first += 1
   }
   let leading = raw_of(source, all, body_at, first)
-  let blocks : Array[SourcedBlock] = []
   if first == all.length() {
     if leading != "" {
-      blocks.push(SourcedBlock::{ block: Block::Paragraph(""), raw: leading })
+      emit(Block::Paragraph(""), leading)
     }
   } else {
-    read_blocks(source, all, first, blocks)
+    read_blocks_into(source, all, first, emit)
     if leading != "" {
-      blocks[0] = SourcedBlock::{ block: blocks[0].block, raw: leading + blocks[0].raw }
+      prepend_first_raw(leading)
     }
   }
-  Document::{ frontmatter, blocks }
+  frontmatter
 }
 
 // --- lines -------------------------------------------------------------------
@@ -293,7 +304,7 @@ let empty_lines : Array[Line] = []
 
 ///| Reads blocks from `at` (never a blank line) to the end. `columns` is the content column of each list item the
 ///| next line could be nested in, innermost first.
-fn read_blocks(source : String, lines : Array[Line], at : Int, out : Array[SourcedBlock]) -> Unit {
+fn read_blocks_into(source : String, lines : Array[Line], at : Int, emit : (Block, String) -> Unit) -> Unit {
   let mut i = at
   let mut columns : Array[Int] = empty_cols
   let n = lines.length()
@@ -321,40 +332,54 @@ fn read_blocks(source : String, lines : Array[Line], at : Int, out : Array[Sourc
         while j < n && lines[j].text.starts_with(">") {
           j += 1
         }
-        let sb = StringBuilder::new()
-        for k in i..<j {
-          if k > i {
-            sb.write_string("\n")
+        let body = if j == i + 1 {
+          unquoted(first)
+        } else {
+          let sb = StringBuilder::new()
+          for k in i..<j {
+            if k > i {
+              sb.write_string("\n")
+            }
+            sb.write_string(unquoted(lines[k]))
           }
-          sb.write_string(unquoted(lines[k]))
+          sb.to_string()
         }
         i = j
-        Block::Blockquote(sb.to_string())
+        Block::Blockquote(body)
       }
       Start::Item(width, content, kind, number, text) => {
-        let parents : Array[Int] = []
-        for c in columns {
-          if parents.length() > 0 || c <= width {
-            parents.push(c)
-          }
-        }
         let mut j = i + 1
         while j < n && continues(lines[j], true) {
           j += 1
         }
-        let sb = StringBuilder::new()
-        sb.write_string(text)
-        for k in (i + 1)..<j {
-          sb.write_string("\n")
-          sb.write_string(trim_start(lines[k].text))
+        let t = if j == i + 1 {
+          text
+        } else {
+          let sb = StringBuilder::new()
+          sb.write_string(text)
+          for k in (i + 1)..<j {
+            sb.write_string("\n")
+            sb.write_string(trim_start(lines[k].text))
+          }
+          sb.to_string()
         }
         i = j
-        next_columns = [content]
-        for p in parents {
-          next_columns.push(p)
+        let indent = if columns.is_empty() {
+          next_columns = [content]
+          0
+        } else {
+          let parents : Array[Int] = []
+          for c in columns {
+            if parents.length() > 0 || c <= width {
+              parents.push(c)
+            }
+          }
+          next_columns = [content]
+          for p in parents {
+            next_columns.push(p)
+          }
+          parents.length()
         }
-        let indent = parents.length()
-        let t = sb.to_string()
         match kind {
           0 => Block::BulletItem(indent, t)
           1 => Block::CheckItem(indent, false, t)
@@ -398,19 +423,22 @@ fn read_blocks(source : String, lines : Array[Line], at : Int, out : Array[Sourc
         }
       }
     }
-    let body_end = i
     while i < n && is_blank(lines[i]) {
       i += 1
     }
-    ignore(body_end)
-    out.push(SourcedBlock::{ block, raw: raw_of(source, lines, start_at, i) })
+    emit(block, raw_of(source, lines, start_at, i))
     columns = next_columns
   }
 }
 
 ///| `rest` is where the lines after `line` start (for a table's delimiter row).
 fn start(line : Line, lines : Array[Line], rest : Int, columns : Array[Int]) -> Start {
-  let (width, text) = unindent(line.text)
+  let raw_t = line.text
+  let (width, text) = if raw_t.length() > 0 && raw_t.code_unit_at(0) != 32 && raw_t.code_unit_at(0) != 9 {
+    (0, raw_t)
+  } else {
+    unindent(raw_t)
+  }
   // Four columns are indented code, unless they nest under a list item.
   let nested = columns.length() > 0 && width < columns[0] + 4
   if !(width < 4 || nested) {
@@ -679,7 +707,7 @@ fn is_tag(text : String) -> Bool {
 }
 
 fn is_table(text : String, lines : Array[Line], rest : Int) -> Bool {
-  if rest >= lines.length() || !text.contains("|") {
+  if rest >= lines.length() || lines[rest].text.length() == 0 || !text.contains("|") {
     return false
   }
   let marks = trim(lines[rest].text)

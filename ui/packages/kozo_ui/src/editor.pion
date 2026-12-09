@@ -66,11 +66,15 @@ struct U16Span {
   mark : Bool
 }
 
+let empty_words_sets : Array[ui::WordsSet] = []
+
 struct ParsedSpans {
   mode : Int
   shown : String
   total_u16 : Int
   marks_u16 : Int
+  uses_theme : Bool
+  has_style : Bool
   spans : Array[U16Span]
 }
 
@@ -100,7 +104,7 @@ fn utf16_advance(s : String, byte_at : Int, u16_at : Int, target : Int) -> (Int,
 fn parse_u16_spans(mode : Int, shown : String) -> ParsedSpans {
   if mode == 1 {
     let (_, total_u16) = utf16_advance(shown, 0, 0, shown.length())
-    return ParsedSpans::{ mode, shown, total_u16, marks_u16: 0, spans: [] }
+    return ParsedSpans::{ mode, shown, total_u16, marks_u16: 0, uses_theme: false, has_style: true, spans: [] }
   }
   let marks = if mode == 3 { kozo_core::heading_marks_length(shown) } else { 0 }
   let mut bi = 0
@@ -116,11 +120,19 @@ fn parse_u16_spans(mode : Int, shown : String) -> ParsedSpans {
   let words = if marks == 0 { shown } else { shown.slice(marks, shown.length()) }
   let raw = kozo_core::inline_spans(words)
   let spans : Array[U16Span] = []
+  let mut uses_theme = marks_u16 > 0
+  let mut has_style = marks_u16 > 0
   for sp in raw {
     let (fb, fu) = utf16_advance(shown, bi, ui, marks + sp.from)
     let (tb, tu) = utf16_advance(shown, fb, fu, marks + sp.to)
     bi = tb
     ui = tu
+    if sp.mark || sp.link || sp.code {
+      uses_theme = true
+    }
+    if sp.bold || sp.italic || sp.code || sp.strike || sp.link || sp.mark {
+      has_style = true
+    }
     spans.push(U16Span::{
       from: fu,
       to: tu,
@@ -132,13 +144,14 @@ fn parse_u16_spans(mode : Int, shown : String) -> ParsedSpans {
       mark: sp.mark,
     })
   }
-  ParsedSpans::{ mode, shown, total_u16: ui, marks_u16, spans }
+  ParsedSpans::{ mode, shown, total_u16: ui, marks_u16, uses_theme, has_style, spans }
 }
 
 ///| The stretches of a block's words set apart from the rest, for its `ui::doc_block`: inline marks faint, bold, italic,
 ///| code, struck words, links; and the whole in the preset's face.
 ///| Parsed spans (and their UTF-16 offsets) are cached independently of theme/font so theme/font switches never re-scan
-///| inline Markdown; final `WordsSet` arrays are cached by `(theme, font, kind, level, checked, shown)`.
+///| inline Markdown; theme is only subscribed when a block actually has theme-colored spans, and plain Sans blocks
+///| return `empty_words_sets` so Invar uses its cached plain `shape()` fast path.
 fn sets_of(app : App, b : signals::Signal[kozo_core::EditBlock]) -> (String) -> Array[ui::WordsSet] {
   sets_of_pane(app, fn() { pane_font(app, app.left) }, b)
 }
@@ -150,12 +163,11 @@ fn sets_of_pane(
 ) -> (String) -> Array[ui::WordsSet] {
   let last_key : signals::Ref[Int] = signals::ref_new(-1)
   let last_shown : signals::Ref[String] = signals::ref_new("")
-  let last : signals::Ref[Array[ui::WordsSet]] = signals::ref_new([])
+  let last : signals::Ref[Array[ui::WordsSet]] = signals::ref_new(empty_words_sets)
   let cached_spans : signals::Ref[ParsedSpans] = signals::ref_new(
-    ParsedSpans::{ mode: 0, shown: "", total_u16: 0, marks_u16: 0, spans: [] },
+    ParsedSpans::{ mode: 0, shown: "", total_u16: 0, marks_u16: 0, uses_theme: false, has_style: false, spans: [] },
   )
   fn(shown : String) -> Array[ui::WordsSet] {
-    let theme = app.theme.get()
     let font = font_of()
     let block = b.get().block
     let checked = match block {
@@ -165,10 +177,6 @@ fn sets_of_pane(
     let level = match block {
       kozo_core::Block::Heading(l, _) => l
       _ => 0
-    }
-    let key = theme_key(theme) * 100000 + font_key(font) * 10000 + block_kind(block) * 100 + level * 10 + (if checked { 1 } else { 0 })
-    if key == last_key.v && shown == last_shown.v {
-      return last.v
     }
     let mode = match block {
       kozo_core::Block::CodeBlock(_, _) | kozo_core::Block::RawBlock => 1
@@ -181,6 +189,13 @@ fn sets_of_pane(
       let p = parse_u16_spans(mode, shown)
       cached_spans.v = p
       p
+    }
+    let needs_theme = parsed.uses_theme || checked
+    let theme = if needs_theme { app.theme.get() } else { kozo_core::PaperTheme::Light }
+    let tkey = if needs_theme { theme_key(theme) } else { 3 }
+    let key = tkey * 100000 + font_key(font) * 10000 + block_kind(block) * 100 + level * 10 + (if checked { 1 } else { 0 })
+    if key == last_key.v && shown == last_shown.v {
+      return last.v
     }
     let out = sets_from_parsed(paper_of(theme), type_of(font), block, checked, parsed)
     last_key.v = key
@@ -230,19 +245,22 @@ fn sets_from_parsed(
   checked : Bool,
   parsed : ParsedSpans,
 ) -> Array[ui::WordsSet] {
-  let out : Array[ui::WordsSet] = []
   if parsed.mode == 1 {
-    out.push(ui::WordsSet::{
-      from: 0,
-      to: parsed.total_u16,
-      weight: 0,
-      style: hostapi::style_mono,
-      color: 0L,
-      ground: 0L,
-      strike: false,
-      leads: false,
-    })
-    return out
+    if parsed.total_u16 == 0 {
+      return empty_words_sets
+    }
+    return [
+      ui::WordsSet::{
+        from: 0,
+        to: parsed.total_u16,
+        weight: 0,
+        style: hostapi::style_mono,
+        color: 0L,
+        ground: 0L,
+        strike: false,
+        leads: false,
+      },
+    ]
   }
   let base_style = if block_is_mono(block, t) {
     hostapi::style_mono
@@ -252,6 +270,12 @@ fn sets_from_parsed(
   } else {
     0
   }
+  // Fast path: plain text in Sans (no style, no marks, not checked) needs zero WordsSets so Invar
+  // stays on its cached plain `shape()` path instead of scanning `shape_set()`.
+  if base_style == 0 && !checked && !parsed.has_style {
+    return empty_words_sets
+  }
+  let out : Array[ui::WordsSet] = []
   if parsed.marks_u16 > 0 {
     out.push(ui::WordsSet::{
       from: 0,
@@ -282,18 +306,24 @@ fn sets_from_parsed(
     } else {
       0L
     }
+    let weight = if sp.bold { 700 } else { 0 }
+    let ground = if sp.code && !sp.mark { paper.well } else { 0L }
+    let strike = sp.strike || checked
+    if weight == 0 && style == 0 && color == 0L && ground == 0L && !strike {
+      continue
+    }
     out.push(ui::WordsSet::{
       from: sp.from,
       to: sp.to,
-      weight: if sp.bold { 700 } else { 0 },
+      weight,
       style,
       color,
-      ground: if sp.code && !sp.mark { paper.well } else { 0L },
-      strike: sp.strike || checked,
+      ground,
+      strike,
       leads: false,
     })
   }
-  out
+  if out.is_empty() { empty_words_sets } else { out }
 }
 
 ///| How far under what covers the page's top a block brought into sight stands (ListPlace::bring's `offset`).
