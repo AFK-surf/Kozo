@@ -390,6 +390,17 @@ pub fn build_page_for(
       }
       None => fn() { col_pad_sig.get() }
     }
+    let init_f = signals::untracked(fn() { pane_font(app, pane) })
+    let font_even = signals::signal(init_f)
+    let font_odd = signals::signal(init_f)
+    sheet.reacts(
+      fn() { pane_font(app, pane) },
+      fn(f : kozo_core::FontPreset) -> Unit {
+        font_even.set(f)
+        font_odd.set(f)
+      },
+      at_start=false,
+    )
     pane.doc_node.v = Some(sheet.id())
     sheet.on_leaving(fn() {
       if pane.doc_node.v == Some(sheet.id()) {
@@ -409,7 +420,7 @@ pub fn build_page_for(
       fn(slot : view::View, rk : Int) -> Unit {
         let id = pane.block_id_of_row(rk)
         match pane.block_signal(id) {
-          Some(b) => block_view(slot, app, pane, col_pad, b)
+          Some(b) => block_view(slot, app, pane, col_pad, if (id & 1) == 0 { font_even } else { font_odd }, b)
           None => ()
         }
       },
@@ -501,12 +512,10 @@ fn block_view(
   app : App,
   pane : Pane,
   col_pad : () -> Double,
+  f_sig : signals::Signal[kozo_core::FontPreset],
   b : signals::Signal[kozo_core::EditBlock],
 ) -> Unit {
   let id = b.untracked().id
-  // Isolate font reads to 1 subscription per block so `pane.doc_font` / `app.font` never fans out >= 64 subscribers.
-  let f_sig = signals::signal(signals::untracked(fn() { pane_font(app, pane) }))
-  slot.reacts(fn() { pane_font(app, pane) }, fn(f : kozo_core::FontPreset) -> Unit { f_sig.set(f) }, at_start=false)
   let shape = block_shape(b.untracked().block)
   let tracked = match shape {
     1 => marker_list_block(slot, app, pane, col_pad, f_sig, b)
@@ -584,10 +593,7 @@ fn doc_words_in(
     font_size=fn() { block_font_size(b.get().block, type_of(f_sig.get())) },
     line=fn() { block_line_height(b.get().block, type_of(f_sig.get())) },
     placeholder=fn() { placeholder },
-    colors=fn() {
-      let p = paper_of(app.theme.get())
-      (if soft { p.soft } else { p.ink }, p.faint, p.accent)
-    },
+    colors=fn() { paper_colors(app.theme.get(), soft) },
   ))
   w.fills_across(true)
 }
@@ -616,7 +622,7 @@ fn doc_model_for(app : App, pane : Pane) -> ui::DocModel {
     }
   }
   ui::DocModel::new(
-    block_keys=fn() { pane.doc_keys.get() },
+    block_keys=fn() { pane.get_doc_keys() },
     block_text=fn(k : String) { pane.key_text(k) },
     selection=fn() { pane.doc_sel.get() },
     on_select=fn(s : ui::DocSelection) {

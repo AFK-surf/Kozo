@@ -2,16 +2,17 @@
 ///| the shared corpus in `spec/markdown-golden/` (`spec/README.md` is the contract). Every line goes to exactly one
 ///| block, so `parse(md).serialize() == md` for any text.
 
-///| Flat parallel arrays of source lines: `[starts[i], ends[i])` byte slice with its line feed, `texts[i]` without it
-///| (nor the `\r` of a CRLF). Avoids allocating a heap struct per line.
+///| Flat parallel byte-offset arrays of source lines: `[starts[i], ends[i])` includes the trailing line feed, while
+///| `[starts[i], text_ends[i])` omits it (and the `\r` of a CRLF). Avoids slicing every line up front.
 struct Lines {
+  source : String
   starts : Array[Int]
   ends : Array[Int]
-  texts : Array[String]
+  text_ends : Array[Int]
 }
 
 fn Lines::length(self : Lines) -> Int {
-  self.texts.length()
+  self.starts.length()
 }
 
 ///| What the first line of a block says it is.
@@ -47,9 +48,9 @@ fn parse_into(
   prepend_first_raw : (Int, Int) -> Unit,
 ) -> Option[Frontmatter] {
   let all = split_lines(source)
-  let (frontmatter, body_at) = take_frontmatter(source, all)
+  let (frontmatter, body_at) = take_frontmatter(all)
   let mut first = body_at
-  while first < all.length() && is_blank(all.texts[first]) {
+  while first < all.length() && line_is_blank(all, first) {
     first += 1
   }
   let (lead_from, lead_to) = raw_bounds(all, body_at, first)
@@ -68,32 +69,30 @@ fn parse_into(
 
 // --- lines -------------------------------------------------------------------
 
-///| Split after every line feed, keeping its byte range (a CRLF splits after its LF).
+///| Split after every line feed, keeping only byte ranges (a CRLF splits after its LF).
 fn split_lines(source : String) -> Lines {
   let starts : Array[Int] = []
   let ends : Array[Int] = []
-  let texts : Array[String] = []
+  let text_ends : Array[Int] = []
   let n = source.length()
   let mut start = 0
   let mut i = 0
   while i < n {
     if source.code_unit_at(i) == 10 {
       let text_end = if i > start && source.code_unit_at(i - 1) == 13 { i - 1 } else { i }
-      let text = if start == text_end { "" } else { source.slice(start, text_end) }
       starts.push(start)
       ends.push(i + 1)
-      texts.push(text)
+      text_ends.push(text_end)
       start = i + 1
     }
     i += 1
   }
   if start < n {
-    let text = if start == 0 { source } else { source.slice(start, n) }
     starts.push(start)
     ends.push(n)
-    texts.push(text)
+    text_ends.push(n)
   }
-  Lines::{ starts, ends, texts }
+  Lines::{ source, starts, ends, text_ends }
 }
 
 fn raw_bounds(lines : Lines, from : Int, to : Int) -> (Int, Int) {
@@ -114,9 +113,13 @@ fn raw_slice(source : String, a : Int, b : Int) -> String {
   }
 }
 
-fn raw_of(source : String, lines : Lines, from : Int, to : Int) -> String {
+fn raw_of(lines : Lines, from : Int, to : Int) -> String {
   let (a, b) = raw_bounds(lines, from, to)
-  raw_slice(source, a, b)
+  raw_slice(lines.source, a, b)
+}
+
+fn line_text(lines : Lines, i : Int) -> String {
+  raw_slice(lines.source, lines.starts[i], lines.text_ends[i])
 }
 
 fn text_of(lines : Lines, from : Int, to : Int) -> String {
@@ -124,28 +127,45 @@ fn text_of(lines : Lines, from : Int, to : Int) -> String {
     return ""
   }
   if to == from + 1 {
-    return lines.texts[from]
+    return raw_slice(lines.source, lines.starts[from], lines.text_ends[from])
   }
   let sb = StringBuilder::new()
   for i in from..<to {
     if i > from {
       sb.write_string("\n")
     }
-    sb.write_string(lines.texts[i])
+    sb.write_string(raw_slice(lines.source, lines.starts[i], lines.text_ends[i]))
   }
   sb.to_string()
 }
 
-fn is_blank(s : String) -> Bool {
-  let n = s.length()
-  let mut i = 0
-  while i < n {
+fn is_blank_range(s : String, a : Int, b : Int) -> Bool {
+  let mut i = a
+  while i < b {
     if !is_space(s.code_unit_at(i)) {
       return false
     }
     i += 1
   }
   true
+}
+
+fn line_is_blank(lines : Lines, i : Int) -> Bool {
+  let a = lines.starts[i]
+  let b = lines.text_ends[i]
+  if a >= b {
+    return true
+  }
+  is_blank_range(lines.source, a, b)
+}
+
+fn line_is_dashes(lines : Lines, i : Int) -> Bool {
+  let a = lines.starts[i]
+  let b = lines.text_ends[i]
+  b - a == 3 &&
+  lines.source.code_unit_at(a) == 45 &&
+  lines.source.code_unit_at(a + 1) == 45 &&
+  lines.source.code_unit_at(a + 2) == 45
 }
 
 fn is_space(c : Int) -> Bool {
@@ -170,24 +190,34 @@ pub fn trim(s : String) -> String {
   trim_slice(s, 0, s.length())
 }
 
-fn trim_start(s : String) -> String {
-  let mut a = 0
-  while a < s.length() && is_space(s.code_unit_at(a)) {
+fn trim_start_slice(s : String, from : Int, to : Int) -> String {
+  let mut a = from
+  while a < to && is_space(s.code_unit_at(a)) {
     a += 1
   }
-  if a == 0 { s } else if a >= s.length() { "" } else { s.slice(a, s.length()) }
+  raw_slice(s, a, to)
+}
+
+fn trim_start(s : String) -> String {
+  trim_start_slice(s, 0, s.length())
 }
 
 fn drop_start(s : String, n : Int) -> String {
   if n <= 0 { s } else if n >= s.length() { "" } else { s.slice(n, s.length()) }
 }
 
-///| The width of the leading whitespace (a tab counts as 4) and the rest.
-fn unindent(text : String) -> (Int, String) {
+///| Leading whitespace width (a tab counts as 4) and byte index of first non-space/tab in `s[a..<b]`.
+fn unindent_range(s : String, a : Int, b : Int) -> (Int, Int) {
+  if a < b {
+    let c0 = s.code_unit_at(a)
+    if c0 != 32 && c0 != 9 {
+      return (0, a)
+    }
+  }
   let mut width = 0
-  let mut i = 0
-  while i < text.length() {
-    let c = text.code_unit_at(i)
+  let mut i = a
+  while i < b {
+    let c = s.code_unit_at(i)
     if c == 32 {
       width += 1
     } else if c == 9 {
@@ -197,16 +227,62 @@ fn unindent(text : String) -> (Int, String) {
     }
     i += 1
   }
-  (width, drop_start(text, i))
+  (width, i)
 }
 
-///| How many `c` begin `text`, and the rest.
-fn run_length(text : String, c : Int) -> (Int, String) {
-  let mut i = 0
-  while i < text.length() && text.code_unit_at(i) == c {
+fn contains_byte_range(s : String, a : Int, b : Int, target : Int) -> Bool {
+  let mut i = a
+  while i < b {
+    if s.code_unit_at(i) == target {
+      return true
+    }
     i += 1
   }
-  (i, drop_start(text, i))
+  false
+}
+
+fn contains_str_range(s : String, a : Int, b : Int, pat : String) -> Bool {
+  let plen = pat.length()
+  if plen == 0 {
+    return true
+  }
+  if b - a < plen {
+    return false
+  }
+  let p0 = pat.code_unit_at(0)
+  let limit = b - plen
+  let mut i = a
+  while i <= limit {
+    if s.code_unit_at(i) == p0 {
+      let mut ok = true
+      let mut j = 1
+      while j < plen {
+        if s.code_unit_at(i + j) != pat.code_unit_at(j) {
+          ok = false
+          break
+        }
+        j += 1
+      }
+      if ok {
+        return true
+      }
+    }
+    i += 1
+  }
+  false
+}
+
+fn starts_with_range(s : String, a : Int, b : Int, pat : String) -> Bool {
+  let plen = pat.length()
+  if b - a < plen {
+    return false
+  }
+  for j in 0..<plen {
+    if s.code_unit_at(a + j) != pat.code_unit_at(j) {
+      return false
+    }
+  }
+  true
 }
 
 ///| `(before, after)` around the first `sep`.
@@ -247,50 +323,31 @@ pub fn ascii_upper(s : String) -> String {
   sb.to_string()
 }
 
-fn all_of(s : String, allowed : String) -> Bool {
-  let n = s.length()
-  let m = allowed.length()
-  for i in 0..<n {
-    let c = s.code_unit_at(i)
-    let mut ok = false
-    for j in 0..<m {
-      if allowed.code_unit_at(j) == c {
-        ok = true
-        break
-      }
-    }
-    if !ok {
-      return false
-    }
-  }
-  true
-}
-
 // --- frontmatter -------------------------------------------------------------
 
 ///| The frontmatter, if the file opens with one, and where the body starts.
-fn take_frontmatter(source : String, all : Lines) -> (Option[Frontmatter], Int) {
+fn take_frontmatter(all : Lines) -> (Option[Frontmatter], Int) {
   let n = all.length()
-  if n == 0 || all.texts[0] != "---" {
+  if n == 0 || !line_is_dashes(all, 0) {
     return (None, 0)
   }
   let mut close = 1
-  while close < n && all.texts[close] != "---" {
+  while close < n && !line_is_dashes(all, close) {
     close += 1
   }
   if close == n {
     return (None, 0)
   }
   let mut body = close + 1
-  while body < n && is_blank(all.texts[body]) {
+  while body < n && line_is_blank(all, body) {
     body += 1
   }
-  (Some(read_frontmatter(all.texts, 1, close, raw_of(source, all, 0, body))), body)
+  (Some(read_frontmatter(all, 1, close, raw_of(all, 0, body))), body)
 }
 
-fn field_value(texts : Array[String], from : Int, to : Int, key : String) -> Option[String] {
+fn field_value(lines : Lines, from : Int, to : Int, key : String) -> Option[String] {
   for i in from..<to {
-    match split_once(texts[i], ":") {
+    match split_once(line_text(lines, i), ":") {
       Some((k, v)) => if k == key { return Some(trim(v)) }
       None => ()
     }
@@ -298,9 +355,9 @@ fn field_value(texts : Array[String], from : Int, to : Int, key : String) -> Opt
   None
 }
 
-fn read_frontmatter(texts : Array[String], from : Int, to : Int, raw : String) -> Frontmatter {
+fn read_frontmatter(lines : Lines, from : Int, to : Int, raw : String) -> Frontmatter {
   let scalar = fn(key : String) -> Option[String] {
-    match field_value(texts, from, to, key) {
+    match field_value(lines, from, to, key) {
       Some(v) => Some(unquote(v))
       None => None
     }
@@ -309,7 +366,7 @@ fn read_frontmatter(texts : Array[String], from : Int, to : Int, raw : String) -
     Some(name) => FontPreset::of_name(name)
     None => None
   }
-  let tags = match field_value(texts, from, to, "tags") {
+  let tags = match field_value(lines, from, to, "tags") {
     Some(v) => flow_list(v)
     None => []
   }
@@ -340,121 +397,58 @@ fn flow_list(value : String) -> Array[String] {
 // --- blocks ------------------------------------------------------------------
 
 let empty_cols : Array[Int] = []
-let empty_lines : Lines = Lines::{ starts: [], ends: [], texts: [] }
+
+///| Fast check: whether `c0` could begin any non-paragraph block syntax (other than a pipe table).
+fn is_block_starter_byte(c0 : Int) -> Bool {
+  c0 == 35 || // #
+  c0 == 45 || // -
+  c0 == 42 || // *
+  c0 == 43 || // +
+  c0 == 95 || // _
+  c0 == 96 || // `
+  c0 == 126 || // ~
+  c0 == 62 || // >
+  c0 == 33 || // !
+  c0 == 36 || // $
+  c0 == 60 || // <
+  c0 == 91 || // [
+  (c0 >= 48 && c0 <= 57) // 0-9
+}
 
 ///| Reads blocks from `at` (never a blank line) to the end. `columns` is the content column of each list item the
 ///| next line could be nested in, innermost first.
 fn read_blocks_into(lines : Lines, at : Int, emit : (Block, Int, Int) -> Unit) -> Unit {
-  let texts = lines.texts
+  let src = lines.source
+  let starts = lines.starts
+  let text_ends = lines.text_ends
+  let n = starts.length()
   let mut i = at
   let mut columns : Array[Int] = empty_cols
-  let n = texts.length()
   while i < n {
-    let first = texts[i]
+    let a = starts[i]
+    let b = text_ends[i]
     let start_at = i
     let mut next_columns : Array[Int] = empty_cols
-    let block = match start(first, lines, i + 1, columns) {
-      Start::Single(b) => {
+    let (width, ca) = unindent_range(src, a, b)
+    let nested = columns.length() > 0 && width < columns[0] + 4
+    let block = if !(width < 4 || nested) {
+      let mut j = i
+      while j < n && !line_is_blank(lines, j) {
+        j += 1
+      }
+      i = j
+      Block::RawBlock
+    } else if ca < b && !is_block_starter_byte(src.code_unit_at(ca)) && !is_table_range(src, ca, b, lines, i + 1) {
+      // Fast path: plain prose line (skips Start enum and all syntax checks).
+      if i + 1 >= n || line_is_blank(lines, i + 1) {
         i += 1
-        b
-      }
-      Start::Fence(c, length, lang) => {
+        Block::Paragraph(raw_slice(src, a, b))
+      } else {
         let mut j = i + 1
-        while j < n && !closes(texts[j], c, length) {
+        while j < n && continues_range(src, starts[j], text_ends[j], false) {
           j += 1
         }
-        let code = text_of(lines, i + 1, j)
-        i = if j < n { j + 1 } else { j }
-        Block::CodeBlock(lang, code)
-      }
-      Start::Quote => {
-        // The first line always: an indented `>` starts a quote too.
-        let mut j = i + 1
-        while j < n && texts[j].starts_with(">") {
-          j += 1
-        }
-        let body = if j == i + 1 {
-          unquoted(first)
-        } else {
-          let sb = StringBuilder::new()
-          for k in i..<j {
-            if k > i {
-              sb.write_string("\n")
-            }
-            sb.write_string(unquoted(texts[k]))
-          }
-          sb.to_string()
-        }
-        i = j
-        Block::Blockquote(body)
-      }
-      Start::Item(width, content, kind, number, text) => {
-        let mut j = i + 1
-        while j < n && continues(texts[j], true) {
-          j += 1
-        }
-        let t = if j == i + 1 {
-          text
-        } else {
-          let sb = StringBuilder::new()
-          sb.write_string(text)
-          for k in (i + 1)..<j {
-            sb.write_string("\n")
-            sb.write_string(trim_start(texts[k]))
-          }
-          sb.to_string()
-        }
-        i = j
-        let indent = if columns.is_empty() {
-          next_columns = [content]
-          0
-        } else {
-          let parents : Array[Int] = []
-          for c in columns {
-            if parents.length() > 0 || c <= width {
-              parents.push(c)
-            }
-          }
-          next_columns = [content]
-          for p in parents {
-            next_columns.push(p)
-          }
-          parents.length()
-        }
-        match kind {
-          0 => Block::BulletItem(indent, t)
-          1 => Block::CheckItem(indent, false, t)
-          2 => Block::CheckItem(indent, true, t)
-          _ => Block::OrderedItem(indent, number, t)
-        }
-      }
-      Start::RawUntil(until) => {
-        let after_first = drop_start(trim(first), 2)
-        if after_first.contains(until) {
-          i += 1
-        } else {
-          let mut j = i + 1
-          while j < n && !texts[j].contains(until) {
-            j += 1
-          }
-          i = if j < n { j + 1 } else { j }
-        }
-        Block::RawBlock
-      }
-      Start::RawRun => {
-        let mut j = i
-        while j < n && !is_blank(texts[j]) {
-          j += 1
-        }
-        i = j
-        Block::RawBlock
-      }
-      Start::Text => {
-        let mut j = i + 1
-        while j < n && continues(texts[j], false) {
-          j += 1
-        }
-        if j < n && is_setext(texts[j]) {
+        if j < n && is_setext_range(src, starts[j], text_ends[j]) {
           i = j + 1
           Block::RawBlock
         } else {
@@ -463,8 +457,149 @@ fn read_blocks_into(lines : Lines, at : Int, emit : (Block, Int, Int) -> Unit) -
           Block::Paragraph(t)
         }
       }
+    } else if ca < b && src.code_unit_at(ca) == 35 {
+      match heading_range(src, ca, b) {
+        Some(h) => {
+          i += 1
+          h
+        }
+        None => {
+          let mut j = i + 1
+          while j < n && continues_range(src, starts[j], text_ends[j], false) {
+            j += 1
+          }
+          if j < n && is_setext_range(src, starts[j], text_ends[j]) {
+            i = j + 1
+            Block::RawBlock
+          } else {
+            let t = text_of(lines, i, j)
+            i = j
+            Block::Paragraph(t)
+          }
+        }
+      }
+    } else {
+      match start_range(src, ca, b, width, lines, i + 1) {
+        Start::Single(blk) => {
+          i += 1
+          blk
+        }
+        Start::Fence(c, length, lang) => {
+          let mut j = i + 1
+          while j < n && !closes_range(src, starts[j], text_ends[j], c, length) {
+            j += 1
+          }
+          let code = text_of(lines, i + 1, j)
+          i = if j < n { j + 1 } else { j }
+          Block::CodeBlock(lang, code)
+        }
+        Start::Quote => {
+          // The first line always: an indented `>` starts a quote too.
+          let mut j = i + 1
+          while j < n && starts[j] < text_ends[j] && src.code_unit_at(starts[j]) == 62 {
+            j += 1
+          }
+          let body = if j == i + 1 {
+            unquoted_range(src, a, b)
+          } else {
+            let sb = StringBuilder::new()
+            for k in i..<j {
+              if k > i {
+                sb.write_string("\n")
+              }
+              sb.write_string(unquoted_range(src, starts[k], text_ends[k]))
+            }
+            sb.to_string()
+          }
+          i = j
+          Block::Blockquote(body)
+        }
+        Start::Item(item_width, content, kind, number, text) => {
+          let mut j = i + 1
+          while j < n && continues_range(src, starts[j], text_ends[j], true) {
+            j += 1
+          }
+          let t = if j == i + 1 {
+            text
+          } else {
+            let sb = StringBuilder::new()
+            sb.write_string(text)
+            for k in (i + 1)..<j {
+              sb.write_string("\n")
+              sb.write_string(trim_start_slice(src, starts[k], text_ends[k]))
+            }
+            sb.to_string()
+          }
+          i = j
+          let indent = if columns.is_empty() {
+            next_columns = [content]
+            0
+          } else {
+            let parents : Array[Int] = []
+            for c in columns {
+              if parents.length() > 0 || c <= item_width {
+                parents.push(c)
+              }
+            }
+            next_columns = [content]
+            for p in parents {
+              next_columns.push(p)
+            }
+            parents.length()
+          }
+          match kind {
+            0 => Block::BulletItem(indent, t)
+            1 => Block::CheckItem(indent, false, t)
+            2 => Block::CheckItem(indent, true, t)
+            _ => Block::OrderedItem(indent, number, t)
+          }
+        }
+        Start::RawUntil(until) => {
+          let mut ta = a
+          let mut tb = b
+          while ta < tb && is_space(src.code_unit_at(ta)) {
+            ta += 1
+          }
+          while tb > ta && is_space(src.code_unit_at(tb - 1)) {
+            tb -= 1
+          }
+          let after_a = if ta + 2 < tb { ta + 2 } else { tb }
+          if contains_str_range(src, after_a, tb, until) {
+            i += 1
+          } else {
+            let mut j = i + 1
+            while j < n && !contains_str_range(src, starts[j], text_ends[j], until) {
+              j += 1
+            }
+            i = if j < n { j + 1 } else { j }
+          }
+          Block::RawBlock
+        }
+        Start::RawRun => {
+          let mut j = i
+          while j < n && !line_is_blank(lines, j) {
+            j += 1
+          }
+          i = j
+          Block::RawBlock
+        }
+        Start::Text => {
+          let mut j = i + 1
+          while j < n && continues_range(src, starts[j], text_ends[j], false) {
+            j += 1
+          }
+          if j < n && is_setext_range(src, starts[j], text_ends[j]) {
+            i = j + 1
+            Block::RawBlock
+          } else {
+            let t = text_of(lines, i, j)
+            i = j
+            Block::Paragraph(t)
+          }
+        }
+      }
     }
-    while i < n && is_blank(texts[i]) {
+    while i < n && line_is_blank(lines, i) {
       i += 1
     }
     let (rf, rt) = raw_bounds(lines, start_at, i)
@@ -473,125 +608,174 @@ fn read_blocks_into(lines : Lines, at : Int, emit : (Block, Int, Int) -> Unit) -
   }
 }
 
-///| `rest` is where the lines after `raw_t` start (for a table's delimiter row).
-fn start(raw_t : String, lines : Lines, rest : Int, columns : Array[Int]) -> Start {
-  let (width, text) = if raw_t.length() > 0 && raw_t.code_unit_at(0) != 32 && raw_t.code_unit_at(0) != 9 {
-    (0, raw_t)
-  } else {
-    unindent(raw_t)
-  }
-  // Four columns are indented code, unless they nest under a list item.
-  let nested = columns.length() > 0 && width < columns[0] + 4
-  if !(width < 4 || nested) {
-    return Start::RawRun
-  }
-  match fence(text) {
+///| Classify an unindented line `src[a..<b]` whose indentation was `width` (< 4 or nested).
+fn start_range(src : String, a : Int, b : Int, width : Int, lines : Lines, rest : Int) -> Start {
+  match fence_range(src, a, b) {
     Some(s) => return s
     None => ()
   }
-  match heading(text) {
-    Some(s) => return s
+  match heading_range(src, a, b) {
+    Some(h) => return Start::Single(h)
     None => ()
   }
-  if is_divider(text) {
+  if is_divider_range(src, a, b) {
     return Start::Single(Block::Divider)
   }
-  match item(text, width) {
+  match item_range(src, a, b, width) {
     Some(s) => return s
     None => ()
   }
-  match media(text) {
-    Some(b) => return Start::Single(b)
+  match media_range(src, a, b) {
+    Some(blk) => return Start::Single(blk)
     None => ()
   }
-  match raw(text, lines, rest) {
+  match raw_range(src, a, b, lines, rest) {
     Some(s) => return s
     None => ()
   }
-  if text.starts_with(">") { Start::Quote } else { Start::Text }
+  if a < b && src.code_unit_at(a) == 62 { Start::Quote } else { Start::Text }
 }
 
-///| Whether a line carries on the paragraph or list item before it.
-fn continues(raw_t : String, in_item : Bool) -> Bool {
-  if is_blank(raw_t) || is_setext(raw_t) {
+///| Whether a line `src[a..<b]` carries on the paragraph or list item before it (zero allocations).
+fn continues_range(src : String, a : Int, b : Int, in_item : Bool) -> Bool {
+  if is_blank_range(src, a, b) || is_setext_range(src, a, b) {
     return false
   }
-  let (width, text) = unindent(raw_t)
-  match start(text, empty_lines, 0, empty_cols) {
-    // Outside a list only an item numbered 1 interrupts (CommonMark 5.3), as prose often wraps onto a number.
-    Start::Item(_, _, kind, number, _) => kind == 3 && number != 1 && !in_item
-    Start::Text => true
-    Start::Single(Block::Image(_, _)) | Start::Single(Block::Video(_, _)) => true
-    // Indented code cannot interrupt.
-    _ => width >= 4
+  let (width, ca) = unindent_range(src, a, b)
+  if ca >= b {
+    return true
   }
+  let c0 = src.code_unit_at(ca)
+  if !is_block_starter_byte(c0) {
+    return true
+  }
+  if is_fence_range(src, ca, b) || is_heading_range(src, ca, b) || is_divider_range(src, ca, b) {
+    return width >= 4
+  }
+  match item_kind_number_range(src, ca, b) {
+    // Outside a list only an item numbered 1 interrupts (CommonMark 5.3), as prose often wraps onto a number.
+    Some((kind, number)) => return kind == 3 && number != 1 && !in_item
+    None => ()
+  }
+  if c0 == 33 && is_media_range(src, ca, b) {
+    return true
+  }
+  if is_raw_no_table_range(src, ca, b) || c0 == 62 {
+    return width >= 4
+  }
+  true
 }
 
-fn fence(text : String) -> Option[Start] {
-  if text.length() < 3 {
+fn is_fence_range(src : String, a : Int, b : Int) -> Bool {
+  if b - a < 3 {
+    return false
+  }
+  let c = src.code_unit_at(a)
+  if c != 96 && c != 126 {
+    return false
+  }
+  let mut i = a
+  while i < b && src.code_unit_at(i) == c {
+    i += 1
+  }
+  let length = i - a
+  if length < 3 {
+    return false
+  }
+  !(c == 96 && contains_byte_range(src, i, b, 96))
+}
+
+fn fence_range(src : String, a : Int, b : Int) -> Option[Start] {
+  if b - a < 3 {
     return None
   }
-  let c = text.code_unit_at(0)
+  let c = src.code_unit_at(a)
   if c != 96 && c != 126 {
     return None
   }
-  let (length, info) = run_length(text, c)
-  let inline_code = c == 96 && info.contains("`")
-  if length >= 3 && !inline_code {
-    let words = trim(info).split(" ")
-    let lang = if words.length() > 0 { words[0] } else { "" }
-    return Some(Start::Fence(c, length, lang))
+  let mut i = a
+  while i < b && src.code_unit_at(i) == c {
+    i += 1
   }
-  None
+  let length = i - a
+  if length < 3 || (c == 96 && contains_byte_range(src, i, b, 96)) {
+    return None
+  }
+  let mut ia = i
+  let mut ib = b
+  while ia < ib && is_space(src.code_unit_at(ia)) {
+    ia += 1
+  }
+  while ib > ia && is_space(src.code_unit_at(ib - 1)) {
+    ib -= 1
+  }
+  let mut sp = ia
+  while sp < ib && src.code_unit_at(sp) != 32 {
+    sp += 1
+  }
+  let lang = raw_slice(src, ia, sp)
+  Some(Start::Fence(c, length, lang))
 }
 
-fn closes(raw_t : String, c : Int, length : Int) -> Bool {
-  let (width, text) = unindent(raw_t)
-  if width >= 4 || text.length() < length || text.code_unit_at(0) != c {
+fn closes_range(src : String, a : Int, b : Int, c : Int, length : Int) -> Bool {
+  let (width, ca) = unindent_range(src, a, b)
+  if width >= 4 || b - ca < length || src.code_unit_at(ca) != c {
     return false
   }
-  let (count, rest) = run_length(text, c)
-  count >= length && trim(rest) == ""
+  let mut i = ca
+  while i < b && src.code_unit_at(i) == c {
+    i += 1
+  }
+  i - ca >= length && is_blank_range(src, i, b)
 }
 
-fn heading(text : String) -> Option[Start] {
-  let n = text.length()
-  if n == 0 || text.code_unit_at(0) != 35 {
+fn is_heading_range(src : String, a : Int, b : Int) -> Bool {
+  if a >= b || src.code_unit_at(a) != 35 {
+    return false
+  }
+  let mut level = 1
+  while a + level < b && level <= 6 && src.code_unit_at(a + level) == 35 {
+    level += 1
+  }
+  level <= 6 && (a + level == b || src.code_unit_at(a + level) == 32)
+}
+
+fn heading_range(src : String, a : Int, b : Int) -> Option[Block] {
+  if a >= b || src.code_unit_at(a) != 35 {
     return None
   }
   let mut level = 1
-  while level < n && level <= 6 && text.code_unit_at(level) == 35 {
+  while a + level < b && level <= 6 && src.code_unit_at(a + level) == 35 {
     level += 1
   }
-  if level > 6 || (level < n && text.code_unit_at(level) != 32) {
+  if level > 6 || (a + level < b && src.code_unit_at(a + level) != 32) {
     return None
   }
-  let mut a = level
-  let mut b = n
-  while a < b && is_space(text.code_unit_at(a)) {
-    a += 1
+  let mut ta = a + level
+  let mut tb = b
+  while ta < tb && is_space(src.code_unit_at(ta)) {
+    ta += 1
   }
-  while b > a && is_space(text.code_unit_at(b - 1)) {
-    b -= 1
+  while tb > ta && is_space(src.code_unit_at(tb - 1)) {
+    tb -= 1
   }
-  let mut end = b
-  while end > a && text.code_unit_at(end - 1) == 35 {
+  let mut end = tb
+  while end > ta && src.code_unit_at(end - 1) == 35 {
     end -= 1
   }
-  if end < b && (end == a || text.code_unit_at(end - 1) == 32) {
-    Some(Start::Single(Block::Heading(level, trim_slice(text, a, end))))
+  if end < tb && (end == ta || src.code_unit_at(end - 1) == 32) {
+    Some(Block::Heading(level, trim_slice(src, ta, end)))
   } else {
-    Some(Start::Single(Block::Heading(level, if a == b { "" } else { text.slice(a, b) })))
+    Some(Block::Heading(level, raw_slice(src, ta, tb)))
   }
 }
 
-fn is_divider(text : String) -> Bool {
-  let n = text.length()
+fn is_divider_range(src : String, a : Int, b : Int) -> Bool {
   let mut kind = 0
   let mut count = 0
-  let mut i = 0
-  while i < n {
-    let c = text.code_unit_at(i)
+  let mut i = a
+  while i < b {
+    let c = src.code_unit_at(i)
     if c != 32 && c != 9 {
       if kind == 0 {
         if c != 45 && c != 42 && c != 95 {
@@ -610,25 +794,25 @@ fn is_divider(text : String) -> Bool {
   count >= 3
 }
 
-fn is_setext(text : String) -> Bool {
-  let mut a = 0
-  let mut b = text.length()
-  while a < b && is_space(text.code_unit_at(a)) {
-    a += 1
+fn is_setext_range(src : String, a : Int, b : Int) -> Bool {
+  let mut ta = a
+  let mut tb = b
+  while ta < tb && is_space(src.code_unit_at(ta)) {
+    ta += 1
   }
-  while b > a && is_space(text.code_unit_at(b - 1)) {
-    b -= 1
+  while tb > ta && is_space(src.code_unit_at(tb - 1)) {
+    tb -= 1
   }
-  if a >= b {
+  if ta >= tb {
     return false
   }
-  let kind = text.code_unit_at(a)
+  let kind = src.code_unit_at(ta)
   if kind != 61 && kind != 45 {
     return false
   }
-  let mut i = a + 1
-  while i < b {
-    if text.code_unit_at(i) != kind {
+  let mut i = ta + 1
+  while i < tb {
+    if src.code_unit_at(i) != kind {
       return false
     }
     i += 1
@@ -636,40 +820,34 @@ fn is_setext(text : String) -> Bool {
   true
 }
 
-fn item(text : String, width : Int) -> Option[Start] {
-  let n = text.length()
-  if n >= 2 && text.code_unit_at(1) == 32 {
-    let c0 = text.code_unit_at(0)
+fn item_kind_number_range(src : String, a : Int, b : Int) -> Option[(Int, Int)] {
+  let n = b - a
+  if n >= 2 && src.code_unit_at(a + 1) == 32 {
+    let c0 = src.code_unit_at(a)
     if c0 == 45 || c0 == 42 || c0 == 43 {
-      let content = width + 2
-      if n >= 6 && text.code_unit_at(2) == 91 && text.code_unit_at(4) == 93 && text.code_unit_at(5) == 32 {
-        let mid = text.code_unit_at(3)
+      if n >= 6 && src.code_unit_at(a + 2) == 91 && src.code_unit_at(a + 4) == 93 && src.code_unit_at(a + 5) == 32 {
+        let mid = src.code_unit_at(a + 3)
         if mid == 32 {
-          return Some(Start::Item(width, content, 1, 0, drop_start(text, 6)))
+          return Some((1, 0))
         }
         if mid == 120 || mid == 88 {
-          return Some(Start::Item(width, content, 2, 0, drop_start(text, 6)))
+          return Some((2, 0))
         }
       }
-      return Some(Start::Item(width, content, 0, 0, trim_slice(text, 2, n)))
+      return Some((0, 0))
     }
   }
-  ordered_item(text, width)
-}
-
-fn ordered_item(text : String, width : Int) -> Option[Start] {
-  let n = text.length()
   if n < 3 {
     return None
   }
-  let c0 = text.code_unit_at(0)
+  let c0 = src.code_unit_at(a)
   if c0 < 48 || c0 > 57 {
     return None
   }
   let mut i = 0
   let mut number = 0
   while i < n {
-    let c = text.code_unit_at(i)
+    let c = src.code_unit_at(a + i)
     if c >= 48 && c <= 57 {
       if i >= 9 {
         return None
@@ -683,11 +861,65 @@ fn ordered_item(text : String, width : Int) -> Option[Start] {
   if i == 0 || i + 1 >= n {
     return None
   }
-  let sep = text.code_unit_at(i)
-  if (sep != 46 && sep != 41) || text.code_unit_at(i + 1) != 32 {
+  let sep = src.code_unit_at(a + i)
+  if (sep != 46 && sep != 41) || src.code_unit_at(a + i + 1) != 32 {
     return None
   }
-  Some(Start::Item(width, width + i + 2, 3, number, trim_slice(text, i + 2, n)))
+  Some((3, number))
+}
+
+fn item_range(src : String, a : Int, b : Int, width : Int) -> Option[Start] {
+  let n = b - a
+  if n >= 2 && src.code_unit_at(a + 1) == 32 {
+    let c0 = src.code_unit_at(a)
+    if c0 == 45 || c0 == 42 || c0 == 43 {
+      let content = width + 2
+      if n >= 6 && src.code_unit_at(a + 2) == 91 && src.code_unit_at(a + 4) == 93 && src.code_unit_at(a + 5) == 32 {
+        let mid = src.code_unit_at(a + 3)
+        if mid == 32 {
+          return Some(Start::Item(width, content, 1, 0, raw_slice(src, a + 6, b)))
+        }
+        if mid == 120 || mid == 88 {
+          return Some(Start::Item(width, content, 2, 0, raw_slice(src, a + 6, b)))
+        }
+      }
+      return Some(Start::Item(width, content, 0, 0, trim_slice(src, a + 2, b)))
+    }
+  }
+  ordered_item_range(src, a, b, width)
+}
+
+fn ordered_item_range(src : String, a : Int, b : Int, width : Int) -> Option[Start] {
+  let n = b - a
+  if n < 3 {
+    return None
+  }
+  let c0 = src.code_unit_at(a)
+  if c0 < 48 || c0 > 57 {
+    return None
+  }
+  let mut i = 0
+  let mut number = 0
+  while i < n {
+    let c = src.code_unit_at(a + i)
+    if c >= 48 && c <= 57 {
+      if i >= 9 {
+        return None
+      }
+      number = number * 10 + (c - 48)
+      i += 1
+    } else {
+      break
+    }
+  }
+  if i == 0 || i + 1 >= n {
+    return None
+  }
+  let sep = src.code_unit_at(a + i)
+  if (sep != 46 && sep != 41) || src.code_unit_at(a + i + 1) != 32 {
+    return None
+  }
+  Some(Start::Item(width, width + i + 2, 3, number, trim_slice(src, a + i + 2, b)))
 }
 
 let video_extensions : Array[String] = [".mp4", ".m4v", ".mov", ".webm"]
@@ -703,56 +935,100 @@ pub fn is_video_src(src : String) -> Bool {
   false
 }
 
-///| `![alt](src)` and nothing else on the line.
-fn media(text : String) -> Option[Block] {
-  let mut a = 0
-  let n = text.length()
-  while a < n && is_space(text.code_unit_at(a)) {
-    a += 1
-  }
-  if a + 1 >= n || text.code_unit_at(a) != 33 || text.code_unit_at(a + 1) != 91 {
-    return None
-  }
-  let t = trim(text)
-  let (alt, rest) = match split_once(drop_start(t, 2), "](") {
-    Some(p) => p
-    None => return None
-  }
-  let (src, after) = match split_once(rest, ")") {
-    Some(p) => p
-    None => return None
-  }
-  if after != "" || src.contains(" ") {
-    return None
-  }
-  Some(if is_video_src(src) { Block::Video(alt, src) } else { Block::Image(alt, src) })
+fn is_media_range(src : String, a : Int, b : Int) -> Bool {
+  media_range(src, a, b) is Some(_)
 }
 
-fn raw(text : String, lines : Lines, rest : Int) -> Option[Start] {
-  if text.length() == 0 {
+///| `![alt](src)` and nothing else on the line.
+fn media_range(src : String, a : Int, b : Int) -> Option[Block] {
+  let mut ta = a
+  let mut tb = b
+  while ta < tb && is_space(src.code_unit_at(ta)) {
+    ta += 1
+  }
+  if ta + 1 >= tb || src.code_unit_at(ta) != 33 || src.code_unit_at(ta + 1) != 91 {
     return None
   }
-  let c0 = text.code_unit_at(0)
-  if c0 == 36 && text.starts_with("$$") {
+  while tb > ta && is_space(src.code_unit_at(tb - 1)) {
+    tb -= 1
+  }
+  if tb <= ta + 4 || src.code_unit_at(tb - 1) != 41 {
+    return None
+  }
+  // Find first `](` after `![`.
+  let mut mid = -1
+  let mut i = ta + 2
+  while i + 1 < tb {
+    if src.code_unit_at(i) == 93 && src.code_unit_at(i + 1) == 40 {
+      mid = i
+      break
+    }
+    i += 1
+  }
+  if mid < 0 {
+    return None
+  }
+  // Find first `)` after `](`; it must be the last byte `tb - 1` and `src` must have no space.
+  let src_start = mid + 2
+  let mut close = -1
+  let mut j = src_start
+  while j < tb {
+    let c = src.code_unit_at(j)
+    if c == 41 {
+      close = j
+      break
+    }
+    if c == 32 {
+      return None
+    }
+    j += 1
+  }
+  if close != tb - 1 {
+    return None
+  }
+  let alt = raw_slice(src, ta + 2, mid)
+  let url = raw_slice(src, src_start, close)
+  Some(if is_video_src(url) { Block::Video(alt, url) } else { Block::Image(alt, url) })
+}
+
+fn is_raw_no_table_range(src : String, a : Int, b : Int) -> Bool {
+  if a >= b {
+    return false
+  }
+  let c0 = src.code_unit_at(a)
+  if c0 == 36 {
+    return starts_with_range(src, a, b, "$$")
+  }
+  if c0 == 60 {
+    return starts_with_range(src, a, b, "<!--") || is_tag_range(src, a + 1, b)
+  }
+  c0 == 91 && contains_str_range(src, a, b, "]: ")
+}
+
+fn raw_range(src : String, a : Int, b : Int, lines : Lines, rest : Int) -> Option[Start] {
+  if a >= b {
+    return None
+  }
+  let c0 = src.code_unit_at(a)
+  if c0 == 36 && starts_with_range(src, a, b, "$$") {
     return Some(Start::RawUntil("$$"))
   }
   if c0 == 60 {
-    if text.starts_with("<!--") {
+    if starts_with_range(src, a, b, "<!--") {
       return Some(Start::RawUntil("-->"))
     }
-    return if is_tag(drop_start(text, 1)) { Some(Start::RawRun) } else { None }
+    return if is_tag_range(src, a + 1, b) { Some(Start::RawRun) } else { None }
   }
-  let definition = c0 == 91 && text.contains("]: ")
-  if definition || is_table(text, lines, rest) { Some(Start::RawRun) } else { None }
+  let definition = c0 == 91 && contains_str_range(src, a, b, "]: ")
+  if definition || is_table_range(src, a, b, lines, rest) { Some(Start::RawRun) } else { None }
 }
 
 ///| After `<`: a tag, not an autolink such as `<https://example.com>`.
-fn is_tag(text : String) -> Bool {
-  let n = text.length()
-  let mut i = if n > 0 && text.code_unit_at(0) == 47 { 1 } else { 0 }
+fn is_tag_range(src : String, a : Int, b : Int) -> Bool {
+  let mut i = if a < b && src.code_unit_at(a) == 47 { a + 1 } else { a }
   let start = i
-  while i < n {
-    let c = text.code_unit_at(i)
+  while i < b {
+    let c = src.code_unit_at(i)
     if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 {
       i += 1
     } else {
@@ -762,27 +1038,53 @@ fn is_tag(text : String) -> Bool {
   if i == start {
     return false
   }
-  if i == n {
+  if i == b {
     return true
   }
-  let next = text.code_unit_at(i)
+  let next = src.code_unit_at(i)
   next == 32 || next == 62 || next == 47
 }
 
-fn is_table(text : String, lines : Lines, rest : Int) -> Bool {
-  if rest >= lines.length() || lines.texts[rest].length() == 0 || !text.contains("|") {
+fn is_table_range(src : String, a : Int, b : Int, lines : Lines, rest : Int) -> Bool {
+  if rest >= lines.length() {
     return false
   }
-  let marks = trim(lines.texts[rest])
-  marks.contains("|") && marks.contains("-") && all_of(marks, "|-: \t")
+  let ra = lines.starts[rest]
+  let rb = lines.text_ends[rest]
+  if ra >= rb || !contains_byte_range(src, a, b, 124) {
+    return false
+  }
+  let mut ta = ra
+  let mut tb = rb
+  while ta < tb && is_space(src.code_unit_at(ta)) {
+    ta += 1
+  }
+  while tb > ta && is_space(src.code_unit_at(tb - 1)) {
+    tb -= 1
+  }
+  let mut has_pipe = false
+  let mut has_dash = false
+  let mut i = ta
+  while i < tb {
+    let c = src.code_unit_at(i)
+    if c == 124 {
+      has_pipe = true
+    } else if c == 45 {
+      has_dash = true
+    } else if c != 58 && c != 32 && c != 9 {
+      return false
+    }
+    i += 1
+  }
+  has_pipe && has_dash
 }
 
-fn unquoted(text : String) -> String {
-  if text.starts_with("> ") {
-    drop_start(text, 2)
-  } else if text.starts_with(">") {
-    drop_start(text, 1)
+fn unquoted_range(src : String, a : Int, b : Int) -> String {
+  if a + 1 < b && src.code_unit_at(a) == 62 && src.code_unit_at(a + 1) == 32 {
+    raw_slice(src, a + 2, b)
+  } else if a < b && src.code_unit_at(a) == 62 {
+    raw_slice(src, a + 1, b)
   } else {
-    text
+    raw_slice(src, a, b)
   }
 }
