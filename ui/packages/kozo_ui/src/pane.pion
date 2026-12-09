@@ -13,7 +13,10 @@ pub struct Pane {
   pub ids : signals::Signal[Array[Int]]
   pub block_of : Map[Int, signals::Signal[kozo_core::EditBlock]]
   pub prev_kind_of : Map[Int, signals::Signal[Int]]
-  word_of : Map[Int, (String, Int)]
+  word_counts : Array[Int]
+  rekey_of : Map[Int, Int]
+  row_key_to_id : Map[Int, Int]
+  next_row_key : signals::Ref[Int]
   at_hint : Map[Int, Int]
   synced_blocks_ver : signals::Ref[Int]
   synced_load_ver : signals::Ref[Int]
@@ -50,7 +53,10 @@ pub fn Pane::new(index : Int) -> Pane {
     ids: signals::signal([], same=fn(a, b) { a == b }),
     block_of: Map::new(),
     prev_kind_of: Map::new(),
-    word_of: Map::new(),
+    word_counts: [],
+    rekey_of: Map::new(),
+    row_key_to_id: Map::new(),
+    next_row_key: signals::ref_new(0),
     at_hint: Map::new(),
     synced_blocks_ver: signals::ref_new(-1),
     synced_load_ver: signals::ref_new(-1),
@@ -118,7 +124,56 @@ pub fn Pane::is_empty(self : Pane) -> Bool {
   self.meta.get() is None && self.entry.v is None && self.opening.v == "" && self.words.get() == 0
 }
 
-pub fn Pane::index_of(self : Pane, id : Int) -> Int {
+///| The `scrolls_window` row key for block `id`: `id` itself unless its shape changed while mounted (lazy negative key).
+pub fn Pane::row_key(self : Pane, id : Int) -> Int {
+  if self.rekey_of.length() == 0 {
+    id
+  } else {
+    match self.rekey_of.get(id) {
+      Some(rk) => rk
+      None => id
+    }
+  }
+}
+
+///| Translates a `scrolls_window` row key back to its `EditBlock.id`.
+pub fn Pane::block_id_of_row(self : Pane, rk : Int) -> Int {
+  if rk >= 0 {
+    rk
+  } else {
+    match self.row_key_to_id.get(rk) {
+      Some(id) => id
+      None => rk
+    }
+  }
+}
+
+fn Pane::bump_row_key(self : Pane, id : Int) -> Int {
+  match self.rekey_of.get(id) {
+    Some(old_rk) => self.row_key_to_id.remove(old_rk)
+    None => ()
+  }
+  self.next_row_key.v -= 1
+  let rk = self.next_row_key.v
+  self.rekey_of.set(id, rk)
+  self.row_key_to_id.set(rk, id)
+  rk
+}
+
+fn Pane::forget_row_key(self : Pane, id : Int) -> Unit {
+  if self.rekey_of.length() > 0 {
+    match self.rekey_of.get(id) {
+      Some(rk) => {
+        self.rekey_of.remove(id)
+        self.row_key_to_id.remove(rk)
+      }
+      None => ()
+    }
+  }
+}
+
+pub fn Pane::index_of(self : Pane, raw_id : Int) -> Int {
+  let id = self.block_id_of_row(raw_id)
   let blocks = self.doc.blocks
   let n = blocks.length()
   if n == 0 {
@@ -156,7 +211,7 @@ pub fn Pane::bring_caret(self : Pane) -> Unit {
   if c.block >= 0 && c.block < self.doc.blocks.length() {
     let id = self.doc.blocks[c.block].id
     if !self.row_made(id) && !self.in_sight(id) {
-      self.page_place.bring(id, offset=page_bring_offset)
+      self.page_place.bring(self.row_key(id), offset=page_bring_offset)
     }
   }
 }
@@ -312,6 +367,58 @@ pub fn Pane::refresh_blocks(self : Pane) -> Unit {
   signals::batch(fn() { self.refresh_blocks_inner() })
 }
 
+fn wc_insert(a : Array[Int], at : Int, v : Int) -> Unit {
+  let n = a.length()
+  a.push(v)
+  let mut i = n
+  while i > at {
+    a[i] = a[i - 1]
+    i -= 1
+  }
+  a[at] = v
+}
+
+fn wc_remove(a : Array[Int], at : Int) -> Unit {
+  let last = a.length() - 1
+  for i in at..<last {
+    a[i] = a[i + 1]
+  }
+  ignore(a.pop())
+}
+
+fn Pane::sync_watched_block(self : Pane, b : kozo_core::EditBlock) -> (Bool, Bool) {
+  match self.block_of.get(b.id) {
+    Some(sig) => {
+      let old = sig.untracked()
+      if old != b {
+        let rekeyed = is_media(old.block) != is_media(b.block)
+        let shape_changed = block_shape(old.block) != block_shape(b.block)
+        if shape_changed {
+          ignore(self.bump_row_key(b.id))
+        }
+        sig.set(b)
+        (rekeyed, shape_changed)
+      } else {
+        (false, false)
+      }
+    }
+    None => (false, false)
+  }
+}
+
+fn Pane::finish_refresh(self : Pane, blocks : Array[kozo_core::EditBlock], blen : Int, bver : Int) -> Unit {
+  let next_font = self.doc.font()
+  let has_content = blen > 1 || (blen == 1 && blocks[0].text() != "")
+  if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
+    self.doc_font.set(next_font)
+  }
+  self.synced_blocks_ver.v = bver
+  self.synced_load_ver.v = self.doc.load_version
+  self.synced_blocks_len.v = blen
+  self.words.set(self.word_total.v)
+  self.rev.set(self.doc.version)
+}
+
 fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
   let blocks = self.doc.blocks
   let blen = blocks.length()
@@ -326,118 +433,237 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
     self.rev.set(self.doc.version)
     return
   }
+  let full_replace = self.synced_load_ver.v != self.doc.load_version
+  let was = self.ids.untracked()
+  let wlen = was.length()
   // Fast path 2: single block edited in place (same length & id, e.g. typing a character).
   let edited = self.doc.last_edited_block
-  if self.synced_load_ver.v == self.doc.load_version &&
+  if !full_replace &&
   self.synced_blocks_ver.v + 1 == bver &&
   self.synced_blocks_len.v == blen &&
   edited >= 0 &&
-  edited < blen {
+  edited < blen &&
+  wlen == blen &&
+  self.block_id_of_row(was[edited]) == blocks[edited].id {
     let b = blocks[edited]
-    let was = self.ids.untracked()
-    if was.length() == blen && was[edited] == b.id {
+    let mut rekeyed = false
+    let mut shape_changed = false
+    match self.block_of.get(b.id) {
+      Some(sig) => {
+        let old = sig.untracked()
+        if old != b {
+          rekeyed = is_media(old.block) != is_media(b.block)
+          shape_changed = block_shape(old.block) != block_shape(b.block)
+          if shape_changed {
+            ignore(self.bump_row_key(b.id))
+          }
+          sig.set(b)
+          if edited + 1 < blen {
+            let old_pk = block_prev_kind(old.block)
+            let new_pk = block_prev_kind(b.block)
+            if old_pk != new_pk {
+              self.update_prev_kind_if_watched(blocks[edited + 1].id, new_pk)
+            }
+          }
+        }
+      }
+      None => ()
+    }
+    if self.word_counts.length() == blen {
+      let nc = kozo_core::word_count(b.text())
+      let oc = self.word_counts[edited]
+      if oc != nc {
+        self.word_counts[edited] = nc
+        self.word_total.v = self.word_total.v - oc + nc
+      }
+    }
+    if shape_changed {
+      let next_ids = was.copy()
+      next_ids[edited] = self.row_key(b.id)
+      self.ids.set(next_ids)
+    }
+    if rekeyed {
+      self.doc_keys.set(self.keys_for(blocks))
+    }
+    self.finish_refresh(blocks, blen, bver)
+    return
+  }
+  // Fast path 3: single insertion (e.g. Enter split): O(1) word_count & watched-signal updates.
+  if !full_replace && blen == wlen + 1 && self.word_counts.length() == wlen {
+    let mut p = 0
+    while p < wlen && self.block_id_of_row(was[p]) == blocks[p].id {
+      p += 1
+    }
+    let mut s = p
+    while s < wlen && self.block_id_of_row(was[s]) == blocks[s + 1].id {
+      s += 1
+    }
+    if s == wlen {
+      self.at_hint.clear()
       let mut rekeyed = false
-      let mut old_text : Option[String] = None
-      match self.block_of.get(b.id) {
-        Some(sig) => {
-          let old = sig.untracked()
-          if old != b {
-            old_text = Some(old.text())
-            if is_media(old.block) != is_media(b.block) {
-              rekeyed = true
-            }
-            sig.set(b)
-            if edited + 1 < blen {
-              let old_pk = block_prev_kind(old.block)
-              let new_pk = block_prev_kind(b.block)
-              if old_pk != new_pk {
-                self.update_prev_kind_if_watched(blocks[edited + 1].id, new_pk)
-              }
-            }
-          }
-        }
-        None => ()
-      }
-      let words = b.text()
-      match self.word_of.get(b.id) {
-        Some((w, c)) if w == words => ()
-        Some((_, c)) => {
-          let nc = kozo_core::word_count(words)
-          self.word_of.set(b.id, (words, nc))
-          self.word_total.v = self.word_total.v - c + nc
-        }
-        None =>
-        match old_text {
-          Some(ot) => {
-            let oc = kozo_core::word_count(ot)
-            let nc = kozo_core::word_count(words)
-            self.word_of.set(b.id, (words, nc))
-            self.word_total.v = self.word_total.v - oc + nc
-          }
-          None => {
-            let mut total = 0
-            for blk in blocks {
-              total += kozo_core::word_count(blk.text())
-            }
-            self.word_of.set(b.id, (words, kozo_core::word_count(words)))
-            self.word_total.v = total
-          }
+      let mut prev_shape = false
+      let mut next_shape = false
+      if p > 0 {
+        let (rk, sc) = self.sync_watched_block(blocks[p - 1])
+        rekeyed = rekeyed || rk
+        prev_shape = sc
+        let nc = kozo_core::word_count(blocks[p - 1].text())
+        let oc = self.word_counts[p - 1]
+        if oc != nc {
+          self.word_counts[p - 1] = nc
+          self.word_total.v = self.word_total.v - oc + nc
         }
       }
-      if rekeyed {
+      if p + 1 < blen {
+        let (rk, sc) = self.sync_watched_block(blocks[p + 1])
+        rekeyed = rekeyed || rk
+        next_shape = sc
+        self.update_prev_kind_if_watched(blocks[p + 1].id, block_prev_kind(blocks[p].block))
+      }
+      let p_text = blocks[p].text()
+      let wc_p = if p_text == "" { 0 } else { kozo_core::word_count(p_text) }
+      wc_insert(self.word_counts, p, wc_p)
+      self.word_total.v += wc_p
+      let next_ids : Array[Int] = []
+      for i in 0..<p {
+        next_ids.push(was[i])
+      }
+      if prev_shape {
+        next_ids[p - 1] = self.row_key(blocks[p - 1].id)
+      }
+      next_ids.push(self.row_key(blocks[p].id))
+      for i in p..<wlen {
+        next_ids.push(was[i])
+      }
+      if next_shape {
+        next_ids[p + 1] = self.row_key(blocks[p + 1].id)
+      }
+      self.ids.set(next_ids)
+      let prev_keys = self.doc_keys.untracked()
+      if !rekeyed && prev_keys.length() == wlen && !is_media(blocks[p].block) {
+        let ks : Array[String] = []
+        for i in 0..<p {
+          ks.push(prev_keys[i])
+        }
+        ks.push(self.key(blocks[p].id))
+        for i in p..<wlen {
+          ks.push(prev_keys[i])
+        }
+        self.doc_keys.set(ks)
+      } else {
         self.doc_keys.set(self.keys_for(blocks))
       }
-      let next_font = self.doc.font()
-      let has_content = blen > 1 || (blen == 1 && blocks[0].text() != "")
-      if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
-        self.doc_font.set(next_font)
+      self.finish_refresh(blocks, blen, bver)
+      return
+    }
+  }
+  // Fast path 4: single removal (e.g. Backspace merge / forward delete): O(1) word_count & watched-signal updates.
+  if !full_replace && blen + 1 == wlen && self.word_counts.length() == wlen {
+    let mut p = 0
+    while p < blen && self.block_id_of_row(was[p]) == blocks[p].id {
+      p += 1
+    }
+    let mut s = p
+    while s < blen && self.block_id_of_row(was[s + 1]) == blocks[s].id {
+      s += 1
+    }
+    if s == blen {
+      self.at_hint.clear()
+      let removed_id = self.block_id_of_row(was[p])
+      self.block_of.remove(removed_id)
+      self.prev_kind_of.remove(removed_id)
+      self.rows_made.remove(removed_id)
+      self.forget_row_key(removed_id)
+      self.word_total.v -= self.word_counts[p]
+      wc_remove(self.word_counts, p)
+      let mut rekeyed = false
+      let mut prev_shape = false
+      let mut next_shape = false
+      if p > 0 {
+        let (rk, sc) = self.sync_watched_block(blocks[p - 1])
+        rekeyed = rekeyed || rk
+        prev_shape = sc
+        let nc = kozo_core::word_count(blocks[p - 1].text())
+        let oc = self.word_counts[p - 1]
+        if oc != nc {
+          self.word_counts[p - 1] = nc
+          self.word_total.v = self.word_total.v - oc + nc
+        }
       }
-      self.synced_blocks_ver.v = bver
-      self.words.set(self.word_total.v)
-      self.rev.set(self.doc.version)
+      if p < blen {
+        let (rk, sc) = self.sync_watched_block(blocks[p])
+        rekeyed = rekeyed || rk
+        next_shape = sc
+        let pk = if p > 0 { block_prev_kind(blocks[p - 1].block) } else { 0 }
+        self.update_prev_kind_if_watched(blocks[p].id, pk)
+        let nc = kozo_core::word_count(blocks[p].text())
+        let oc = self.word_counts[p]
+        if oc != nc {
+          self.word_counts[p] = nc
+          self.word_total.v = self.word_total.v - oc + nc
+        }
+      }
+      let next_ids : Array[Int] = []
+      for i in 0..<p {
+        next_ids.push(was[i])
+      }
+      if prev_shape {
+        next_ids[p - 1] = self.row_key(blocks[p - 1].id)
+      }
+      for i in (p + 1)..<wlen {
+        next_ids.push(was[i])
+      }
+      if next_shape {
+        next_ids[p] = self.row_key(blocks[p].id)
+      }
+      self.ids.set(next_ids)
+      let prev_keys = self.doc_keys.untracked()
+      if !rekeyed && prev_keys.length() == wlen {
+        let ks : Array[String] = []
+        for i in 0..<p {
+          ks.push(prev_keys[i])
+        }
+        for i in (p + 1)..<wlen {
+          ks.push(prev_keys[i])
+        }
+        self.doc_keys.set(ks)
+      } else {
+        self.doc_keys.set(self.keys_for(blocks))
+      }
+      self.finish_refresh(blocks, blen, bver)
       return
     }
   }
   let ids : Array[Int] = []
   let mut n = 0
-  let was = self.ids.untracked()
-  let mut moved = blen != was.length()
+  let mut moved = blen != wlen
   let mut rekeyed = false
   let mut prev_pk = 0
   let has_watched_blocks = self.block_of.length() > 0
   let has_watched_prev = self.prev_kind_of.length() > 0
   // Exact full document replacement (`load`/`swap_with`/`take_from`): clear stale maps in O(1)
-  // without populating 200-entry `at_hint`/`word_of` Maps.
-  let full_replace = self.synced_load_ver.v != self.doc.load_version
+  // and build flat `word_counts` without 200-entry Map allocations.
   if full_replace {
     self.block_of.clear()
     self.prev_kind_of.clear()
-    self.word_of.clear()
     self.at_hint.clear()
     self.rows_made.clear()
+    self.rekey_of.clear()
+    self.row_key_to_id.clear()
     moved = true
     rekeyed = true
   }
-  let has_word_cache = !full_replace && self.word_of.length() > 0
+  self.word_counts.clear()
   for i in 0..<blen {
     let b = blocks[i]
-    ids.push(b.id)
-    if !moved && was[i] != b.id {
-      moved = true
-    }
     if !full_replace {
       if has_watched_blocks {
-        match self.block_of.get(b.id) {
-          Some(sig) => {
-            let old = sig.untracked()
-            if old != b {
-              if is_media(old.block) != is_media(b.block) {
-                rekeyed = true
-              }
-              sig.set(b)
-            }
-          }
-          None => ()
+        let (rk, sc) = self.sync_watched_block(b)
+        if rk {
+          rekeyed = true
+        }
+        if sc {
+          moved = true
         }
       }
       if has_watched_prev {
@@ -445,87 +671,22 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
       }
       prev_pk = block_prev_kind(b.block)
     }
-    let words = b.text()
-    let count = if !has_word_cache {
-      kozo_core::word_count(words)
-    } else {
-      match self.word_of.get(b.id) {
-        Some((w, c)) if w == words => c
-        Some(_) => {
-          let c = kozo_core::word_count(words)
-          self.word_of.set(b.id, (words, c))
-          c
-        }
-        None => kozo_core::word_count(words)
-      }
+    let rk = self.row_key(b.id)
+    ids.push(rk)
+    if !moved && was[i] != rk {
+      moved = true
     }
+    let count = kozo_core::word_count(b.text())
+    self.word_counts.push(count)
     n += count
   }
   if moved {
-    let mut next_keys : Option[Array[String]] = None
     if !full_replace {
       self.at_hint.clear()
-      let wlen = was.length()
-      let prev_keys = self.doc_keys.untracked()
-      let mut pruned = false
-      if blen == wlen + 1 {
-        let mut p = 0
-        while p < wlen && was[p] == ids[p] {
-          p += 1
-        }
-        let mut s = p
-        while s < wlen && was[s] == ids[s + 1] {
-          s += 1
-        }
-        if s == wlen {
-          // Single insertion (e.g. Enter): no existing block was removed, so nothing to prune.
-          pruned = true
-          if !rekeyed && prev_keys.length() == wlen && !is_media(blocks[p].block) {
-            let ks : Array[String] = []
-            for i in 0..<p {
-              ks.push(prev_keys[i])
-            }
-            ks.push(self.key(blocks[p].id))
-            for i in p..<wlen {
-              ks.push(prev_keys[i])
-            }
-            next_keys = Some(ks)
-          }
-        }
-      } else if blen + 1 == wlen {
-        let mut p = 0
-        while p < blen && was[p] == ids[p] {
-          p += 1
-        }
-        let mut s = p
-        while s < blen && was[s + 1] == ids[s] {
-          s += 1
-        }
-        if s == blen {
-          // Single removal (e.g. Backspace merge): remove only that single ID in O(1).
-          let removed = was[p]
-          self.block_of.remove(removed)
-          self.prev_kind_of.remove(removed)
-          self.word_of.remove(removed)
-          self.rows_made.remove(removed)
-          pruned = true
-          if !rekeyed && prev_keys.length() == wlen {
-            let ks : Array[String] = []
-            for i in 0..<p {
-              ks.push(prev_keys[i])
-            }
-            for i in (p + 1)..<wlen {
-              ks.push(prev_keys[i])
-            }
-            next_keys = Some(ks)
-          }
-        }
-      }
-      if !pruned &&
-      (self.block_of.length() > 0 || self.prev_kind_of.length() > 0 || self.word_of.length() > 0 || self.rows_made.length() > 0) {
+      if self.block_of.length() > 0 || self.prev_kind_of.length() > 0 || self.rows_made.length() > 0 || self.rekey_of.length() > 0 {
         let keep : Map[Int, Bool] = Map::new()
-        for id in ids {
-          keep.set(id, true)
+        for b in blocks {
+          keep.set(b.id, true)
         }
         for id in self.block_of.keys() {
           if !keep.contains(id) {
@@ -537,35 +698,23 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
             self.prev_kind_of.remove(id)
           }
         }
-        for id in self.word_of.keys() {
-          if !keep.contains(id) {
-            self.word_of.remove(id)
-          }
-        }
         for id in self.rows_made.keys() {
           if !keep.contains(id) {
             self.rows_made.remove(id)
           }
         }
+        for id in self.rekey_of.keys() {
+          if !keep.contains(id) {
+            self.forget_row_key(id)
+          }
+        }
       }
     }
     self.ids.set(ids)
-    match next_keys {
-      Some(ks) => self.doc_keys.set(ks)
-      None => self.doc_keys.set(self.keys_for(blocks))
-    }
+    self.doc_keys.set(self.keys_for(blocks))
   } else if rekeyed {
     self.doc_keys.set(self.keys_for(blocks))
   }
-  let next_font = self.doc.font()
-  let has_content = blen > 1 || (blen == 1 && blocks[0].text() != "")
-  if next_font != self.doc_font.untracked() && (next_font is Some(_) || has_content) {
-    self.doc_font.set(next_font)
-  }
-  self.synced_blocks_ver.v = bver
-  self.synced_load_ver.v = self.doc.load_version
-  self.synced_blocks_len.v = blen
   self.word_total.v = n
-  self.words.set(n)
-  self.rev.set(self.doc.version)
+  self.finish_refresh(blocks, blen, bver)
 }

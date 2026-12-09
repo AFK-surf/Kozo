@@ -377,7 +377,8 @@ pub fn build_page_for(parent : view::View, app : App, pane : Pane, top : Double)
     ignore(sheet.scrolls_window(
       pane.page_scroll,
       fn() { pane.ids.get() },
-      fn(slot : view::View, id : Int) -> Unit {
+      fn(slot : view::View, rk : Int) -> Unit {
+        let id = pane.block_id_of_row(rk)
         slot.align_items(view::Along::Middle)
         match pane.block_signal(id) {
           Some(b) => block_view(slot, app, pane, side, b)
@@ -482,10 +483,24 @@ fn block_view(
     let s = side()
     (s, space_before_kind(f_sig.get(), pane.prev_kind(id), b.get().block), s, 0.0)
   })
-  let cur_v : signals::Ref[Option[view::View]] = signals::ref_new(None)
+  let shape = block_shape(b.untracked().block)
+  let v = slot.box(fn(v : view::View) -> Unit {
+    pane.rows_made.set(id, v)
+    v.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
+    match shape {
+      0 => text_block(v, app, pane, f_sig, b)
+      1 => marker_list_block(v, app, pane, f_sig, b)
+      2 => check_list_block(v, app, pane, f_sig, b)
+      3 => quote_block(v, app, pane, f_sig, b)
+      4 => code_block(v, app, pane, f_sig, b)
+      5 => divider_block(v, app, pane, id)
+      6 => media_block(v, app, pane, f_sig, b)
+      _ => raw_block(v, app, pane, f_sig, b)
+    }
+  })
   slot.on_leaving(fn() {
-    match (cur_v.v, pane.rows_made.get(id)) {
-      (Some(mine), Some(v)) if v.id() == mine.id() => {
+    match pane.rows_made.get(id) {
+      Some(cur) if cur.id() == v.id() => {
         pane.rows_made.remove(id)
         pane.block_of.remove(id)
         pane.prev_kind_of.remove(id)
@@ -493,25 +508,6 @@ fn block_view(
       _ => ()
     }
   })
-  slot.pick(
-    fn() { block_shape(b.get().block) },
-    fn(v : view::View, shape : Int) -> Unit {
-      cur_v.v = Some(v)
-      pane.rows_made.set(id, v)
-      v.width_share(1.0).max_width(fn() { Some(measure_width(app.measure.get())) })
-      match shape {
-        0 => text_block(v, app, pane, f_sig, b)
-        1 => marker_list_block(v, app, pane, f_sig, b)
-        2 => check_list_block(v, app, pane, f_sig, b)
-        3 => quote_block(v, app, pane, f_sig, b)
-        4 => code_block(v, app, pane, f_sig, b)
-        5 => divider_block(v, app, pane, id)
-        6 => media_block(v, app, pane, f_sig, b)
-        _ => raw_block(v, app, pane, f_sig, b)
-      }
-    },
-    at_once=true,
-  )
 }
 
 ///| What a block is drawn as: words, a bullet/ordered item, a task item, a quote, code, a rule, media, raw Markdown.
@@ -625,7 +621,7 @@ fn doc_model_for(app : App, pane : Pane) -> ui::DocModel {
     on_key=fn(code : Int, mods : Int) { editor_key_for(app, pane, code, mods) },
     on_reveal=fn(k : String) {
       match key_parts(k) {
-        Some((id, _)) => pane.page_place.bring(id, offset=page_bring_offset)
+        Some((id, _)) => pane.page_place.bring(pane.row_key(id), offset=page_bring_offset)
         None => ()
       }
     },
