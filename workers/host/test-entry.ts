@@ -10,9 +10,13 @@
 //   POST /__test/dispose           end the VM only (the object stays): the next request
 //                                  starts a new VM in it
 //   PUT  /__test/r2put?key=K       put the body into the bucket as object K
+//   POST /__test/r2slow?ms=N        hold every multipart part back N ms before it goes up (0
+//                                  ends it), and answer how far uploads' bytes ran ahead of
+//                                  the parts that went up, at most, since the last call
 
 import { CONTINENTS, continentOf } from './continent';
 import { forward, KozoReactor, type Env } from './index';
+import { FrameReader } from '@beamc/wasm/protocol';
 
 export { KozoReactor };
 
@@ -27,7 +31,59 @@ const instantiate = WebAssembly.instantiate.bind(WebAssembly);
   return result;
 };
 
+let partDelayMs = 0;
+const ahead = { now: 0, max: 0 };
+
+const bound = (target: any, name: PropertyKey) => {
+  const value = target[name];
+  return typeof value === 'function' ? value.bind(target) : value;
+};
+
+/** The bucket, with multipart parts held back and counted out of `ahead` once up. */
+function slowParts(bucket: R2Bucket): R2Bucket {
+  const upload = (u: R2MultipartUpload) => new Proxy(u, {
+    get: (target, name) => name !== 'uploadPart' ? bound(target, name) : async (n: number, value: Uint8Array) => {
+      if (partDelayMs > 0) await new Promise(r => setTimeout(r, partDelayMs));
+      const part = await target.uploadPart(n, value);
+      ahead.now -= value.byteLength;
+      return part;
+    },
+  });
+  return new Proxy(bucket, {
+    get: (target, name) => name !== 'createMultipartUpload' ? bound(target, name)
+      : async (...args: Parameters<R2Bucket['createMultipartUpload']>) => upload(await target.createMultipartUpload(...args)),
+  });
+}
+
 export class KozoTestReactor extends KozoReactor {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, { ...env, KOZO_BUCKET: slowParts(env.KOZO_BUCKET) });
+  }
+
+  /** The R2 driver, its upload bytes counted into `ahead` as they arrive. */
+  protected override beamOptions() {
+    const options = super.beamOptions();
+    const uploads = new WeakSet<object>();
+    return {
+      ...options,
+      drivers: options.drivers?.map(driver => ({
+        ...driver,
+        command(port: any, payload: Uint8Array) {
+          if (payload[0] === 0x01) {
+            const frame = new FrameReader(payload);
+            frame.u8();
+            frame.u32();
+            if (frame.str() === 'upload') uploads.add(port);
+          } else if (payload[0] === 0x02 && uploads.has(port)) {
+            ahead.now += payload.length - 1;
+            ahead.max = Math.max(ahead.max, ahead.now);
+          }
+          return driver.command(port, payload);
+        },
+      })),
+    };
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
     switch (url.pathname) {
@@ -36,6 +92,13 @@ export class KozoTestReactor extends KozoReactor {
         // for Kozo to open, say).
         await this.env.KOZO_BUCKET.put(url.searchParams.get('key') ?? '', await request.arrayBuffer());
         return new Response(null, { status: 204 });
+      case '/__test/r2slow': {
+        const max = ahead.max;
+        partDelayMs = Number(url.searchParams.get('ms') ?? '0');
+        ahead.now = 0;
+        ahead.max = 0;
+        return Response.json({ ahead: max });
+      }
       case '/__test/memory':
         await this.reactor();
         return Response.json({ bytes: memory?.buffer.byteLength ?? 0, object: url.searchParams.get('object') });

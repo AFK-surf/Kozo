@@ -11,10 +11,13 @@
 // their bytes), and R2 has no copy: up to one part it is one put of the target at commit;
 // past that it is a multipart upload to `<tmp>/<random>`, completed at commit, then
 // streamed into the target and deleted. A guest close before commit aborts it.
+//
+// No `PortHandle.hold()`: an R2 binding call holds no socket or descriptor, and what may
+// still run after a port closes (an abort, the end of a put) is short.
 
 import {
-  FrameReader, FrameWriter, OP_CREDIT_TO_GUEST, OP_CREDIT_TO_HOST,
-  creditFrame, dataFrame, failPort, finishPort, pumpToGuest, streamFromGuest,
+  FrameReader, FrameWriter, HostCredit, OP_CREDIT_TO_HOST,
+  dataFrame, failPort, finishPort, frameCost, pumpToGuest, streamFromGuest,
 } from '@beamc/wasm/protocol';
 import type { HostDriver, PortHandle } from '@beamc/wasm';
 
@@ -28,7 +31,7 @@ const HOST_END = 0x83;
 
 /** R2 parts must be equal except the last and at least 5 MiB. */
 export const PART_BYTES = 8 * 1024 * 1024;
-/** What the guest may send ahead of what this side took. */
+/** What the guest may send of an upload ahead of what this side took. */
 const WINDOW = 256 * 1024;
 
 export interface R2Env {
@@ -55,8 +58,7 @@ interface Upload {
 
 interface Call {
   kind: 'call';
-  grant: ((bytes: number) => void) | undefined;
-  credit: number;
+  credit: HostCredit;
 }
 
 type State = Put | Upload | Call | { kind: 'new' };
@@ -117,10 +119,7 @@ export function r2Driver(): HostDriver<any> {
   const states = new WeakMap<PortHandle<any>, State>();
 
   async function pump(port: PortHandle<any>, state: Call, source: ReadableStream<Uint8Array>) {
-    const p = pumpToGuest(port, source, chunk => dataFrame(HOST_DATA, chunk), () => Uint8Array.of(HOST_END));
-    state.grant = p.grant;
-    p.grant(state.credit);
-    state.credit = 0;
+    const p = pumpToGuest(port, source, chunk => dataFrame(HOST_DATA, chunk), () => Uint8Array.of(HOST_END), state.credit);
     try {
       if ((await p.done) === 'ended') port.exit('normal');
     } catch (error) {
@@ -181,7 +180,7 @@ export function r2Driver(): HostDriver<any> {
     const bucket = bucketOf(port.env);
     const key = args.get('key') ?? '';
     const size = Number(args.get('size') ?? '0');
-    const stream = streamFromGuest(port, bytes => creditFrame(OP_CREDIT_TO_GUEST, bytes), WINDOW);
+    const stream = streamFromGuest(port);
     const body = size === 0 ? new Uint8Array() : fixed(stream.readable, size);
     if (size === 0) stream.readable.cancel().catch(() => undefined);
     bucket.put(key, body).then(() => reply(port), error => fail(port, error));
@@ -199,7 +198,7 @@ export function r2Driver(): HostDriver<any> {
       chain: Promise.resolve(),
       committed: false,
     };
-    port.deliver(creditFrame(OP_CREDIT_TO_GUEST, WINDOW));
+    port.credit.grant(WINDOW);
     return state;
   }
 
@@ -217,6 +216,7 @@ export function r2Driver(): HostDriver<any> {
 
   function uploadData(port: PortHandle<any>, state: Upload, chunk: Uint8Array): void {
     // The frame is the reactor's buffer for this call only: keep a copy.
+    const cost = frameCost(chunk.length);
     state.parts.push(chunk.slice());
     state.buffered += chunk.length;
     if (state.buffered >= PART_BYTES) {
@@ -230,14 +230,13 @@ export function r2Driver(): HostDriver<any> {
         state.parts = [rest];
         state.buffered = rest.length;
       }
-      // Credit returns once the part is up: memory stays at a part and a window.
-      state.chain.then(
-        () => port.isOpen && port.deliver(creditFrame(OP_CREDIT_TO_GUEST, chunk.length)),
-        error => fail(port, error),
-      );
-    } else {
-      port.deliver(creditFrame(OP_CREDIT_TO_GUEST, chunk.length));
     }
+    // Credit returns once every part sent so far is up (at once when none is going up): what
+    // sits here is the part going up and at most one window of the next.
+    state.chain.then(
+      () => port.credit.grant(cost),
+      error => fail(port, error),
+    );
   }
 
   async function commit(port: PortHandle<any>, state: Upload, key: string) {
@@ -272,6 +271,8 @@ export function r2Driver(): HostDriver<any> {
 
   return {
     names: ['kozo:r2/1'],
+    // Put and upload bodies: the reactor charges them to the credit granted here.
+    dataOps: [DATA],
     open(port) {
       states.set(port, { kind: 'new' });
     },
@@ -280,11 +281,7 @@ export function r2Driver(): HostDriver<any> {
       const frame = new FrameReader(payload);
       const op = frame.u8();
       if (op === OP_CREDIT_TO_HOST) {
-        const bytes = frame.u32();
-        if (state.kind === 'call') {
-          if (state.grant) state.grant(bytes);
-          else state.credit += bytes;
-        }
+        if (state.kind === 'call') state.credit.add(frame.u32());
         return;
       }
       if (state.kind === 'new') {
@@ -297,7 +294,8 @@ export function r2Driver(): HostDriver<any> {
         } else if (name === 'upload') {
           states.set(port, startUpload(port, args));
         } else {
-          const call_: Call = { kind: 'call', grant: undefined, credit: window };
+          const call_: Call = { kind: 'call', credit: new HostCredit() };
+          call_.credit.add(window);
           states.set(port, call_);
           call(port, call_, name, args).catch(error => fail(port, error));
         }
@@ -322,13 +320,13 @@ export function r2Driver(): HostDriver<any> {
       states.delete(port);
       // Closed before its commit finished: nothing becomes visible.
       if (state?.kind === 'upload' && !state.committed) {
-        state.chain
-          .then(async () => {
-            if (!state.multipart) return;
-            await state.multipart.abort();
-            console.log(`kozo:r2 aborted upload ${state.multipart.key}`);
-          })
-          .catch(() => undefined);
+        // Whether or not its last part went up.
+        const abort = async () => {
+          if (!state.multipart) return;
+          await state.multipart.abort();
+          console.log(`kozo:r2 aborted upload ${state.multipart.key}`);
+        };
+        state.chain.then(abort, abort).catch(() => undefined);
       }
     },
   };

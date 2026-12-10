@@ -3,7 +3,7 @@
 ## 1. Product Goal
 Kozo is a minimalist, distraction-free, multi-tenant, agent-first writing app:
 - **Web frontend**: Pion + Invar (`wasm32` + WebGL2); the same program natively on Android (Invar's EGL/GLES3 host, `kozo-android.apk`) and on iPhone and iPad (Invar's Metal host, TestFlight)
-- **Backend**: Gleam + `beamc` (`v2026.12.14` AOT native binary), **stateless process** (all state in the instance storage); the one optional service is a Redis index derived from the storage (listing and full-text search)
+- **Backend**: Gleam + `beamc` (`v2026.12.15` AOT native binary), **stateless process** (all state in the instance storage); the one optional service is a Redis index derived from the storage (listing and full-text search)
 - **Storage**: one instance storage per deployment: local filesystem, OTP native `ssh_sftp` (Linux, macOS, `rsync.net`) or an S3-compatible bucket (AWS S3, Cloudflare R2, MinIO) over OTP `httpc` + `ssl` with pure-Gleam SigV4
 - **Auth & Tenancy**: pluggable sign-in providers (GitHub today) + one instance password (on by default when no provider is configured) + multi-tenant Workspaces
 - **Media, Interop & Publishing**: Image/Video upload + Range streaming, Markdown/ZIP import & export, single-document public sharing
@@ -11,7 +11,7 @@ Kozo is a minimalist, distraction-free, multi-tenant, agent-first writing app:
 
 ## 2. Repository Layout
 ```text
-server/                 # Gleam + OTP 29 backend (compiled to one native file via beamc v2026.12.14)
+server/                 # Gleam + OTP 29 backend (compiled to one native file via beamc v2026.12.15)
   native/               # kozo_boot (entry: boots OTP from compiled-in app specs)
   release.escript       # app specs + beamc inputs
   priv/                 # the web app's directory: a stand-in page here, the real web build embedded by beamc --embed
@@ -42,7 +42,7 @@ ios/                    # Objective-C (ARC, no dependencies) beside Invar's Meta
 spec/
   markdown-golden/      # Shared Markdown <-> block-tree JSON corpus verified by both Gleam and Pion
 scripts/
-  fetch-beamc.sh        # Downloads & SHA256-verifies AFK-surf/beamc v2026.12.14 release binary + runtimes
+  fetch-beamc.sh        # Downloads & SHA256-verifies AFK-surf/beamc v2026.12.15 release binary + runtimes
   build-server-beamc.sh # Gleam + OTP + static crypto/asn1 NIFs + web app (kozo/priv) -> ONE file server/build/native/kozo
   build-static-nifs.sh  # OTP's crypto/asn1rt_nif C sources -> one static NIF archive beamc links in, and the synchronous standard_error (fetch-otp-src.sh pins the source)
   smoke-beamc.sh        # copies that file alone into an empty dir: smoke, HTTP, then e2e-single-file.py
@@ -92,7 +92,7 @@ workers/                # Kozo on Cloudflare Workers (docs/workers-deploy.md): G
   - `mono`: JetBrains Mono + Sans CJK companion
 
 ## 5. Phased Execution Roadmap
-- **Phase 0 (Foundation & Smoke Gate)**: Repo scaffold, `scripts/fetch-beamc.sh` (`v2026.12.14`), `beamc` native build smoke of Gleam + OTP `ssh_sftp`/`ssl`/`crypto` NIF + `mist`, minimal Invar Web paper shell, shared golden Markdown fixture, single-job `< 3m` CI.
+- **Phase 0 (Foundation & Smoke Gate)**: Repo scaffold, `scripts/fetch-beamc.sh` (`v2026.12.15`), `beamc` native build smoke of Gleam + OTP `ssh_sftp`/`ssl`/`crypto` NIF + `mist`, minimal Invar Web paper shell, shared golden Markdown fixture, single-job `< 3m` CI.
 - **Phase 1 (Backend Control Plane & Unified Storage)**: stateless control plane in `.kozo/` of the instance storage, GitHub OAuth + access/refresh web sessions + hashed PATs, Multi-Tenant Workspaces + invites, `LocalFs` + `OtpSsh` (`ssh_sftp`, pinned host key, `posix-rename` + fallback, bounded semaphore, streamed writes) + `S3` (AWS S3 / Cloudflare R2 / MinIO, SigV4, multipart streamed writes).
 - **Phase 2 (Document Core, Media, Public Share & `ops.gleam` MCP/API)**: Closed 11-block Markdown engine, readable paths as identity + `.trash/` + search, `doc.edit`/`doc.write`, content-addressed streaming media + Range `206`, Markdown/ZIP import & export, `/s/<token>` SSR HTML + `.md`, `ops.gleam` -> REST/OpenAPI/MCP + SSE + route audit CI gate.
 - **Phase 3 (Invar Web Editor & Top-Tier Minimalist UX)**: 11-block `RichDoc` editor + `Image`/`Video` (`packages/player`) + `RawBlock`, Vanishing Chrome + `Cmd+K` + Workspace/SSH onboarding UI, self-hosted Sans/Serif/Mono + CJK sliced WOFF2 + `setCjkFace`, SSE live sync + `diff` conflict merge, offscreen `film` PNG verification & `lg::assert_apple_ui`.

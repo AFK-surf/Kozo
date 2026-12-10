@@ -70,21 +70,26 @@ export class KozoReactor extends BeamDurableObject<Env> {
     return {
       drivers: [r2Driver()],
       http: { policy: outbound(this.env) },
-      stdio: (_fd, line) => console.log(line),
     };
   }
 }
 
 /**
- * The object's answer, or 503 when the object fails before it answers (a trap aborts it; the
- * next request gets a fresh object and VM). Never retried here: the body may be half read and
- * the operation not idempotent.
+ * The object's answer, or, when the object fails before it answers (its VM aborts it with a
+ * reason, and the next request gets a fresh object and VM): 500 for a runtime defect
+ * (`beamc: internal:`, which a retry would only repeat), else 503 `restarted` (`beamc: enomem:`,
+ * `beamc: trap:`, anything else). Never retried here: the body may be half read and the
+ * operation not idempotent.
  */
 export async function forward(stub: DurableObjectStub, request: Request): Promise<Response> {
   try {
     return await stub.fetch(request);
   } catch (error) {
-    console.warn(`kozo: the object failed before it answered ${request.method} ${new URL(request.url).pathname}: ${(error as Error)?.message}`);
+    const reason = String((error as Error)?.message);
+    console.warn(`kozo: the object failed before it answered ${request.method} ${new URL(request.url).pathname}: ${reason}`);
+    if (reason.startsWith('beamc: internal:')) {
+      return Response.json({ code: 'internal', message: 'the server failed while answering' }, { status: 500 });
+    }
     return Response.json(
       { code: 'restarted', message: 'the server restarted while answering; retry' },
       { status: 503, headers: { 'retry-after': '1' } },

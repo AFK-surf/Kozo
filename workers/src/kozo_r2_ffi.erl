@@ -227,8 +227,10 @@ reply(Port) ->
 collect(Port, Acc) ->
     receive
         {Port, {data, <<?HOST_DATA, Data/binary>>}} ->
-            beamc_wasm_port:grant(Port, byte_size(Data)),
-            collect(Port, [Data | Acc]);
+            case beamc_wasm_port:grant(Port, beamc_wasm_port:frame_cost(byte_size(Data))) of
+                ok -> collect(Port, [Data | Acc]);
+                {error, Reason} -> {error, {io, iolist_to_binary(io_lib:format("~p", [Reason]))}}
+            end;
         {Port, {data, <<?HOST_END>>}} ->
             {ok, iolist_to_binary(lists:reverse(Acc))};
         {Port, {data, <<?ERROR, Body/binary>>}} ->

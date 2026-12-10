@@ -233,6 +233,17 @@ async function walk(w) {
     ok(`media ${label} (${(size / MiB).toFixed(2)} MiB): uploaded, sha256 matches, Range 206 x4 byte-exact, 416 past the end, whole read back (content-length, content-range, accept-ranges as natively)`);
   }
 
+  // Parts going up slower than the client sends: the upload's bytes here never run ahead of
+  // the parts that went up by more than the part going up and one window (r2-driver.ts).
+  await (await fetch(`${base}/__test/r2slow?ms=1500`, { method: 'POST' })).arrayBuffer();
+  const slow = mp4(2 * PART + 5 * MiB + 3, 7);
+  const slowUp = await c.request('PUT', `${wsb}/assets`, { body: slow, headers: { 'content-type': 'video/mp4' } });
+  const slowText = await slowUp.text();
+  const { ahead } = await (await fetch(`${base}/__test/r2slow?ms=0`, { method: 'POST' })).json();
+  check(slowUp.status === 201 && JSON.parse(slowText).hash === await sha256(slow), `upload with slow parts: ${slowUp.status} ${slowText}`);
+  check(ahead > PART && ahead <= PART + 256 * 1024, `upload with slow parts: ${ahead} B ahead of the parts that went up (bound ${PART + 256 * 1024})`);
+  ok(`upload with each part held back 1.5 s: at most ${(ahead / MiB).toFixed(2)} MiB here ahead of the parts that went up (a part and a window)`);
+
   // A client that goes away mid-upload: the multipart upload is aborted, nothing appears.
   const gone = mp4(PART * 2 + 1234, 99);
   const goneHash = await sha256(gone);
