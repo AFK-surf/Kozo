@@ -6,7 +6,8 @@
 // eviction or a crash, serves the same data.
 
 import module from '../build/kozo.wasm';
-import { BeamDurableObject, type BeamWorkerOptions } from '@beamc/wasm/workers';
+import { canonicalHost, tcpDriver } from '@beamc/wasm/net';
+import { BeamDurableObject, workersTcp, type BeamWorkerOptions } from '@beamc/wasm/workers';
 import { CONTINENTS, continentOf } from './continent';
 import { r2Driver } from './r2-driver';
 
@@ -33,6 +34,32 @@ function outbound(env: Env) {
     if (origins.has(u.origin)) return true as const;
     return 'eacces' as const;
   };
+}
+
+/**
+ * Outbound TCP is the Redis of `KOZO_REDIS_URL` (its host and port), nothing else. The TCP
+ * driver asks with `{kind: 'tcp', host, port}` in canonical form (`canonicalHost`): for the
+ * host the guest connects to, for a TLS server name (Kozo sends none: it is the host), and
+ * for every address the platform reports (workerd reports the name it connected to). The
+ * guest passes the host in lower case (`redis.parse_url`); a URL this cannot read allows
+ * nothing, and the VM reports it (`KOZO_REDIS_URL: ...`).
+ */
+export function redisOnly(env: Env) {
+  let host: string | undefined;
+  let port = 0;
+  try {
+    if (typeof env.KOZO_REDIS_URL === 'string' && env.KOZO_REDIS_URL) {
+      const u = new URL(env.KOZO_REDIS_URL);
+      host = canonicalHost(u.hostname.replace(/^\[|\]$/g, ''));
+      port = Number(u.port || 6379);
+    }
+  } catch {
+    host = undefined;
+  }
+  return (req: { kind: string; host?: string; port?: number }) =>
+    req.kind === 'tcp' && host !== undefined && req.host === host && req.port === port
+      ? (true as const)
+      : ('eacces' as const);
 }
 
 /** Requests one object runs at once, unless `KOZO_MAX_IN_FLIGHT` says otherwise (measured:
@@ -68,7 +95,7 @@ export class KozoReactor extends BeamDurableObject<Env> {
 
   protected override beamOptions(): BeamWorkerOptions<Env> {
     return {
-      drivers: [r2Driver()],
+      drivers: [r2Driver(), tcpDriver(workersTcp(), { policy: redisOnly(this.env) })],
       http: { policy: outbound(this.env) },
     };
   }

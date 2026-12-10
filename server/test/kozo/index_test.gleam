@@ -78,6 +78,24 @@ pub fn redis_urls_test() {
   let assert Error(_) = redis.parse_url("http://h")
   let assert Error(_) = redis.parse_url("redis://h/x")
   let assert Error(_) = redis.parse_url("redis://")
+  let assert Ok(redis.Settings("::1", 6390, False, None, None, 0)) =
+    redis.parse_url("redis://[::1]:6390")
+  let assert Error(_) = redis.parse_url("redis://h:x")
+  let assert Error(_) = redis.parse_url("redis://h:0")
+  let assert Error(_) = redis.parse_url("redis://h:65536")
+  let assert Ok(redis.Settings("h", 6379, False, None, None, 0)) =
+    redis.parse_url("redis://h:")
+  let assert Ok(redis.Settings(
+    "eu1.example.io",
+    6379,
+    True,
+    Some("default"),
+    Some("pw"),
+    2,
+  )) =
+    redis.parse_url(
+      "REDISS://default:pw@EU1.Example.IO:6379/2?ssl_cert_reqs=required#x",
+    )
 }
 
 pub fn queries_cannot_be_injected_test() {
@@ -1542,3 +1560,29 @@ fn wait_until(ok: fn() -> Bool, tries: Int) -> Nil {
 
 @external(erlang, "kozo_doc_ffi", "now_ms")
 fn now_ms() -> Int
+
+// --- connections that close when idle (the Workers transport's way) ---------
+
+@external(erlang, "kozo_redis_idle_test_ffi", "closes_when_idle")
+fn closes_when_idle(port: Int) -> #(Bool, Bool)
+
+@external(erlang, "kozo_redis_idle_test_ffi", "reconnects_only_on_demand")
+fn reconnects_only_on_demand() -> #(Bool, Bool)
+
+/// A connection made and never used stays open for `idle_ms` from when it
+/// was made, then is closed.
+pub fn an_unused_connection_closes_when_idle_test() {
+  let mock = redis_mock.start("plain", None)
+  let #(open_before, closed_after) = closes_when_idle(redis_mock.port(mock))
+  redis_mock.stop(mock)
+  assert open_before
+  assert closed_after
+}
+
+/// With such a transport nothing connects in the background while Redis is
+/// away: only a command, once the backoff has passed, tries again.
+pub fn an_idle_transport_reconnects_only_on_demand_test() {
+  let #(quiet, again) = reconnects_only_on_demand()
+  assert quiet
+  assert again
+}

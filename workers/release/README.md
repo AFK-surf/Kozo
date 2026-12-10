@@ -20,6 +20,7 @@ npx wrangler r2 bucket lifecycle add kozo kozo-uploads .kozo/.uploads/ \
   --abort-multipart-days 1 --expire-days 1 --force
 npx wrangler secret put KOZO_PASSWORD                  # or sign in with GitHub:
 # npx wrangler secret put KOZO_GITHUB_CLIENT_ID; npx wrangler secret put KOZO_GITHUB_CLIENT_SECRET
+# Optional, search and live events across continents: npx wrangler secret put KOZO_REDIS_URL
 npx wrangler deploy --var KOZO_PUBLIC_URL:https://kozo.example.com
 ```
 
@@ -35,5 +36,7 @@ media 100 MB (Cloudflare's request body limit on Free and Pro). At most `KOZO_MA
 (128) requests run in an object at once: one more answers 503 `busy` (retry). A VM that runs
 out of memory answers what was waiting on it 503 `restarted` (retry): the next request
 starts a new one with the same data. A runtime defect (`beamc: internal:`) answers 500
-`internal` instead, not to be retried: a retry would only repeat it. There is no search (no Redis index), and a change reaches the event
-streams of the same continent's object only.
+`internal` instead, not to be retried: a retry would only repeat it. Without `KOZO_REDIS_URL` (`rediss://…`, e.g. Upstash) there is no
+search, and a change reaches the event streams of the same continent's object only; with it,
+files changed in the bucket by another tool are searchable after `index.rebuild` (there is
+no periodic reconciliation here).

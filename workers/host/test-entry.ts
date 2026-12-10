@@ -4,7 +4,9 @@
 //
 //   x-kozo-test-continent: EU      route as if request.cf.continent were EU
 //   GET  /__test/memory            the reactor's linear memory now (bytes; it never shrinks,
-//                                  so it is the peak), and the object's name
+//                                  so it is the peak), the object's name, and `constructed`:
+//                                  the objects this isolate has made (one more: the last was
+//                                  evicted or reset)
 //   POST /__test/reset             ctx.abort(): the object and its VM are gone, as after an
 //                                  eviction or a crash; the next request starts both afresh
 //   POST /__test/dispose           end the VM only (the object stays): the next request
@@ -55,9 +57,11 @@ function slowParts(bucket: R2Bucket): R2Bucket {
   });
 }
 
+let constructed = 0;
 export class KozoTestReactor extends KozoReactor {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, { ...env, KOZO_BUCKET: slowParts(env.KOZO_BUCKET) });
+    constructed++;
   }
 
   /** The R2 driver, its upload bytes counted into `ahead` as they arrive. */
@@ -66,7 +70,7 @@ export class KozoTestReactor extends KozoReactor {
     const uploads = new WeakSet<object>();
     return {
       ...options,
-      drivers: options.drivers?.map(driver => ({
+      drivers: options.drivers?.map(driver => !driver.names.includes('kozo:r2/1') ? driver : ({
         ...driver,
         command(port: any, payload: Uint8Array) {
           if (payload[0] === 0x01) {
@@ -101,7 +105,7 @@ export class KozoTestReactor extends KozoReactor {
       }
       case '/__test/memory':
         await this.reactor();
-        return Response.json({ bytes: memory?.buffer.byteLength ?? 0, object: url.searchParams.get('object') });
+        return Response.json({ bytes: memory?.buffer.byteLength ?? 0, object: url.searchParams.get('object'), constructed });
       case '/__test/reset':
         this.ctx.abort('test reset');
         return new Response(null, { status: 204 });

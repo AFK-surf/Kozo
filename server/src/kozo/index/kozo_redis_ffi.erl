@@ -4,14 +4,19 @@
 %% or TLS, owned by one process.  Commands are pipelined on it: RESP answers
 %% in order, so a queue matches replies to callers.
 %%
-%% The connection is the transport's, a module of four functions, called in
+%% The connection is the transport's, a module of five functions, called in
 %% the client's process, which owns the connection and gets its data as
 %% messages: `connect(Settings)` (`{ok, Sock}` connected and past the
 %% handshake, `pending` when a `{connect_result, {ok, Sock} | Error}` message
-%% will say, or an error), `send(Sock, IoData)`, `close(Sock)` and
-%% `classify(Sock, Message)` (`{data, Bin}`, `closed` or `ignore`).  The
-%% handshake is `handshake/3`'s.  Native: `kozo_redis_tcp` (OTP `gen_tcp`/
-%% `ssl`, connecting in a helper process).
+%% will say, or an error), `send(Sock, IoData)`, `close(Sock)`,
+%% `classify(Sock, Message)` (`{data, Bin}`, `closed` or `ignore`) and
+%% `idle_ms()`: `infinity`, or how long a connection with nothing to do
+%% stays open; it is then closed, and made again by the next command (where
+%% an open connection costs, as one keeps a Durable Object from being
+%% evicted).  The handshake is `handshake/3`'s.  Native: `kozo_redis_tcp`
+%% (OTP `gen_tcp`/`ssl`, connecting in a helper process, never idle);
+%% Workers: `kozo_redis_wasm` (`beamc_wasm_tcp`, connecting in the client's
+%% process).
 %%
 %% Redis is never on the critical path of a write: the connection is made by
 %% a helper process (3 s timeout) while callers are answered `disconnected`
@@ -85,12 +90,15 @@ remember(Client, Key, Value) -> gen_server:cast(Client, {remember, Key, Value}),
 
 -record(st, {settings, sock = undefined, transport, buf = <<>>, need = 0,
              pending = queue:new(), dirty = #{}, backoff = 100,
-             connecting = false, memo = #{}, warned = 0, down = false}).
+             connecting = false, memo = #{}, warned = 0, down = false,
+             %% Closed for having nothing to do; `used`: the last send or data.
+             idle = false, used = 0, retry_at = 0,
+             %% A `tick` is due: only while there is a connection to watch.
+             ticking = false}).
 
 init({Settings, Transport}) ->
     process_flag(trap_exit, true),
     self() ! connect,
-    erlang:send_after(1000, self(), tick),
     {ok, #st{settings = Settings, transport = Transport}}.
 
 %% No password, command or document text in crash reports or `sys` output.
@@ -105,6 +113,11 @@ redact(#st{sock = Sock, dirty = D}) ->
     #{connected => Sock =/= undefined, dirty => map_size(D)};
 redact(_) -> redacted.
 
+handle_call(Call = {cmds, _}, From, St = #st{sock = undefined, idle = true}) ->
+    case wake(St) of
+        St1 = #st{sock = undefined} -> {reply, {error, <<"disconnected">>}, St1};
+        St1 -> handle_call(Call, From, St1)
+    end;
 handle_call({cmds, _}, _From, St = #st{sock = undefined}) ->
     {reply, {error, <<"disconnected">>}, St};
 handle_call({cmds, Cmds}, From, St) ->
@@ -112,6 +125,13 @@ handle_call({cmds, Cmds}, From, St) ->
 handle_call({recall, Key}, _From, St = #st{memo = M}) ->
     {reply, maps:find(Key, M), St}.
 
+handle_cast(Cast = {send, Ws, _}, St = #st{sock = undefined, idle = true}) ->
+    case wake(St) of
+        St1 = #st{sock = undefined, dirty = D} when Ws =/= none ->
+            {noreply, St1#st{dirty = D#{Ws => true}}};
+        St1 = #st{sock = undefined} -> {noreply, St1};
+        St1 -> handle_cast(Cast, St1)
+    end;
 handle_cast({send, none, _}, St = #st{sock = undefined}) ->
     {noreply, St};
 handle_cast({send, Ws, _}, St = #st{sock = undefined, dirty = D}) ->
@@ -125,8 +145,8 @@ enqueue(Who, Cmds, St = #st{sock = Sock, transport = T, pending = P}) ->
     N = length(Cmds),
     case try T:send(Sock, [encode(C) || C <- Cmds]) catch _:_ -> error end of
         ok ->
-            Entry = {Who, N, [], erlang:monotonic_time(millisecond)},
-            St#st{pending = queue:in(Entry, P)};
+            Now = erlang:monotonic_time(millisecond),
+            St#st{pending = queue:in({Who, N, [], Now}, P), used = Now};
         _ ->
             lost(fail(Who, <<"closed">>, St))
     end.
@@ -145,21 +165,23 @@ handle_info({connect_result, {ok, Sock}}, St = #st{dirty = D}) ->
         false -> ok
     end,
     St1 = St#st{sock = Sock, buf = <<>>, need = 0,
-                connecting = false, backoff = 100, dirty = #{}, down = false},
+                connecting = false, backoff = 100, dirty = #{}, down = false,
+                used = erlang:monotonic_time(millisecond)},
     %% Whatever could not be sent while we were away is rebuilt.
-    {noreply, invalidate(maps:keys(D), St1)};
+    {noreply, ticking(invalidate(maps:keys(D), St1))};
 handle_info({connect_result, Why}, St) ->
     {noreply, retry(Why, St)};
-handle_info(tick, St = #st{pending = P, sock = Sock}) ->
-    erlang:send_after(1000, self(), tick),
+handle_info(tick, St0 = #st{pending = P, sock = Sock}) ->
+    St = St0#st{ticking = false},
     Now = erlang:monotonic_time(millisecond),
     St1 = case queue:peek(P) of
               {value, {_, _, _, At}} when Now - At > ?COMMAND_TIMEOUT -> lost(St);
               _ when Sock =/= undefined, map_size(St#st.dirty) > 0 ->
                   invalidate(maps:keys(St#st.dirty), St#st{dirty = #{}});
+              empty -> idle(Now, St);
               _ -> St
           end,
-    {noreply, St1};
+    {noreply, ticking(St1)};
 handle_info({'EXIT', _, _}, St) ->
     {noreply, St};
 handle_info(_, St = #st{sock = undefined}) ->
@@ -171,7 +193,8 @@ handle_info(Message, St = #st{sock = Sock, transport = T}) ->
         ignore -> {noreply, St}
     end.
 
-received(Data, St = #st{buf = Buf, need = Need}) ->
+received(Data, St0 = #st{buf = Buf, need = Need}) ->
+    St = St0#st{used = erlang:monotonic_time(millisecond)},
     Buf1 = <<Buf/binary, Data/binary>>,
     case byte_size(Buf1) < Need of
         true -> St#st{buf = Buf1};
@@ -189,10 +212,44 @@ close(T, Sock) ->
     try T:close(Sock) catch _:_ -> ok end,
     ok.
 
+%% The next `tick`, while there is a connection: it watches replies that do
+%% not come, updates lost while away and idleness, none of which exists
+%% without one (pending commands and dirty marks wait for the next
+%% connection).  No timer is left otherwise: on Workers a timer that waits in
+%% the VM keeps the Durable Object from being evicted, as an open socket does.
+ticking(St = #st{sock = undefined}) -> St;
+ticking(St = #st{ticking = true}) -> St;
+ticking(St) ->
+    erlang:send_after(1000, self(), tick),
+    St#st{ticking = true}.
+
+%% A connection with nothing to do for the transport's `idle_ms`: closed,
+%% without connecting again until a command comes (`wake/1`).
+idle(_Now, St = #st{sock = undefined}) -> St;
+idle(Now, St = #st{sock = Sock, transport = T, used = Used}) ->
+    case T:idle_ms() of
+        Ms when is_integer(Ms), Now - Used >= Ms ->
+            close(T, Sock),
+            St#st{sock = undefined, buf = <<>>, need = 0, idle = true};
+        _ -> St
+    end.
+
+%% A command for a connection closed for idleness, or lost: connect now (the
+%% Workers transport connects in this process), unless the backoff after a
+%% failed attempt has not passed: the command then fails at once, as while
+%% any connection is being made.
+wake(St = #st{retry_at = At}) ->
+    case erlang:monotonic_time(millisecond) >= At of
+        true ->
+            {noreply, St1} = handle_info(connect, St#st{idle = false}),
+            St1;
+        false -> St
+    end.
+
 %% A failed connection attempt: try again later, and say so now and then
 %% (never the URL or the password).
 retry(Why, St = #st{backoff = B, warned = Last}) ->
-    erlang:send_after(B, self(), connect),
+    St0 = later(St),
     Now = erlang:monotonic_time(millisecond),
     Warned = case Last =:= 0 orelse Now - Last >= ?WARN_EVERY of
                  true ->
@@ -203,14 +260,28 @@ retry(Why, St = #st{backoff = B, warned = Last}) ->
                      Now;
                  false -> Last
              end,
-    St#st{connecting = false, backoff = min(B * 2, ?MAX_BACKOFF), warned = Warned,
-          down = true}.
+    St0#st{connecting = false, backoff = min(B * 2, ?MAX_BACKOFF), warned = Warned,
+           down = true}.
+
+%% Connect again: after the backoff, or, with a transport whose connections
+%% close when idle (Workers), at the next command (`wake/1`): nothing there
+%% connects in the background, which would keep the object from ever being
+%% evicted while Redis is away.
+later(St = #st{transport = T, backoff = B}) ->
+    case T:idle_ms() of
+        infinity ->
+            erlang:send_after(B, self(), connect),
+            St;
+        _ -> St#st{idle = true, retry_at = erlang:monotonic_time(millisecond) + B}
+    end.
 
 reason({error, {redis_error, Text}}) -> Text;
 reason({error, {tls_alert, {Alert, _}}}) -> io_lib:format("TLS ~p", [Alert]);
 reason({error, Atom}) when is_atom(Atom) -> atom_to_list(Atom);
 reason({error, Text}) when is_binary(Text) -> Text;
 reason({error, {C, _}}) when is_atom(C) -> atom_to_list(C);
+%% A host driver's refusal (Workers): its reason and message.
+reason({error, {R, M}}) when is_binary(R), is_binary(M) -> [R, ": ", M];
 reason(_) -> "connection failed".
 
 %% Delete the `state` of workspaces whose updates were lost, after counting
@@ -240,10 +311,9 @@ lost(St = #st{sock = Sock, transport = T, pending = P}) ->
                             buf = <<>>, need = 0},
                       queue:to_list(P)),
     case St1#st.connecting of
-        true -> ok;
-        false -> erlang:send_after(St1#st.backoff, self(), connect)
-    end,
-    St1.
+        true -> St1;
+        false -> later(St1)
+    end.
 
 fail({call, From}, Why, St) -> gen_server:reply(From, {error, Why}), St;
 fail({cast, none}, _Why, St) -> St;

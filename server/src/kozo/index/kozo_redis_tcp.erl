@@ -5,7 +5,7 @@
 %% for a connection: the helper does the handshake, hands the socket to the
 %% client, tells it with `{connect_result, Result}` and only then makes the
 %% socket active, so its data and its close come to a client that knows it.
--export([connect/1, send/2, close/1, classify/2]).
+-export([connect/1, send/2, close/1, classify/2, idle_ms/0]).
 
 -define(CONNECT_TIMEOUT, 3000).
 -define(SEND_TIMEOUT, 5000).
@@ -27,6 +27,9 @@ connect(Settings) ->
     pending.
 
 send({T, Sock}, Data) -> T:send(Sock, Data).
+
+%% A connection stays open: nothing here costs while it waits.
+idle_ms() -> infinity.
 
 close({T, Sock}) ->
     try T:close(Sock) catch _:_ -> ok end,

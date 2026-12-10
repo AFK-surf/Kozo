@@ -30,7 +30,7 @@ server_lane() {
   local otp_src=$!
   # A real Redis for index_test (KOZO_TEST_REDIS_URL): the production Lua scripts and the
   # main path run on it, not only on the mock.
-  step real_redis > "$LANE_DIR/redis.log" 2>&1 &
+  step real_redis kozo-ci-redis 6390 > "$LANE_DIR/redis.log" 2>&1 &
   local redis=$!
   cd server
   step gleam format --check src test
@@ -40,7 +40,7 @@ server_lane() {
   # Required: index_test fails instead of skipping its real-Redis tests, and searches there.
   export KOZO_TEST_REDIS_URL="redis://127.0.0.1:6390" KOZO_TEST_REDIS_REQUIRED=1
   step gleam test
-  stop_redis
+  stop_redis kozo-ci-redis
   wait "$beamc"
   wait "$otp_src"
   cd "$ROOT"
@@ -54,29 +54,32 @@ server_lane() {
   step scripts/smoke-beamc.sh
 }
 
-# A real Redis on 127.0.0.1:6390, nothing saved: the official `redis:8.12.2` image, pinned by digest
+# A real Redis (name, port on 127.0.0.1), nothing saved: the official `redis:8.12.2` image, pinned by digest
 # (its query engine runs the full-text search too). No Docker is a failure, not a skip.
 real_redis() {
-  stop_redis
-  timeout 60 docker run -d --rm --name kozo-ci-redis -p 127.0.0.1:6390:6379 \
-    redis:8.12.2@sha256:ff2d5c1a874e9405c678240a9ba675906e78947d50cd564d34bcf6ba4c6125da --save '' --appendonly no > /dev/null
+  local name=$1 port=$2 password=${3:-}
+  stop_redis "$name"
+  timeout 60 docker run -d --rm --name "$name" -p "127.0.0.1:$port:6379" \
+    redis:8.12.2@sha256:ff2d5c1a874e9405c678240a9ba675906e78947d50cd564d34bcf6ba4c6125da --save '' --appendonly no \
+    ${password:+--requirepass "$password"} > /dev/null
   local reply
   for _ in $(seq 1 100); do
-    if { exec 3<> /dev/tcp/127.0.0.1/6390; } 2> /dev/null; then
+    if { exec 3<> "/dev/tcp/127.0.0.1/$port"; } 2> /dev/null; then
       printf 'PING\r\n' >&3
       reply=""
       if ! read -r -t 1 reply <&3; then reply=""; fi
       exec 3>&-
-      if [ "${reply%$'\r'}" = "+PONG" ]; then return 0; fi
+      # Up: PONG, or (with a password) the refusal of a PING without AUTH.
+      case "${reply%$'\r'}" in "+PONG" | "-NOAUTH"*) return 0 ;; esac
     fi
     sleep 0.1
   done
-  echo "no Redis answered on 127.0.0.1:6390" >&2
+  echo "no Redis answered on 127.0.0.1:$port" >&2
   return 1
 }
 
 stop_redis() {
-  docker rm -f kozo-ci-redis > /dev/null 2>/dev/null || true
+  docker rm -f "$1" > /dev/null 2>/dev/null || true
 }
 
 workers_lane() {
@@ -86,8 +89,15 @@ workers_lane() {
   if ! command -v wasm-ld > /dev/null && ! compgen -c wasm-ld- > /dev/null; then
     step sudo apt-get install -y -qq lld > /dev/null
   fi
+  # A Redis of its own (the server lane stops its one): the objects' index and events.
+  # With a password: the objects' AUTH handshake runs, and a wrong one is refused.
+  step real_redis kozo-ci-redis-workers 6391 kozo-ci-pw > "$LANE_DIR/redis-workers.log" 2>&1 &
+  local redis=$!
   step scripts/build-workers.sh
-  KOZO_WORKERS_BUILT=1 step scripts/smoke-workers.sh
+  if ! wait "$redis"; then cat "$LANE_DIR/redis-workers.log"; return 1; fi
+  KOZO_WORKERS_BUILT=1 KOZO_TEST_REDIS_URL="redis://:kozo-ci-pw@127.0.0.1:6391" KOZO_TEST_REDIS_REQUIRED=1 \
+    step scripts/smoke-workers.sh
+  stop_redis kozo-ci-redis-workers
   # The production entry and wrangler.toml as a release ships them (the smoke test runs the test entry).
   step scripts/package-workers.sh workers/build/kozo-workers.tar.gz
   step scripts/package-workers.sh --check workers/build/kozo-workers.tar.gz
@@ -162,7 +172,7 @@ kill_tree() {
 lane_main() {
   SECONDS=0
   # The server lane's Redis container goes however the lane ends; TERM (a cancel) ends it through here too.
-  trap 'rc=$?; if [ "$LANE_NAME" = server ]; then stop_redis; fi; echo "$rc" > "$LANE_DIR/$LANE_NAME.rc"; echo "$LANE_NAME ${SECONDS}s rc=$rc" > "$LANE_DIR/$LANE_NAME.timing"' EXIT
+  trap 'rc=$?; if [ "$LANE_NAME" = server ]; then stop_redis kozo-ci-redis; fi; if [ "$LANE_NAME" = workers ]; then stop_redis kozo-ci-redis-workers; fi; echo "$rc" > "$LANE_DIR/$LANE_NAME.rc"; echo "$LANE_NAME ${SECONDS}s rc=$rc" > "$LANE_DIR/$LANE_NAME.timing"' EXIT
   trap 'exit 143' TERM
   "$1"
 }
