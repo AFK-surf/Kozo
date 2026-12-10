@@ -10,9 +10,12 @@
 %%
 %% The other dialect's commands are unknown, as on the real servers.  Faults
 %% can be injected: `down` (connections closed and refused), `failing`
-%% (every command answers an error) and `stalled` (nothing is answered until
-%% the fault clears).
--export([start/2, port/1, set_fault/2, flush/1, commands/1, stop/1,
+%% (every command answers an error), `stalled` (nothing is answered until
+%% the fault clears), and, once each, `cut_before:<script>` (the connection
+%% is closed when a script whose first line is <script> arrives, before it
+%% runs) and `cut_after:<script>` (it runs, and the connection is closed
+%% before its answer); the fault is `none` again once the cut happened.
+-export([start/2, port/1, set_fault/2, fault/1, flush/1, commands/1, stop/1,
          keys/1]).
 
 -record(db, {mode, password, strings = #{}, hashes = #{}, zsets = #{},
@@ -33,9 +36,19 @@ port({Port, _, _}) -> Port.
 %% none | down | failing | stalled | garbage | refuse:<text> (HSET of a key
 %% holding <text> answers an error)
 set_fault({_, Db, _}, <<"refuse:", Text/binary>>) -> call(Db, {fault, {refuse, Text}}), nil;
+set_fault({_, Db, _}, <<"cut_before:", Script/binary>>) -> call(Db, {fault, {cut, before, Script}}), nil;
+set_fault({_, Db, _}, <<"cut_after:", Script/binary>>) -> call(Db, {fault, {cut, 'after', Script}}), nil;
 set_fault({_, Db, _}, Fault) -> call(Db, {fault, binary_to_atom(Fault)}), nil.
 
 flush({_, Db, _}) -> call(Db, flush), nil.
+
+%% The fault now, as `set_fault` names it (a cut that happened is `none`).
+fault({_, Db, _}) ->
+    case call(Db, fault) of
+        {refuse, Text} -> <<"refuse:", Text/binary>>;
+        {cut, When, Script} -> <<(atom_to_binary(When))/binary, ":", Script/binary>>;
+        F -> atom_to_binary(F)
+    end.
 
 %% Every command name received so far, oldest first.
 commands({_, Db, _}) -> call(Db, log).
@@ -71,6 +84,14 @@ conn(S, Db, Buf, Authed) ->
             [Name | _] = Args,
             Upper = string:uppercase(Name),
             wait_unstalled(Db),
+            Cut = case Upper of
+                      <<"EVAL">> -> call(Db, {cut, hd(binary:split(lists:nth(2, Args), <<"\n">>))});
+                      _ -> none
+                  end,
+            case Cut of
+                before -> gen_tcp:close(S), exit(normal);
+                _ -> ok
+            end,
             {Reply, Authed1} =
                 case {Upper, Authed, call(Db, password)} of
                     {<<"AUTH">>, _, Pw} -> auth(Args, Pw);
@@ -78,8 +99,9 @@ conn(S, Db, Buf, Authed) ->
                         {{redis_error, <<"NOAUTH Authentication required.">>}, false};
                     _ -> {call(Db, {cmd, [Upper | tl(Args)]}), Authed}
                 end,
-            case call(Db, fault) of
-                garbage -> gen_tcp:send(S, <<"$x\r\n">>);
+            case {Cut, call(Db, fault)} of
+                {'after', _} -> gen_tcp:close(S), exit(normal);
+                {_, garbage} -> gen_tcp:send(S, <<"$x\r\n">>);
                 _ -> gen_tcp:send(S, reply(Reply))
             end,
             conn(S, Db, Rest, Authed1);
@@ -120,6 +142,9 @@ db_loop(Db) ->
     end.
 
 handle(fault, Db) -> {Db#db.fault, Db};
+%% A script arrives: whether the connection is cut around it (once).
+handle({cut, Script}, Db = #db{fault = {cut, When, Script}}) -> {When, Db#db{fault = none}};
+handle({cut, _}, Db) -> {none, Db};
 handle(password, Db) -> {Db#db.password, Db};
 handle({fault, F}, Db) ->
     case F of
@@ -270,6 +295,17 @@ script(<<"-- kozo:unlock v1">>, [Lock], [Token], Db) ->
     case maps:find(Lock, Db#db.strings) of
         {ok, Token} -> command([<<"DEL">>, Lock], Db);
         _ -> {{integer, 0}, Db}
+    end;
+script(<<"-- kozo:finish v1">>, [Lock, State, Reconciled, All, Cooldown], [Token, At, Ws], Db0) ->
+    case maps:find(Lock, Db0#db.strings) of
+        {ok, Token} ->
+            {_, Db1} = command([<<"SET">>, State, <<"ready">>], Db0),
+            {_, Db2} = command([<<"SET">>, Reconciled, At], Db1),
+            {_, Db3} = command([<<"SADD">>, All, Ws], Db2),
+            {_, Db4} = command([<<"DEL">>, Cooldown], Db3),
+            {_, Db5} = command([<<"DEL">>, Lock], Db4),
+            {{integer, 1}, Db5};
+        _ -> {{integer, 0}, Db0}
     end;
 script(<<"-- kozo:renew v1">>, [Lock], [Token, _Secs], Db) ->
     case maps:find(Lock, Db#db.strings) of
