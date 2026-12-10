@@ -10,8 +10,6 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @interface KozoLocalStore : NSObject
-/// The most documents kept that the server has anyway.
-+ (NSUInteger)cleanMost;
 /// `root` nil: nothing is kept, and every question is answered so.
 - (instancetype)initWithRoot:(nullable NSString *)root;
 /// The answer to `arg` (kozo.store), as JSON.

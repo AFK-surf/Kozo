@@ -116,8 +116,8 @@ pub type Site {
   Site(
     /// `https://kozo.example`: for absolute URLs in link previews.
     origin: String,
-    /// A stylesheet with the self-hosted `@font-face` rules, if any.
-    fonts_href: Option(String),
+    /// A stylesheet with the self-hosted `@font-face` rules.
+    fonts_href: String,
   )
 }
 

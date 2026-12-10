@@ -10,7 +10,7 @@
 ///|   token.revoke, workspace.delete,
 ///|   workspace.members.remove,
 ///|   workspace.invites.revoke,
-///|   asset.delete, share.revoke       { ok: true }
+///|   share.revoke                     { ok: true }
 ///|   workspace.list                   { workspaces: [Workspace] }
 ///|   workspace.create / get / update,
 ///|   workspace.invites.accept         { workspace: Workspace }
@@ -29,19 +29,16 @@
 ///| Documents are named by their readable path (`notes/paper-and-ink.md`); there is no other id:
 ///|
 ///|   doc.list                         { docs: [{ path, folder, title, font, tags, size, updated_at }] }
-///|   doc.get / write / edit / create /
+///|   doc.get / write / create /
 ///|   doc.trash.restore                { doc: Doc }
-///|   doc.write, doc.edit 409          { code: "conflict", details: { current_rev, current_content } }
-///|   doc.edit 422                     { code: "edit_no_match" | "edit_ambiguous" | "edit_empty", message, details }
+///|   doc.write 409                    { code: "conflict", details: { current_rev, current_content } }
 ///|   doc.move                         { from, to }
 ///|   doc.delete                       { trashed: Trashed }
 ///|   doc.trash.list                   { trash: [Trashed] }
 ///|   doc.search                       { hits: [{ path, title, title_match, count, offsets, snippet, snippet_offset }] }
 ///|   asset.info, asset upload (201)   { hash, ext, path, mime, size, width?, height?, markdown }
-///|   asset.list                       { assets: [{ hash, ext, path, size, updated_at }] }
-///|   asset.delete 409                 { code: "asset_in_use", details: { paths } }
 ///|   import.markdown / import.zip     { docs: [path], assets, warnings: [String] }
-///|   export.doc / export.workspace    { name, content_type, data_base64 }     (the page saves it, then says { name })
+///|   export.doc                       { name, content_type, data_base64 }     (the page saves it, then says { name })
 ///|   share.create                     { share: Share }
 ///|   share.list                       { shares: [Share] }
 ///|
@@ -260,17 +257,14 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       None => json::Json::Null
     }
     match cmd {
-      ApiCmd::WriteDoc(_, p, _, _, _, _) | ApiCmd::EditDoc(_, p, _, _) =>
+      ApiCmd::WriteDoc(_, p, _, _, _, _) =>
       if status == 409 && code == "conflict" {
         // Only with the file itself: words missing from an answer are never taken for words deleted.
         return match (details.get_str("current_rev"), details.get_str("current_content")) {
           (Some(rev), Some(content)) => if rev != "" { [ApiEvent::DocConflict(p, rev, content, number_of(cmd))] } else { [ApiEvent::Offline(cmd)] }
           _ => [ApiEvent::Offline(cmd)]
         }
-      } else if code.starts_with("edit_") {
-        return [ApiEvent::EditRefused(code, s(v, "message"))]
       }
-      ApiCmd::DeleteAsset(_, hash, _) => if code == "asset_in_use" { return [ApiEvent::AssetInUse(hash, strs(details, "paths"))] }
       _ => ()
     }
     match cmd {
@@ -332,7 +326,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::Members(ws, out)]
     }
-    ApiCmd::SetRole(ws, user, _) => [ApiEvent::RoleSet(ws, user, s(v, "role"))]
     ApiCmd::RemoveMember(ws, user) => [ApiEvent::MemberRemoved(ws, user)]
     ApiCmd::ListInvites(ws) => {
       let out : Array[Invite] = []
@@ -400,7 +393,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       None => [ApiEvent::Offline(cmd)]
     }
-    ApiCmd::EditDoc(_, _, _, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocSaved(doc_meta_of(d), 0) })
     ApiCmd::CreateDoc(ws, _, _, k) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(ws, doc_meta_of(d), k) })
     ApiCmd::MoveDoc(ws, from, to, n) => {
       let at = s(v, "to")
@@ -417,23 +409,9 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       [ApiEvent::Found(query, hits)]
     }
     ApiCmd::AssetInfo(_, _) => [ApiEvent::AssetSized(asset_of(v))]
-    ApiCmd::ListAssets(ws) => {
-      let out : Array[StoredAsset] = []
-      for a in items(v, "assets") {
-        out.push(StoredAsset::{
-          hash: s(a, "hash"),
-          ext: s(a, "ext"),
-          path: s(a, "path"),
-          size: n64(a, "size"),
-          updated_at: n64(a, "updated_at"),
-        })
-      }
-      [ApiEvent::Assets(ws, out)]
-    }
-    ApiCmd::DeleteAsset(ws, hash, _) => [ApiEvent::AssetDeleted(ws, hash)]
     ApiCmd::UploadAsset(ws, uid, target_path, name, _) => [ApiEvent::AssetUploaded(ws, uid, target_path, name, asset_of(v))]
     ApiCmd::Import(_, _, _) => [ApiEvent::Imported(strs(v, "docs"), strs(v, "warnings"))]
-    ApiCmd::Export(_, _, _) | ApiCmd::ExportWorkspace(_) => [ApiEvent::Exported(s(v, "name"))]
+    ApiCmd::Export(_, _, _) => [ApiEvent::Exported(s(v, "name"))]
     ApiCmd::ListShares(ws) => {
       let out : Array[Share] = []
       for sh in items(v, "shares") {
@@ -445,15 +423,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
     ApiCmd::Subscribe(_) | ApiCmd::Local(_) => []
   }
-}
-
-///| The file name an export of `path` downloads as (the server names it too; this is the mock's).
-pub fn export_name(path : String, f : ExportFormat) -> String {
-  let mut base = base_of(path)
-  if base.ends_with(".md") {
-    base = base.slice(0, base.length() - 3)
-  }
-  if f == ExportFormat::Zip { "\{base}.zip" } else { "\{base}.md" }
 }
 
 ///| The number a write carries (0: any other command).

@@ -129,11 +129,6 @@ pub fn DocMeta::at(self : DocMeta, path : String) -> DocMeta {
   DocMeta::{ path, title: self.title, rev: self.rev, updated_at: self.updated_at }
 }
 
-///| `meta` with the file's new `rev`.
-pub fn DocMeta::with_rev(self : DocMeta, rev : String) -> DocMeta {
-  DocMeta::{ path: self.path, title: self.title, rev, updated_at: self.updated_at }
-}
-
 ///| `trashed_schema`: a deleted document in `.trash/`, named by its trash entry `name` (what `doc.trash.restore`
 ///| takes) and the path it had.
 #derive(Eq)
@@ -187,16 +182,6 @@ pub struct Asset {
   pub height : Int
 }
 
-///| `asset.list`'s entry.
-#derive(Eq)
-pub struct StoredAsset {
-  pub hash : String
-  pub ext : String
-  pub path : String
-  pub size : Int64
-  pub updated_at : Int64
-}
-
 ///| The sha256 an asset path names (`assets/7a/7a3f….jpg` → `7a3f…`), or "" for anything else.
 pub fn asset_hash(src : String) -> String {
   if !src.starts_with("assets/") {
@@ -223,13 +208,6 @@ pub fn asset_url(origin : String, ws : String, src : String) -> String {
   } else {
     "\{origin}/api/v1/workspaces/\{url_encode(ws)}/\{src}"
   }
-}
-
-///| One `doc.edit` replacement: `old_text` must occur exactly once.
-#derive(Eq)
-pub struct Edit {
-  pub old_text : String
-  pub new_text : String
 }
 
 #derive(Eq)
@@ -260,8 +238,6 @@ pub enum ApiCmd {
   RenameWorkspace(String, String)
   ///| Workspace.
   ListMembers(String)
-  ///| Workspace, user id, role.
-  SetRole(String, String, String)
   ///| Workspace, user id (your own: leave).
   RemoveMember(String, String)
   ListInvites(String)
@@ -290,8 +266,6 @@ pub enum ApiCmd {
   ///| carries it: one that comes late, after the write was given up and another sent, is told from the other's),
   ///| and whether the server should atomically rename the file in its folder to match its title.
   WriteDoc(String, String, String, String, Int, Bool)
-  ///| Workspace, path, replacements, the rev it was based on ("": none).
-  EditDoc(String, String, Array[Edit], String)
   ///| Workspace, folder, title.
   ///| `CreateDoc(workspace, folder, title, request_n)`.
   CreateDoc(String, String, String, Int)
@@ -306,9 +280,6 @@ pub enum ApiCmd {
   // media
   ///| Workspace, sha256: its type, size and pixel size.
   AssetInfo(String, String)
-  ListAssets(String)
-  ///| Workspace, sha256, even if documents still use it.
-  DeleteAsset(String, String, Bool)
   ///| Workspace, file name, the file's bytes (held in a `String` so a command can cross to the worker's thread).
   ///| On the web the page sends a picked file's bytes itself (`PUT` of the raw body).
   ///| `UploadAsset(workspace, upload_uid, target_path, name, bytes)`.
@@ -319,8 +290,6 @@ pub enum ApiCmd {
   Import(String, String, String)
   ///| Workspace, path, format.
   Export(String, String, ExportFormat)
-  ///| Workspace: every document and its media, one ZIP.
-  ExportWorkspace(String)
   // public links
   ListShares(String)
   ///| Workspace, path.
@@ -353,8 +322,6 @@ pub enum ApiEvent {
   WorkspaceUpdated(Workspace)
   ///| Workspace, members.
   Members(String, Array[Member])
-  ///| Workspace, user id, role.
-  RoleSet(String, String, String)
   ///| Workspace, user id.
   MemberRemoved(String, String)
   Invites(String, Array[Invite])
@@ -384,8 +351,6 @@ pub enum ApiEvent {
   DocSaved(DocMeta, Int)
   ///| Our write was based on an old rev: path, the current rev and content, the write's number.
   DocConflict(String, String, String, Int)
-  ///| `doc.edit`: an `old_text` was not there once (`edit_no_match`, `edit_ambiguous`, `edit_empty`): code, message.
-  EditRefused(String, String)
   DocCreated(String, DocMeta, Int)
   ///| Our move: workspace, the path it had, the path it has now, client request number (0: SSE/untracked).
   DocMoved(String, String, String, Int)
@@ -397,12 +362,6 @@ pub enum ApiEvent {
   Found(String, Array[SearchHit])
   ///| An asset's pixel size (`asset.info`).
   AssetSized(Asset)
-  ///| Workspace, the stored media.
-  Assets(String, Array[StoredAsset])
-  ///| Workspace, sha256.
-  AssetDeleted(String, String)
-  ///| sha256, the documents that still mention it (`asset_in_use`).
-  AssetInUse(String, Array[String])
   ///| Workspace, upload uid, drop target path, file name, the asset.
   AssetUploaded(String, Int, String, String, Asset)
   ///| The new documents' paths, and what the server warns about.
@@ -502,19 +461,6 @@ fn str_array(items : Array[String]) -> String {
   sb.to_string()
 }
 
-fn edits_array(edits : Array[Edit]) -> String {
-  let sb = StringBuilder::new()
-  sb.write_string("[")
-  for i in 0..<edits.length() {
-    if i > 0 {
-      sb.write_string(",")
-    }
-    sb.write_string("{\"old_text\":\{q(edits[i].old_text)},\"new_text\":\{q(edits[i].new_text)}}")
-  }
-  sb.write_string("]")
-  sb.to_string()
-}
-
 ///| `,"base_rev":"…"`, or nothing for "" (the argument is optional).
 fn base_rev_field(rev : String) -> String {
   if rev == "" { "" } else { ",\"base_rev\":\{q(rev)}" }
@@ -540,8 +486,6 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::CreateWorkspace(name) => post("/api/v1/workspaces", "{\"name\":\{q(name)}}")
     ApiCmd::RenameWorkspace(w, name) => Route::{ method: "PATCH", path: ws(w), body: "{\"name\":\{q(name)}}" }
     ApiCmd::ListMembers(w) => get(ws(w) + "/members")
-    ApiCmd::SetRole(w, user, role) =>
-    Route::{ method: "PATCH", path: ws(w) + "/members/\{url_encode(user)}", body: "{\"role\":\{q(role)}}" }
     ApiCmd::RemoveMember(w, user) => del(ws(w) + "/members/\{url_encode(user)}")
     ApiCmd::ListInvites(w) => get(ws(w) + "/invites")
     ApiCmd::CreateInvite(w, role) => post(ws(w) + "/invites", "{\"role\":\{q(role)}}")
@@ -562,16 +506,12 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
       let ar = if auto_rename { ",\"auto_rename\":true" } else { "" }
       Route::{ method: "PUT", path: ws(w) + "/doc", body: "{\"path\":\{q(p)},\"content\":\{q(md)}\{base_rev_field(rev)}\{ar}}" }
     }
-    ApiCmd::EditDoc(w, p, edits, rev) =>
-    post(ws(w) + "/doc/edit", "{\"path\":\{q(p)},\"edits\":\{edits_array(edits)}\{base_rev_field(rev)}}")
     ApiCmd::CreateDoc(w, folder, title, _) => post(ws(w) + "/docs", "{\"folder\":\{q(folder)},\"title\":\{q(title)}}")
     ApiCmd::MoveDoc(w, from, to, _) => post(ws(w) + "/doc/move", "{\"from\":\{q(from)},\"to\":\{q(to)}}")
     ApiCmd::TrashDoc(w, p) => del(ws(w) + "/doc?path=\{url_encode(p)}")
     ApiCmd::RestoreDoc(w, name) => post(ws(w) + "/trash/restore", "{\"name\":\{q(name)}}")
     ApiCmd::Search(w, query) => get(ws(w) + "/search?q=\{url_encode(query)}")
     ApiCmd::AssetInfo(w, hash) => get(ws(w) + "/assets/\{url_encode(hash)}/info")
-    ApiCmd::ListAssets(w) => get(ws(w) + "/assets")
-    ApiCmd::DeleteAsset(w, hash, force) => del(ws(w) + "/assets/\{url_encode(hash)}" + (if force { "?force=true" } else { "" }))
     ApiCmd::UploadAsset(w, _, _, name, _) => Route::{ method: "PUT", path: ws(w) + "/assets?name=\{url_encode(name)}", body: "" }
     ApiCmd::Import(w, name, content) =>
     if ascii_lower(name).ends_with(".zip") {
@@ -583,7 +523,6 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
       let format = if f == ExportFormat::Zip { "zip" } else { "md" }
       get(ws(w) + "/export/doc?path=\{url_encode(p)}&format=\{format}")
     }
-    ApiCmd::ExportWorkspace(w) => get(ws(w) + "/export/workspace")
     ApiCmd::ListShares(w) => get(ws(w) + "/shares")
     ApiCmd::CreateShare(w, p) => post(ws(w) + "/shares", "{\"path\":\{q(p)}}")
     ApiCmd::RevokeShare(w, token) => del(ws(w) + "/shares/\{url_encode(token)}")
@@ -606,7 +545,6 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::CreateWorkspace(_) => "workspace.create"
     ApiCmd::RenameWorkspace(_, _) => "workspace.update"
     ApiCmd::ListMembers(_) => "workspace.members.list"
-    ApiCmd::SetRole(_, _, _) => "workspace.members.update_role"
     ApiCmd::RemoveMember(_, _) => "workspace.members.remove"
     ApiCmd::ListInvites(_) => "workspace.invites.list"
     ApiCmd::CreateInvite(_, _) => "workspace.invites.create"
@@ -620,19 +558,15 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::ListTrash(_) => "doc.trash.list"
     ApiCmd::OpenDoc(_, _, _) => "doc.get"
     ApiCmd::WriteDoc(_, _, _, _, _, _) => "doc.write"
-    ApiCmd::EditDoc(_, _, _, _) => "doc.edit"
     ApiCmd::CreateDoc(_, _, _, _) => "doc.create"
     ApiCmd::MoveDoc(_, _, _, _) => "doc.move"
     ApiCmd::TrashDoc(_, _) => "doc.delete"
     ApiCmd::RestoreDoc(_, _) => "doc.trash.restore"
     ApiCmd::Search(_, _) => "doc.search"
     ApiCmd::AssetInfo(_, _) => "asset.info"
-    ApiCmd::ListAssets(_) => "asset.list"
-    ApiCmd::DeleteAsset(_, _, _) => "asset.delete"
     ApiCmd::UploadAsset(_, _, _, _, _) => "asset.upload"
     ApiCmd::Import(_, name, _) => if ascii_lower(name).ends_with(".zip") { "import.zip" } else { "import.markdown" }
     ApiCmd::Export(_, _, _) => "export.doc"
-    ApiCmd::ExportWorkspace(_) => "export.workspace"
     ApiCmd::ListShares(_) => "share.list"
     ApiCmd::CreateShare(_, _) => "share.create"
     ApiCmd::RevokeShare(_, _) => "share.revoke"
@@ -644,7 +578,7 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
 ///| Whether the page saves the answer as a file (`{ name, content_type, data_base64 }`) rather than handing it over.
 pub fn ApiCmd::is_download(self : ApiCmd) -> Bool {
   match self {
-    ApiCmd::Export(_, _, _) | ApiCmd::ExportWorkspace(_) => true
+    ApiCmd::Export(_, _, _) => true
     _ => false
   }
 }

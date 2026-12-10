@@ -56,13 +56,6 @@ public final class MediaProxy {
         return "http://127.0.0.1:" + socket.getLocalPort() + "/" + secret + "/media";
     }
 
-    /** The server's path of a URL under {@link #root()}, or null (another URL, or not a media file of the workspace). */
-    public String serverPath(String url) {
-        String prefix = root() + "/";
-        if (!url.startsWith(prefix)) return null;
-        return Paths.media(workspace.get(), decode(url.substring(prefix.length())));
-    }
-
     public void close() {
         try {
             socket.close();
@@ -96,14 +89,14 @@ public final class MediaProxy {
             }
             String[] parts = request.split(" ");
             if (parts.length < 2 || !(parts[0].equals("GET") || parts[0].equals("HEAD"))) {
-                answer(out, 405, "Method Not Allowed", null, true);
+                answer(out, 405, "Method Not Allowed");
                 return;
             }
             String path = parts[1].startsWith("/" + secret + "/media/")
                     ? Paths.media(workspace.get(), decode(parts[1].substring(secret.length() + 8)))
                     : null;
             if (path == null) {
-                answer(out, 404, "Not Found", null, true);
+                answer(out, 404, "Not Found");
                 return;
             }
             Map<String, String> ask = new HashMap<>();
@@ -123,19 +116,16 @@ public final class MediaProxy {
                 }
                 out.flush();
             } catch (IOException e) {
-                answer(out, 502, "Bad Gateway", null, true);
+                answer(out, 502, "Bad Gateway");
             }
         } catch (IOException ignored) {
             // the reader went away
         }
     }
 
-    private static void answer(OutputStream out, int status, String reason, byte[] body, boolean close) throws IOException {
-        byte[] b = body == null ? new byte[0] : body;
-        String head = "HTTP/1.1 " + status + " " + reason + "\r\nContent-Length: " + b.length + "\r\n"
-                + (close ? "Connection: close\r\n" : "") + "\r\n";
+    private static void answer(OutputStream out, int status, String reason) throws IOException {
+        String head = "HTTP/1.1 " + status + " " + reason + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         out.write(head.getBytes(StandardCharsets.ISO_8859_1));
-        out.write(b);
         out.flush();
     }
 

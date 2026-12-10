@@ -469,9 +469,9 @@ public final class BridgeTest {
             check(!j.header("/authority", now).contains("kozo_refresh"), "/auth is not a prefix of /authority");
             check(j.header("/api", now + 901_000).isEmpty(), "access expired after 15 minutes");
             j.take("kozo_access=; Path=/; Max-Age=0", "/auth/logout", now);
-            check(!j.has("kozo_access", now), "deleted by Max-Age=0");
+            check(!j.header("/", now).contains("kozo_access"), "deleted by Max-Age=0");
             j.take("old=x; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", "/", now);
-            check(!j.has("old", now), "expired by date");
+            check(!j.header("/", now).contains("old"), "expired by date");
             j.take("dir=1", "/api/v1/x", now);
             check(j.header("/api/v1/y", now).contains("dir=1") && !j.header("/api/w", now).contains("dir"), "default path");
             CookieJar k = new CookieJar();
@@ -639,7 +639,7 @@ public final class BridgeTest {
                 core.tell("kozo.subscribe", "");
                 core.tell("kozo.pick", "ws_1\n42");
                 long n = 48L << 20;
-                core.upload("trip film.mp4", "video/mp4", generated(n));
+                core.upload("", "trip film.mp4", "video/mp4", generated(n));
                 String a = await(core, "\"upload\"");
                 check(a.contains("\"upload\":\"trip film.mp4\"") && a.contains("\"status\":201")
                         && a.contains("\"ws\":\"ws_1\"") && a.contains("\"uid\":42"), a);
@@ -653,16 +653,16 @@ public final class BridgeTest {
                 KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
                 core.tell("kozo.pick", "ws_1");
                 byte[] md = "# 纸\n".getBytes(StandardCharsets.UTF_8);
-                core.importFile("纸.md", new KozoCore.Source() {
+                core.importFile("", "纸.md", new KozoCore.Source() {
                     @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
                     @Override public long length() { return md.length; }
                 });
                 check(await(core, "\"import\"").contains("\"status\":200"), "imported");
                 check(stub.imported.startsWith("markdown ") && stub.imported.contains("\"content\":\"# 纸\\n\""), stub.imported);
-                core.importFile("notes.zip", generated(10));
+                core.importFile("", "notes.zip", generated(10));
                 await(core, "notes.zip");
                 check(stub.imported.startsWith("zip ") && stub.imported.contains("\"data_base64\":\"a2tra2tra2traw==\""), stub.imported);
-                check(KozoCore.kindOf("IMG_1.HEIC", "image/heic").equals("upload") && KozoCore.kindOf("a.txt", "text/plain").isEmpty(), "kinds");
+                check(KozoCore.kindOf("IMG_1.HEIC", "image/heic", false).equals("upload") && KozoCore.kindOf("a.txt", "text/plain", false).isEmpty(), "kinds");
                 core.close();
             });
 
@@ -673,11 +673,11 @@ public final class BridgeTest {
                 stub.imported = "";
                 core.tell("kozo.pick_import", "ws_1");
                 check(p.pickImports.get() == 1 && p.picks.get() == 0, "pickImport called instead of pick");
-                check(!core.handlePicked("photo.png", "image/png", generated(8), true), "png rejected in import-only mode");
-                check(!core.handlePicked("clip.mp4", "video/mp4", generated(8), true), "mp4 rejected in import-only mode");
+                check(!core.handlePicked("", "photo.png", "image/png", generated(8), true), "png rejected in import-only mode");
+                check(!core.handlePicked("", "clip.mp4", "video/mp4", generated(8), true), "mp4 rejected in import-only mode");
                 check(stub.uploaded.get() == 0, "no asset upload triggered");
                 byte[] md = "# Import\n".getBytes(StandardCharsets.UTF_8);
-                check(core.handlePicked("note.md", "text/markdown", new KozoCore.Source() {
+                check(core.handlePicked("", "note.md", "text/markdown", new KozoCore.Source() {
                     @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
                     @Override public long length() { return md.length; }
                 }, true), "md accepted in import-only mode");
@@ -742,7 +742,6 @@ public final class BridgeTest {
                 check(bad.getResponseCode() == 404, "wrong secret");
                 HttpURLConnection up = (HttpURLConnection) new URL(proxy.root() + "/../../etc/passwd").openConnection();
                 check(up.getResponseCode() == 404, "no way out of the workspace");
-                check(proxy.serverPath(proxy.root() + "/assets/7a/7a3f.png").equals("/api/v1/workspaces/ws_1/assets/7a3f.png"), "path");
                 proxy.close();
                 core.close();
             });

@@ -10,7 +10,6 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
-import java.util.function.LongSupplier;
 
 /**
  * HTTP to the one Kozo server the app is set to, as the web page's kozo.js does it from a browser: the session's
@@ -108,7 +107,6 @@ public final class KozoClient {
 
     private final CookieJar jar;
     private final Credentials creds;
-    private final LongSupplier clock;
     private volatile String origin = "";
     private final Object refreshing = new Object();
     /** Moves on with every refresh: a request that began before one shares its outcome instead of refreshing again. */
@@ -118,14 +116,9 @@ public final class KozoClient {
     /** What became of a renewal. Not answered (no network, a server in trouble) it says nothing of the session. */
     enum Renewal { RENEWED, ENDED, OFFLINE }
 
-    public KozoClient(CookieJar jar, Credentials creds, LongSupplier clock) {
+    public KozoClient(CookieJar jar, Credentials creds) {
         this.jar = jar;
         this.creds = creds;
-        this.clock = clock;
-    }
-
-    public KozoClient(CookieJar jar, Credentials creds) {
-        this(jar, creds, System::currentTimeMillis);
     }
 
     /** The server's origin (checked: {@link ServerUrl#origin}); "" none. */
@@ -136,10 +129,6 @@ public final class KozoClient {
 
     public String origin() {
         return origin;
-    }
-
-    public CookieJar jar() {
-        return jar;
     }
 
     /** {@code method path} with a JSON (or no) body, read whole. */
@@ -203,7 +192,7 @@ public final class KozoClient {
         if (!token.isEmpty()) {
             c.setRequestProperty("Authorization", "Bearer " + token);
         } else {
-            String cookie = jar.header(path, clock.getAsLong());
+            String cookie = jar.header(path, System.currentTimeMillis());
             if (!cookie.isEmpty()) c.setRequestProperty("Cookie", cookie);
         }
         if (headers != null) {
@@ -233,7 +222,7 @@ public final class KozoClient {
         }
         for (Map.Entry<String, List<String>> h : c.getHeaderFields().entrySet()) {
             if (h.getKey() != null && h.getKey().equalsIgnoreCase("Set-Cookie")) {
-                for (String v : h.getValue()) jar.take(v, path, clock.getAsLong());
+                for (String v : h.getValue()) jar.take(v, path, System.currentTimeMillis());
             }
         }
         InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();

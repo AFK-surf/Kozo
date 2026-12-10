@@ -9,7 +9,7 @@ import java.io.OutputStream;
 import java.util.function.Consumer;
 
 /**
- * Saves an export (`export.doc`, `export.workspace`: a .md or .zip) where the person says, with the system's
+ * Saves an export (`export.doc`: a .md or .zip) where the person says, with the system's
  * "save as" (ACTION_CREATE_DOCUMENT): the file written off the main thread, the program told once it is (or that it
  * was not). No window of its own.
  */

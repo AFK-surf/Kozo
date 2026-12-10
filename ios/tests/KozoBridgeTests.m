@@ -729,11 +729,11 @@ int main(void) {
       CHECK(![[j header:@"/authority" now:now] containsString:@"kozo_refresh"], @"/auth is not a prefix of /authority");
       CHECK([j header:@"/api" now:now + 901000].length == 0, @"access expired after 15 minutes");
       [j take:@"kozo_access=; Path=/; Max-Age=0" requestPath:@"/auth/logout" now:now];
-      CHECK(![j has:@"kozo_access" now:now], @"deleted by Max-Age=0");
+      CHECK(![[j header:@"/" now:now] containsString:@"kozo_access"], @"deleted by Max-Age=0");
       [j take:@"old=x; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT" requestPath:@"/" now:now];
-      CHECK(![j has:@"old" now:now], @"expired by date");
+      CHECK(![[j header:@"/" now:now] containsString:@"old"], @"expired by date");
       [j take:@"later=x; Path=/; Expires=Wed, 01 Jan 2070 00:00:00 GMT" requestPath:@"/" now:now];
-      CHECK([j has:@"later" now:now], @"not yet expired by date");
+      CHECK([[j header:@"/" now:now] containsString:@"later"], @"not yet expired by date");
       [j take:@"dir=1" requestPath:@"/api/v1/x" now:now];
       CHECK([[j header:@"/api/v1/y" now:now] containsString:@"dir=1"] && ![[j header:@"/api/w" now:now] containsString:@"dir"], @"default path");
       KozoCookieJar *k = [KozoCookieJar new];
@@ -788,11 +788,12 @@ int main(void) {
 
     test(@"password sign-in: its cookies kept, kozo_refresh sent only to /auth", ^{
       KZCreds *c = [KZCreds new];
-      KozoClient *k = [[KozoClient alloc] initWithJar:[KozoCookieJar new] credentials:c];
+      KozoCookieJar *jar = [KozoCookieJar new];
+      KozoClient *k = [[KozoClient alloc] initWithJar:jar credentials:c];
       [k setOrigin:stub.origin];
       CHECK([k request:@"POST" path:@"/auth/password" body:@"{\"password\":\"nope\"}"].status == 401, @"wrong password");
       CHECK([k request:@"POST" path:@"/auth/password" body:@"{\"password\":\"paper and ink\"}"].status == 200, @"signed in");
-      CHECK([k.jar has:@"kozo_refresh" now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000)], @"both Set-Cookie headers taken");
+      CHECK([[jar header:@"/auth/refresh" now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000)] containsString:@"kozo_refresh"], @"both Set-Cookie headers taken");
       @synchronized(stub.seen) {
         [stub.seen removeAllObjects];
       }
@@ -986,7 +987,7 @@ int main(void) {
       long long n = 48LL << 20;
       long before = max_rss_mb();
       KZSource *src = [KZSource generated:n];
-      [core upload:@"" uid:-1 name:@"trip film.mp4" type:@"video/mp4" source:src];
+      [core upload:@"" uid:p.lastPickUid name:@"trip film.mp4" type:@"video/mp4" source:src];
       NSString *a = await_answer(core, @"\"upload\"");
       CHECK([a containsString:@"\"upload\":\"trip film.mp4\""] && [a containsString:@"\"status\":201"] && [a containsString:@"\"ws\":\"ws_1\""] &&
                 [a containsString:@"\"uid\":42"],
@@ -1028,10 +1029,10 @@ int main(void) {
       stub.imported = @"";
       [core tell:@"kozo.pick_import" arg:@"ws_1"];
       CHECK(p.pickImports == 1 && p.picks == 0, @"pickImport called instead of pick");
-      CHECK(![core handlePicked:@"ws_1" uid:-1 name:@"photo.png" type:@"image/png" source:[KZSource generated:8] importOnly:YES], @"png rejected");
-      CHECK(![core handlePicked:@"ws_1" uid:-1 name:@"clip.mp4" type:@"video/mp4" source:[KZSource generated:8] importOnly:YES], @"mp4 rejected");
+      CHECK(![core handlePicked:@"ws_1" uid:0 name:@"photo.png" type:@"image/png" source:[KZSource generated:8] importOnly:YES], @"png rejected");
+      CHECK(![core handlePicked:@"ws_1" uid:0 name:@"clip.mp4" type:@"video/mp4" source:[KZSource generated:8] importOnly:YES], @"mp4 rejected");
       CHECK(stub.uploaded == 0, @"no asset upload triggered");
-      CHECK([core handlePicked:@"ws_1" uid:-1 name:@"note.md" type:@"text/markdown" source:[KZSource bytes:@"# Import\n"] importOnly:YES], @"md accepted");
+      CHECK([core handlePicked:@"ws_1" uid:0 name:@"note.md" type:@"text/markdown" source:[KZSource bytes:@"# Import\n"] importOnly:YES], @"md accepted");
       CHECK([await_answer(core, @"note.md") containsString:@"\"status\":200"], @"md imported");
       CHECK([stub.importedWs isEqualToString:@"ws_1"] && [stub.imported hasPrefix:@"markdown "] && [stub.imported containsString:@"\"name\":\"note.md\""],
             @"%@", stub.imported);
@@ -1100,7 +1101,6 @@ int main(void) {
                                                     }
                                                  resumed:^{
                                                  }];
-      e.firstBackoffMs = 10;
       [e follow:@"ws_none"];
       usleep(300000);
       CHECK(heard == 0, @"nothing heard of a stream refused");

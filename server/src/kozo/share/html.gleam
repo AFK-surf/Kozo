@@ -23,7 +23,7 @@ pub type Page {
     /// The page's own path, `/s/<token>`.
     href: String,
     /// A stylesheet of self-hosted `@font-face` rules, when the site has one.
-    fonts_href: Option(String),
+    fonts_href: String,
     /// Pixel size of an asset by hash, to reserve its place before it loads.
     size_of: fn(String) -> Option(#(Int, Int)),
   )
@@ -727,10 +727,8 @@ pub fn page(doc: Document, page: Page) -> String {
       <> "\">\n<meta name=\"twitter:card\" content=\"summary_large_image\">\n"
     Error(_) -> "<meta name=\"twitter:card\" content=\"summary\">\n"
   }
-  let fonts = case page.fonts_href {
-    Some(href) -> "<link rel=\"stylesheet\" href=\"" <> escape(href) <> "\">\n"
-    None -> ""
-  }
+  let fonts =
+    "<link rel=\"stylesheet\" href=\"" <> escape(page.fonts_href) <> "\">\n"
   // A document that does not open with its own title gets it as a heading;
   // one named by its own words (`name_of`: a heading, its first line) shows
   // them already.

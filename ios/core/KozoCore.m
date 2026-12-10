@@ -28,7 +28,6 @@ static const NSUInteger kMediaPiece = 256u << 10;
   /// The token the last auth.me took: kept from then on.
   NSString *_keptToken;
   NSString *_workspace, *_pickWorkspace, *_invite, *_mediaRoot, *_fontsDir;
-  long long _pickUid;
   KozoLocalStore *_store;
   NSString * (^_mediaPath)(NSString *url);
 }
@@ -83,18 +82,6 @@ static const NSUInteger kMediaPiece = 256u << 10;
 - (NSString *)workspace {
   @synchronized(_lock) {
     return _workspace;
-  }
-}
-
-- (NSString *)pickWorkspace {
-  @synchronized(_lock) {
-    return _pickWorkspace;
-  }
-}
-
-- (long long)pickUid {
-  @synchronized(_lock) {
-    return _pickUid;
   }
 }
 
@@ -189,7 +176,6 @@ static const NSUInteger kMediaPiece = 256u << 10;
       } else {
         _pickWorkspace = _workspace;
       }
-      _pickUid = uid;
       target = _pickWorkspace;
     }
     [_platform pick:target uid:uid];
@@ -374,7 +360,6 @@ static NSDictionary *answer_of(long long ident, int status, NSString *body) {
   NSString *ws;
   @synchronized(_lock) {
     ws = targetWs.length ? targetWs : (_pickWorkspace.length ? _pickWorkspace : _workspace);
-    if (uid < 0) uid = _pickUid;
   }
   NSString *ctype = type.length ? type : @"application/octet-stream";
   [_pool addOperationWithBlock:^{

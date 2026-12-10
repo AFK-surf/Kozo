@@ -480,13 +480,6 @@ pub fn App::pane_for_node(self : App, id : view::NodeId) -> Option[Pane] {
   }
 }
 
-pub fn App::is_open_in_any(self : App, path : String) -> Bool {
-  if path == "" {
-    return false
-  }
-  self.left.open_path() == path || (self.split.get() && self.right.open_path() == path)
-}
-
 fn App::sync_tree_active(self : App) -> Unit {
   let path = self.active_untracked().open_path_untracked()
   if self.tree.active != path {
@@ -878,7 +871,7 @@ fn App::keep_no_one(self : App, value : String) -> Unit {
 ///| everything it stays in memory, for them alone.
 fn App::put_away(self : App) -> Unit {
   let old = self.sync.v
-  old.unsigned()
+  old.lost()
   let next = kozo_core::Sync::new("")
   self.number_after_all(next)
   self.sync.v = next
@@ -962,7 +955,7 @@ fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
       self.keep_no_one(if self.leaving.v { kozo_core::session_leaving } else { "" })
     }
   }
-  self.sync.v.unsigned()
+  self.sync.v.lost()
   self.auth.set(AuthState::SignedOut)
   self.user.set(None)
   self.scopes.set([])
@@ -2337,24 +2330,6 @@ pub fn App::reveal_path(self : App, path : String) -> Unit {
   self.bump()
 }
 
-///| The drawer's row for canonical `key` ("f:...", "d:...", "m:...") as shown now.
-pub fn App::row_of(self : App, key : String) -> Option[kozo_core::TreeRow] {
-  ignore(self.tree_list_rev.get())
-  match self.filtered_rows.v {
-    Some(f) =>
-    match f.at.get(key) {
-      Some(i) => Some(f.list[i])
-      None => None
-    }
-    None => self.tree.row_for_key(key)
-  }
-}
-
-///| The number of drawer rows currently shown (untracked).
-pub fn App::row_count(self : App) -> Int {
-  self.tree_count.v
-}
-
 ///| Every document the drawer has loaded (the palette's).
 pub fn App::loaded_docs(self : App) -> Array[kozo_core::DocMeta] {
   ignore(self.tree_rev.get())
@@ -2923,7 +2898,6 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.workspaces.set(list)
     }
     kozo_core::ApiEvent::Members(ws, list) => if ws == self.workspace.get() && list != self.members.get() { self.members.set(list) }
-    kozo_core::ApiEvent::RoleSet(ws, _, _) => if ws == self.workspace.get() { self.send(kozo_core::ApiCmd::ListMembers(ws)) }
     kozo_core::ApiEvent::MemberRemoved(ws, user) => {
       let me = match self.user.get() {
         Some(u) => u.id
@@ -3113,7 +3087,6 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::DocSaved(m, n) => self.sync.v.saved(m, n)
     kozo_core::ApiEvent::DocConflict(_, rev, body, n) => self.sync.v.conflicted(rev, body, n)
     kozo_core::ApiEvent::WriteRefused(_, status, why, n) => self.sync.v.refused(status, why, n)
-    kozo_core::ApiEvent::EditRefused(_, why) => self.notice.set(why)
     kozo_core::ApiEvent::DocCreated(ws, m, n) => {
       let target = self.creating_targets.get(n)
       self.creating_targets.remove(n)
@@ -3201,8 +3174,6 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.assets.v.set(a.src, (a.width, a.height))
       self.sized.set(self.sized.get() + 1)
     }
-    kozo_core::ApiEvent::Assets(_, _) | kozo_core::ApiEvent::AssetDeleted(_, _) => ()
-    kozo_core::ApiEvent::AssetInUse(_, paths) => self.notice.set("Still used by \{paths.length()} document(s).")
     kozo_core::ApiEvent::AssetUploaded(ws, uid, target_path, name, a) => {
       if a.width > 0 && a.height > 0 {
         self.assets.v.set(a.src, (a.width, a.height))

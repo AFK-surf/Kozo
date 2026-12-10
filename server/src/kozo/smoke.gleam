@@ -21,6 +21,7 @@ import kozo/config
 import kozo/doc/markdown
 import kozo/doc/service
 import kozo/events/hub
+import kozo/http/web
 import kozo/media/asset
 import kozo/media/transfer
 import kozo/media/zip
@@ -161,7 +162,7 @@ fn documents_on(root: Storage) -> Result(String, String) {
     zip.read(archive.bytes, zip.default_limits) |> describe,
   )
   use imported <- result.try(
-    transfer.import_zip(ws, "copy", archive.bytes, zip.default_limits, "smoke")
+    transfer.import_zip(ws, "copy", archive.bytes, "smoke")
     |> describe,
   )
   // Shared, moved, still served: the page, and the image it shows.
@@ -175,7 +176,7 @@ fn documents_on(root: Storage) -> Result(String, String) {
     share.respond(
       shares,
       fn(_) { Ok(ws) },
-      share.Site("https://kozo.example", None),
+      share.Site("https://kozo.example", web.fonts_css),
       route,
       range: Some("bytes=1-3"),
       if_none_match: None,

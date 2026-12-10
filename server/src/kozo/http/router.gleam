@@ -218,7 +218,7 @@ fn shared(req: In, services: Services, found: share.Route) -> Reply {
       )
     },
     // The share page uses the same self-hosted fonts as the app.
-    share.Site(origin: services.public_url, fonts_href: Some(web.fonts_css)),
+    share.Site(origin: services.public_url, fonts_href: web.fonts_css),
     found,
   )
 }

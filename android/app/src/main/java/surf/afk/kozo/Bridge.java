@@ -157,7 +157,7 @@ public final class Bridge {
 
     /** NativeViews.Direct: {@code length} bytes from {@code offset} of the video at {@code how}, read on a thread. */
     static Runnable readVideo(String how, long offset, int length, NativeViews.Answers to) {
-        if (!how.startsWith("http://127.0.0.1:") && !how.startsWith("https://") && !how.startsWith("http://")) return null;
+        if (!how.startsWith("https://") && !how.startsWith("http://")) return null;
         final boolean[] stopped = {false};
         final HttpURLConnection[] conn = {null};
         Thread t = new Thread(() -> {

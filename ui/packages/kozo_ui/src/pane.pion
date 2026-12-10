@@ -120,10 +120,6 @@ pub fn Pane::shows(self : Pane, e : kozo_core::Entry) -> Bool {
   }
 }
 
-pub fn Pane::is_empty_untracked(self : Pane) -> Bool {
-  self.meta.untracked() is None && self.entry.v is None && self.opening.v == "" && self.words.untracked() == 0
-}
-
 pub fn Pane::is_empty(self : Pane) -> Bool {
   self.meta.get() is None && self.entry.v is None && self.opening.v == "" && self.words.get() == 0
 }

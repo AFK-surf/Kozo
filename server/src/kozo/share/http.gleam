@@ -7,7 +7,7 @@ import kozo/media/http as media_http
 import kozo/share/share.{type Route, type Shares, type Site}
 
 /// What a request for a share route says besides its path.  The router
-/// decides the route (`share.route`) with this.
+/// decides the route with this.
 pub fn accept(req: Request(body)) {
   media_http.header(req, "accept")
 }

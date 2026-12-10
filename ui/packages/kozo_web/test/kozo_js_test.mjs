@@ -124,14 +124,20 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   check('empty route tell does not clobber deep-link pathname', afterOAuth.location.pathname, '/w/ws_team/notes/spec.md');
 }
 
-// --- keepalive ---
+// --- keepalive: only as the page goes, and only under the browser's 64 KiB cap in UTF-8 bytes ---
 {
-  const { H } = pageOf();
-  const chinese = '字'.repeat(30000); // 30 000 UTF-16 units, 90 000 UTF-8 bytes
-  check('an ordinary write never carries keepalive', H.kozoKeepalive('PUT', 'short', false), false);
-  check('a small write as the page goes does', H.kozoKeepalive('PUT', 'short', true), true);
-  check('a long Chinese body as the page goes does not (UTF-8 bytes over 64 KiB)', H.kozoKeepalive('PUT', chinese, true), false);
-  check('a GET never does', H.kozoKeepalive('GET', '', true), false);
+  const sent = [];
+  const p = pageOf({ fetched: async (path, init) => { sent.push(init.keepalive); return { status: 200, ok: true, text: async () => '{}' }; } });
+  const put = async (id, method, body) => {
+    p.tell('kozo.request', JSON.stringify({ id, method, path: '/api/v1/x', body }));
+    await p.until((x) => x.id === id);
+  };
+  await put(1, 'PUT', 'short');
+  p.fire('pagehide');
+  await put(2, 'PUT', 'short');
+  await put(3, 'PUT', '字'.repeat(30000)); // 30 000 UTF-16 units, 90 000 UTF-8 bytes
+  await put(4, 'GET', '');
+  check('keepalive: never on an ordinary write; as the page goes on a small one only, never on a GET', sent, [false, true, false, false]);
 }
 
 // --- the store ---

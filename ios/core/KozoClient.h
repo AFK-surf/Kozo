@@ -51,20 +51,14 @@ NS_ASSUME_NONNULL_BEGIN
 @end
 
 @interface KozoClient : NSObject
-+ (int)connectTimeoutMs;
 + (int)readTimeoutMs;
-+ (int)meTimeoutMs;
 
-- (instancetype)initWithJar:(KozoCookieJar *)jar credentials:(id<KozoCredentials>)creds;
-- (instancetype)initWithJar:(KozoCookieJar *)jar
-                credentials:(id<KozoCredentials>)creds
-                      clock:(int64_t (^)(void))clock NS_DESIGNATED_INITIALIZER;
+- (instancetype)initWithJar:(KozoCookieJar *)jar credentials:(id<KozoCredentials>)creds NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 
 /// The server's origin (checked: KozoServerUrl origin:); "" none.
 - (void)setOrigin:(nullable NSString *)origin;
 - (NSString *)origin;
-- (KozoCookieJar *)jar;
 
 /// `method path` with a JSON (or no) body, read whole.
 - (KozoResponse *)request:(NSString *)method path:(NSString *)path body:(nullable NSString *)jsonBody;
@@ -86,7 +80,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (NSData *)offline:(NSString *)why;
 + (id<KozoBody>)bytes:(NSData *)data;
-+ (id<KozoBody>)file:(NSURL *)url;
 /// Lets go of the session (the app is gone).
 - (void)close;
 @end

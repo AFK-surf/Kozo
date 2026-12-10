@@ -86,7 +86,7 @@ test "10,000 documents in 250 folders: every one a row, only those in sight moun
     let (t, app, _) = drawer_tester(size.0, size.1)
     open_all(t, app)
     t.frames(20)
-    let rows = app.row_count()
+    let rows = app.tree_count.v
     debug_assert(rows >= 10250, "every document and folder a row: \{rows}")
     let first = mounted_notes(t)
     debug_assert(first >= 3 && first <= 60, "rows mounted at the top: \{first}")
@@ -125,11 +125,11 @@ test "a folder of 250 opens a page at a time, and filtering finds what is loaded
   app.load_folder("flat", more=true)
   t.frames(10)
   debug_assert(loaded() == 250, "all of it: \{loaded()}")
-  debug_assert(app.row_of("m:flat") is None, "no more to show")
+  debug_assert(app.tree.index_of_key("m:flat") < 0, "no more to show")
   // A filter narrows what is loaded as it is typed.
   app.query.set("page-112")
   t.frames(20)
-  let found = app.row_count()
+  let found = app.tree_count.v
   debug_assert(found == 10, "page-1120 … page-1129: \{found}")
   lg::assert_apple_ui(t, label="kozo_tree_filtered", allow_large_overlay=true)
   app.query.set("")
@@ -197,7 +197,7 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   t.frames(40)
   let moved = "archive/old-projects/" + kozo_core::base_of(doc)
   debug_assert(app.open_path() == moved, "the open document followed: \{app.open_path()}")
-  debug_assert(app.tree.find("archive/old-projects") is Some(_) || app.row_of("f:archive") is Some(_), "the tree followed")
+  debug_assert(app.tree.find("archive/old-projects") is Some(_) || app.tree.index_of_key("f:archive") >= 0, "the tree followed")
   app.drawer.set(true)
   t.frames(40)
   // Deleted: its documents to the trash.
@@ -208,7 +208,7 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   lg::assert_apple_ui(t, label="kozo_delete_folder", allow_large_overlay=true)
   t.click(view::Role::Button, label="Move to trash")
   t.frames(40)
-  debug_assert(app.row_of("f:archive") is None, "gone from the tree")
+  debug_assert(app.tree.index_of_key("f:archive") < 0, "gone from the tree")
   let mut trashed = false
   for e in app.trash.untracked() {
     trashed = trashed || e.original_path == moved
@@ -235,18 +235,18 @@ test "a deep document opened from a search opens its folders on the way" {
       None => debug_assert(false, "opened: \{f}")
     }
   }
-  match app.row_of("d:t03/f01/f02/f03/note-07.md") {
-    Some(r) => debug_assert(r.depth() == 4, "4 deep: \{r.depth()}")
-    None => debug_assert(false, "shown")
-  }
-  // Its title, as the document says it, and marked as the open one.
-  match app.row_of("d:t03/f01/f02/f03/note-07.md") {
-    Some(kozo_core::TreeRow::DocRow(d, _, open)) =>
-    match app.meta.untracked() {
-      Some(m) => debug_assert(open && d.title == m.title, d.title)
-      None => debug_assert(false, "open")
+  let at = app.tree.index_of_key("d:t03/f01/f02/f03/note-07.md")
+  debug_assert(at >= 0, "shown")
+  // 4 deep, its title as the document says it, and marked as the open one.
+  match app.rows_window(at, at + 1)[0] {
+    kozo_core::TreeRow::DocRow(d, depth, open) => {
+      debug_assert(depth == 4, "4 deep: \{depth}")
+      match app.meta.untracked() {
+        Some(m) => debug_assert(open && d.title == m.title, d.title)
+        None => debug_assert(false, "open")
+      }
     }
-    _ => ()
+    _ => debug_assert(false, "a document")
   }
   lg::assert_apple_ui(t, label="kozo_tree_deep", allow_large_overlay=true)
   t.dispose()
@@ -309,7 +309,7 @@ test "folder picker pagination: 101 subfolders load page 2 and move both doc and
   t.click(view::Role::Button, label="Move")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move doc closed")
-  debug_assert(app.tree.node("dir-100").docs.length() > 0 || app.row_of("d:movable.md") is None, "doc moved into 101st folder")
+  debug_assert(app.tree.node("dir-100").docs.length() > 0 || app.tree.index_of_key("d:movable.md") < 0, "doc moved into 101st folder")
 
   // Move folder: `dir-000` moved into `dir-100`.
   app.folder_sheet(SheetKind::MoveFolder, "dir-000")
@@ -319,11 +319,11 @@ test "folder picker pagination: 101 subfolders load page 2 and move both doc and
   t.click(view::Role::Button, label="Move")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move folder closed")
-  debug_assert(app.row_of("f:dir-000") is None, "dir-000 removed from root")
+  debug_assert(app.tree.index_of_key("f:dir-000") < 0, "dir-000 removed from root")
   app.toggle_folder("dir-100")
   t.frames(30)
-  debug_assert(app.row_of("f:dir-100/dir-000") is Some(_), "dir-000 listed inside 101st folder")
-  debug_assert(app.row_of("d:dir-100/movable.md") is Some(_), "movable.md listed inside 101st folder")
+  debug_assert(app.tree.index_of_key("f:dir-100/dir-000") >= 0, "dir-000 listed inside 101st folder")
+  debug_assert(app.tree.index_of_key("d:dir-100/movable.md") >= 0, "movable.md listed inside 101st folder")
   t.dispose()
 }
 
@@ -452,6 +452,6 @@ test "workspace freeze: switching workspace closes DocActions and never trashes 
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "switch_workspace closed DocActions immediately")
   debug_assert(!app.doc_action_ws_matches(), "frozen doc action target invalidated")
-  debug_assert(app.row_of("d:ideas.md") is Some(_), "ws_team/ideas.md untouched and listed")
+  debug_assert(app.tree.index_of_key("d:ideas.md") >= 0, "ws_team/ideas.md untouched and listed")
   t.dispose()
 }

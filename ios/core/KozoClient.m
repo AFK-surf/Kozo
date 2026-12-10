@@ -261,24 +261,6 @@ static NSURLSession *new_session(KozoSessionDelegate *delegate) {
 }
 @end
 
-@interface KozoFileBody : NSObject <KozoBody>
-@property(nonatomic, strong) NSURL *url;
-@end
-@implementation KozoFileBody
-- (NSInputStream *)open:(NSError **)error {
-  NSInputStream *s = [NSInputStream inputStreamWithURL:self.url];
-  if (!s && error) *error = [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadNoSuchFileError userInfo:nil];
-  return s;
-}
-- (long long)length {
-  NSNumber *n;
-  return [self.url getResourceValue:&n forKey:NSURLFileSizeKey error:NULL] && n ? n.longLongValue : -1;
-}
-- (id)copyWithZone:(NSZone *)z {
-  return self;
-}
-@end
-
 // --- the client ------------------------------------------------------------------------------------------------------
 
 typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer };
@@ -286,7 +268,6 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
 @implementation KozoClient {
   KozoCookieJar *_jar;
   id<KozoCredentials> _creds;
-  int64_t (^_clock)(void);
   NSString *_origin;
   NSObject *_refreshing;
   /// Moves on with every refresh: a request that began before one shares its outcome instead of refreshing again.
@@ -296,29 +277,14 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
   NSURLSession *_session;
 }
 
-+ (int)connectTimeoutMs {
-  return kConnectTimeoutMs;
-}
 + (int)readTimeoutMs {
   return kReadTimeoutMs;
 }
-+ (int)meTimeoutMs {
-  return kMeTimeoutMs;
-}
 
 - (instancetype)initWithJar:(KozoCookieJar *)jar credentials:(id<KozoCredentials>)creds {
-  return [self initWithJar:jar
-               credentials:creds
-                     clock:^int64_t {
-                       return (int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0);
-                     }];
-}
-
-- (instancetype)initWithJar:(KozoCookieJar *)jar credentials:(id<KozoCredentials>)creds clock:(int64_t (^)(void))clock {
   if ((self = [super init])) {
     _jar = jar;
     _creds = creds;
-    _clock = [clock copy];
     _origin = @"";
     _refreshing = [NSObject new];
     _lastRefresh = KozoNoAnswer;
@@ -341,10 +307,6 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
   }
 }
 
-- (KozoCookieJar *)jar {
-  return _jar;
-}
-
 + (NSData *)offline:(NSString *)why {
   NSString *s = KozoJsonString(@{@"code" : @"offline", @"message" : [@"Offline: " stringByAppendingString:why ?: @""]});
   return [s dataUsingEncoding:NSUTF8StringEncoding];
@@ -353,12 +315,6 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
 + (id<KozoBody>)bytes:(NSData *)data {
   KozoDataBody *b = [KozoDataBody new];
   b.data = data ?: [NSData data];
-  return b;
-}
-
-+ (id<KozoBody>)file:(NSURL *)url {
-  KozoFileBody *b = [KozoFileBody new];
-  b.url = url;
   return b;
 }
 
@@ -451,7 +407,7 @@ static NSError *io_error(NSString *why) {
   if (token.length) {
     [r setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
   } else {
-    NSString *cookie = [_jar header:path now:_clock()];
+    NSString *cookie = [_jar header:path now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
     if (cookie.length) [r setValue:cookie forHTTPHeaderField:@"Cookie"];
   }
   for (NSString *k in headers) [r setValue:headers[k] forHTTPHeaderField:k];
@@ -473,10 +429,9 @@ static NSError *io_error(NSString *why) {
   KozoStream *s = [KozoStream new];
   s.body = body;
   KozoCookieJar *jar = _jar;
-  int64_t (^clock)(void) = _clock;
   s.onResponse = ^(NSHTTPURLResponse *res) {
     for (NSString *c in [KozoCookieJar splitSetCookie:[res valueForHTTPHeaderField:@"Set-Cookie"]]) {
-      [jar take:c requestPath:path now:clock()];
+      [jar take:c requestPath:path now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
     }
   };
   s.task = [_session dataTaskWithRequest:r];

@@ -21,7 +21,6 @@ test "commands map onto their ops.gleam routes, method, query and body" {
   route_is(ApiCmd::CreateWorkspace("Team"), "POST", "/api/v1/workspaces", "{\"name\":\"Team\"}")
   route_is(ApiCmd::RenameWorkspace("ws 1", "N"), "PATCH", "/api/v1/workspaces/ws%201", "{\"name\":\"N\"}")
   route_is(ApiCmd::ListMembers("w"), "GET", "/api/v1/workspaces/w/members", "")
-  route_is(ApiCmd::SetRole("w", "usr_2", "admin"), "PATCH", "/api/v1/workspaces/w/members/usr_2", "{\"role\":\"admin\"}")
   route_is(ApiCmd::RemoveMember("w", "usr_2"), "DELETE", "/api/v1/workspaces/w/members/usr_2", "")
   route_is(ApiCmd::ListInvites("w"), "GET", "/api/v1/workspaces/w/invites", "")
   route_is(ApiCmd::CreateInvite("w", "member"), "POST", "/api/v1/workspaces/w/invites", "{\"role\":\"member\"}")
@@ -45,12 +44,6 @@ test "commands map onto their ops.gleam routes, method, query and body" {
   route_is(ApiCmd::WriteDoc("ws 1", "notes/a b.md", "a\"b\n", "r0", 0, false), "PUT", "/api/v1/workspaces/ws%201/doc", "{\"path\":\"notes/a b.md\",\"content\":\"a\\\"b\\n\",\"base_rev\":\"r0\"}")
   route_is(ApiCmd::WriteDoc("w", "notes/a.md", "# New\n", "r0", 0, true), "PUT", "/api/v1/workspaces/w/doc", "{\"path\":\"notes/a.md\",\"content\":\"# New\\n\",\"base_rev\":\"r0\",\"auto_rename\":true}")
   route_is(ApiCmd::WriteDoc("w", "new.md", "x", "", 0, false), "PUT", "/api/v1/workspaces/w/doc", "{\"path\":\"new.md\",\"content\":\"x\"}")
-  route_is(
-    ApiCmd::EditDoc("w", "a.md", [Edit::{ old_text: "old", new_text: "new" }], "r1"),
-    "POST",
-    "/api/v1/workspaces/w/doc/edit",
-    "{\"path\":\"a.md\",\"edits\":[{\"old_text\":\"old\",\"new_text\":\"new\"}],\"base_rev\":\"r1\"}",
-  )
   route_is(ApiCmd::CreateDoc("w", "notes", "Ink", 0), "POST", "/api/v1/workspaces/w/docs", "{\"folder\":\"notes\",\"title\":\"Ink\"}")
   route_is(ApiCmd::MoveDoc("w", "a.md", "notes/", 0), "POST", "/api/v1/workspaces/w/doc/move", "{\"from\":\"a.md\",\"to\":\"notes/\"}")
   route_is(ApiCmd::TrashDoc("w", "notes/a.md"), "DELETE", "/api/v1/workspaces/w/doc?path=notes%2Fa.md", "")
@@ -60,17 +53,13 @@ test "commands map onto their ops.gleam routes, method, query and body" {
   // Media.
   route_is(ApiCmd::UploadAsset("w", 0, "", "a b.png", ""), "PUT", "/api/v1/workspaces/w/assets?name=a%20b.png", "")
   route_is(ApiCmd::AssetInfo("w", "7a3f"), "GET", "/api/v1/workspaces/w/assets/7a3f/info", "")
-  route_is(ApiCmd::ListAssets("w"), "GET", "/api/v1/workspaces/w/assets", "")
-  route_is(ApiCmd::DeleteAsset("w", "7a3f", false), "DELETE", "/api/v1/workspaces/w/assets/7a3f", "")
-  route_is(ApiCmd::DeleteAsset("w", "7a3f", true), "DELETE", "/api/v1/workspaces/w/assets/7a3f?force=true", "")
   // Import and export: JSON, archives as base64.
   route_is(ApiCmd::Import("w", "Notes.md", "# N\n"), "POST", "/api/v1/workspaces/w/import/markdown", "{\"name\":\"Notes.md\",\"content\":\"# N\\n\"}")
   route_is(ApiCmd::Import("w", "Vault.ZIP", "UEsDBA=="), "POST", "/api/v1/workspaces/w/import/zip", "{\"data_base64\":\"UEsDBA==\"}")
   debug_assert(ApiCmd::Import("w", "a.zip", "").name() == "import.zip" && ApiCmd::Import("w", "a.md", "").name() == "import.markdown", "names")
   route_is(ApiCmd::Export("w", "notes/a.md", ExportFormat::Markdown), "GET", "/api/v1/workspaces/w/export/doc?path=notes%2Fa.md&format=md", "")
   route_is(ApiCmd::Export("w", "notes/a.md", ExportFormat::Zip), "GET", "/api/v1/workspaces/w/export/doc?path=notes%2Fa.md&format=zip", "")
-  route_is(ApiCmd::ExportWorkspace("w"), "GET", "/api/v1/workspaces/w/export/workspace", "")
-  debug_assert(ApiCmd::ExportWorkspace("w").is_download() && !ApiCmd::ListDocs("w").is_download(), "downloads")
+  debug_assert(ApiCmd::Export("w", "notes/a.md", ExportFormat::Zip).is_download() && !ApiCmd::ListDocs("w").is_download(), "downloads")
   // Public links.
   route_is(ApiCmd::ListShares("w"), "GET", "/api/v1/workspaces/w/shares", "")
   route_is(ApiCmd::CreateShare("w", "notes/a.md"), "POST", "/api/v1/workspaces/w/shares", "{\"path\":\"notes/a.md\"}")
@@ -134,18 +123,6 @@ test "search, share and trash in the mock" {
   match first(m.handle(ApiCmd::AssetInfo("ws_personal", "7a3f9c"))) {
     ApiEvent::AssetSized(a) => debug_assert(a.src == "assets/7a/7a3f9c.jpg" && a.width == 1600, a.src)
     _ => debug_assert(false, "asset.info")
-  }
-  match first(m.handle(ApiCmd::DeleteAsset("ws_personal", "7a3f9c", false))) {
-    ApiEvent::AssetInUse(_, paths) => debug_assert(paths == ["notes/paper-and-ink.md"], "in use")
-    _ => debug_assert(false, "asset_in_use")
-  }
-  match first(m.handle(ApiCmd::EditDoc("ws_personal", "ideas.md", [Edit::{ old_text: "quiet", new_text: "calm" }], ""))) {
-    ApiEvent::DocSaved(d, _) => debug_assert(d.path == "ideas.md", "edited")
-    _ => debug_assert(false, "edit")
-  }
-  match first(m.handle(ApiCmd::EditDoc("ws_personal", "ideas.md", [Edit::{ old_text: "quiet", new_text: "x" }], ""))) {
-    ApiEvent::EditRefused(code, _) => debug_assert(code == "edit_no_match", code)
-    _ => debug_assert(false, "edit_no_match")
   }
   let token = match first(m.handle(ApiCmd::CreateShare("ws_personal", "notes/paper-and-ink.md"))) {
     ApiEvent::ShareCreated(_, s) => {
@@ -288,10 +265,6 @@ test "control-plane answers decode into events" {
     }
     _ => debug_assert(false, "members")
   }
-  match one(ApiCmd::SetRole("w", "usr_2", "admin"), 200, "{\"role\":\"admin\"}") {
-    ApiEvent::RoleSet(_, u, r) => debug_assert(u == "usr_2" && r == "admin", r)
-    _ => debug_assert(false, "update_role")
-  }
   match one(ApiCmd::ListInvites("w"), 200, "{\"invites\":[{\"id\":\"inv_1\",\"workspace_id\":\"w\",\"role\":\"admin\",\"created_by\":\"usr_1\",\"created_at\":1,\"expires_at\":2}]}") {
     ApiEvent::Invites(_, invs) => debug_assert(invs[0].role == "admin" && invs[0].created_by == "usr_1", "invites")
     _ => debug_assert(false, "invites.list")
@@ -423,14 +396,6 @@ test "document answers decode into events" {
     ApiEvent::DocConflict(p, rev, md, k) => debug_assert(k == 7 && p == "notes/a.md" && rev == "r2" && md == "y", "conflict")
     _ => debug_assert(false, "conflict")
   }
-  match one(ApiCmd::EditDoc("w", "a.md", [], "r0"), 422, "{\"code\":\"edit_ambiguous\",\"message\":\"edit 0: `old_text` occurs more than once\",\"details\":{\"index\":0,\"old_text\":\"a\",\"matches\":2}}") {
-    ApiEvent::EditRefused(code, why) => debug_assert(code == "edit_ambiguous" && why.contains("more than once"), why)
-    _ => debug_assert(false, "doc.edit 422")
-  }
-  match one(ApiCmd::EditDoc("w", "a.md", [], "r0"), 200, doc_answer) {
-    ApiEvent::DocSaved(m, _) => debug_assert(m.path == "notes/a.md", "edited")
-    _ => debug_assert(false, "doc.edit")
-  }
   match one(ApiCmd::CreateDoc("w", "", "A", 1), 200, doc_answer) {
     ApiEvent::DocCreated(_, m, _) => debug_assert(m.path == "notes/a.md", "created")
     _ => debug_assert(false, "doc.create")
@@ -477,18 +442,6 @@ test "media, interchange and share answers decode into events" {
   match one(ApiCmd::UploadAsset("w", 3, "", "x.exe", ""), 415, "{\"code\":\"unsupported_media\",\"message\":\"not a PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, WebM or MOV file\"}") {
     ApiEvent::Failed(op, why) => debug_assert(op == "asset.upload" && why.starts_with("not a PNG"), why)
     _ => debug_assert(false, "refused upload")
-  }
-  match one(ApiCmd::ListAssets("w"), 200, "{\"assets\":[{\"hash\":\"7a3f9c\",\"ext\":\"jpg\",\"path\":\"assets/7a/7a3f9c.jpg\",\"size\":1234,\"updated_at\":5}]}") {
-    ApiEvent::Assets(_, list) => debug_assert(list[0].hash == "7a3f9c" && list[0].size == 1234L, "assets")
-    _ => debug_assert(false, "asset.list")
-  }
-  match one(ApiCmd::DeleteAsset("w", "7a3f9c", false), 409, "{\"code\":\"asset_in_use\",\"message\":\"documents still mention this asset\",\"details\":{\"paths\":[\"notes/a.md\"]}}") {
-    ApiEvent::AssetInUse(h, paths) => debug_assert(h == "7a3f9c" && paths == ["notes/a.md"], "in use")
-    _ => debug_assert(false, "asset_in_use")
-  }
-  match one(ApiCmd::DeleteAsset("w", "7a3f9c", true), 200, "{\"ok\":true}") {
-    ApiEvent::AssetDeleted(_, h) => debug_assert(h == "7a3f9c", h)
-    _ => debug_assert(false, "asset.delete")
   }
   match one(ApiCmd::Import("w", "Vault.zip", ""), 200, "{\"docs\":[\"vault/a.md\",\"vault/b.md\"],\"assets\":2,\"warnings\":[\"skipped x.pdf\"]}") {
     ApiEvent::Imported(paths, warnings) => debug_assert(paths.length() == 2 && warnings == ["skipped x.pdf"], "imported")

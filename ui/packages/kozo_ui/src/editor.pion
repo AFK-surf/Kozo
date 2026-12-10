@@ -446,11 +446,6 @@ pub let page_bring_offset : Double = -24.0
 ///| A block's height before it is first laid out, as the page's list counts it (a paragraph of two lines and its space).
 let block_est : Double = 96.0
 
-///| The page for `app.left` (legacy entry point).
-pub fn build_page(parent : view::View, app : App, top : Double) -> Unit {
-  build_page_for(parent, app, app.left, top)
-}
-
 ///| One pane's full-height sheet of paper with the column of blocks centred on it.
 pub fn build_page_for(
   parent : view::View,
@@ -900,7 +895,7 @@ fn editor_key_for(app : App, pane : Pane, code : Int, mods : Int) -> Bool {
       if doc.has_selection() {
         doc.split_at_selection(now~)
       } else {
-        doc.leave(c.block, c.offset - b.lead(), now~)
+        doc.leave(c.block, now~)
       }
       _ => doc.split_at_selection(now~)
     }

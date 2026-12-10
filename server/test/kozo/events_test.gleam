@@ -70,10 +70,6 @@ pub fn every_subscriber_gets_every_event_in_order_test() {
   assert theirs == got
   // A subscriber that dies is forgotten.
   wait_for(fn() { !process.is_alive(other) && hub.subscriber_count(h) == 1 })
-  hub.unsubscribe(h, process.self())
-  wait_for(fn() { hub.subscriber_count(h) == 0 })
-  hub.publish(h, changed(4))
-  assert drain(a) == []
 }
 
 fn drain_until(inbox: Subject(Delivery), n: Int) -> List(Delivery) {

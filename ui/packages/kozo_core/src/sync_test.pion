@@ -57,7 +57,7 @@ fn Desk::event(self : Desk, ev : ApiEvent) -> Unit {
     ApiEvent::DocConflict(_, rev, body, n) => self.sync.conflicted(rev, body, n)
     ApiEvent::WriteRefused(_, status, why, n) => self.sync.refused(status, why, n)
     ApiEvent::Offline(_) => self.sync.lost()
-    ApiEvent::Unauthenticated => self.sync.unsigned()
+    ApiEvent::Unauthenticated => self.sync.lost()
     ApiEvent::DocOpened(m, body, _, n) =>
     match self.sync.find(ws1, m.path) {
       Some(e) => self.sync.reread(e, m, body, n)

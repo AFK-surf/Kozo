@@ -65,10 +65,6 @@ static NSError *posix_error(NSString *what) {
   NSMutableSet<NSString *> *_mine;
 }
 
-+ (NSUInteger)cleanMost {
-  return kCleanMost;
-}
-
 - (instancetype)initWithRoot:(NSString *)root {
   if ((self = [super init])) {
     _root = [root copy];

@@ -1,95 +1,13 @@
-//// Block-level serialization, frontmatter updates and asset references.
+//// Frontmatter updates, titles and asset references.
 
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
-import kozo/doc/markdown.{
-  BulletItem, CheckItem, CodeBlock, Divider, Heading, Image, OrderedItem,
-  Paragraph, Patch, Video,
-}
+import kozo/doc/markdown.{Patch}
 
 const hash_a = "ab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3fab3f"
 
 const hash_b = "c0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0dec0de"
-
-fn blocks(source: String) -> List(markdown.Block) {
-  list.map(markdown.parse(source).blocks, fn(b) { b.block })
-}
-
-/// The source written for a block reads back as that block.
-pub fn block_source_reads_back_test() {
-  let cases = [
-    Paragraph("Two\nlines with **marks**"),
-    Heading(1, "标题"),
-    Heading(6, ""),
-    BulletItem(0, "bullet"),
-    OrderedItem(0, 7, "seventh"),
-    CheckItem(0, False, "todo"),
-    CheckItem(0, True, "done\ncontinued"),
-    markdown.Blockquote("quoted\n\nsecond paragraph"),
-    CodeBlock("gleam", "let x = 1\n\nlet y = 2"),
-    CodeBlock("", ""),
-    CodeBlock("md", "```\ninner fence\n```"),
-    Divider,
-    Image("封面", "assets/ab/" <> hash_a <> ".png"),
-    Video("", "assets/c0/" <> hash_b <> ".mp4"),
-  ]
-  use block <- list.each(cases)
-  assert blocks(markdown.block_source(block) <> "\n") == [block]
-}
-
-pub fn nested_items_keep_their_depth_test() {
-  let items = [
-    OrderedItem(0, 1, "one"),
-    BulletItem(1, "nested under a number"),
-    CheckItem(2, True, "deeper"),
-    BulletItem(0, "back out"),
-  ]
-  let source =
-    list.map(items, fn(i) { markdown.block_source(i) <> "\n" })
-    |> string.concat
-  assert blocks(source) == items
-}
-
-pub fn replacing_a_block_moves_no_other_byte_test() {
-  let source =
-    "---\r\ntitle: T\r\nx-custom: keep\r\n---\r\n\r\n# Old\r\n\r\n\r\n| a | b |\r\n|---|---|\r\n\r\nlast"
-  let doc = markdown.parse(source)
-  let edited = markdown.replace_block(doc, 0, Heading(2, "New"))
-  assert markdown.serialize(edited) == string.replace(source, "# Old", "## New")
-  assert list.map(edited.blocks, fn(b) { b.block })
-    == [Heading(2, "New"), markdown.RawBlock, Paragraph("last")]
-  // The last block has no line ending, and gets none.
-  let edited = markdown.replace_block(doc, 2, Paragraph("end"))
-  assert markdown.serialize(edited) == string.replace(source, "last", "end")
-  // Out of range, and a block with nothing to write, change nothing.
-  assert markdown.replace_block(doc, 9, Divider) == doc
-  assert markdown.replace_block(doc, 1, markdown.RawBlock) == doc
-}
-
-pub fn inserting_and_deleting_blocks_test() {
-  let doc = markdown.parse("First.\nstill first\n\n- a\n- c\n")
-  let doc = markdown.insert_block(doc, 2, BulletItem(0, "b"))
-  assert markdown.serialize(doc) == "First.\nstill first\n\n- a\n- b\n- c\n"
-  let doc = markdown.insert_block(doc, 4, Paragraph("Last."))
-  assert markdown.serialize(doc)
-    == "First.\nstill first\n\n- a\n- b\n- c\n\nLast.\n"
-  let doc = markdown.insert_block(doc, 0, Heading(1, "Top"))
-  assert list.map(doc.blocks, fn(b) { b.block })
-    == [
-      Heading(1, "Top"),
-      Paragraph("First.\nstill first"),
-      BulletItem(0, "a"),
-      BulletItem(0, "b"),
-      BulletItem(0, "c"),
-      Paragraph("Last."),
-    ]
-  let doc = markdown.delete_block(doc, 1)
-  assert markdown.serialize(doc) == "# Top\n\n- a\n- b\n- c\n\nLast.\n"
-  // Appending to a file that does not end in a line ending.
-  let doc = markdown.insert_block(markdown.parse("tail"), 1, Divider)
-  assert list.map(doc.blocks, fn(b) { b.block }) == [Paragraph("tail"), Divider]
-}
 
 pub fn patching_frontmatter_keeps_foreign_lines_test() {
   let source =

@@ -89,7 +89,7 @@ fn is_alnum(s: String) -> Bool
 
 /// The storage of a workspace the caller holds at least `min` in
 /// (`workspaces/<id>/` of the instance storage): the entry point for
-/// document operations (Track B).
+/// document operations.
 pub fn storage(
   ctx: AuthContext,
   ws_id: String,
@@ -97,5 +97,5 @@ pub fn storage(
 ) -> Result(Storage, Problem) {
   use user <- result.try(context.require_user(ctx))
   use _ <- result.map(require(ctx.store, user, ws_id, min))
-  ctx.storage_resolver(ws_id)
+  context.workspace_storage(ctx.services.storage, ws_id)
 }

@@ -51,10 +51,7 @@ fn world() -> World {
 }
 
 const site =
-  Site(
-    origin: "https://kozo.example",
-    fonts_href: Some("/fonts/kozo-fonts.css"),
-  )
+  Site(origin: "https://kozo.example", fonts_href: "/fonts/kozo-fonts.css")
 
 fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
   let segments = string.split(path, "/") |> list.filter(fn(s) { s != "" })
