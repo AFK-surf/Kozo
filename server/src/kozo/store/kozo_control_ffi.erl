@@ -14,7 +14,7 @@ new_cache() ->
     end),
     receive {Ref, T} -> T end.
 
-with_lock(Key, Fun) -> global:trans({{kozo_control, Key}, self()}, Fun, [node()], infinity).
+with_lock(Key, Fun) -> kozo_lock:with_lock({kozo_control, Key}, Fun).
 
 is_alnum(B) -> lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $A andalso C =< $Z)
                                     orelse (C >= $a andalso C =< $z) end, binary_to_list(B)).

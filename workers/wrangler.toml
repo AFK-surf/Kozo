@@ -1,0 +1,75 @@
+# Kozo on Cloudflare Workers (docs/workers-deploy.md). Build first: scripts/build-workers.sh
+# writes build/kozo.wasm and the web app to build/web. Never deploy from CI.
+name = "kozo"
+main = "host/index.ts"
+compatibility_date = "2026-12-09"
+
+# The web app (and its fonts) is served straight from Static Assets; only the server's own
+# prefixes reach the Worker. A path that is no file of the app is its page, as natively.
+[assets]
+directory = "build/web"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/auth/*", "/mcp", "/mcp/*", "/s/*", "/healthz"]
+
+# One Kozo VM per continent (host/index.ts routes by request.cf.continent).
+[[durable_objects.bindings]]
+name = "KOZO"
+class_name = "KozoReactor"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["KozoReactor"]
+
+# The instance storage: .kozo/ control plane and workspaces/<id>/, as on any other storage.
+[[r2_buckets]]
+binding = "KOZO_BUCKET"
+bucket_name = "kozo"
+
+# The reactor (build/kozo.wasm) is imported as a WebAssembly.Module.
+[[rules]]
+type = "CompiledWasm"
+globs = ["**/*.wasm"]
+fallthrough = false
+
+[vars]
+KOZO_STORAGE = "r2://"
+# Workers limits (docs/workers-deploy.md "Limits"): every request of an object shares one
+# 96 MiB linear memory. An 8 MiB op body (native 64 MiB), 512 KiB documents (native
+# 16 MiB; the parser's worst shape, short lines, takes ~33 MiB at 512 KiB), and 100 MB
+# media, Cloudflare's request body limit on Free and Pro (native 2 GiB).
+KOZO_MAX_OP_BODY_BYTES = "8388608"
+KOZO_MAX_DOC_BYTES = "524288"
+KOZO_MAX_ASSET_BYTES = "100000000"
+# Set to where browsers reach the Worker (the OAuth redirect URI is derived from it):
+# KOZO_PUBLIC_URL = "https://kozo.example.com"
+# Secrets (wrangler secret put): KOZO_GITHUB_CLIENT_ID, KOZO_GITHUB_CLIENT_SECRET,
+# KOZO_PASSWORD; KOZO_GITHUB_ALLOWED_USERS as a var.
+
+# Tests only (scripts/smoke-workers.sh, scripts/bench-workers.sh): the same Worker with a
+# test entry (host/test-entry.ts) that can pick a continent by header, read the reactor's
+# linear memory and reset or end the VM; never deployed.
+[env.test]
+main = "host/test-entry.ts"
+
+[[env.test.durable_objects.bindings]]
+name = "KOZO"
+class_name = "KozoTestReactor"
+
+[[env.test.migrations]]
+tag = "v1"
+new_sqlite_classes = ["KozoTestReactor"]
+
+[[env.test.r2_buckets]]
+binding = "KOZO_BUCKET"
+bucket_name = "kozo-test"
+
+[env.test.vars]
+KOZO_STORAGE = "r2://"
+KOZO_MAX_OP_BODY_BYTES = "8388608"
+KOZO_MAX_DOC_BYTES = "524288"
+KOZO_MAX_ASSET_BYTES = "100000000"
+
+[env.test.assets]
+directory = "build/web"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/auth/*", "/mcp", "/mcp/*", "/s/*", "/healthz", "/__test/*"]

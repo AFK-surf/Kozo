@@ -12,7 +12,7 @@ import gleam/option.{None}
 import gleam/string
 import kozo/auth/tokens
 import kozo/doc/service
-import kozo/http/router
+import kozo/http/mist_adapter
 import kozo/media/zip
 import kozo/media_fixtures as fx
 import kozo/store/model
@@ -42,7 +42,7 @@ fn start() -> Api {
   let assert Ok(theirs) = tokens.create(other, "other", model.all_scopes, None)
   let port_inbox = process.new_subject()
   let assert Ok(_) =
-    mist.new(router.serve(_, services, "test-secret-key-base"))
+    mist.new(mist_adapter.serve(_, services))
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
     |> mist.after_start(fn(port, _, _) { process.send(port_inbox, port) })

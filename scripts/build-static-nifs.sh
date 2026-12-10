@@ -51,6 +51,8 @@ done
 # process, and its crash report lands on stdout (no logger handler is up yet). Seen with
 # beamc v2026.12.9 on Linux (1 in ~5 starts in CI), not on macOS. Return only once the name
 # is registered; a source that does not hold the old text exactly once fails the build.
+# Still needed with a runtime that provides standard_error: beamc provides one only to a
+# program that does not link OTP's standard_error module, and this one links kernel's.
 python3 -I - "$SRC/lib/kernel/src/standard_error.erl" "$OUT/obj/standard_error.erl" <<'PY'
 import sys
 source, out = sys.argv[1:]

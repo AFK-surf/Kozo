@@ -25,11 +25,11 @@ import kozo/index/reconcile
 import kozo/index/redis
 import kozo/index/tokenize
 import kozo/redis_mock.{type Mock}
+import kozo/sim as simulate
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
 import kozo/support
 import kozo/workspace/workspace
-import wisp/simulate
 
 // --- words -------------------------------------------------------------------
 

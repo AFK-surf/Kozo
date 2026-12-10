@@ -1,16 +1,22 @@
 -module(kozo_doc_ffi).
--export([exclusive/2, utf8_prefix/1,
+-export([exclusive/2, max_doc_bytes/0, set_max_doc_bytes/1, utf8_prefix/1,
          occurrences/3, replace_once/3, find_all/3, ascii_lower/1,
          asset_refs/1, utf8_slice/3, now_ms/0, utc_stamp/1,
          lines/1, drop_newline/1, trim/1, trim_start/1, trim_end/1, is_blank/1,
          is_rule/1]).
 
 %% --- one writer at a time --------------------------------------------------------
-%% A lock by name, held by no process of ours: `global` gives it to one caller at a
-%% time and takes it back if the holder dies.
+%% A lock by name (`kozo_lock`): one caller at a time, taken back if the holder dies.
 
 exclusive(Key, Fun) ->
-    global:trans({{kozo_doc, Key}, self()}, Fun, [node()], infinity).
+    kozo_lock:with_lock({kozo_doc, Key}, Fun).
+
+%% --- the deployment's document size limit ----------------------------------------
+%% Configuration set once at start (kozo/services, KOZO_MAX_DOC_BYTES), not state.
+
+max_doc_bytes() -> persistent_term:get(kozo_max_doc_bytes, 16777216).
+
+set_max_doc_bytes(Bytes) -> persistent_term:put(kozo_max_doc_bytes, Bytes), nil.
 
 %% --- byte search -------------------------------------------------------------
 

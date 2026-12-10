@@ -2,8 +2,6 @@
 //// (`KOZO_STORAGE`), loads or creates the signing key there, and serves
 //// HTTP.  Any number of replicas may share one storage.
 
-import gleam/bit_array
-import gleam/crypto
 import gleam/int
 import gleam/io
 import gleam/list
@@ -12,18 +10,16 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
 import gleam/string
-import kozo/auth/context.{type Services, Services}
-import kozo/auth/github
+import kozo/auth/context.{type Services}
+import kozo/auth/httpc_fetch
 import kozo/auth/password
-import kozo/auth/provider
-import kozo/auth/signing
 import kozo/config.{type Config}
 import kozo/doc/service
-import kozo/events/hubs
-import kozo/http/router
+import kozo/http/mist_adapter
 import kozo/index/index
 import kozo/index/reconcile
 import kozo/index/redis
+import kozo/services
 import kozo/storage/instance
 import kozo/storage/otp_ssh
 import kozo/storage/port.{type Storage}
@@ -31,52 +27,16 @@ import kozo/store/control
 import kozo/workspace/access
 import logging
 import mist
-import wisp
 
-pub const access_ttl_ms = 900_000
-
-pub const refresh_ttl_ms = 2_592_000_000
-
-/// The services of a storage: loads (or, the first time, creates) the
-/// signing key in it, and the password file when password sign-in needs it.
+/// The services of a storage (`kozo/services`), with OTP `httpc` for the
+/// sign-in providers and the Redis index when configured.
 pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
-  let c = control.new(storage)
-  use keys <- result.try(
-    signing.load_or_create(c)
-    |> result.map_error(fn(e) {
-      "cannot load the signing key: " <> string.inspect(e)
-    }),
-  )
-  let providers = providers(cfg)
-  use password <- result.try(
-    password.enable(cfg.password, providers != [], storage, fn() {
-      io.println_error(
-        "kozo: no sign-in provider configured; generated a password in "
-        <> cfg.storage
-        <> "/"
-        <> password.path,
-      )
-    })
-    |> result.map_error(fn(e) {
-      "cannot load " <> password.path <> ": " <> string.inspect(e)
-    }),
-  )
-  use events <- result.try(
-    hubs.start()
-    |> result.map_error(fn(e) { "cannot start events: " <> string.inspect(e) }),
-  )
-  use index <- result.map(start_index(cfg, storage, c))
-  Services(
-    storage:,
-    control: c,
-    keys:,
-    providers:,
-    password:,
-    access_ttl_ms:,
-    refresh_ttl_ms:,
-    public_url: cfg.public_url,
-    events: events.data,
-    index:,
+  services.build(
+    storage,
+    cfg,
+    httpc_fetch.fetch,
+    start_index(cfg, storage, _),
+    io.println_error,
   )
 }
 
@@ -108,32 +68,6 @@ pub fn start_index(
         )
       })
       Some(idx)
-    }
-  }
-}
-
-/// The sign-in providers a configuration enables: GitHub once it has a
-/// client id.
-pub fn providers(cfg: Config) -> List(provider.AuthProvider) {
-  case cfg.github_client_id {
-    "" -> []
-    client_id -> {
-      let d =
-        github.defaults(client_id, cfg.github_client_secret, cfg.public_url)
-      [
-        github.provider(
-          github.Config(
-            ..d,
-            authorize_url: option.unwrap(
-              cfg.github_authorize_url,
-              d.authorize_url,
-            ),
-            token_url: option.unwrap(cfg.github_token_url, d.token_url),
-            api_url: option.unwrap(cfg.github_api_url, d.api_url),
-            allowed_users: github.parse_allowed_users(cfg.github_allowed_users),
-          ),
-        ),
-      ]
     }
   }
 }
@@ -171,19 +105,16 @@ fn read_file(path: String) -> Result(String, Nil)
 pub fn start(
   cfg: Config,
 ) -> Result(actor.Started(supervisor.Supervisor), String) {
-  wisp.configure_logger()
+  logging.configure()
   use _ <- result.try(
     otp_ssh.start_supervisor() |> result.map_error(string.inspect),
   )
   use storage <- result.try(open_storage(cfg))
   use services <- result.try(services(storage, cfg))
-  // Wisp's own signing key is unused: Kozo's tokens use the instance key.
-  let secret_key_base =
-    crypto.strong_random_bytes(48) |> bit_array.base64_url_encode(False)
   use started <- result.map(
     supervisor.new(supervisor.OneForOne)
     |> supervisor.add(
-      mist.new(router.serve(_, services, secret_key_base))
+      mist.new(mist_adapter.serve(_, services))
       |> mist.bind(cfg.bind)
       |> mist.port(cfg.port)
       |> mist.supervised,

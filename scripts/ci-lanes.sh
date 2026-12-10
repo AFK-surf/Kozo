@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# The two CI lanes, in parallel on one runner, fail-fast:
+# The three CI lanes, in parallel on one runner, fail-fast:
 #
 #   server: gleam format, build, test; the single-file executable (beamc, static crypto NIFs,
 #           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
+#   workers: the Workers build (scripts/build-workers.sh: Gleam export of workers/, beamc to
+#           wasm32), its end-to-end smoke test in real workerd (scripts/smoke-workers.sh) and
+#           the release package deployed as it ships (scripts/package-workers.sh --check)
 #   ui:     pionc fmt, check, test; the folder tree's 10,000-document bench (< 20 ms); the editor's and the
 #           drawer's frame budgets (scripts/check-frame-bench.py); golden corpus; kozo.js's own test (node); wasm32 web build with fonts; zero `Glass::liquid`; the Android
 #           entry checked for android_arm64 and the Android bridge's pure-Java tests (android/bridge-test.sh)
@@ -10,8 +13,8 @@
 # Each lane is a fresh `bash -euo pipefail` that writes its exit code to an rc file. The
 # parent waits for whichever finishes first and on a failure kills the other's process tree.
 #
-#   bash scripts/ci-lanes.sh              # both; needs gleam, rebar3 and OTP 29 on PATH
-#   bash scripts/ci-lanes.sh server|ui    # one
+#   bash scripts/ci-lanes.sh                      # all; needs gleam, rebar3, OTP 29 and node on PATH
+#   bash scripts/ci-lanes.sh server|workers|ui    # one
 #   bash scripts/ci-lanes.sh --self-test
 set -euo pipefail
 
@@ -41,6 +44,20 @@ server_lane() {
   fi
   step scripts/build-server-beamc.sh
   step scripts/smoke-beamc.sh
+}
+
+workers_lane() {
+  cd "$ROOT"
+  step scripts/fetch-beamc.sh
+  # wasm-ld links the reactor: the runner's LLVM has it, else lld from apt.
+  if ! command -v wasm-ld > /dev/null && ! compgen -c wasm-ld- > /dev/null; then
+    step sudo apt-get install -y -qq lld > /dev/null
+  fi
+  step scripts/build-workers.sh
+  KOZO_WORKERS_BUILT=1 step scripts/smoke-workers.sh
+  # The production entry and wrangler.toml as a release ships them (the smoke test runs the test entry).
+  step scripts/package-workers.sh workers/build/kozo-workers.tar.gz
+  step scripts/package-workers.sh --check workers/build/kozo-workers.tar.gz
 }
 
 ui_lane() {
@@ -205,14 +222,16 @@ if [ "${1:-}" = "--self-test" ]; then
   exit $?
 fi
 
-export -f server_lane ui_lane
+export -f server_lane workers_lane ui_lane
 only="${1:-}"
 case "$only" in
-  "" | server | ui) ;;
-  *) echo "usage: ci-lanes.sh [server|ui|--self-test]" >&2; exit 2 ;;
+  "" | server | workers | ui) ;;
+  *) echo "usage: ci-lanes.sh [server|workers|ui|--self-test]" >&2; exit 2 ;;
 esac
-server=true ui=true
-if [ "$only" = ui ]; then server=false; fi
-if [ "$only" = server ]; then ui=false; fi
+server=true workers=true ui=true
+if [ -n "$only" ]; then
+  server=false workers=false ui=false
+  declare "$only=true"
+fi
 if [ "$server" = true ] && [ "$ui" = true ]; then export KOZO_LANE_WEB="$LANE_DIR/web"; fi
-run_lanes server server_lane "$server" ui ui_lane "$ui"
+run_lanes server server_lane "$server" workers workers_lane "$workers" ui ui_lane "$ui"

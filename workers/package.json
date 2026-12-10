@@ -1,0 +1,12 @@
+{
+  "name": "kozo-workers",
+  "private": true,
+  "type": "module",
+  "description": "Kozo on Cloudflare Workers: the host side (Worker, Durable Object, R2 driver) and its tests",
+  "dependencies": {
+    "@beamc/wasm": "file:build/beamc-wasm"
+  },
+  "devDependencies": {
+    "wrangler": "4.172.1"
+  }
+}

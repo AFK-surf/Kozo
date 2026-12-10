@@ -6,7 +6,7 @@ import gleam/bool
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
-import gleam/httpc
+import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
@@ -41,15 +41,25 @@ pub type Config {
     /// Optional allowlist of GitHub accounts (`None` allows any account;
     /// `Some([])` denies all accounts).
     allowed_users: Option(List(AllowedUser)),
+    /// The outbound HTTP client: OTP `httpc` in the native server
+    /// (`kozo/auth/httpc_fetch`), the host's `fetch` on Workers.  An `Error`
+    /// is a transport failure; any status is an `Ok`.
+    fetch: Fetch,
   )
 }
+
+/// One outbound HTTP exchange with a 15 s budget.
+pub type Fetch =
+  fn(request.Request(String)) -> Result(response.Response(String), String)
 
 pub fn defaults(
   client_id: String,
   client_secret: String,
   public_url: String,
+  fetch: Fetch,
 ) -> Config {
   Config(
+    fetch:,
     client_id:,
     client_secret:,
     redirect_uri: public_url <> "/auth/" <> provider_id <> "/callback",
@@ -190,7 +200,7 @@ fn fetch_profile(gh: Config, code: String) -> Result(ExternalProfile, Problem) {
       ]),
     )
   use body <- result.try(
-    send(token_req) |> result.map_error(problem.Unavailable),
+    send(gh, token_req) |> result.map_error(problem.Unavailable),
   )
   use access <- result.try(
     case json.parse(body, decode.at(["access_token"], decode.string)) {
@@ -283,13 +293,13 @@ fn api(gh: Config, access: String, path: String) -> Result(String, String) {
   |> request.set_header("accept", "application/vnd.github+json")
   |> request.set_header("authorization", "Bearer " <> access)
   |> request.set_header("user-agent", "kozo")
-  |> send
+  |> send(gh, _)
 }
 
-fn send(req: request.Request(String)) -> Result(String, String) {
-  case httpc.configure() |> httpc.timeout(15_000) |> httpc.dispatch(req) {
+fn send(gh: Config, req: request.Request(String)) -> Result(String, String) {
+  case gh.fetch(req) {
     Ok(resp) if resp.status >= 200 && resp.status < 300 -> Ok(resp.body)
     Ok(resp) -> Error("GitHub answered HTTP " <> int.to_string(resp.status))
-    Error(e) -> Error("cannot reach GitHub: " <> string.inspect(e))
+    Error(e) -> Error("cannot reach GitHub: " <> e)
   }
 }

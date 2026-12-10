@@ -31,7 +31,7 @@ jobs:
       policy-ref: 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
       max-timeout: 60
       forbid-pr-cache-save: true
-      allow-notarize-timeouts: release.yml:web release.yml:build release.yml:android
+      allow-notarize-timeouts: release.yml:web release.yml:build release.yml:workers release.yml:android
 
   ci:
     runs-on: ubuntu-latest
@@ -111,9 +111,12 @@ jobs:
             server/build/packages
             server/build/dev
             server/build/beamc-cache
+            workers/build/packages
+            workers/build/dev
+            workers/build/beamc-cache
             ~/.cache/gleam
             ~/.cache/rebar3
-          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh') }}
+          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh', 'workers/src/**', 'workers/erlang/*', 'workers/gleam.toml', 'workers/manifest.toml') }}
           restore-keys: |
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
@@ -134,7 +137,20 @@ jobs:
           locks: ui/**/pion.lock
           cas-dir: ~/.cache/kozo/cas
 
-      - name: Server ∥ UI
+      # The Workers lane's wrangler and workerd: pinned by workers/package-lock.json.
+      - name: Node for the Workers lane
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - name: Restore npm packages (Workers lane)
+        id: npm
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-v1-${{ runner.os }}-${{ hashFiles('workers/package-lock.json') }}
+
+      - name: Server ∥ Workers ∥ UI
         id: lanes
         run: bash scripts/ci-lanes.sh
 
@@ -145,6 +161,13 @@ jobs:
         with:
           path: ${{ runner.temp }}/.setup-beam
           key: ${{ steps.beam.outputs.cache-primary-key }}
+
+      - name: Save npm packages
+        if: steps.npm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: ${{ steps.npm.outputs.cache-primary-key }}
 
       - name: Save beamc
         if: steps.beamc.outputs.cache-hit != 'true'
@@ -194,6 +217,9 @@ jobs:
             server/build/packages
             server/build/dev
             server/build/beamc-cache
+            workers/build/packages
+            workers/build/dev
+            workers/build/beamc-cache
             ~/.cache/gleam
             ~/.cache/rebar3
           key: ${{ steps.server-build.outputs.cache-primary-key }}

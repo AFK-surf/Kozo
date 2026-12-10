@@ -12,14 +12,22 @@ lines(Text) ->
     {Ended, [Last]} = lists:split(length(Parts) - 1, Parts),
     [<<L/binary, "\n">> || L <- Ended] ++ [Last || Last =/= <<>>].
 
-%% `gleam run` and `gleam test` start without loading the application itself.
+%% The Workers build has no application controller (no `kernel`): its entry sets the
+%% version it was built as (`kozo_workers`). `gleam run` and `gleam test` start without
+%% loading the application itself.
 version() ->
+    case persistent_term:get(kozo_version, undefined) of
+        undefined -> application_version();
+        Version -> Version
+    end.
+
+application_version() ->
     case application:get_key(kozo, vsn) of
         {ok, Vsn} ->
             unicode:characters_to_binary([$v | Vsn]);
         undefined ->
             ok = application:load(kozo),
-            version()
+            application_version()
     end.
 
 %% A file of the web app: kozo's priv directory, which the native build carries in the

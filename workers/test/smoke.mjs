@@ -1,0 +1,344 @@
+// End-to-end smoke test of Kozo on Workers: the reactor built by scripts/build-workers.sh in
+// real workerd (`wrangler dev --env test`, local R2 and Durable Objects), driven over HTTP.
+// scripts/smoke-workers.sh runs it; CI runs it on every pull request.
+import { Client, fakeGitHub, mp4, sha256, signInWithGitHub, startWorker } from './harness.mjs';
+
+const MiB = 1024 * 1024;
+const PART = 8 * MiB; // workers/host/r2-driver.ts PART_BYTES
+let failed = false;
+const t0 = Date.now();
+
+function ok(message) {
+  console.log(`ok   ${((Date.now() - t0) / 1000).toFixed(1).padStart(5)}s  ${message}`);
+}
+function check(cond, message) {
+  if (!cond) throw new Error(message);
+}
+
+/** Reads an event stream until `until(text)` holds; returns everything read. */
+async function readEvents(body, until, ms = 10_000) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  const deadline = Date.now() + ms;
+  while (!until(text)) {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error(`event stream: nothing matched in ${ms} ms; got ${JSON.stringify(text.slice(-300))}`);
+    const next = await Promise.race([reader.read(), new Promise(r => setTimeout(() => r({ timeout: true }), left))]);
+    if (next.timeout) continue;
+    if (next.done) throw new Error(`event stream ended: ${JSON.stringify(text.slice(-300))}`);
+    text += decoder.decode(next.value, { stream: true });
+  }
+  reader.releaseLock();
+  return text;
+}
+
+async function main() {
+  const gh = await fakeGitHub();
+  const w = await startWorker({
+    quiet: !process.env.KOZO_SMOKE_VERBOSE,
+    vars: {
+      KOZO_PUBLIC_URL: 'http://localhost',
+      KOZO_GITHUB_CLIENT_ID: 'cid',
+      KOZO_GITHUB_CLIENT_SECRET: 'csecret',
+      KOZO_GITHUB_AUTHORIZE_URL: `${gh.url}/login/oauth/authorize`,
+      KOZO_GITHUB_TOKEN_URL: `${gh.url}/login/oauth/access_token`,
+      KOZO_GITHUB_API_URL: `${gh.url}/api`,
+      KOZO_PASSWORD: 'correct horse battery',
+    },
+  });
+  try {
+    await walk(w);
+    await small(gh);
+  } catch (error) {
+    failed = true;
+    console.error(`FAIL ${error.stack ?? error}`);
+    console.error('--- worker output (last 60 lines)');
+    console.error(w.lines.slice(-60).join('\n'));
+  } finally {
+    await w.stop();
+    await gh.close();
+  }
+  if (failed) process.exit(1);
+  console.log(`all passed in ${((Date.now() - t0) / 1000).toFixed(1)} s`);
+}
+
+/** A second Worker that runs two requests at once: a third answers 503 busy at once and never
+ *  reaches the VM; a body without a length is still bounded by the op body limit. */
+async function small() {
+  const w = await startWorker({ quiet: !process.env.KOZO_SMOKE_VERBOSE,
+    vars: { KOZO_PASSWORD: 'pw', KOZO_PUBLIC_URL: 'http://localhost', KOZO_MAX_IN_FLIGHT: '2' } });
+  try {
+    const c = new Client(w.base);
+    await c.json('POST', '/auth/password', { password: 'pw' });
+    const ws = (await c.json('POST', '/api/v1/workspaces', { name: 'small' })).workspace.id;
+    // Two writes whose bodies are half sent hold both places.
+    const releases = [];
+    const held = ['a', 'b'].map(name => {
+      const payload = new TextEncoder().encode(JSON.stringify({ path: `${name}.md`, content: `# ${name}\n` }));
+      let release;
+      releases.push(new Promise(r => (release = r)).then(() => undefined));
+      const body = new ReadableStream({
+        async start(ctl) { ctl.enqueue(payload.slice(0, 8)); await releases.at(-1); ctl.enqueue(payload.slice(8)); ctl.close(); },
+      });
+      const answer = c.request('PUT', `/api/v1/workspaces/${ws}/doc`, { body,
+        headers: { 'content-type': 'application/json', 'content-length': String(payload.length) } });
+      return { answer, release: () => release() };
+    });
+    await new Promise(r => setTimeout(r, 500));
+    const t = Date.now();
+    const third = await c.request('PUT', `/api/v1/workspaces/${ws}/doc`, { body: { path: 'third.md', content: '# Third\n' } });
+    const thirdText = await third.text();
+    const ms = Date.now() - t;
+    check(third.status === 503 && third.headers.get('retry-after') === '1' && thirdText.includes('"busy"'),
+      `a third request at once: ${third.status} ${thirdText}`);
+    for (const h of held) h.release();
+    for (const h of held) check((await h.answer).status === 200, 'a held write');
+    const never = await c.request('GET', `/api/v1/workspaces/${ws}/doc?path=third.md`);
+    check(never.status === 404, `the refused write ran: ${never.status}`);
+    await never.arrayBuffer();
+    // A body without a length is read up to the op body limit (8 MiB here), then 413.
+    const big = new Uint8Array(9 * MiB).fill(0x20);
+    const stream = new ReadableStream({ start(ctl) { for (let i = 0; i < big.length; i += MiB) ctl.enqueue(big.subarray(i, i + MiB)); ctl.close(); } });
+    const nolen = await c.request('POST', `/api/v1/workspaces/${ws}/import/zip`, { body: stream, headers: { 'content-type': 'application/json' } })
+      .then(async r => r.status, () => 'connection closed');
+    check(nolen === 413 || nolen === 'connection closed', `9 MiB without a length: ${nolen}`);
+    ok(`2 requests at once: a third 503 busy in ${ms} ms (retry-after), never run; a 9 MiB body without a length ${nolen}`);
+  } finally {
+    await w.stop();
+  }
+}
+
+async function walk(w) {
+  const base = w.base;
+  const anon = new Client(base);
+
+  // --- the VM, its logger, its transport ------------------------------------------------
+  const health = await anon.request('GET', '/healthz');
+  check(health.status === 200 && (await health.text()) === 'ok', `healthz ${health.status}`);
+  const head = await anon.request('HEAD', '/healthz');
+  check(head.status === 405 && head.headers.get('allow') === 'GET', `HEAD /healthz ${head.status}`);
+  const bad = await anon.request('POST', '/mcp', { body: new Uint8Array([255, 254]), headers: { 'content-type': 'application/json' } });
+  check(bad.status === 400 && (await bad.text()) === 'Bad request: Invalid UTF-8', `invalid UTF-8 ${bad.status}`);
+  ok('VM up; HEAD 405; invalid UTF-8 400');
+
+  const providers = await anon.json('GET', '/api/v1/auth/providers');
+  check(providers.providers.map(p => p.id).join() === 'github,password', JSON.stringify(providers));
+
+  // --- sign-in: GitHub through outbound fetch, every Set-Cookie kept ---------------------
+  const { client: c, callbackCookies } = await signInWithGitHub(base);
+  const names = callbackCookies.map(x => x.split('=')[0]);
+  check(callbackCookies.length === 3 && names.includes('kozo_access') && names.includes('kozo_refresh') && names.includes('kozo_oauth'),
+    `callback Set-Cookie: ${JSON.stringify(callbackCookies)}`);
+  const me = await c.json('GET', '/api/v1/auth/me');
+  check(me.user.name === 'Lin', JSON.stringify(me));
+  ok(`GitHub sign-in via the stand-in provider: 303 with ${callbackCookies.length} Set-Cookie headers kept apart`);
+
+  // --- refresh rotation, and a replay within the grace answers 409 ------------------------
+  const oldRefresh = c.cookies.get('kozo_refresh');
+  const oldAccess = c.cookies.get('kozo_access');
+  const r1 = await c.request('POST', '/auth/refresh');
+  check(r1.status === 200 && c.lastSetCookies.length === 2, `refresh ${r1.status} ${c.lastSetCookies.length}`);
+  check(c.cookies.get('kozo_refresh') !== oldRefresh && c.cookies.get('kozo_access') !== oldAccess, 'refresh did not rotate');
+  const replay = await fetch(`${base}/auth/refresh`, { method: 'POST', headers: { cookie: `kozo_refresh=${oldRefresh}` } });
+  check(replay.status === 409, `replay of a rotated refresh token: ${replay.status}`);
+  await c.json('GET', '/api/v1/auth/me');
+  ok('/auth/refresh rotates both cookies; a replay within 10 s answers 409');
+
+  const pw = new Client(base);
+  await pw.json('POST', '/auth/password', { password: 'wrong' }, 401);
+  await pw.json('POST', '/auth/password', { password: 'correct horse battery' });
+  check(pw.lastSetCookies.length === 2, 'password sign-in cookies');
+  ok('password sign-in: 401 then 200 with the cookie pair');
+
+  // --- documents ----------------------------------------------------------------------------
+  const ws = (await c.json('POST', '/api/v1/workspaces', { name: 'Workers E2E' })).workspace.id;
+  const wsb = `/api/v1/workspaces/${ws}`;
+  const path = 'notes/paper-and-ink.md';
+  let doc = (await c.json('PUT', `${wsb}/doc`, { path, content: '# Paper and ink\n\nFirst draft.\n' })).doc;
+  doc = (await c.json('POST', `${wsb}/doc/edit`, { path, base_rev: doc.rev, edits: [{ old_text: 'First draft.', new_text: '纸与墨，第二稿。' }] })).doc;
+  const got = (await c.json('GET', `${wsb}/doc?path=${encodeURIComponent(path)}`)).doc;
+  check(got.content === '# Paper and ink\n\n纸与墨，第二稿。\n' && got.rev === doc.rev, JSON.stringify(got));
+  const conflict = await c.request('PUT', `${wsb}/doc`, { body: { path, base_rev: 'stale', content: 'x' } });
+  check(conflict.status === 409, `stale base_rev: ${conflict.status}`);
+  const listed = await c.json('GET', `${wsb}/docs?folder=notes&recursive=false`);
+  check(JSON.stringify(listed).includes(path), JSON.stringify(listed));
+  await c.json('PUT', `${wsb}/doc`, { path: 'scratch.md', content: 'gone soon\n' });
+  await c.json('DELETE', `${wsb}/doc?path=scratch.md`);
+  await c.json('GET', `${wsb}/doc?path=scratch.md`, undefined, 404);
+  ok('documents: write, edit, get (rev), 409 on a stale rev, list a folder, delete to trash');
+
+  // --- ZIP export and import, and the op body limit ------------------------------------------
+  const exported = await c.json('GET', `${wsb}/export/workspace`);
+  check(exported.content_type === 'application/zip' && exported.data_base64.length > 100, JSON.stringify(exported).slice(0, 200));
+  const imported = await c.json('POST', `${wsb}/import/zip`, { folder: 'restored', data_base64: exported.data_base64 });
+  check(imported.docs.some(d => d.startsWith('restored/')), JSON.stringify(imported));
+  const big = await c.request('POST', `${wsb}/import/zip`, { body: { data_base64: 'A'.repeat(9 * MiB) } });
+  check(big.status === 413, `a 9 MiB op body (limit 8 MiB): ${big.status}`);
+  check((await anon.request('GET', '/healthz')).status === 200, 'the VM after a 413');
+  ok(`ZIP: workspace exported (${exported.data_base64.length} B base64) and imported again; 9 MiB body 413, VM fine`);
+
+  // Documents over KOZO_MAX_DOC_BYTES (512 KiB) are refused before the parser.
+  const para = 'Some words of a paragraph. '.repeat(10) + '\n\n';
+  const tooBig = await c.request('PUT', `${wsb}/doc`, { body: { path: 'too-big.md', content: para.repeat(Math.ceil(513 * 1024 / para.length)) } });
+  const tooBigText = await tooBig.text();
+  check(tooBig.status === 400 && tooBigText.includes('larger than 524288 bytes'), `a 513 KiB document: ${tooBig.status} ${tooBigText}`);
+  const outside = new TextEncoder().encode('# Put there by another tool\n\n' + para.repeat(Math.ceil(600 * 1024 / para.length)));
+  await anon.request('PUT', `/__test/r2put?key=workspaces/${ws}/outside.md`, { body: outside }).then(r => r.arrayBuffer());
+  const huge = await c.request('GET', `${wsb}/doc?path=outside.md`);
+  const hugeText = await huge.text();
+  check(huge.status === 422 && hugeText.includes('not_text'), `reading a 600 KiB file: ${huge.status} ${hugeText}`);
+  // Under the limit but the parser's worst shape (one long paragraph): it fits its request's
+  // memory, or is refused alone with 413; never a bare 502, never the VM.
+  const worst = await c.request('PUT', `${wsb}/doc`, { body: { path: 'one-paragraph.md', content: 'word '.repeat(Math.floor(120 * 1024 / 5)) } });
+  const worstText = await worst.text();
+  check(worst.status === 200 || (worst.status === 413 && worstText.includes('too_large')), `a 120 KiB paragraph: ${worst.status} ${worstText.slice(0, 200)}`);
+  check((await anon.request('GET', '/healthz')).status === 200, 'the VM after the worst-shaped document');
+  ok(`limits: 513 KiB document 400, a 600 KiB file read 422, a 120 KiB one-paragraph document ${worst.status}, VM fine`);
+
+  // --- media: streamed up, Range read back; the three upload paths -------------------------------
+  for (const [label, size] of [['under one part', 3 * MiB + 17], ['exactly one part', PART], ['three parts', 2 * PART + 5 * MiB + 3]]) {
+    const bytes = mp4(size, size);
+    const up = await c.request('PUT', `${wsb}/assets`, { body: bytes, headers: { 'content-type': 'video/mp4' } });
+    const upText = await up.text();
+    check(up.status === 201, `upload ${label}: ${up.status} ${upText}`);
+    const asset = JSON.parse(upText);
+    check(asset.hash === await sha256(bytes) && asset.size === size, `upload ${label}: ${upText}`);
+    const url = `${wsb}/assets/${asset.hash}`;
+    for (const [from, to] of [[0, 0], [1000, 1999], [PART - 7, PART + 6], [size - 100, size - 1]]) {
+      if (to >= size) continue;
+      const r = await c.request('GET', url, { headers: { range: `bytes=${from}-${to}` } });
+      const part = new Uint8Array(await r.arrayBuffer());
+      check(r.status === 206 && r.headers.get('content-range') === `bytes ${from}-${to}/${size}`
+        && r.headers.get('content-length') === String(to - from + 1) && r.headers.get('accept-ranges') === 'bytes',
+        `Range ${from}-${to}: ${r.status} ${JSON.stringify([...r.headers])}`);
+      check(Buffer.compare(Buffer.from(part), Buffer.from(bytes.subarray(from, to + 1))) === 0, `Range ${from}-${to} bytes differ`);
+    }
+    const past = await c.request('GET', url, { headers: { range: `bytes=${size + 10}-` } });
+    check(past.status === 416, `Range past the end: ${past.status}`);
+    await past.arrayBuffer();
+    const all = await c.request('GET', url);
+    // Whole, the file streams in pieces without a content-length, as natively (chunked).
+    check(all.status === 200 && all.headers.get('content-length') === null && all.headers.get('accept-ranges') === 'bytes',
+      `whole download ${label}: ${all.status} ${JSON.stringify([...all.headers])}`);
+    const whole = new Uint8Array(await all.arrayBuffer());
+    check(whole.length === size && (await sha256(whole)) === asset.hash, `whole download ${label}`);
+    ok(`media ${label} (${(size / MiB).toFixed(2)} MiB): uploaded, sha256 matches, Range 206 x4 byte-exact, 416 past the end, whole read back (content-length, content-range, accept-ranges as natively)`);
+  }
+
+  // A client that goes away mid-upload: the multipart upload is aborted, nothing appears.
+  const gone = mp4(PART * 2 + 1234, 99);
+  const goneHash = await sha256(gone);
+  const abort = new AbortController();
+  let sent = 0;
+  const stream = new ReadableStream({
+    async pull(controller) {
+      if (sent >= PART + 3 * MiB) {
+        await new Promise(r => setTimeout(r, 300));
+        abort.abort();
+        controller.error(new Error('client went away'));
+        return;
+      }
+      const piece = gone.subarray(sent, sent + 256 * 1024);
+      sent += piece.length;
+      controller.enqueue(piece);
+    },
+  });
+  const aborted = w.waitFor(/kozo:r2 aborted upload \.kozo\/\.uploads\//, 60_000);
+  await c.request('PUT', `${wsb}/assets`, { body: stream, signal: abort.signal, headers: { 'content-type': 'video/mp4' } }).then(
+    r => r.arrayBuffer(), () => undefined);
+  await aborted;
+  const ghost = await c.request('GET', `${wsb}/assets/${goneHash}`);
+  check(ghost.status === 404, `an aborted upload became an asset: ${ghost.status}`);
+  await ghost.arrayBuffer();
+  ok(`client left after ${(sent / MiB).toFixed(0)} MiB: its multipart upload was aborted, no asset`);
+
+  // --- public share -------------------------------------------------------------------------------
+  const share = (await c.json('POST', `${wsb}/shares`, { path })).share;
+  const page = await anon.request('GET', `/s/${share.token}`);
+  const html = await page.text();
+  check(page.status === 200 && html.includes('纸与墨') && html.includes('/fonts/kozo-fonts.css'), `share page ${page.status}`);
+  const md = await anon.request('GET', `/s/${share.token}.md`);
+  check(md.status === 200 && (await md.text()) === got.content, 'share .md');
+  ok('public share: SSR page and .md, no credentials');
+
+  // --- MCP with a personal access token ------------------------------------------------------------
+  const secret = (await c.json('POST', '/api/v1/tokens', { name: 'agent', scopes: ['read'] })).secret;
+  const mcp = async (method, params) => anon.json('POST', '/mcp', { jsonrpc: '2.0', id: method, method, params }, 200, { bearer: secret });
+  const tools = await mcp('tools/list', {});
+  check(tools.result.tools.some(t => t.name === 'doc_get'), 'MCP tools/list');
+  const call = await mcp('tools/call', { name: 'doc_get', arguments: { workspace_id: ws, path } });
+  check(call.result.structuredContent.doc.content === got.content, JSON.stringify(call).slice(0, 300));
+  ok(`MCP: tools/list (${tools.result.tools.length} tools), tools/call doc_get with a PAT`);
+
+  // --- events: live, replayed by Last-Event-ID ---------------------------------------------------------
+  const ev = await c.request('GET', `${wsb}/events`, { headers: { accept: 'text/event-stream' } });
+  check(ev.status === 200 && ev.headers.get('content-type') === 'text/event-stream', `events ${ev.status}`);
+  const evReader = ev.body;
+  await readEvents(evReader, t => t.includes(': keepalive'));
+  await c.json('PUT', `${wsb}/doc`, { path: 'live.md', content: 'one\n' });
+  const first = await readEvents(evReader, t => t.includes('"path":"live.md"'));
+  const lastId = /id: (\S+)\nevent: doc\.changed\ndata: \{"path":"live\.md"/.exec(first)?.[1];
+  check(lastId, `no doc.changed for live.md: ${first}`);
+  await evReader.cancel();
+  await c.json('PUT', `${wsb}/doc`, { path: 'missed.md', content: 'two\n' });
+  const again = await c.request('GET', `${wsb}/events`, { headers: { 'last-event-id': lastId } });
+  const replayed = await readEvents(again.body, t => t.includes('"path":"missed.md"'));
+  check(!replayed.includes('"path":"live.md"'), 'Last-Event-ID replayed what the client had seen');
+  await again.body.cancel();
+  ok(`events: keepalive, doc.changed live, Last-Event-ID ${lastId} replays only what was missed`);
+
+  // --- continents: one object each, all on the same storage --------------------------------------------
+  const seen = new Set();
+  for (const continent of ['NA', 'SA', 'EU', 'AS', 'OC', 'AF', 'AN']) {
+    const m = await anon.json('GET', '/__test/memory', undefined, 200, { headers: { 'x-kozo-test-continent': continent } });
+    seen.add(m.object);
+    const d = await c.json('GET', `${wsb}/doc?path=${encodeURIComponent(path)}`, undefined, 200, { headers: { 'x-kozo-test-continent': continent } });
+    check(d.doc.rev === got.rev, `${continent} reads another revision`);
+  }
+  check(seen.size === 6 && !seen.has('AN'), `objects: ${[...seen]}`);
+  ok('continents: NA SA EU AS OC AF each their own object (AN goes to NA), all reading the same document');
+
+  // --- a VM that ends, an object that is reset: the next request starts afresh ------------------------------
+  for (const [label, path_] of [['VM ended', '/__test/dispose'], ['object reset (eviction, crash)', '/__test/reset']]) {
+    await anon.request('POST', path_).then(r => r.arrayBuffer()).catch(() => undefined);
+    const t = Date.now();
+    const h = await anon.request('GET', '/healthz');
+    check(h.status === 200, `${label}: healthz ${h.status}`);
+    const d = await c.json('GET', `${wsb}/doc?path=${encodeURIComponent(path)}`);
+    check(d.doc.rev === got.rev, `${label}: the document`);
+    ok(`${label}: next request ${Date.now() - t} ms, still signed in, data intact`);
+  }
+
+  const mem = await anon.json('GET', '/__test/memory');
+  ok(`linear memory of the NA reactor after the walk: ${(mem.bytes / MiB).toFixed(1)} MiB`);
+
+  // --- an object that fails with a request in it: that request 503, the next one a new object --
+  // A write whose body is half sent is in the VM, waiting for the rest, when the object is
+  // aborted (as a trap aborts it).
+  const payload = new TextEncoder().encode(JSON.stringify({ path: 'cut.md', content: '# Cut\n' }));
+  let release;
+  const rest = new Promise(r => (release = r));
+  const halfSent = new ReadableStream({
+    async start(ctl) {
+      ctl.enqueue(payload.slice(0, 8));
+      await rest;
+      try { ctl.enqueue(payload.slice(8)); ctl.close(); } catch {}
+    },
+  });
+  const waiting = c.request('PUT', `${wsb}/doc`, { body: halfSent,
+    headers: { 'content-type': 'application/json', 'content-length': String(payload.length) } });
+  await new Promise(r => setTimeout(r, 500));
+  await anon.request('POST', '/__test/reset').then(r => r.arrayBuffer()).catch(() => undefined);
+  release();
+  const cutOff = await waiting;
+  const cutText = await cutOff.text();
+  check(cutOff.status === 503 && cutOff.headers.get('retry-after') === '1' && cutText.includes('"restarted"'),
+    `a write in the object when it failed: ${cutOff.status} ${cutText}`);
+  const t = Date.now();
+  const d = await c.json('GET', `${wsb}/doc?path=${encodeURIComponent(path)}`);
+  check(d.doc.rev === got.rev, 'after the failure: the document');
+  ok(`object failed with a write in it: 503 restarted, retry-after 1; the next request ${Date.now() - t} ms on a new object`);
+}
+
+main();

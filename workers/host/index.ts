@@ -1,0 +1,101 @@
+// Kozo on Cloudflare Workers. A thin stateless Worker routes every server request to one
+// Durable Object per continent; each object runs one beamc reactor (the Gleam server built
+// by scripts/build-workers.sh) and serves it through the host's ingress. The web app is
+// Workers Static Assets and never reaches the Worker. Nothing is kept in an object: the
+// instance storage is the R2 bucket (`kozo:r2/1`), so any object, and a fresh VM after an
+// eviction or a crash, serves the same data.
+
+import module from '../build/kozo.wasm';
+import { BeamDurableObject, type BeamWorkerOptions } from '@beamc/wasm/workers';
+import { CONTINENTS, continentOf } from './continent';
+import { r2Driver } from './r2-driver';
+
+export interface Env {
+  KOZO: DurableObjectNamespace;
+  KOZO_BUCKET: R2Bucket;
+  /** Only to point sign-in at a mock (tests): the origins outbound HTTP may reach. */
+  KOZO_GITHUB_TOKEN_URL?: string;
+  KOZO_GITHUB_API_URL?: string;
+  [name: string]: unknown;
+}
+
+/** Outbound HTTP is GitHub's sign-in, nothing else (and a mock's origin when configured). */
+function outbound(env: Env) {
+  const allowed = new Set(['github.com', 'api.github.com']);
+  const origins = new Set<string>();
+  for (const url of [env.KOZO_GITHUB_TOKEN_URL, env.KOZO_GITHUB_API_URL]) {
+    if (typeof url === 'string' && url) origins.add(new URL(url).origin);
+  }
+  return (req: { kind: string; url?: string }) => {
+    if (req.kind !== 'http' || !req.url) return 'eacces' as const;
+    const u = new URL(req.url);
+    if (u.protocol === 'https:' && allowed.has(u.hostname)) return true as const;
+    if (origins.has(u.origin)) return true as const;
+    return 'eacces' as const;
+  };
+}
+
+/** Requests one object runs at once, unless `KOZO_MAX_IN_FLIGHT` says otherwise (measured:
+ *  docs/workers-deploy.md "Limits"). */
+const DEFAULT_MAX_IN_FLIGHT = 128;
+
+function busy(): Response {
+  return Response.json(
+    { code: 'busy', message: 'too many requests at once; retry' },
+    { status: 503, headers: { 'retry-after': '1' } },
+  );
+}
+
+export class KozoReactor extends BeamDurableObject<Env> {
+  protected readonly wasm = module;
+  #inFlight = 0;
+
+  /**
+   * At most `KOZO_MAX_IN_FLIGHT` requests in the VM at once, counted here until their answer's
+   * head: one more answers 503 `busy` at once and never reaches the VM. A body that streams
+   * afterwards (a download, an event stream) holds one process in the VM, not a place here.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const limit = Number(this.env.KOZO_MAX_IN_FLIGHT) || DEFAULT_MAX_IN_FLIGHT;
+    if (this.#inFlight >= limit) return busy();
+    this.#inFlight++;
+    try {
+      return await super.fetch(request);
+    } finally {
+      this.#inFlight--;
+    }
+  }
+
+  protected override beamOptions(): BeamWorkerOptions<Env> {
+    return {
+      drivers: [r2Driver()],
+      http: { policy: outbound(this.env) },
+      stdio: (_fd, line) => console.log(line),
+    };
+  }
+}
+
+/**
+ * The object's answer, or 503 when the object fails before it answers (a trap aborts it; the
+ * next request gets a fresh object and VM). Never retried here: the body may be half read and
+ * the operation not idempotent.
+ */
+export async function forward(stub: DurableObjectStub, request: Request): Promise<Response> {
+  try {
+    return await stub.fetch(request);
+  } catch (error) {
+    console.warn(`kozo: the object failed before it answered ${request.method} ${new URL(request.url).pathname}: ${(error as Error)?.message}`);
+    return Response.json(
+      { code: 'restarted', message: 'the server restarted while answering; retry' },
+      { status: 503, headers: { 'retry-after': '1' } },
+    );
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const continent = continentOf(request);
+    const id = env.KOZO.idFromName(continent);
+    return forward(env.KOZO.get(id, { locationHint: CONTINENTS[continent] }), request);
+  },
+} satisfies ExportedHandler<Env>;

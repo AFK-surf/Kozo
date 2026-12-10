@@ -831,6 +831,31 @@ test "an answer without the document's words is no answer, never an empty docume
   }
 }
 
+test "a Workers object busy or restarting is offline for a while; other 503s keep their meaning" {
+  let write = ApiCmd::WriteDoc("w", "a.md", "x", "r", 1, false)
+  let search = ApiCmd::Search("w", "paper")
+  for cmd in [write, search, ApiCmd::OpenDoc("w", "a.md", 0)] {
+    for code in ["busy", "restarted"] {
+      match decode_answer(cmd, 503, "{\"code\":\"\{code}\",\"message\":\"retry\"}")[0] {
+        ApiEvent::Offline(_) => ()
+        _ => debug_assert(false, "\{cmd.name()} 503 \{code}")
+      }
+    }
+  }
+  // Only with status 503: the same words elsewhere, and other codes of 503, are answers.
+  let answer = fn(cmd : ApiCmd, status : Int, code : String) -> Unit {
+    match decode_answer(cmd, status, "{\"code\":\"\{code}\",\"message\":\"x\"}")[0] {
+      ApiEvent::Offline(_) => debug_assert(false, "\{cmd.name()} \{status} \{code}")
+      _ => ()
+    }
+  }
+  answer(write, 503, "unavailable")
+  answer(search, 503, "search_unavailable")
+  answer(search, 503, "index_building")
+  answer(write, 500, "busy")
+  answer(write, 409, "restarted")
+}
+
 test "records, folders and the session read back as they were written" {
   let sync = Sync::new(owner_of("https://kozo.example:8443", "usr_1/a b"))
   sync.now = t0

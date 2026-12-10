@@ -1,5 +1,5 @@
 -module(kozo_media_test_ffi).
--export([http/4, lie_about_size/3, flip/2]).
+-export([http/4, head_only/2, lie_about_size/3, flip/2]).
 
 %% One HTTP request with OTP's client: {Status, [{lower-case name, value}], Body}.
 http(Method, Url, Headers, Body) ->
@@ -8,6 +8,7 @@ http(Method, Url, Headers, Body) ->
     Type = proplists:get_value("content-type", H, "application/octet-stream"),
     Request = case Method of
         get -> {binary_to_list(Url), H};
+        head -> {binary_to_list(Url), H};
         delete when Body =:= <<>> -> {binary_to_list(Url), H};
         _ -> {binary_to_list(Url), H, Type, Body}
     end,
@@ -17,6 +18,16 @@ http(Method, Url, Headers, Body) ->
     {Status,
      [{list_to_binary(string:lowercase(K)), list_to_binary(V)} || {K, V} <- Answered],
      Answer}.
+
+%% A request's head alone sent to Port (no body follows), and the first answer's status
+%% line: what a client that waits for `100 Continue` is told first.
+head_only(Port, Head) ->
+    {ok, S} = gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}]),
+    ok = gen_tcp:send(S, Head),
+    {ok, Answer} = gen_tcp:recv(S, 0, 5000),
+    gen_tcp:close(S),
+    [Line | _] = binary:split(Answer, <<"\r\n">>),
+    Line.
 
 %% In the central directory, change the first uncompressed size Size to Claimed.
 lie_about_size(Archive, Size, Claimed) ->

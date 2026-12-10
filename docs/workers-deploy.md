@@ -1,0 +1,157 @@
+# Kozo on Cloudflare Workers
+
+Kozo has two deployment forms with one business core (`server/src/kozo`: routes, credentials,
+operations, storage layout):
+
+| | Native (`kozo`) | Workers |
+| --- | --- | --- |
+| Build | `scripts/build-server-beamc.sh`: one executable | `scripts/build-workers.sh`: `workers/build/kozo.wasm` |
+| Transport | `mist` sockets (`kozo/http/mist_adapter`) | the host's ingress (`beamc:ingress/1`, `kozo_workers/ingress`) |
+| Storage | `local://`, `ssh://`, `s3://` | `r2://`: an R2 binding through the host driver `kozo:r2/1` |
+| Sign-in HTTP | OTP `httpc` | the host's `fetch` (`beamc:http/1`) |
+| Web app | embedded in the executable | Workers Static Assets |
+| Redis index | optional | not available (listing per folder; search answers 503) |
+| Events (SSE) | every replica's own listeners | listeners of the same Durable Object only |
+
+## Shape
+
+```
+browser ── Worker (host/index.ts, stateless) ──► Durable Object "NA" | "SA" | "EU" | "AS" | "OC" | "AF"
+   │                                               one beamc reactor (the Kozo VM) each
+   └── Static Assets (web app, fonts)                    │
+                                                         ├─ kozo:r2/1 ──► R2 bucket (KOZO_BUCKET)
+                                                         └─ beamc:http/1 ──► github.com (sign-in)
+```
+
+- The Worker routes each request by `request.cf.continent` to the Durable Object named after
+  it, created near it (`locationHint`: NA `enam`, SA `sam`, EU `weur`, AS `apac`, OC `oc`,
+  AF `afr`). Without a continent (or from Antarctica) a request goes to `NA`. There is never
+  an object per request or per workspace.
+- An object runs one VM for all its requests; each request is a BEAM process. The VM keeps
+  nothing that must survive: every entity is read from R2 on each request, as natively.
+  Cloudflare may evict an object (and a crash resets it): the next request starts a new VM in
+  about the time of one request, with the same data and the same sign-ins.
+- Static Assets serve the web app; only `/api/*`, `/auth/*`, `/mcp`, `/s/*` and `/healthz`
+  reach the Worker (`run_worker_first`). A path that is no file of the app is the app's page.
+
+## Build
+
+```sh
+scripts/build-workers.sh     # needs gleam, OTP 29 and wasm-ld (lld; KOZO_WASM_LD to name it)
+cd workers && npm ci         # wrangler, workerd, @beamc/wasm from the beamc release
+```
+
+`build-workers.sh` uses the pinned beamc release only. Its reactor has no `kernel`: Kozo's
+Gleam modules and their Gleam dependencies, OTP's stdlib (without `zstd`), erts' `zlib`,
+beamc's `beamc_wasm_*` and Kozo's own minimal `logger`/`error_logger`
+(`workers/erlang/`: stdlib's crash reports call them; they print one line per error report).
+`workers/build/report.txt` has the size and the module count.
+
+## Deploy
+
+The steps (bucket, its required lifecycle rule, secrets, `wrangler deploy`) are in
+[`workers/release/README.md`](../workers/release/README.md), which ships in each release's
+`kozo-workers.tar.gz`: deploy from that package, or from `workers/` after a build. Variables
+and secrets reach the VM as `os:getenv` variables, read as natively (`kozo/config`).
+
+## Limits (Workers only)
+
+The VM's linear memory is one block of at most 96 MiB (linked below the isolate's 128 MB,
+leaving room for JavaScript), shared by every request of the object. Three things keep it
+there, each fixed and simple:
+
+1. **Byte limits at the door.** What one request can hold is bounded by what it may bring
+   or open, refused before it is read:
+
+   | Variable | Workers | Native default | Over it |
+   | --- | --- | --- | --- |
+   | `KOZO_MAX_OP_BODY_BYTES` | 8 MiB | 64 MiB | 413 (a body without a length too, once it passes it) |
+   | `KOZO_MAX_DOC_BYTES` | 512 KiB | 16 MiB | a write: 400; a read: 422 `not_text`; never parsed |
+   | media upload | 100 MB (Cloudflare's request body limit on Free and Pro) | 2 GiB | Cloudflare answers 413 |
+
+2. **Requests in the VM at once**, counted by the Durable Object before the VM
+   (`KozoReactor.fetch`, `KOZO_MAX_IN_FLIGHT`, default 128): one more answers 503 `busy` with
+   `retry-after: 1` at once and never reaches the VM. A request counts until its answer's
+   head; a body that streams afterwards (a download, an event stream) holds one process in
+   the VM, not a place. One object is one thread, so more requests at once add waiting, not
+   throughput.
+3. **If linear memory still runs out, the VM fails as a whole**: `BeamDurableObject` aborts
+   the object, the Worker answers every request waiting on it 503 `restarted` with
+   `retry-after: 1` (`forward` in `workers/host/index.ts`; never retried there, since a body
+   may be half read), and the next request starts a fresh object and VM (Kozo keeps nothing in
+   it: the same data and sign-ins, in about the time of one request). An answer that was
+   already streaming ends short.
+
+Measured on workerd (beamc v2026.12.14), documents of 10 KiB: one object is one thread, so
+throughput stops growing above 64 in the VM (about 300 ok/s for reads at 64 clients with any
+limit of 64 or more); what the limit sets is how many wait inside and how much linear memory
+they hold. With 128, 64 clients get no 503, 256 clients a p99 of about 1.1 s and some 503
+`busy`, and linear memory peaks at 50–59 MiB; with 256 an ordinary mixed load already peaks
+at 91 MiB, too close to the 96 MiB, and with 32 even 64 clients get 503 `busy`. Hence 128.
+1,024 clients at once never got a 502 at any limit (the rest are refused 503 at once).
+(Under `wrangler dev` some of 1,024 connections also get 500 "Network connection lost" from
+its local proxy, before the Worker.) The worst documents, `KOZO_MAX_DOC_BYTES` of short lines
+(the parser's worst shape), measured 79 MiB written 32 at once (all 200) and filled linear
+memory 64 at once; so, extrapolated from those, 128 such writes at once fill it too, with the outcome of 3. and
+of the known defect below: a known limit of the default, traded
+for ordinary loads not being refused. Fresh VM each, linear memory after one request: documents of short
+lines 128 / 256 / 512 KiB 14 / 24 / 34 MiB, ordinary paragraphs 512 KiB 14 MiB; ZIP imports
+of 3 / 6 / 8 MiB bodies 23 / 37 / 43 MiB.
+
+Known beamc defect (v2026.12.14): some allocations that fail in a full linear memory do not
+fail the VM but raise a catchable `error:system_limit` (large BIF results such as
+`binary:copy` or `iolist_to_binary`, building or appending binaries, `base64:decode`,
+`term_to_binary`, `crypto:strong_rand_bytes`, a process's stack growing), and code that
+catches `error:_` turns it into its own answer: a valid ZIP import can answer 400
+"`data_base64` is not base64" (gleam's `bit_array.base64_decode`), another request 500 or
+502 (its handler ended without an answer). Later beamc releases fail the VM instead (3.
+above).
+
+A client that leaves an event stream is noticed at the stream's next write (workerd's
+HTTP/1.1 half-close), so its process ends at most one keepalive period (15 s) later.
+
+Media never sit whole in the VM: uploads stream into R2 within credit (up to one 8 MiB part
+they become one `put` at the end; larger ones a multipart upload to `.kozo/.uploads/<random>`,
+completed, streamed into place and deleted); downloads are read in 256 KiB pieces as the
+client takes them. An upload the client abandons is aborted. What is left behind under
+`.kozo/.uploads/` is cleaned up by the bucket's lifecycle rule (above): a temporary object
+whose delete failed after a commit, and a multipart upload whose abort never reached R2
+because the object failed (the host tells the driver of every open upload when the VM
+traps, but the object is reset before the abort can reach R2: measured, the upload was still
+open afterwards).
+
+## One object per continent: what it costs
+
+Each continent's object is a replica of the same storage, as native replicas are, and that
+is the default topology here:
+
+- `kozo_lock` excludes within one VM only. Two writes to the same workspace through two
+  continents' objects (collaborators on two continents, or one person whose VPN or roaming
+  changes continent) are not serialized: both may pass the same `base_rev` check and the
+  later write replaces the earlier. Control-plane files (user records, a refresh token's
+  rotation) likewise.
+- Each VM keeps the instance's signing keys it has seen (`kozo_signing_ffi`; an unknown key
+  id reloads `.kozo/signing_key.json` at most every 5 s), nothing else: an access token is
+  stateless and valid for its 15 minutes wherever it was issued, a revoked session's or a
+  rotated refresh token's effect is read from R2 on the next refresh, on any object.
+- A change reaches the event streams of the same object only; listeners on other objects
+  see it on their next reload. There is no Redis index: listing is folder by folder,
+  `doc.search` and `recursive=true` answer 503, as natively without `KOZO_REDIS_URL`.
+
+## Release
+
+Each release has `kozo-workers.tar.gz` (`scripts/package-workers.sh`): the reactor, the web
+app, the host's TypeScript, `wrangler.toml` without the test environment, `package.json` and
+its lock, and the README above. The release job and CI's workers lane deploy it as it ships
+in an empty directory with Node alone (`scripts/package-workers.sh --check`).
+
+## Test
+
+```sh
+scripts/smoke-workers.sh     # real workerd (wrangler dev --env test), local R2: CI runs it
+scripts/bench-workers.sh --quick   # workerd against the native binary, about 5 minutes
+```
+
+`wrangler.toml`'s `[env.test]` is the same Worker with `host/test-entry.ts`, which lets a test
+pick a continent by header and read the reactor's memory, end the VM or reset the object. It
+is never deployed.

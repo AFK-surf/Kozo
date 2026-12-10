@@ -38,6 +38,10 @@ pub type Services {
     events: Hubs,
     /// The optional derived index in Redis (`KOZO_REDIS_URL`).
     index: Option(Index),
+    /// The largest request body an operation reads (`KOZO_MAX_OP_BODY_BYTES`).
+    max_op_body_bytes: Int,
+    /// The largest media upload (`KOZO_MAX_ASSET_BYTES`).
+    max_asset_bytes: Int,
   )
 }
 

@@ -20,14 +20,14 @@ import kozo/auth/session
 import kozo/auth/signing
 import kozo/auth/users
 import kozo/http/router
+import kozo/http/transport
+import kozo/sim as simulate
 import kozo/storage/port
 import kozo/store/control
 import kozo/store/id
 import kozo/store/model
 import kozo/support
 import kozo/workspace/workspace
-import wisp
-import wisp/simulate
 
 type Mock
 
@@ -69,7 +69,7 @@ fn bearer(req, secret: String) {
 }
 
 fn body_at(
-  resp: Response(wisp.Body),
+  resp: Response(transport.Out),
   path: List(String),
   d: decode.Decoder(a),
 ) {
@@ -532,7 +532,7 @@ fn callback_at(services, id: String, code: String, state: String, nonce) {
   |> router.handle(services)
 }
 
-fn me_of(services, resp: Response(wisp.Body)) {
+fn me_of(services, resp: Response(transport.Out)) {
   simulate.request(Get, "/api/v1/auth/me")
   |> with_cookie(
     session.access_cookie,
