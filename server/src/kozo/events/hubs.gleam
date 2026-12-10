@@ -1,7 +1,7 @@
 //// The event hubs of this server process, one per workspace, started when a
 //// workspace is first published to or listened on.  They are not state to
-//// keep: a hub holds only what its current listeners may have missed, and a
-//// listener that reconnects to a process without its hub is told to resync.
+//// keep: a hub holds only its current listeners, and a listener that
+//// reconnects is told to resync.
 ////
 //// With a relay (`KOZO_REDIS_URL`, `kozo/events/relay`), what is published
 //// here also goes to the other instances, and while this process has
@@ -91,7 +91,7 @@ fn hub_of(state: State, workspace_id: String) -> #(State, Result(Hub, Nil)) {
   case dict.get(state.hubs, workspace_id) {
     Ok(found) -> #(state, Ok(found))
     Error(_) ->
-      case hub.start(hub.default_capacity) {
+      case hub.start() {
         Ok(started) -> #(
           State(
             ..state,

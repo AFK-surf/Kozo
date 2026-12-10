@@ -14,7 +14,7 @@
 -behaviour(ssh_client_key_api).
 
 -export([ensure_started/0, start_sup_link/0, run/3, probe/1, stop_all/0, stats/1]).
--export([list/2, stat/2, read_range/4, read_all/2, write_atomic/4, delete/2,
+-export([list/2, stat/2, read_range/4, read_all/2, write_atomic/3, delete/2,
          mkdir_p/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 -export([start_link/3]).
@@ -35,8 +35,7 @@
 
 %% Config (a map from the Gleam side):
 %%   host, port, user, base_path, pinned (binary | undefined),
-%%   private_key (a public_key private key record), max_channels,
-%%   posix_rename (false forces the fallback path; for tests)
+%%   private_key (a public_key private key record), max_channels
 
 -record(st, {ws, cfg, hash, conn, conn_mon, idle = [], open = 0,
              lent = #{}, waiting = queue:new(), idle_timer}).
@@ -593,24 +592,20 @@ read_all(Ch, {Base, Rel}) ->
 %% then: rename the temporary to a fixed `.kozo-ready-<name>`, delete the
 %% target, rename `ready` to the target.  A crash between the last two
 %% steps leaves only `ready`, which reads and lists complete.
-write_atomic(Ch, {Base, Rel}, Data, Cfg) ->
+write_atomic(Ch, {Base, Rel}, Data) ->
     {Dir, _} = split_rel(Rel),
     Tmp = sibling(Dir, <<?TMP, (rand_hex())/binary>>),
     case ssh_sftp:write_file(Ch, full(Base, Tmp), Data, ?OP_TIMEOUT) of
-        ok -> install(Ch, Base, Tmp, Rel, Cfg);
+        ok -> install(Ch, Base, Tmp, Rel);
         {error, E} ->
             _ = ssh_sftp:delete(Ch, full(Base, Tmp), ?OP_TIMEOUT),
             {error, err(E)}
     end.
 
 %% Move the complete temporary file Tmp onto Rel (same directory or not).
-install(Ch, Base, Tmp, Rel, Cfg) ->
+install(Ch, Base, Tmp, Rel) ->
     {Dir, Leaf} = split_rel(Rel),
-    Direct = case maps:get(posix_rename, Cfg) of
-                 true -> ssh_sftp:rename(Ch, full(Base, Tmp), full(Base, Rel), ?OP_TIMEOUT);
-                 false -> {error, forced_fallback}
-             end,
-    case Direct of
+    case ssh_sftp:rename(Ch, full(Base, Tmp), full(Base, Rel), ?OP_TIMEOUT) of
         ok -> {ok, nil};
         {error, _} ->
             case fallback_replace(Ch, Base, Dir, Leaf, Tmp, Rel, 20) of
@@ -680,7 +675,7 @@ temp_commit(#{pool := Pid, ch := Ch, h := H, tmp := Tmp, cfg := Cfg, janitor := 
     Result = case Closed of
         ok ->
             case mkdir_p(Ch, Base, Dir) of
-                {ok, nil} -> install(Ch, Base, Tmp, Rel, Cfg);
+                {ok, nil} -> install(Ch, Base, Tmp, Rel);
                 Error -> Error
             end;
         {error, E} -> {error, err(E)}

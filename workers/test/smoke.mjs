@@ -390,7 +390,7 @@ async function walk(w) {
     }
   }
 
-  // --- events: live, replayed by Last-Event-ID ---------------------------------------------------------
+  // --- events: live, a resync on Last-Event-ID ---------------------------------------------------------
   const ev = await c.request('GET', `${wsb}/events`, { headers: { accept: 'text/event-stream' } });
   check(ev.status === 200 && ev.headers.get('content-type') === 'text/event-stream', `events ${ev.status}`);
   const evReader = ev.body;
@@ -402,10 +402,10 @@ async function walk(w) {
   await evReader.cancel();
   await c.json('PUT', `${wsb}/doc`, { path: 'missed.md', content: 'two\n' });
   const again = await c.request('GET', `${wsb}/events`, { headers: { 'last-event-id': lastId } });
-  const replayed = await readEvents(again.body, t => t.includes('"path":"missed.md"'));
-  check(!replayed.includes('"path":"live.md"'), 'Last-Event-ID replayed what the client had seen');
+  const resync = await readEvents(again.body, t => t.includes('"reason":"resync"'));
+  check(!resync.includes('"path":'), `Last-Event-ID replayed events: ${resync}`);
   await again.body.cancel();
-  ok(`events: keepalive, doc.changed live, Last-Event-ID ${lastId} replays only what was missed`);
+  ok(`events: keepalive, doc.changed live, Last-Event-ID ${lastId} gets a resync`);
 
   // --- continents: one object each, all on the same storage --------------------------------------------
   const seen = new Set();
