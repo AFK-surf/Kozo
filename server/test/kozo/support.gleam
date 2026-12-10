@@ -120,9 +120,9 @@ pub fn with_index(
       ),
       redis_reconcile_seconds: 0,
     )
-  let assert Ok(Some(idx)) =
-    app.start_index(cfg, services.storage, services.control)
-  #(context.Services(..services, index: Some(idx)), mock)
+  let assert Ok(Some(r)) =
+    app.start_redis(cfg, services.storage, services.control)
+  #(context.Services(..services, index: Some(r.index)), mock)
 }
 
 /// Build a workspace's index now (as its first use would, in the

@@ -1,9 +1,9 @@
 //// The process-wide services of a storage, the same for every transport:
 //// the native server (`kozo/app`) and the Workers build (`kozo_workers`) differ
-//// only in how they reach the network (`fetch`) and whether they have the
-//// Redis index.
+//// only in how they reach the network (`fetch`) and whether they have
+//// Redis (the index and the relay of live events).
 
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context.{type Services, Services}
@@ -14,6 +14,7 @@ import kozo/auth/signing
 import kozo/config.{type Config}
 import kozo/doc/service
 import kozo/events/hubs
+import kozo/events/relay.{type Relay}
 import kozo/index/index
 import kozo/storage/port.{type Storage}
 import kozo/store/control
@@ -22,15 +23,21 @@ pub const access_ttl_ms = 900_000
 
 pub const refresh_ttl_ms = 2_592_000_000
 
+/// What the optional Redis (`KOZO_REDIS_URL`) gives: the index, and the
+/// relay of live events between instances over the same client.
+pub type Redis {
+  Redis(index: index.Index, relay: Relay)
+}
+
 /// The services of a storage: loads (or, the first time, creates) the
 /// signing key in it, and the password file when password sign-in needs it.
-/// `start_index` starts the optional Redis index (native only); `say`
+/// `start_redis` starts the optional Redis (native only); `say`
 /// reports the generated password's whereabouts (stderr natively).
 pub fn build(
   storage: Storage,
   cfg: Config,
   fetch: github.Fetch,
-  start_index: fn(control.Control) -> Result(Option(index.Index), String),
+  start_redis: fn(control.Control) -> Result(Option(Redis), String),
   say: fn(String) -> Nil,
 ) -> Result(Services, String) {
   service.set_max_doc_bytes(cfg.max_doc_bytes)
@@ -55,11 +62,15 @@ pub fn build(
       "cannot load " <> password.path <> ": " <> string.inspect(e)
     }),
   )
-  use events <- result.try(
-    hubs.start()
+  use redis <- result.try(start_redis(c))
+  use events <- result.map(
+    hubs.start(option.map(redis, fn(r) { r.relay }))
     |> result.map_error(fn(e) { "cannot start events: " <> string.inspect(e) }),
   )
-  use index <- result.map(start_index(c))
+  let index = case redis {
+    Some(r) -> Some(r.index)
+    None -> None
+  }
   Services(
     storage:,
     control: c,

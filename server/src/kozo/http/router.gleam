@@ -265,7 +265,7 @@ fn dispatch(req: In, services: Services) -> Reply {
     }
     InfraRoute(Events, args) -> {
       use _ <- streaming(req, services, args, model.ScopeRead)
-      case hubs.of(services.events, arg(args, "workspace_id")) {
+      case hubs.listen(services.events, arg(args, "workspace_id")) {
         Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
         Error(_) ->
           media_http.problem(503, "unavailable", "events are not available")

@@ -15,6 +15,7 @@ import kozo/auth/httpc_fetch
 import kozo/auth/password
 import kozo/config.{type Config}
 import kozo/doc/service
+import kozo/events/relay
 import kozo/http/mist_adapter
 import kozo/index/index
 import kozo/index/reconcile
@@ -29,25 +30,26 @@ import logging
 import mist
 
 /// The services of a storage (`kozo/services`), with OTP `httpc` for the
-/// sign-in providers and the Redis index when configured.
+/// sign-in providers and Redis (index and relay of events) when configured.
 pub fn services(storage: Storage, cfg: Config) -> Result(Services, String) {
   services.build(
     storage,
     cfg,
     httpc_fetch.fetch,
-    start_index(cfg, storage, _),
+    start_redis(cfg, storage, _),
     io.println_error,
   )
 }
 
-/// The optional index in Redis: the client connects in the background, so a
-/// Redis that is down never stops the start (or any request); the periodic
+/// The optional Redis: the index, and the relay of live events between
+/// replicas over the same client.  The client connects in the background, so
+/// a Redis that is down never stops the start (or any request); the periodic
 /// reconciliation starts with it.
-pub fn start_index(
+pub fn start_redis(
   cfg: Config,
   storage: Storage,
   c: control.Control,
-) -> Result(option.Option(index.Index), String) {
+) -> Result(option.Option(services.Redis), String) {
   case cfg.redis_url {
     None -> Ok(None)
     Some(url) -> {
@@ -67,7 +69,10 @@ pub fn start_index(
           fn(_) { Nil },
         )
       })
-      Some(idx)
+      Some(services.Redis(
+        index: idx,
+        relay: relay.new(client, fn() { redis.start(settings) }),
+      ))
     }
   }
 }

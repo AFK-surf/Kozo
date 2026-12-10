@@ -1,8 +1,17 @@
 -module(kozo_redis_ffi).
-%% A RESP2 client for the optional index (`kozo/index/redis`): one connection
-%% per instance, plain TCP or TLS (OTP `ssl`, the operating system's CAs,
-%% SNI and host name checked), owned by one process.  Commands are pipelined
-%% on it: RESP answers in order, so a queue matches replies to callers.
+%% A RESP2 client for the optional index (`kozo/index/redis`) and the relay
+%% of live events (`kozo/events/relay`): one connection per client, plain TCP
+%% or TLS, owned by one process.  Commands are pipelined on it: RESP answers
+%% in order, so a queue matches replies to callers.
+%%
+%% The connection is the transport's, a module of four functions, called in
+%% the client's process, which owns the connection and gets its data as
+%% messages: `connect(Settings)` (`{ok, Sock}` connected and past the
+%% handshake, `pending` when a `{connect_result, {ok, Sock} | Error}` message
+%% will say, or an error), `send(Sock, IoData)`, `close(Sock)` and
+%% `classify(Sock, Message)` (`{data, Bin}`, `closed` or `ignore`).  The
+%% handshake is `handshake/3`'s.  Native: `kozo_redis_tcp` (OTP `gen_tcp`/
+%% `ssl`, connecting in a helper process).
 %%
 %% Redis is never on the critical path of a write: the connection is made by
 %% a helper process (3 s timeout) while callers are answered `disconnected`
@@ -20,8 +29,8 @@
 %% password), commands or replies (document text).
 -behaviour(gen_server).
 
--export([start/1, pipeline/2, send/3, recall/2, remember/3, stop/1]).
--export([encode/1, parse/1]).
+-export([start/1, start/2, pipeline/2, send/3, fire/2, recall/2, remember/3, stop/1]).
+-export([encode/1, parse/1, handshake/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          format_status/1]).
 
@@ -32,8 +41,11 @@
 
 %% Settings: {settings, Host, Port, Tls, User, Password, Db} as the Gleam type
 %% `redis.Settings` (User and Password are `none` or `{some, Bin}`).
-start(Settings) ->
-    case gen_server:start_link(?MODULE, Settings, []) of
+start(Settings) -> start(Settings, kozo_redis_tcp).
+
+%% The same over another transport (the Workers build's).
+start(Settings, Transport) ->
+    case gen_server:start_link(?MODULE, {Settings, Transport}, []) of
         {ok, Pid} -> {ok, Pid};
         _ -> {error, <<"cannot start the Redis client">>}
     end.
@@ -55,6 +67,10 @@ pipeline(Client, Cmds) ->
 send(_Client, _Ws, []) -> nil;
 send(Client, Ws, Cmds) -> gen_server:cast(Client, {send, Ws, Cmds}), nil.
 
+%% Send commands without waiting; nothing is marked when they are lost.
+fire(_Client, []) -> nil;
+fire(Client, Cmds) -> gen_server:cast(Client, {send, none, Cmds}), nil.
+
 %% A value the client keeps for its owner (the detected search dialect).
 recall(Client, Key) ->
     try gen_server:call(Client, {recall, Key}, 1000) of
@@ -71,11 +87,11 @@ remember(Client, Key, Value) -> gen_server:cast(Client, {remember, Key, Value}),
              pending = queue:new(), dirty = #{}, backoff = 100,
              connecting = false, memo = #{}, warned = 0, down = false}).
 
-init(Settings) ->
+init({Settings, Transport}) ->
     process_flag(trap_exit, true),
     self() ! connect,
     erlang:send_after(1000, self(), tick),
-    {ok, #st{settings = Settings}}.
+    {ok, #st{settings = Settings, transport = Transport}}.
 
 %% No password, command or document text in crash reports or `sys` output.
 format_status(Status) ->
@@ -96,6 +112,8 @@ handle_call({cmds, Cmds}, From, St) ->
 handle_call({recall, Key}, _From, St = #st{memo = M}) ->
     {reply, maps:find(Key, M), St}.
 
+handle_cast({send, none, _}, St = #st{sock = undefined}) ->
+    {noreply, St};
 handle_cast({send, Ws, _}, St = #st{sock = undefined, dirty = D}) ->
     {noreply, St#st{dirty = D#{Ws => true}}};
 handle_cast({send, Ws, Cmds}, St) ->
@@ -113,52 +131,25 @@ enqueue(Who, Cmds, St = #st{sock = Sock, transport = T, pending = P}) ->
             lost(fail(Who, <<"closed">>, St))
     end.
 
-handle_info(connect, St = #st{sock = undefined, connecting = false, settings = S}) ->
-    Parent = self(),
-    spawn_link(fun() ->
-                       Result = try connect(S, Parent)
-                                catch C:R -> {error, {C, R}}
-                                end,
-                       Parent ! {connect_result, Result}
-               end),
-    {noreply, St#st{connecting = true}};
+handle_info(connect, St = #st{sock = undefined, connecting = false, settings = S,
+                              transport = T}) ->
+    case try T:connect(S) catch C:R -> {error, {C, R}} end of
+        pending -> {noreply, St#st{connecting = true}};
+        Result -> handle_info({connect_result, Result}, St#st{connecting = true})
+    end;
 handle_info(connect, St) ->
     {noreply, St};
-handle_info({connect_result, {ok, T, Sock}}, St = #st{dirty = D}) ->
-    case try setopts(T, Sock, [{active, true}]) catch C:E -> {error, {C, E}} end of
-        ok ->
-            case St#st.down of
-                true -> io:format(standard_error, "kozo: the Redis index is reachable again~n", []);
-                false -> ok
-            end,
-            St1 = St#st{sock = Sock, transport = T, buf = <<>>, need = 0,
-                        connecting = false, backoff = 100, dirty = #{}, down = false},
-            %% Whatever could not be sent while we were away is rebuilt.
-            {noreply, invalidate(maps:keys(D), St1)};
-        Why ->
-            close(T, Sock),
-            {noreply, retry(Why, St)}
-    end;
+handle_info({connect_result, {ok, Sock}}, St = #st{dirty = D}) ->
+    case St#st.down of
+        true -> io:format(standard_error, "kozo: the Redis index is reachable again~n", []);
+        false -> ok
+    end,
+    St1 = St#st{sock = Sock, buf = <<>>, need = 0,
+                connecting = false, backoff = 100, dirty = #{}, down = false},
+    %% Whatever could not be sent while we were away is rebuilt.
+    {noreply, invalidate(maps:keys(D), St1)};
 handle_info({connect_result, Why}, St) ->
     {noreply, retry(Why, St)};
-handle_info({Tag, Sock, Data}, St = #st{sock = Sock, buf = Buf, need = Need})
-  when Tag =:= tcp; Tag =:= ssl ->
-    Buf1 = <<Buf/binary, Data/binary>>,
-    case byte_size(Buf1) < Need of
-        true -> {noreply, St#st{buf = Buf1}};
-        false ->
-            %% A reply we cannot read is a broken connection, never a crash.
-            try drain(St#st{buf = Buf1, need = 0}) of
-                St1 -> {noreply, St1}
-            catch _:_ -> {noreply, lost(St#st{buf = <<>>})}
-            end
-    end;
-handle_info({Tag, Sock}, St = #st{sock = Sock})
-  when Tag =:= tcp_closed; Tag =:= ssl_closed ->
-    {noreply, lost(St)};
-handle_info({Tag, Sock, _Reason}, St = #st{sock = Sock})
-  when Tag =:= tcp_error; Tag =:= ssl_error ->
-    {noreply, lost(St)};
 handle_info(tick, St = #st{pending = P, sock = Sock}) ->
     erlang:send_after(1000, self(), tick),
     Now = erlang:monotonic_time(millisecond),
@@ -171,8 +162,25 @@ handle_info(tick, St = #st{pending = P, sock = Sock}) ->
     {noreply, St1};
 handle_info({'EXIT', _, _}, St) ->
     {noreply, St};
-handle_info(_, St) ->
-    {noreply, St}.
+handle_info(_, St = #st{sock = undefined}) ->
+    {noreply, St};
+handle_info(Message, St = #st{sock = Sock, transport = T}) ->
+    case T:classify(Sock, Message) of
+        {data, Data} -> {noreply, received(Data, St)};
+        closed -> {noreply, lost(St)};
+        ignore -> {noreply, St}
+    end.
+
+received(Data, St = #st{buf = Buf, need = Need}) ->
+    Buf1 = <<Buf/binary, Data/binary>>,
+    case byte_size(Buf1) < Need of
+        true -> St#st{buf = Buf1};
+        false ->
+            %% A reply we cannot read is a broken connection, never a crash.
+            try drain(St#st{buf = Buf1, need = 0})
+            catch _:_ -> lost(St#st{buf = <<>>})
+            end
+    end.
 
 terminate(_, #st{sock = undefined}) -> ok;
 terminate(_, #st{sock = Sock, transport = T}) -> close(T, Sock).
@@ -238,6 +246,7 @@ lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     St1.
 
 fail({call, From}, Why, St) -> gen_server:reply(From, {error, Why}), St;
+fail({cast, none}, _Why, St) -> St;
 fail({cast, Ws}, _Why, St = #st{dirty = D}) -> St#st{dirty = D#{Ws => true}}.
 
 %% Hand every complete reply to the caller at the head of the queue.
@@ -258,54 +267,18 @@ drain(St = #st{buf = Buf, pending = P}) ->
     end.
 
 finish({call, From}, Replies, St) -> gen_server:reply(From, {ok, Replies}), St;
+finish({cast, none}, _Replies, St) -> St;
 finish({cast, Ws}, Replies, St = #st{dirty = D}) ->
     case lists:any(fun({redis_error, _}) -> true; (_) -> false end, Replies) of
         true -> St#st{dirty = D#{Ws => true}};
         false -> St
     end.
 
-%% --- connecting (in a helper process) --------------------------------------------
+%% --- connecting (in the transport's helper process) ------------------------------
 
-connect({settings, Host, Port, Tls, User, Password, Db}, Owner) ->
-    H = binary_to_list(Host),
-    Base = [binary, {active, false}, {packet, raw}, {nodelay, true}, {keepalive, true},
-            {send_timeout, ?COMMAND_TIMEOUT}, {send_timeout_close, true}],
-    Opened = case Tls of
-                 true ->
-                     _ = application:ensure_all_started(ssl),
-                     case ssl:connect(H, Port, Base ++ tls_options(H), ?CONNECT_TIMEOUT) of
-                         {ok, S} -> {ok, ssl, S};
-                         E -> E
-                     end;
-                 false ->
-                     case gen_tcp:connect(H, Port, Base, ?CONNECT_TIMEOUT) of
-                         {ok, S} -> {ok, gen_tcp, S};
-                         E -> E
-                     end
-             end,
-    case Opened of
-        {ok, T, Sock} ->
-            Hello = auth(User, Password) ++ select(Db),
-            case handshake(T, Sock, Hello) of
-                ok ->
-                    case T:controlling_process(Sock, Owner) of
-                        ok -> {ok, T, Sock};
-                        Err -> T:close(Sock), Err
-                    end;
-                Err ->
-                    T:close(Sock),
-                    Err
-            end;
-        {error, Why} -> {error, Why}
-    end.
-
-tls_options(Host) ->
-    [{verify, verify_peer},
-     {cacerts, public_key:cacerts_get()},
-     {server_name_indication, Host},
-     {depth, 10},
-     {customize_hostname_check,
-      [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}].
+%% The commands a new connection starts with.
+hello({settings, _Host, _Port, _Tls, User, Password, Db}) ->
+    auth(User, Password) ++ select(Db).
 
 auth(none, none) -> [];
 auth(none, {some, P}) -> [[<<"AUTH">>, P]];
@@ -315,27 +288,30 @@ auth({some, _}, none) -> [].
 select(0) -> [];
 select(Db) -> [[<<"SELECT">>, integer_to_binary(Db)]].
 
-handshake(_T, _Sock, []) -> ok;
-handshake(T, Sock, Cmds) ->
-    case T:send(Sock, [encode(C) || C <- Cmds]) of
-        ok -> await(T, Sock, length(Cmds), <<>>);
-        E -> E
-    end.
-
-await(_T, _Sock, 0, _Buf) -> ok;
-await(T, Sock, N, Buf) ->
-    case parse(Buf) of
-        {ok, {redis_error, Why}, _} -> {error, Why};
-        {ok, _, Rest} -> await(T, Sock, N - 1, Rest);
-        {more, _} ->
-            case T:recv(Sock, 0, ?CONNECT_TIMEOUT) of
-                {ok, Data} -> await(T, Sock, N, <<Buf/binary, Data/binary>>);
+%% Sends the handshake of Settings with Send(IoData) and reads its replies
+%% with Recv(Timeout) -> {ok, Bin} | Error: ok, or the error (a refusal
+%% included).  Nothing is sent after it before the owner has the socket.
+handshake(Settings, Send, Recv) ->
+    case hello(Settings) of
+        [] -> ok;
+        Cmds ->
+            case Send([encode(C) || C <- Cmds]) of
+                ok -> await(Recv, length(Cmds), <<>>);
                 E -> E
             end
     end.
 
-setopts(gen_tcp, Sock, Opts) -> inet:setopts(Sock, Opts);
-setopts(ssl, Sock, Opts) -> ssl:setopts(Sock, Opts).
+await(_Recv, 0, _Buf) -> ok;
+await(Recv, N, Buf) ->
+    case parse(Buf) of
+        {ok, {redis_error, Why}, _} -> {error, Why};
+        {ok, _, Rest} -> await(Recv, N - 1, Rest);
+        {more, _} ->
+            case Recv(?CONNECT_TIMEOUT) of
+                {ok, Data} -> await(Recv, N, <<Buf/binary, Data/binary>>);
+                E -> E
+            end
+    end.
 
 %% --- RESP2 ---------------------------------------------------------------------
 
