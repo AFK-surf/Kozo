@@ -104,10 +104,11 @@ pub fn import_zip(
   ws: Workspace,
   folder folder: String,
   archive archive: BitArray,
-  limits limits: zip.Limits,
   actor actor: String,
 ) -> Result(Imported, TransferError) {
-  use checked <- result.try(zip.open(archive, limits) |> result.map_error(Zip))
+  use checked <- result.try(
+    zip.open(archive, zip.default_limits) |> result.map_error(Zip),
+  )
   let files =
     zip.files(checked)
     |> list.map(fn(f) { #(zip.name(f), f) })

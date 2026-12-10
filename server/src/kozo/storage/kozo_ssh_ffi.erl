@@ -13,7 +13,7 @@
 -behaviour(gen_server).
 -behaviour(ssh_client_key_api).
 
--export([ensure_started/0, start_sup_link/0, run/3, probe/1, stop_all/0, stats/1, disconnect/1]).
+-export([ensure_started/0, start_sup_link/0, run/3, probe/1, stop_all/0, stats/1]).
 -export([list/2, stat/2, read_range/4, read_all/2, write_atomic/4, delete/2,
          mkdir_p/2]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
@@ -59,16 +59,6 @@ start_sup_link() ->
         {error, {already_started, Pid}} -> {ok, Pid};
         Other -> Other
     end.
-
-%% Close workspace Ws's connection, if any (deleted workspace, rotated key).
-disconnect(Ws) ->
-    case ets:whereis(?REG) =/= undefined andalso ets:lookup(?REG, Ws) of
-        [{_, Pid, _} = Row] ->
-            _ = supervisor:terminate_child(?SUP, Pid),
-            ets:delete_object(?REG, Row);
-        _ -> ok
-    end,
-    nil.
 
 stop_all() ->
     [supervisor:terminate_child(?SUP, Pid)

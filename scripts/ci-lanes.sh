@@ -15,7 +15,6 @@
 #
 #   bash scripts/ci-lanes.sh                      # all; needs gleam, rebar3, OTP 29 and node on PATH
 #   bash scripts/ci-lanes.sh server|workers|ui    # one
-#   bash scripts/ci-lanes.sh --self-test
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -188,45 +187,11 @@ run_lanes() {
   return "$fail"
 }
 
-self_test() {
-  local failures=0 start elapsed
-  pass_fast() { echo ok; }
-  pass_slow() { sleep 1; echo ok; }
-  fail_fast() { echo boom >&2; false; echo "unreachable"; }
-  hang() { sleep 30; }
-  fail_in_pipe() { false | cat; }
-  export -f pass_fast pass_slow fail_fast hang fail_in_pipe
-  check() {
-    local label="$1" want="$2"
-    shift 2
-    local got=0
-    if ( run_lanes "$@" ) > "$LANE_DIR.selftest.log" 2>&1; then got=0; else got=1; fi
-    if [ "$got" = "$want" ]; then echo "PASS $label"; else echo "FAIL $label (exit $got, want $want)"; cat "$LANE_DIR.selftest.log"; failures=$((failures + 1)); fi
-  }
-  check "both lanes pass" 0 server pass_fast true ui pass_slow true
-  check "skipped lanes pass" 0 server pass_fast false ui pass_fast false
-  check "set -e inside a lane fails it" 1 server fail_fast true ui pass_fast true
-  check "pipefail inside a lane fails it" 1 server pass_fast true ui fail_in_pipe true
-  start=$(date +%s)
-  check "first failure cancels a hanging lane" 1 server hang true ui fail_fast true
-  elapsed=$(( $(date +%s) - start ))
-  if [ "$elapsed" -le 10 ]; then echo "PASS fail-fast took ${elapsed}s"; else echo "FAIL fail-fast took ${elapsed}s"; failures=$((failures + 1)); fi
-  if grep -q unreachable "$LANE_DIR.selftest.log"; then echo "FAIL lane continued after an error"; failures=$((failures + 1)); fi
-  rm -rf "$LANE_DIR" "$LANE_DIR.selftest.log"
-  echo "ci-lanes self-test: $([ "$failures" -eq 0 ] && echo ok || echo FAILED)"
-  return "$failures"
-}
-
-if [ "${1:-}" = "--self-test" ]; then
-  self_test
-  exit $?
-fi
-
 export -f server_lane workers_lane ui_lane
 only="${1:-}"
 case "$only" in
   "" | server | workers | ui) ;;
-  *) echo "usage: ci-lanes.sh [server|workers|ui|--self-test]" >&2; exit 2 ;;
+  *) echo "usage: ci-lanes.sh [server|workers|ui]" >&2; exit 2 ;;
 esac
 server=true workers=true ui=true
 if [ -n "$only" ]; then

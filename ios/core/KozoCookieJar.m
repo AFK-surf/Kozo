@@ -153,15 +153,6 @@ static NSDate *http_date(NSString *v) {
   }
 }
 
-- (BOOL)has:(NSString *)name now:(int64_t)now {
-  @synchronized(self) {
-    for (KozoCookie *c in _cookies) {
-      if ([c.name isEqualToString:name] && c.expires > now) return YES;
-    }
-    return NO;
-  }
-}
-
 - (void)clear {
   void (^after)(void);
   @synchronized(self) {

@@ -54,10 +54,6 @@ pub type AuthContext {
     token_scopes: List(Scope),
     store: Control,
     services: Services,
-    /// The storage of a workspace (`workspaces/<id>/` of the instance
-    /// storage), by id.  It does not check access: operations use
-    /// `kozo/workspace/access.storage`.
-    storage_resolver: fn(String) -> Storage,
   )
 }
 
@@ -111,7 +107,6 @@ pub fn anonymous(services: Services) -> AuthContext {
     token_scopes: [],
     store: services.control,
     services:,
-    storage_resolver: workspace_storage(services.storage, _),
   )
 }
 

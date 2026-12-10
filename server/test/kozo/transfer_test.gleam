@@ -96,13 +96,7 @@ pub fn zip_refuses_paths_that_leave_the_archive_test() {
   let #(tree, ws) = world()
   let writes = mem_storage.writes(tree)
   let assert Error(transfer.Zip(zip.UnsafePath(_))) =
-    transfer.import_zip(
-      ws,
-      "",
-      stored_zip(name, <<"# x\n":utf8>>, 4),
-      zip.default_limits,
-      "u",
-    )
+    transfer.import_zip(ws, "", stored_zip(name, <<"# x\n":utf8>>, 4), "u")
   assert mem_storage.writes(tree) == writes
 }
 
@@ -181,8 +175,7 @@ pub fn importing_a_zip_stores_media_and_rewrites_links_test() {
       #("Export/.obsidian/config.md", <<"hidden":utf8>>),
       #("Export/Notes/binary.md", <<255, 254>>),
     ])
-  let assert Ok(done) =
-    transfer.import_zip(ws, "Imported", archive, zip.default_limits, "u")
+  let assert Ok(done) = transfer.import_zip(ws, "Imported", archive, "u")
 
   // The common top folder is dropped, the rest kept, names slugified.
   assert done.docs
@@ -217,15 +210,14 @@ pub fn importing_a_zip_stores_media_and_rewrites_links_test() {
   // takes new names.
   assert text(tree, "imported/notes/second.md")
     == "---\nid: KEEPME\n---\nroot-relative ![x](" <> gif_at <> ")\n"
-  let assert Ok(again) =
-    transfer.import_zip(ws, "Imported", archive, zip.default_limits, "u")
+  let assert Ok(again) = transfer.import_zip(ws, "Imported", archive, "u")
   assert again.docs
     == ["imported/notes/trip-report-2.md", "imported/notes/second-2.md"]
   assert mem_storage.temps(tree) == 0
 
   let assert Ok(no_docs) = zip.create([#("a.png", png)])
   let assert Error(transfer.NoDocuments) =
-    transfer.import_zip(ws, "", no_docs, zip.default_limits, "u")
+    transfer.import_zip(ws, "", no_docs, "u")
 }
 
 pub fn exports_round_trip_through_import_test() {
@@ -271,8 +263,7 @@ pub fn exports_round_trip_through_import_test() {
 
   // Into an empty workspace: the same documents, ids, links and media.
   let #(tree2, ws2) = world()
-  let assert Ok(done) =
-    transfer.import_zip(ws2, "", all.bytes, zip.default_limits, "u")
+  let assert Ok(done) = transfer.import_zip(ws2, "", all.bytes, "u")
   assert list.map(done.docs, fn(at) {
       let assert Ok(d) = service.get(ws2, at)
       #(d.path, d.rev)

@@ -52,10 +52,6 @@ pub fn mime(kind: Kind) -> String {
   }
 }
 
-pub fn is_video(kind: Kind) -> Bool {
-  kind == Mp4 || kind == Webm || kind == Mov
-}
-
 /// The kind a stored extension stands for (any case; `jpeg` and `m4v` too).
 pub fn of_ext(extension: String) -> Result(Kind, Nil) {
   case string.lowercase(extension) {
@@ -73,7 +69,7 @@ const mp4_brands = [
   "M4VH", "M4VP", "MSNV", "dash", "mmp4", "3gp4", "3gp5", "3gp6", "f4v ",
 ]
 
-/// The kind of the file starting with `head` (its first kilobyte is enough).
+/// The kind of the file starting with `head` (its first 4 KiB are enough).
 pub fn sniff(head: BitArray) -> Result(Kind, Nil) {
   case head {
     <<0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, _:bits>> -> Ok(Png)

@@ -2,12 +2,10 @@
 # CI and version-pin policy (AGENTS.md §1.7); needs only sh and Python 3.
 #
 #   sh scripts/check-ci-policy.sh              # check this repository
-#   sh scripts/check-ci-policy.sh --self-test  # prove that each rule rejects a violation
+#   sh scripts/check-ci-policy.sh --self-test  # prove that each of Kozo's rules rejects a violation
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-if [ "${1:-}" = "--self-test" ]; then
-  sh "$ROOT/scripts/ci-policy/pion-check-ci-policy.sh" --self-test
-else
+if [ "${1:-}" != "--self-test" ]; then
   LINT="$ROOT/scripts/ci-policy/pion-check-ci-policy.sh"
   NOTARIZE="--allow-notarize-timeout release.yml:web --allow-notarize-timeout release.yml:build --allow-notarize-timeout release.yml:workers --allow-notarize-timeout release.yml:android"
   # 1. The org-wide gate exactly as ci.yml's `ci-policy` job runs it: every workflow, with

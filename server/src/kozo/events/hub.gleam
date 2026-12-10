@@ -32,7 +32,6 @@ pub opaque type Message {
     last_event_id: Option(String),
     done: Subject(Nil),
   )
-  Unsubscribe(pid: Pid)
   Gone(process.Down)
   Count(reply: Subject(Int))
 }
@@ -50,7 +49,6 @@ type State {
     /// Newest first, at most `capacity`.
     recent: List(#(Int, Event)),
     subscribers: List(Subscriber),
-    now_ms: fn() -> Int,
   )
 }
 
@@ -71,14 +69,15 @@ pub fn start(capacity: Int) -> Result(actor.Started(Hub), actor.StartError) {
       process.new_selector()
       |> process.select(self)
       |> process.select_monitors(Gone)
-    actor.initialised(State(
-      epoch:,
-      last: 0,
-      capacity: int.max(capacity, 1),
-      recent: [],
-      subscribers: [],
-      now_ms: system_now_ms,
-    ))
+    actor.initialised(
+      State(
+        epoch:,
+        last: 0,
+        capacity: int.max(capacity, 1),
+        recent: [],
+        subscribers: [],
+      ),
+    )
     |> actor.selecting(selector)
     |> actor.returning(Hub(self))
     |> Ok
@@ -104,10 +103,6 @@ pub fn subscribe(
   last_event_id: Option(String),
 ) -> Nil {
   process.call(hub.subject, 5000, Subscribe(pid, send, last_event_id, _))
-}
-
-pub fn unsubscribe(hub: Hub, pid: Pid) -> Nil {
-  process.send(hub.subject, Unsubscribe(pid))
 }
 
 pub fn subscriber_count(hub: Hub) -> Int {
@@ -147,7 +142,6 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         State(..state, subscribers: [subscriber, ..state.subscribers]),
       )
     }
-    Unsubscribe(pid) -> actor.continue(drop(state, pid))
     Gone(process.ProcessDown(pid:, ..)) -> actor.continue(drop(state, pid))
     Gone(process.PortDown(..)) -> actor.continue(state)
     Count(reply) -> {
@@ -188,7 +182,7 @@ fn missed(state: State, seen: String) -> List(Delivery) {
     _ -> [
       Delivery(
         id_of(state, state.last),
-        event.WorkspaceChanged("resync", "", state.now_ms()),
+        event.WorkspaceChanged("resync", "", system_now_ms()),
       ),
     ]
   }

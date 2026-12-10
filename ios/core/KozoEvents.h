@@ -28,8 +28,6 @@ typedef void (^KozoEventListener)(NSString *ws, NSString *event, NSString *data)
 /// `said(ws, event, data)` for each event, on the stream's thread; `resumed` once it is followed again after a gap
 /// (what happened in it went unheard).
 - (instancetype)initWithClient:(KozoClient *)client said:(KozoEventListener)said resumed:(void (^)(void))resumed;
-/// How long the first wait after a drop is, in ms (tests shorten it).
-@property(nonatomic) double firstBackoffMs;
 /// Follows `ws` ("" none), letting go of the one followed before.
 - (void)follow:(NSString *)ws;
 - (void)stop;

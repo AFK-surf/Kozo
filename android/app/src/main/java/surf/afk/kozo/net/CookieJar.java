@@ -111,14 +111,6 @@ public final class CookieJar {
         return b.toString();
     }
 
-    /** Whether a cookie of this name is kept and not expired. */
-    public synchronized boolean has(String name, long now) {
-        for (Cookie c : cookies.values()) {
-            if (c.name.equals(name) && c.expires > now) return true;
-        }
-        return false;
-    }
-
     public void clear() {
         Runnable after;
         synchronized (this) {

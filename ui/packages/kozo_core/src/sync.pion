@@ -769,11 +769,6 @@ pub fn Sync::lost(self : Sync) -> Unit {
   }
 }
 
-///| The session ended: the write out was not taken, and nothing goes until `back`.
-pub fn Sync::unsigned(self : Sync) -> Unit {
-  self.lost()
-}
-
 ///| Everything unsent goes now, also what was left to another page or to a later moment.
 pub fn Sync::hurry(self : Sync) -> Unit {
   for e in self.all() {

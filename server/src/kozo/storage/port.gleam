@@ -1,6 +1,6 @@
 //// The 9-primitive storage interface (AGENTS.md §1.3).  All workspace I/O
 //// goes through a `Storage`, implemented by `kozo/storage/local_fs`,
-//// `kozo/storage/otp_ssh` and `kozo/storage/s3`.  This interface is frozen: Track B builds on it.
+//// `kozo/storage/otp_ssh` and `kozo/storage/s3`.  This interface is frozen.
 ////
 //// Paths are relative to the workspace root, `/`-separated, without `..`,
 //// empty or `.` segments, NUL bytes or a leading `/` (`InvalidPath`

@@ -74,8 +74,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// The server chosen: everything of the one before (its cookies, a token) let go of.
 - (void)useServer:(NSString *)origin;
 
-/// Uploads a picked image or video into `targetWs` ("" the picker's) for the upload `uid` (-1: the last pick's), streamed
-/// as it is read (PUT …/assets).
+/// Uploads a picked image or video into `targetWs` ("" the picker's) for the upload `uid`, streamed as it is read
+/// (PUT …/assets).
 - (void)upload:(NSString *)targetWs uid:(long long)uid name:(NSString *)name type:(nullable NSString *)type source:(id<KozoSource>)src;
 /// Imports a picked Markdown file (import.markdown) or ZIP (import.zip) into `targetWs` ("" the current one).
 - (void)importFile:(NSString *)targetWs name:(NSString *)name source:(id<KozoSource>)src;
@@ -90,9 +90,6 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)kindOf:(NSString *)name type:(nullable NSString *)type importOnly:(BOOL)importOnly;
 /// An export's name as a file name in a folder of the app's own: no '/' or ':', never "", "." or ".." ("export").
 + (NSString *)fileName:(NSString *)name;
-/// The (workspace, uid) the last pick was asked for, frozen as it was asked.
-- (NSString *)pickWorkspace;
-- (long long)pickUid;
 
 /// Lets go of the event stream and the threads (the app is gone).
 - (void)close;

@@ -67,7 +67,6 @@
     _resumed = [resumed copy];
     _cond = [NSCondition new];
     _following = @"";
-    _firstBackoffMs = 1000;
   }
   return self;
 }
@@ -108,7 +107,7 @@
 }
 
 - (void)run:(NSString *)ws {
-  double backoff = _firstBackoffMs;
+  double backoff = 1000;
   BOOL before = NO;
   NSString *path = [NSString stringWithFormat:@"/api/v1/workspaces/%@/events", [KozoPaths encode:ws]];
   NSSet *wanted = [NSSet setWithArray:KozoEvents.names];
@@ -146,7 +145,7 @@
         [_cond unlock];
       }
     }
-    if (heard) backoff = _firstBackoffMs;
+    if (heard) backoff = 1000;
     [_cond lock];
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:backoff / 1000.0];
     while (_thread == NSThread.currentThread && [ws isEqualToString:_following]) {

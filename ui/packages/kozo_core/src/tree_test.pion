@@ -5,7 +5,7 @@ test "a folder's pages are complete and disjoint, and the top lists only its own
   let m = big_server()
   let t = FolderTree::new()
   ignore(load_all(t, m, ""))
-  let rows = t.rows()
+  let rows = t.rows_window(0, t.visible_count())
   debug_assert(rows.length() == 25, "25 folders, closed: \{rows.length()}")
   match rows[0] {
     TreeRow::FolderRow(path, name, depth, open, _) => debug_assert(path == "t00" && name == "t00" && depth == 0 && !open, path)
@@ -49,20 +49,23 @@ test "10,000 documents: opening every folder, folding, filtering and moving keep
   let m = big_server()
   let t = FolderTree::new()
   open_all(t, m, "")
-  let rows = t.rows()
+  let rows = t.rows_window(0, t.visible_count())
   debug_assert(t.docs().length() == 10000, "all loaded: \{t.docs().length()}")
   debug_assert(rows.length() == 10000 + 250, "every document and folder a row: \{rows.length()}")
   // Depth follows nesting; the deepest is 9 below its top folder.
   let mut deepest = 0
   for r in rows {
-    if r.depth() > deepest {
-      deepest = r.depth()
+    match r {
+      TreeRow::FolderRow(_, _, depth, _, _) | TreeRow::DocRow(_, depth, _) | TreeRow::MoreRow(_, depth, _) =>
+      if depth > deepest {
+        deepest = depth
+      }
     }
   }
   debug_assert(deepest == 10, "deepest: \{deepest}")
   // Folding a top folder hides its 400 documents and 9 folders.
   ignore(t.toggle("t00"))
-  debug_assert(t.rows().length() == 10250 - 409, "folded: \{t.rows().length()}")
+  debug_assert(t.visible_count() == 10250 - 409, "folded: \{t.visible_count()}")
   ignore(t.toggle("t00"))
   // Filtering finds by name across what is loaded.
   let found = t.filter("t07 f03/note-1")
@@ -79,9 +82,9 @@ test "10,000 documents: opening every folder, folding, filtering and moving keep
     }
     None => debug_assert(false, "moved")
   }
-  debug_assert(t.rows().length() == 10250, "nothing lost: \{t.rows().length()}")
+  debug_assert(t.visible_count() == 10250, "nothing lost: \{t.visible_count()}")
   t.remove_folder("t24/moved")
-  debug_assert(t.rows().length() == 10250 - 360 - 9, "deleted: \{t.rows().length()}")
+  debug_assert(t.visible_count() == 10250 - 360 - 9, "deleted: \{t.visible_count()}")
 }
 
 test "a deep document opens its folders on the way, and changes land in place" {
@@ -94,27 +97,31 @@ test "a deep document opens its folders on the way, and changes land in place" {
     ignore(load_all(t, m, f))
   }
   t.active = "t02/f01/f02/note-05.md"
-  let rows = t.rows()
+  let rows = t.rows_window(0, t.visible_count())
   let mut at = -1
   for i in 0..<rows.length() {
     if rows[i].key() == "d:t02/f01/f02/note-05.md" {
       at = i
     }
   }
-  debug_assert(at > 0 && rows[at].depth() == 3, "shown 3 deep: \{at}")
+  debug_assert(at > 0, "shown: \{at}")
+  match rows[at] {
+    TreeRow::DocRow(_, depth, _) => debug_assert(depth == 3, "shown 3 deep: \{depth}")
+    _ => debug_assert(false, "a document")
+  }
   // A title learned from the document itself replaces its file name.
   debug_assert(t.set_title("t02/f01/f02/note-05.md", "晨间笔记"), "changed")
-  match t.rows()[at] {
+  match t.rows_window(0, t.visible_count())[at] {
     TreeRow::DocRow(d, _, _) => debug_assert(d.title == "晨间笔记", d.title)
     _ => debug_assert(false, "a document")
   }
   // Made, moved, gone: in place, the rest as it was.
   t.add_doc(DocMeta::{ path: "t02/f01/f02/note-055.md", title: "New", rev: "", updated_at: 0L })
-  debug_assert(t.rows()[at + 1].key() == "d:t02/f01/f02/note-055.md", "sorted in")
+  debug_assert(t.rows_window(0, t.visible_count())[at + 1].key() == "d:t02/f01/f02/note-055.md", "sorted in")
   t.move_doc("t02/f01/f02/note-055.md", "t02/f01/f02/zz.md")
-  debug_assert(t.rows()[at + 1].key() == "d:t02/f01/f02/note-06.md", "moved down")
+  debug_assert(t.rows_window(0, t.visible_count())[at + 1].key() == "d:t02/f01/f02/note-06.md", "moved down")
   t.remove_doc("t02/f01/f02/zz.md")
-  debug_assert(t.rows().length() == rows.length(), "gone")
+  debug_assert(t.visible_count() == rows.length(), "gone")
   t.add_folder(FolderMeta::{ path: "t02/f01/a-new", name: "a-new" })
   match t.find("t02/f01") {
     Some(n) => debug_assert(n.folders[0].path == "t02/f01/a-new", "folders sorted first")
@@ -122,7 +129,7 @@ test "a deep document opens its folders on the way, and changes land in place" {
   }
   // A folder made below a new one: both listed where they sort.
   t.add_folder(FolderMeta::{ path: "a-new-top/inner", name: "inner" })
-  debug_assert(t.rows()[0].key() == "f:a-new-top", t.rows()[0].key())
+  debug_assert(t.rows_window(0, t.visible_count())[0].key() == "f:a-new-top", t.rows_window(0, t.visible_count())[0].key())
   // A page asked for again from the start keeps what is open.
   ignore(t.begin_load("t02"))
   t.page("t02", "", [FolderMeta::{ path: "t02/f01", name: "f01" }], [], "", false)
@@ -211,10 +218,9 @@ test "folder_rows appends pagination row when a folder has_more and clears it on
 }
 
 fn assert_window_parity(t : FolderTree, label : String) -> Unit {
-  let rows = t.rows()
-  let n = rows.length()
-  debug_assert(t.visible_count() == n, "\{label}: visible_count \{t.visible_count()} != \{n}")
-  debug_assert(t.rows_window(0, n) == rows, "\{label}: full rows_window mismatch")
+  let n = t.visible_count()
+  let rows = t.rows_window(0, n)
+  debug_assert(rows.length() == n, "\{label}: visible_count \{n} != \{rows.length()}")
   if n > 0 {
     let mid = n / 2
     let hi = if mid + 5 < n { mid + 5 } else { n }
@@ -227,15 +233,14 @@ fn assert_window_parity(t : FolderTree, label : String) -> Unit {
       let r = rows[idx]
       let k = r.key()
       debug_assert(t.index_of_key(k) == idx, "\{label}: index_of_key(\{k}) != \{idx}")
-      debug_assert(t.row_for_key(k) == Some(r), "\{label}: row_for_key(\{k}) mismatch")
     }
   }
 }
 
-test "visible_count, rows_window, index_of_key, and row_for_key match rows() across fold, pagination, mutations, and 10k tree" {
+test "visible_count, rows_window and index_of_key agree across fold, pagination, mutations, and 10k tree" {
   let t = FolderTree::new()
   assert_window_parity(t, "empty")
-  debug_assert(t.index_of_key("f:notes") == -1 && t.row_for_key("f:notes") is None, "empty hides all")
+  debug_assert(t.index_of_key("f:notes") == -1, "empty hides all")
 
   t.page(
     "",
@@ -265,8 +270,8 @@ test "visible_count, rows_window, index_of_key, and row_for_key match rows() acr
   // Fold hides children + MoreRow.
   ignore(t.toggle("notes"))
   assert_window_parity(t, "notes folded")
-  debug_assert(t.index_of_key("d:notes/hi.md") == -1 && t.row_for_key("d:notes/hi.md") is None, "folded doc hidden")
-  debug_assert(t.index_of_key("m:notes") == -1 && t.row_for_key("m:notes") is None, "folded more hidden")
+  debug_assert(t.index_of_key("d:notes/hi.md") == -1, "folded doc hidden")
+  debug_assert(t.index_of_key("m:notes") == -1, "folded more hidden")
 
   // Re-open, mutate docs/folders, clear pagination, and reset.
   ignore(t.toggle("notes"))
@@ -281,14 +286,13 @@ test "visible_count, rows_window, index_of_key, and row_for_key match rows() acr
   t.remove_folder("archive/sub")
   t.page("", "c1", [], [DocMeta::{ path: "z.md", title: "Z", rev: "", updated_at: 0L }], "", false)
   assert_window_parity(t, "after page 2")
-  debug_assert(t.index_of_key("m:") == -1 && t.row_for_key("m:") is None, "cleared more hidden")
+  debug_assert(t.index_of_key("m:") == -1, "cleared more hidden")
 
   // 10,000-document tree window slicing at start, middle, and tail.
   let m = big_server()
   let big = FolderTree::new()
   open_all(big, m, "")
-  let all = big.rows()
-  debug_assert(big.visible_count() == all.length(), "10k visible_count")
+  let all = big.rows_window(0, big.visible_count())
   for pair in [(0, 25), (4990, 5020), (all.length() - 20, all.length())] {
     let w = big.rows_window(pair.0, pair.1)
     debug_assert(w.length() == pair.1 - pair.0, "10k window length")
@@ -300,7 +304,7 @@ test "visible_count, rows_window, index_of_key, and row_for_key match rows() acr
   debug_assert(big.index_of_key(far_key) == all.length() - 1, "10k tail index_of_key")
   ignore(big.toggle("t00"))
   debug_assert(big.visible_count() == 10250 - 409, "10k folded visible_count")
-  let folded_all = big.rows()
+  let folded_all = big.rows_window(0, big.visible_count())
   let folded_top = big.rows_window(0, 20)
   debug_assert(folded_top.length() == 20, "10k folded top window length")
   for i in 0..<20 {

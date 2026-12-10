@@ -193,10 +193,6 @@ pub fn with_channel(workspace_id: String, cfg: Config, op: fn() -> a) -> a {
 @external(erlang, "kozo_ssh_ffi", "start_sup_link")
 pub fn start_supervisor() -> Result(Pid, Dynamic)
 
-/// Close the connection of one workspace, if it has one.
-@external(erlang, "kozo_ssh_ffi", "disconnect")
-pub fn disconnect(workspace_id: String) -> Nil
-
 /// Close every workspace connection.
 @external(erlang, "kozo_ssh_ffi", "stop_all")
 pub fn stop_all() -> Nil

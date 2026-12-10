@@ -15,8 +15,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)put:(NSString *)name value:(NSString *)value path:(NSString *)path;
 /// The Cookie header for a request to `path` ("" none): longer paths first, as RFC 6265 5.4.
 - (NSString *)header:(NSString *)path now:(int64_t)now;
-/// Whether a cookie of this name is kept and not expired.
-- (BOOL)has:(NSString *)name now:(int64_t)now;
 - (void)clear;
 /// One line a cookie: name, path, expiry and value, tab-separated.
 - (NSString *)save;

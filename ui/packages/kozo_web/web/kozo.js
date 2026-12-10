@@ -52,7 +52,6 @@
   let leaving = false;
   const keepalive = (method, body) =>
     leaving && method !== 'GET' && new TextEncoder().encode(body || '').length < 60000;
-  H.kozoKeepalive = (method, body, going) => { const was = leaving; leaving = going; const k = keepalive(method, body); leaving = was; return k; };
   const offline = (e) => JSON.stringify({ code: 'offline', message: `Offline: ${e && e.message || e}` });
   const request = ({ id, method, path, body, save }) => {
     authed(path, {
@@ -62,7 +61,7 @@
       keepalive: keepalive(method, body),
     }).then(async (r) => {
       const text = await r.text();
-      // An export (`export.doc`, `export.workspace`) answers { name, content_type, data_base64 }: saved here, and only
+      // An export (`export.doc`) answers { name, content_type, data_base64 }: saved here, and only
       // its name goes on to the program.
       if (save && r.ok) {
         try {

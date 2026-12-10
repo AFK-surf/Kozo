@@ -65,7 +65,7 @@ bench "tree: rows of 10,250 lines" {
   let t = FolderTree::new()
   open_all(t, m, "")
   bench_loop {
-    ignore(t.rows())
+    ignore(t.rows_window(0, t.visible_count()))
   }
 }
 
@@ -75,9 +75,9 @@ bench "tree: fold and unfold a top folder of 409 lines, then the rows" {
   open_all(t, m, "")
   bench_loop {
     ignore(t.toggle("t05"))
-    ignore(t.rows())
+    ignore(t.rows_window(0, t.visible_count()))
     ignore(t.toggle("t05"))
-    ignore(t.rows())
+    ignore(t.rows_window(0, t.visible_count()))
   }
 }
 

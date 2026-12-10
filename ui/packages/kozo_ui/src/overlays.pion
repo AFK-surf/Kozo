@@ -533,7 +533,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                           pool.show(
                             fn() { slot.present.get() },
                             fn(row_slot : view::View) -> Unit {
-                              tree_row(row_slot, host, app, slot, bind_icons, docked=docked)
+                              tree_row(row_slot, app, slot, bind_icons, docked~)
                             },
                             at_once=true,
                           )
@@ -873,8 +873,6 @@ let tree_row_in_h : Double = lg::button_h
 
 let tree_row_px : Double = 8.0
 
-let tree_icon_w : Double = 16.0
-
 let tree_icon_gap : Double = 7.0
 
 ///| A folder's disclosure chevron column.
@@ -884,10 +882,6 @@ let tree_chevron : Double = 10.0
 let tree_indent : Double = 14.0
 
 let tree_indent_most : Int = 6
-
-fn indent_of(depth : Int) -> Double {
-  (if depth > tree_indent_most { tree_indent_most } else { depth }).to_double() * tree_indent
-}
 
 let tree_zero_offset : (Double, Double) = (0.0, 0.0)
 let tree_folder_look : view::WordsLook = lg::words_at(13.5, weight=550)
@@ -1017,15 +1011,7 @@ fn TreeSlot::update(self : TreeSlot, next : Option[kozo_core::TreeRow], app : Ap
 ///| A pooled line of the tree, created once per visible slot and updated in place via `slot` as the tree folds,
 ///| unfolds, or scrolls. Keeping `line` / `main` persistent across folder/doc kind transitions avoids full-row node
 ///| teardown and rebuild when rows shift across folder/doc boundaries.
-fn tree_row(
-  line : view::View,
-  root : view::View,
-  app : App,
-  slot : TreeSlot,
-  bind_icons : (view::View, TreeSlot) -> Unit,
-  docked~ : Bool = true,
-) -> Unit {
-  ignore(root)
+fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::View, TreeSlot) -> Unit, docked~ : Bool) -> Unit {
   line.width_share(1.0).row(true).align_items(view::Along::Middle).height(tree_row_h).gap(1.0)
   let main = headless::button(
     line,
@@ -2250,10 +2236,6 @@ fn md_suffix_badge(parent : view::View) -> Unit {
   })
 }
 
-fn move_doc(app : App) -> Unit {
-  app.submit_move()
-}
-
 fn build_move_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
@@ -2270,7 +2252,7 @@ fn build_move_sheet(root : view::View, app : App) -> Unit {
     footer={fn(f : view::View) -> Unit {
       f.row(true).gap(8.0)
       <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.set_sheet(SheetKind::NoSheet) } />
-      <lg::Button in={f} height={footer_h(f)} flat prominent label="Move" disabled_by=>{!app.can_submit_move()} on_press=>{ move_doc(app) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Move" disabled_by=>{!app.can_submit_move()} on_press=>{ app.submit_move() } />
     }}
   >
     <MoveBody app={app} />
@@ -2285,7 +2267,7 @@ fn MoveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
       app,
       fn() { "" },
       fn() { kozo_core::folder_of(app.doc_target.get()) },
-      fn() { if app.can_submit_move() { move_doc(app) } },
+      fn() { if app.can_submit_move() { app.submit_move() } },
     )
     // Filename stem row (independent of folder selection)
     body.box(fn(name_sec : view::View) -> Unit {
@@ -2299,7 +2281,7 @@ fn MoveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
           input.on_focused_key_first(fn(k : view::Key) -> Bool {
             if k.code == ui::key_enter {
               if app.can_submit_move() {
-                move_doc(app)
+                app.submit_move()
               }
               true
             } else {
@@ -2341,7 +2323,7 @@ fn build_rename_doc_sheet(root : view::View, app : App) -> Unit {
     footer={fn(f : view::View) -> Unit {
       f.row(true).gap(8.0)
       <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.set_sheet(SheetKind::NoSheet) } />
-      <lg::Button in={f} height={footer_h(f)} flat prominent label="Rename" disabled_by=>{!app.can_submit_move()} on_press=>{ move_doc(app) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Rename" disabled_by=>{!app.can_submit_move()} on_press=>{ app.submit_move() } />
     }}
   >
     <RenameDocBody app={app} />
@@ -2360,7 +2342,7 @@ fn RenameDocBody(parent : view::View, app~ : App, loc~ : String = "") -> view::V
         input.on_focused_key_first(fn(k : view::Key) -> Bool {
           if k.code == ui::key_enter {
             if app.can_submit_move() {
-              move_doc(app)
+              app.submit_move()
             }
             true
           } else {

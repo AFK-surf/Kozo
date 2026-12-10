@@ -309,11 +309,6 @@ public final class KozoCore {
         }
     }
 
-    /** Uploads a picked image or video, streamed from the system's document as it is read ({@code PUT …/assets}). */
-    public void upload(String name, String type, Source src) {
-        upload(pickWorkspace.isEmpty() ? workspace : pickWorkspace, name, type, src);
-    }
-
     /** Uploads a picked image or video into an explicit {@code targetWs}. */
     public void upload(String targetWs, String name, String type, Source src) {
         String ws = (targetWs == null || targetWs.isEmpty()) ? (pickWorkspace.isEmpty() ? workspace : pickWorkspace) : targetWs;
@@ -332,11 +327,6 @@ public final class KozoCore {
                     }, type == null || type.isEmpty() ? "application/octet-stream" : type);
             answer(Json.object("upload", name, "ws", ws, "uid", uid, "status", r.status, "body", r.text()));
         });
-    }
-
-    /** Imports a picked Markdown file ({@code import.markdown}) or ZIP ({@code import.zip}), as ops.gleam declares. */
-    public void importFile(String name, Source src) {
-        importFile(workspace, name, src);
     }
 
     /** Imports a picked Markdown or ZIP file into an explicit {@code targetWs}. */
@@ -368,16 +358,6 @@ public final class KozoCore {
             case "import": importFile(targetWs, name, src); return true;
             default: return false;
         }
-    }
-
-    /** Routes a picked file using the current workspace. */
-    public boolean handlePicked(String name, String type, Source src, boolean importOnly) {
-        return handlePicked("", name, type, src, importOnly);
-    }
-
-    /** What a picked file is: an upload (images, videos), an import (Markdown, ZIP), or nothing of Kozo's (""). */
-    public static String kindOf(String name, String type) {
-        return kindOf(name, type, false);
     }
 
     /** What a picked file is, optionally restricted to Markdown/ZIP imports only (rejecting images and videos). */

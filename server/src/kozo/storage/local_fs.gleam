@@ -16,11 +16,6 @@ pub fn open(root: String) -> Result(Storage, StorageError) {
   }
 }
 
-/// The directory of workspace `id` under the data directory.
-pub fn workspace_root(data_dir: String, workspace_id: String) -> String {
-  data_dir <> "/ws/" <> workspace_id
-}
-
 fn storage(root: String) -> Storage {
   port.Storage(
     list: fn(p) {

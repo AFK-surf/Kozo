@@ -360,16 +360,6 @@ pub fn EditDoc::take_from(self : EditDoc, other : EditDoc) -> Unit {
   other.load("")
 }
 
-fn EditDoc::sourced(self : EditDoc, b : SourcedBlock) -> EditBlock {
-  let id = self.next_id
-  self.next_id += 1
-  let raw_text = match b.block {
-    Block::RawBlock => strip_blank_tail(b.raw)
-    _ => ""
-  }
-  EditBlock::{ id, block: b.block, raw_text, source_doc: b.raw, source_from: 0, source_to: b.raw.length() }
-}
-
 ///| A new, edited block.
 pub fn EditDoc::fresh(self : EditDoc, block : Block) -> EditBlock {
   let id = self.next_id
@@ -383,14 +373,6 @@ pub fn EditDoc::dirty(self : EditDoc) -> Bool {
 
 pub fn EditDoc::mark_saved(self : EditDoc) -> Unit {
   self.saved_version = self.version
-}
-
-pub fn EditDoc::can_undo(self : EditDoc) -> Bool {
-  self.undo_steps.length() > 0
-}
-
-pub fn EditDoc::can_redo(self : EditDoc) -> Bool {
-  self.redo_steps.length() > 0
 }
 
 ///| The document as Markdown: unedited blocks byte for byte, edited ones written again (`markdown_of`).
@@ -649,10 +631,6 @@ fn EditDoc::apply_span(
   now~ : Double = 0.0,
 ) -> Unit {
   let old_len = self.blocks.length()
-  if from < 0 || count < 0 || from + count > old_len {
-    self.apply(change, typing~, now~)
-    return
-  }
   let n = self.undo_steps.length()
   let can_merge = typing >= 0 &&
   typing == from &&
@@ -928,12 +906,6 @@ fn with_words(b : EditBlock, text : String) -> EditBlock {
   }
 }
 
-///| Whether words put in at once are a paste of lines: they bring a line break, and are more than the one soft break a
-///| key types (Shift+Enter).
-pub fn is_paste(put : String) -> Bool {
-  (put.contains("\n") || put.contains("\r")) && put != "\n" && put != "\r\n" && put != "\r"
-}
-
 ///| Line breaks as one line feed each (`\r\n` and a lone `\r` are what other programs copy).
 fn normal_breaks(s : String) -> String {
   if !s.contains("\r") { s } else { s.replace("\r\n", "\n").replace("\r", "\n") }
@@ -1172,13 +1144,9 @@ fn paste_line(line : String, out : Array[(Block, String)]) -> Unit {
 }
 
 ///| What a paragraph (or list item) starting with Markdown becomes, and how many bytes of its text that took.
-pub fn shortcut(block : Block) -> Option[(Block, Int)] {
+fn shortcut(block : Block) -> Option[(Block, Int)] {
   match block {
     Block::Paragraph(t) => {
-      let (hashes, rest) = count_prefix(t, 35)
-      if hashes >= 1 && hashes <= 6 && rest.starts_with(" ") {
-        return Some((Block::Heading(hashes, rest.slice(1, rest.length())), hashes + 1))
-      }
       if t.starts_with("> ") {
         return Some((Block::Blockquote(t.slice(2, t.length())), 2))
       }
@@ -1249,31 +1217,12 @@ fn count_prefix(t : String, c : Int) -> (Int, String) {
 ///| heading's second half is a paragraph). Enter in an empty list item or quote ends the list (outdenting first).
 ///| Inside a code block Enter is a new line of code.
 ///|
-///| Offsets are bytes of the block's `edit_text()`. With `anchor` (the other end of a selection) the words selected go
-///| first and the block is split where they were. A paragraph opening with a code fence (```` ```pion ````) becomes a
+///| Offsets are bytes of the block's `edit_text()`. A paragraph opening with a code fence (```` ```pion ````) becomes a
 ///| code block, the caret in it. In a heading, Enter after its marks splits it (the rest a paragraph); Enter at or
 ///| inside its marks puts an empty paragraph above it, the heading whole.
-pub fn EditDoc::enter(self : EditDoc, i : Int, offset : Int, anchor~ : Int = -1, now~ : Double = 0.0) -> Unit {
-  if i < 0 || i >= self.blocks.length() {
-    return
-  }
-  self.apply_span(i, 1, fn() { self.enter_in(i, offset, anchor) }, now~)
-}
-
-///| `enter`'s change, within a step of the caller's.
-fn EditDoc::enter_in(self : EditDoc, i : Int, offset : Int, anchor : Int) -> Unit {
+fn EditDoc::enter_in(self : EditDoc, i : Int, offset : Int) -> Unit {
   {
-    let mut at = clamp(offset, 0, self.blocks[i].edit_text().length())
-    if anchor >= 0 {
-      let words = self.blocks[i].edit_text()
-      let other = clamp(anchor, 0, words.length())
-      if other != at {
-        let lo = if other < at { other } else { at }
-        let hi = if other < at { at } else { other }
-        self.set_words(i, words.slice(0, lo) + words.slice(hi, words.length()))
-        at = clamp(lo, 0, self.blocks[i].edit_text().length())
-      }
-    }
+    let at = clamp(offset, 0, self.blocks[i].edit_text().length())
     let b = self.blocks[i]
     match b.block {
       Block::Heading(level, t) => {
@@ -1354,14 +1303,14 @@ fn EditDoc::enter_in(self : EditDoc, i : Int, offset : Int, anchor : Int) -> Uni
 }
 
 ///| ⌘Enter (Ctrl+Enter elsewhere) in a code or raw block: out of it into a new paragraph after it, an empty last line
-///| left behind dropped. Elsewhere it is Enter.
-pub fn EditDoc::leave(self : EditDoc, i : Int, offset : Int, now~ : Double = 0.0) -> Unit {
+///| left behind dropped.
+pub fn EditDoc::leave(self : EditDoc, i : Int, now~ : Double = 0.0) -> Unit {
   if i < 0 || i >= self.blocks.length() {
     return
   }
   match self.blocks[i].block {
     Block::CodeBlock(_, _) | Block::RawBlock => ()
-    _ => return self.enter(i, offset, now~)
+    _ => return
   }
   self.apply_span(i, 1, fn() {
     let b = self.blocks[i]
@@ -1459,22 +1408,6 @@ pub fn EditDoc::indent(self : EditDoc, i : Int, by : Int, now~ : Double = 0.0) -
   }
 }
 
-///| Turns block `i` into `kind`, keeping its words (a list item's depth and a code block's language are `kind`'s).
-pub fn EditDoc::set_kind(self : EditDoc, i : Int, kind : Block, now~ : Double = 0.0) -> Unit {
-  if i < 0 || i >= self.blocks.length() {
-    return
-  }
-  self.apply_span(i, 1, fn() {
-    let b = self.blocks[i]
-    let text = b.text()
-    match kind {
-      Block::Divider => self.replace(i, Block::Divider)
-      Block::RawBlock => self.replace_raw(i, text)
-      _ => self.replace(i, with_text(kind, text))
-    }
-  }, now~)
-}
-
 pub fn EditDoc::toggle_check(self : EditDoc, i : Int, now~ : Double = 0.0) -> Unit {
   if i < 0 || i >= self.blocks.length() {
     return
@@ -1508,19 +1441,6 @@ pub fn EditDoc::insert_media(self : EditDoc, i : Int, alt : String, src : String
   }, now~)
 }
 
-pub fn EditDoc::remove_block(self : EditDoc, i : Int, now~ : Double = 0.0) -> Unit {
-  if i < 0 || i >= self.blocks.length() {
-    return
-  }
-  self.apply(fn() {
-    arr_remove(self.blocks, i)
-    if self.blocks.length() == 0 {
-      self.blocks.push(self.fresh(Block::Paragraph("")))
-    }
-    self.put(Caret::{ block: clamp(i - 1, 0, self.blocks.length() - 1), offset: 0 })
-  }, now~)
-}
-
 ///| The caret put at `offset` of block `i`, nothing selected.
 pub fn EditDoc::set_caret(self : EditDoc, i : Int, offset : Int) -> Unit {
   self.put(self.placed(Caret::{ block: i, offset }))
@@ -1541,13 +1461,9 @@ fn EditDoc::restore(self : EditDoc, s : Selection) -> Unit {
   self.caret = s.head
 }
 
-///| What is selected now. (A caret set by itself, not through `put`, is taken as the caret alone.)
+///| What is selected now.
 pub fn EditDoc::sel(self : EditDoc) -> Selection {
-  if self.selection.head == self.caret {
-    self.selection
-  } else {
-    Selection::caret(self.caret)
-  }
+  self.selection
 }
 
 ///| `at` within the document: in a block there is, at one of its offsets, never inside a character of its words.
@@ -1572,12 +1488,6 @@ pub fn EditDoc::set_selection(self : EditDoc, anchor : Caret, head : Caret) -> U
   let h = self.placed(head)
   self.selection = Selection::{ anchor: self.placed(anchor), head: h }
   self.caret = h
-}
-
-///| Everything selected: from the first block's start to the last one's end.
-pub fn EditDoc::select_all(self : EditDoc) -> Unit {
-  let last = self.blocks.length() - 1
-  self.set_selection(Caret::{ block: 0, offset: 0 }, Caret::{ block: last, offset: self.blocks[last].span() })
 }
 
 pub fn EditDoc::has_selection(self : EditDoc) -> Bool {
@@ -1677,13 +1587,6 @@ pub fn EditDoc::delete_selection(self : EditDoc, now~ : Double = 0.0) -> Bool {
   let (lo, hi) = self.ends()
   self.apply(fn() { self.delete_range(lo, hi) }, now~)
   true
-}
-
-///| The selection copied as Markdown (`selected_markdown`) and taken out, as one undo step.
-pub fn EditDoc::cut_selection(self : EditDoc, now~ : Double = 0.0) -> String {
-  let md = self.selected_markdown()
-  ignore(self.delete_selection(now~))
-  md
 }
 
 ///| `lo..hi` (in order, within the document) taken out. The words before `lo` and after `hi` are joined in the first
@@ -1846,7 +1749,7 @@ pub fn EditDoc::paste_at_selection(self : EditDoc, pasted : String, now~ : Doubl
 }
 
 ///| Enter at the selection, as one undo step: what is selected taken out, then the block split where it was
-///| (`enter`). On a rule, or before a media frame, an empty paragraph goes before it (the caret before it) or after it.
+///| (`enter_in`). On a rule, or before a media frame, an empty paragraph goes before it (the caret before it) or after it.
 pub fn EditDoc::split_at_selection(self : EditDoc, now~ : Double = 0.0) -> Unit {
   let (lo, hi) = self.ends()
   let run = fn() {
@@ -1867,7 +1770,7 @@ pub fn EditDoc::split_at_selection(self : EditDoc, now~ : Double = 0.0) -> Unit 
         self.put(Caret::{ block: c.block + 1, offset: 0 })
       }
     } else {
-      self.enter_in(c.block, c.offset - b.lead(), -1)
+      self.enter_in(c.block, c.offset - b.lead())
     }
   }
   if lo == hi {

@@ -1872,7 +1872,6 @@ fn documents() -> List(Op) {
           ws,
           folder: option.unwrap(folder, ""),
           archive:,
-          limits: zip.default_limits,
           actor: actor(ctx),
         )
         |> imported_answer

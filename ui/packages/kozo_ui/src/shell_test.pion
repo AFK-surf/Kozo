@@ -801,7 +801,7 @@ test "move & rename: sidebar doc actions move a non-open doc via visual folder p
   t.click(view::Role::Button, label="Move")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move closed")
-  debug_assert(app.row_of("d:notes/ideas.md") is Some(_), "moved into notes/ without opening it")
+  debug_assert(app.tree.index_of_key("d:notes/ideas.md") >= 0, "moved into notes/ without opening it")
 
   // Quick Rename… on `notes/ideas.md`: edits stem only while staying in `notes/`.
   app.open_rename_doc("notes/ideas.md")
@@ -815,7 +815,7 @@ test "move & rename: sidebar doc actions move a non-open doc via visual folder p
   t.click(view::Role::Button, label="Rename")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "RenameDoc closed")
-  debug_assert(app.row_of("d:notes/bright-ideas.md") is Some(_), "renamed in place")
+  debug_assert(app.tree.index_of_key("d:notes/bright-ideas.md") >= 0, "renamed in place")
   t.dispose()
 }
 

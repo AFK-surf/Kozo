@@ -33,12 +33,12 @@ test "a selection runs either way; ordered gives its ends in the document's orde
 
 test "select all spans the document, a rule or media at either end with it" {
   let doc = EditDoc::open(mixed)
-  doc.select_all()
+  doc.set_selection(cr(0, 0), cr(doc.blocks.length() - 1, doc.blocks[doc.blocks.length() - 1].span()))
   let (lo, hi) = doc.sel().ordered()
   debug_assert(lo == cr(0, 0) && hi == cr(doc.blocks.length() - 1, "Omega end".length()), "all")
   debug_assert(doc.selected_markdown() == mixed.slice(0, mixed.length() - 1), "all of it as it is: \{doc.selected_markdown()}")
   let ends = EditDoc::open("***\n\nwords\n\n---\n")
-  ends.select_all()
+  ends.set_selection(cr(0, 0), cr(ends.blocks.length() - 1, ends.blocks[ends.blocks.length() - 1].span()))
   debug_assert(ends.sel().head == cr(2, 1), "the last rule's end")
   debug_assert(ends.selected_markdown() == "***\n\nwords\n\n---", ends.selected_markdown())
 }
@@ -76,7 +76,8 @@ test "selected Markdown: words within a block, blocks across them in their kinds
   // Pasted back where it came from (cut), the same blocks.
   let round = EditDoc::open(mixed)
   round.set_selection(cr(1, 3), cr(7, 4))
-  let md = round.cut_selection(now=1.0)
+  let md = round.selected_markdown()
+  ignore(round.delete_selection(now=1.0))
   debug_assert(kinds_of(round) == "heading,paragraph", kinds_of(round))
   round.paste_at_selection(md, now=2.0)
   debug_assert(round.to_markdown() == mixed, "pasted back: \{round.to_markdown()}")
@@ -139,12 +140,12 @@ test "deleting across rules, media and code: they go between; a rule the selecti
   ignore(doc.delete_selection(now=5.0))
   debug_assert(kinds_of(doc) == "heading,paragraph,bullet_item,bullet_item,code_block,image,paragraph", kinds_of(doc))
   // Everything: one empty paragraph left.
-  doc.select_all()
+  doc.set_selection(cr(0, 0), cr(doc.blocks.length() - 1, doc.blocks[doc.blocks.length() - 1].span()))
   ignore(doc.delete_selection(now=6.0))
   debug_assert(doc.blocks.length() == 1 && doc.blocks[0].block == Block::Paragraph(""), kinds_of(doc))
   debug_assert(doc.undo() && doc.blocks.length() == 7, "undone")
   let rules = EditDoc::open("***\n\n***\n")
-  rules.select_all()
+  rules.set_selection(cr(0, 0), cr(rules.blocks.length() - 1, rules.blocks[rules.blocks.length() - 1].span()))
   ignore(rules.delete_selection())
   debug_assert(rules.blocks.length() == 1 && rules.blocks[0].block == Block::Paragraph(""), kinds_of(rules))
 }
