@@ -92,17 +92,12 @@ pub fn start_index(
     None -> Ok(None)
     Some(url) -> {
       use settings <- result.try(redis.parse_url(url))
-      use dialect <- result.try(index.parse_dialect(cfg.redis_fts_dialect))
       use client <- result.map(
         redis.start(settings)
         |> result.map_error(fn(e) { "cannot start the Redis client: " <> e }),
       )
       let idx =
-        index.Index(
-          client:,
-          dialect:,
-          reconcile_ms: cfg.redis_reconcile_seconds * 1000,
-        )
+        index.Index(client:, reconcile_ms: cfg.redis_reconcile_seconds * 1000)
       reconcile.start_periodic(idx, fn(ws_id) {
         use _ <- result.map(access.read(c, ws_id) |> result.replace_error(Nil))
         service.workspace(

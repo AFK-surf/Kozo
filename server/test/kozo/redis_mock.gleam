@@ -10,10 +10,6 @@ pub type Mock
 @external(erlang, "kozo_redis_mock", "start")
 pub fn start(mode: String, password: Option(String)) -> Mock
 
-/// `start`, on `port`.
-@external(erlang, "kozo_redis_mock", "start")
-pub fn start_on(mode: String, password: Option(String), port: Int) -> Mock
-
 @external(erlang, "kozo_redis_mock", "port")
 pub fn port(mock: Mock) -> Int
 
@@ -22,11 +18,11 @@ pub fn port(mock: Mock) -> Int
 @external(erlang, "kozo_redis_mock", "set_fault")
 pub fn set_fault(mock: Mock, fault: String) -> Nil
 
-/// `FLUSHDB`, full-text indexes included.
-/// The fault now (`none` once a `cut_before:` / `cut_after:` happened).
+/// The fault now (`none` once a `cut_after:` happened).
 @external(erlang, "kozo_redis_mock", "fault")
 pub fn fault(mock: Mock) -> String
 
+/// `FLUSHDB`, full-text indexes included.
 @external(erlang, "kozo_redis_mock", "flush")
 pub fn flush(mock: Mock) -> Nil
 

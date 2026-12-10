@@ -11,47 +11,32 @@
 %% The other dialect's commands are unknown, as on the real servers.  Faults
 %% can be injected: `down` (connections closed and refused), `failing`
 %% (every command answers an error), `stalled` (nothing is answered until
-%% the fault clears), and, once each, `cut_before:<script>` (the connection
-%% is closed when a script whose first line is <script>, or a command named
-%% <script>, arrives, before it runs) and `cut_after:<script>` (it runs, and
-%% the connection is closed before its answer); the fault is `none` again
-%% once the cut happened.
--export([start/2, start/3, port/1, set_fault/2, fault/1, flush/1, commands/1, stop/1,
+%% the fault clears), and, once, `cut_after:<script>` (a script whose first
+%% line is <script>, or a command named <script>, runs, and the connection
+%% is closed before its answer); the fault is `none` again once the cut
+%% happened.
+-export([start/2, port/1, set_fault/2, fault/1, flush/1, commands/1, stop/1,
          keys/1]).
 
 -record(db, {mode, password, strings = #{}, hashes = #{}, zsets = #{},
              sets = #{}, indexes = #{}, fault = none, log = [], conns = []}).
 
 %% {ok, Mock} where Mock is {Port, DbPid, ListenerPid}.
-start(Mode, Password) -> start(Mode, Password, 0).
-
-%% On a given port (0: any free one).
-start(Mode, Password, Port0) ->
+start(Mode, Password) ->
     Db = spawn(fun() -> db_loop(#db{mode = binary_to_atom(Mode), password = Password}) end),
-    {ok, L} = listen(Port0, 100),
+    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true},
+                                 {ip, {127, 0, 0, 1}}]),
     {ok, Port} = inet:port(L),
     Acceptor = spawn(fun() -> accept(L, Db) end),
     ok = gen_tcp:controlling_process(L, Acceptor),
     {Port, Db, Acceptor}.
-
-%% A port just let go of (`stop/1` kills the process holding it, and the
-%% socket closes after) may still be taken for a moment.
-listen(Port, Tries) ->
-    case gen_tcp:listen(Port, [binary, {active, false}, {reuseaddr, true},
-                               {ip, {127, 0, 0, 1}}]) of
-        {error, eaddrinuse} when Port =/= 0, Tries > 0 ->
-            timer:sleep(20),
-            listen(Port, Tries - 1);
-        Other -> Other
-    end.
 
 port({Port, _, _}) -> Port.
 
 %% none | down | failing | stalled | garbage | refuse:<text> (HSET of a key
 %% holding <text> answers an error)
 set_fault({_, Db, _}, <<"refuse:", Text/binary>>) -> call(Db, {fault, {refuse, Text}}), nil;
-set_fault({_, Db, _}, <<"cut_before:", Script/binary>>) -> call(Db, {fault, {cut, before, Script}}), nil;
-set_fault({_, Db, _}, <<"cut_after:", Script/binary>>) -> call(Db, {fault, {cut, 'after', Script}}), nil;
+set_fault({_, Db, _}, <<"cut_after:", Script/binary>>) -> call(Db, {fault, {cut_after, Script}}), nil;
 set_fault({_, Db, _}, Fault) -> call(Db, {fault, binary_to_atom(Fault)}), nil.
 
 flush({_, Db, _}) -> call(Db, flush), nil.
@@ -60,7 +45,7 @@ flush({_, Db, _}) -> call(Db, flush), nil.
 fault({_, Db, _}) ->
     case call(Db, fault) of
         {refuse, Text} -> <<"refuse:", Text/binary>>;
-        {cut, When, Script} -> <<(atom_to_binary(When))/binary, ":", Script/binary>>;
+        {cut_after, Script} -> <<"cut_after:", Script/binary>>;
         F -> atom_to_binary(F)
     end.
 
@@ -102,10 +87,6 @@ conn(S, Db, Buf, Authed) ->
                       <<"EVAL">> -> call(Db, {cut, hd(binary:split(lists:nth(2, Args), <<"\n">>))});
                       _ -> call(Db, {cut, Upper})
                   end,
-            case Cut of
-                before -> gen_tcp:close(S), exit(normal);
-                _ -> ok
-            end,
             {Reply, Authed1} =
                 case {Upper, Authed, call(Db, password)} of
                     {<<"AUTH">>, _, Pw} -> auth(Args, Pw);
@@ -114,7 +95,7 @@ conn(S, Db, Buf, Authed) ->
                     _ -> {call(Db, {cmd, [Upper | tl(Args)]}), Authed}
                 end,
             case {Cut, call(Db, fault)} of
-                {'after', _} -> gen_tcp:close(S), exit(normal);
+                {true, _} -> gen_tcp:close(S), exit(normal);
                 {_, garbage} -> gen_tcp:send(S, <<"$x\r\n">>);
                 _ -> gen_tcp:send(S, reply(Reply))
             end,
@@ -156,9 +137,9 @@ db_loop(Db) ->
     end.
 
 handle(fault, Db) -> {Db#db.fault, Db};
-%% A script arrives: whether the connection is cut around it (once).
-handle({cut, Script}, Db = #db{fault = {cut, When, Script}}) -> {When, Db#db{fault = none}};
-handle({cut, _}, Db) -> {none, Db};
+%% A script arrives: whether the connection is cut after it (once).
+handle({cut, Script}, Db = #db{fault = {cut_after, Script}}) -> {true, Db#db{fault = none}};
+handle({cut, _}, Db) -> {false, Db};
 handle(password, Db) -> {Db#db.password, Db};
 handle({fault, F}, Db) ->
     case F of

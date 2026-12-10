@@ -273,10 +273,8 @@ fn relink(
 }
 
 /// `relink` by blocks, for any source.  On one without `![` it gives the
-/// source back byte for byte, which `relink` takes for granted
-/// (`markdown_differential_test` holds it to that).
-@internal
-pub fn relink_blocks(
+/// source back byte for byte, which `relink` takes for granted.
+fn relink_blocks(
   source: String,
   place: fn(String) -> Result(Result(String, String), Nil),
 ) -> #(String, List(String), List(String)) {

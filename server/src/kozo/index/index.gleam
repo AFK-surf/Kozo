@@ -26,7 +26,7 @@
 ////
 //// Full-text search is the `kozo_docs_v1` index over the document hashes:
 //// Upstash Redis Search (`SEARCH.*`) or RediSearch / Redis 8 (`FT.*`),
-//// detected once (`KOZO_REDIS_FTS_DIALECT=auto`) or named.
+//// detected once.
 
 import gleam/bit_array
 import gleam/crypto
@@ -40,9 +40,7 @@ import gleam/result
 import gleam/string
 import kozo/doc/markdown
 import kozo/doc/path
-import kozo/doc/service.{
-  type Doc, type Folder, type Hit, type Page, type Summary,
-}
+import kozo/doc/service.{type Doc, type Hit, type Page, type Summary}
 import kozo/index/redis.{type Client, type Reply}
 import kozo/index/tokenize
 
@@ -53,15 +51,9 @@ pub type Dialect {
   RediSearch
 }
 
-pub type DialectSetting {
-  Auto
-  Fixed(Dialect)
-}
-
 pub type Index {
   Index(
     client: Client,
-    dialect: DialectSetting,
     /// `KOZO_REDIS_RECONCILE_SECONDS` in ms; 0: no periodic reconciliation.
     reconcile_ms: Int,
   )
@@ -73,20 +65,6 @@ pub type IndexError {
   /// The workspace's index is being built from the storage.
   Building
   Invalid(String)
-}
-
-/// `KOZO_REDIS_FTS_DIALECT`: `auto` (default), `upstash` or `redisearch`.
-pub fn parse_dialect(name: Option(String)) -> Result(DialectSetting, String) {
-  case option.map(name, string.lowercase) {
-    None | Some("auto") -> Ok(Auto)
-    Some("upstash") -> Ok(Fixed(Upstash))
-    Some("redisearch") | Some("redis") -> Ok(Fixed(RediSearch))
-    Some(other) ->
-      Error(
-        "KOZO_REDIS_FTS_DIALECT must be auto, upstash or redisearch, not "
-        <> other,
-      )
-  }
 }
 
 pub const fts_name = "kozo_docs_v1"
@@ -250,12 +228,9 @@ fn assets_command(
 fn doc_fields(ws: String, doc: Doc) -> #(List(String), List(String)) {
   let folder = path.split(doc.path).0
   let hashes = list.map(doc.assets, fn(a) { a.0 })
-  // The asset hashes first, so the cut never drops them.
   let body =
     tokenize.cap_words(
-      string.join(hashes, " ")
-        <> " "
-        <> tokenize.index_words(doc.content, body_bytes),
+      tokenize.index_words(doc.content, body_bytes),
       body_words_bytes,
     )
   #(
@@ -468,17 +443,13 @@ const dialect_memo = "fts_dialect"
 /// Create the full-text index if it is not there, and learn the dialect.
 /// `Error` when the server has no full-text search.
 pub fn ensure_fts(index: Index) -> Result(Dialect, String) {
-  let created = case index.dialect {
-    Fixed(d) -> create_fts(index.client, d) |> result.replace(d)
-    Auto ->
-      case create_fts(index.client, Upstash) {
-        Ok(_) -> Ok(Upstash)
-        Error(why) ->
-          case unknown_command(why) {
-            False -> Error(why)
-            True ->
-              create_fts(index.client, RediSearch) |> result.replace(RediSearch)
-          }
+  let created = case create_fts(index.client, Upstash) {
+    Ok(_) -> Ok(Upstash)
+    Error(why) ->
+      case unknown_command(why) {
+        False -> Error(why)
+        True ->
+          create_fts(index.client, RediSearch) |> result.replace(RediSearch)
       }
   }
   case created {
@@ -999,9 +970,4 @@ fn summaries(
       },
     )
   })
-}
-
-/// A folder as the listing shows it.
-pub fn folder(at: String) -> Folder {
-  service.Folder(at, path.split(at).1)
 }

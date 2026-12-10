@@ -176,7 +176,6 @@ All configuration is environment variables, read once at start.
 | `KOZO_S3_PATH_STYLE` | `true` with an endpoint or a bucket name with a `.`, else `false` | `https://endpoint/bucket/key` instead of `https://bucket.endpoint/key` |
 | `KOZO_S3_PART_SIZE` | `8388608` (8 MiB) | uploads up to this size are one `PUT`; larger ones are multipart in parts of this size (at least 5 MiB) |
 | `KOZO_REDIS_URL` | — | the optional index: `redis://[user:password@]host[:port][/db]`, or `rediss://` for TLS (Upstash: `rediss://default:<password>@<name>.upstash.io:6379`); without it search answers 503 |
-| `KOZO_REDIS_FTS_DIALECT` | `auto` | `upstash` (`SEARCH.*`), `redisearch` (Redis 8 / RediSearch `FT.*`), or `auto` to ask the server once |
 | `KOZO_REDIS_RECONCILE_SECONDS` | `3600` | how often every indexed workspace is reconciled with the storage; `0` only builds on first use and on `index.rebuild` |
 
 There are no signing-key or encryption-key variables: the instance signing key is created in `.kozo/signing_key.json` of the storage on first start.
