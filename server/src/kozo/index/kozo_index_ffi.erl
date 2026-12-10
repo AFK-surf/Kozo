@@ -6,7 +6,7 @@
 %% and the query, and every word is free of the characters the search engines
 %% split on or give a meaning to, so it is one term on Upstash (Tantivy) and on
 %% RediSearch alike.
--export([monotonic_ms/0, index_words/2, query_words/1, sha1_hex/1, utf8_prefix/2,
+-export([index_words/2, query_words/1, sha1_hex/1, utf8_prefix/2,
          ws_id_ok/1, cap_words/2, warn/1]).
 
 -define(MAX_WORD, 128).
@@ -144,5 +144,3 @@ cap_words(Words, MaxBytes) ->
 
 %% A line on stderr (never stdout: that is the audit log).
 warn(Message) -> io:format(standard_error, "~ts~n", [Message]), nil.
-
-monotonic_ms() -> erlang:monotonic_time(millisecond).

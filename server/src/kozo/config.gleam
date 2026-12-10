@@ -55,8 +55,6 @@ pub type Config {
     /// index (folder listings, full-text search) in Redis; the storage stays
     /// the only source of truth.  Without it `doc.search` answers 503.
     redis_url: Option(String),
-    /// `KOZO_REDIS_FTS_DIALECT`: `auto` (default), `upstash` or `redisearch`.
-    redis_fts_dialect: Option(String),
     /// `KOZO_REDIS_RECONCILE_SECONDS`, default 3600: how often every indexed
     /// workspace is reconciled with the storage; 0 turns that off.
     redis_reconcile_seconds: Int,
@@ -100,7 +98,6 @@ pub fn load() -> Config {
     github_api_url: optional("KOZO_GITHUB_API_URL"),
     password: optional("KOZO_PASSWORD"),
     redis_url: optional("KOZO_REDIS_URL"),
-    redis_fts_dialect: optional("KOZO_REDIS_FTS_DIALECT"),
     redis_reconcile_seconds: envoy.get("KOZO_REDIS_RECONCILE_SECONDS")
       |> result.try(int.parse)
       |> result.unwrap(3600)

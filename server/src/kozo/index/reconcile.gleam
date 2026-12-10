@@ -16,17 +16,14 @@
 //// renewed as it goes and released only by its holder (compare-and-expire,
 //// compare-and-delete in one script each).  A build ends in one script that,
 //// only while the lock is still its own, marks the index `ready` and
-//// releases the lock: `ready` is never seen with the lock still held.  The
-//// release is settled (`redis.settle`): lost with a connection, or answered
-//// an error, it is sent again until it is answered or the lock's term is
-//// over, so a lost connection never leaves the lock behind for its 300 s.
-//// A build cut off (midway, or around its end) is given up and its
-//// workspace tainted: the next use builds it again.
+//// releases the lock: `ready` is never seen with the lock still held.  A
+//// release lost with the connection leaves the lock to its 300 s term.
 ////
 //// A build never hides an update: it reads the index's `gen` before
 //// anything else, and its end marks the index `ready` only if `gen` has not
 //// moved (an update lost meanwhile: `INCR gen`, then `DEL state`); else it
-//// goes round again (`rounds`).  And it never writes over a newer one: it
+//// is given up (`superseded`) and the next use builds again.  And it never
+//// writes over a newer one: it
 //// indexes or drops a document only if the document's `stamp` in the
 //// index (new at each write) is still the one it saw before listing the
 //// storage (`kozo:reindex`, `kozo:drop-if`).
@@ -69,24 +66,6 @@ pub type ReconcileError {
   /// Another replica (or run) holds the workspace's lock.
   Busy
   Failed(String)
-  /// Redis could not be reached: the connection was lost (or not there),
-  /// or the client is overloaded.  A first build cut off so is started
-  /// again as soon as Redis is back (`build`).
-  Unreachable(String)
-}
-
-/// One command: a reply, `Failed` when Redis answered an error,
-/// `Unreachable` when it could not answer.
-fn call(
-  index: Index,
-  args: List(String),
-) -> Result(redis.Reply, ReconcileError) {
-  case redis.pipeline(index.client, [args]) {
-    Ok([redis.RedisError(why)]) -> Error(Failed(why))
-    Ok([reply]) -> Ok(reply)
-    Ok(_) -> Error(Failed("no reply"))
-    Error(why) -> Error(Unreachable(why))
-  }
 }
 
 @external(erlang, "kozo_doc_ffi", "now_ms")
@@ -96,11 +75,6 @@ fn now_ms() -> Int
 fn warn(message: String) -> Nil
 
 const lock_seconds = "300"
-
-const lock_ms = 300_000
-
-@external(erlang, "kozo_index_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
 
 const cooldown_seconds = "60"
 
@@ -119,7 +93,7 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) 
 /// among the workspaces (`ARGV[3]`), its cooldown cleared and the lock
 /// released, all at once.  `0`, and nothing written, when the lock is no
 /// longer its own; `2`, nothing written and the lock kept, when updates were
-/// lost meanwhile (the build goes round again).
+/// lost meanwhile (the build is given up).
 pub const finish_script =
   "-- kozo:finish v2
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
@@ -130,9 +104,6 @@ redis.call('SADD', KEYS[4], ARGV[3])
 redis.call('DEL', KEYS[5])
 redis.call('DEL', KEYS[1])
 return 1"
-
-/// How many times a build goes round when updates are lost while it runs.
-const rounds = 3
 
 pub const renew_script =
   "-- kozo:renew v1
@@ -169,33 +140,19 @@ pub fn ensure(index: Index, ws: Workspace) -> Result(Bool, index.IndexError) {
 /// The first build, unless another one finished while this one was being
 /// started (it saw the state before that build set it): then nothing is
 /// walked again.
-///
-/// A first build that fails leaves the cooldown, so that requests do not
-/// start one each; but one cut off with Redis (a lost connection) may start
-/// again as soon as Redis is back: the client clears the cooldown of a
-/// tainted workspace when it connects again (`redis.taint`).  A failing
-/// storage, a Redis that answers errors, or a lock another replica took,
-/// keeps it (and leaves that replica's index alone).
 fn build(
   index: Index,
   ws: Workspace,
 ) -> Result(Option(Outcome), ReconcileError) {
-  let outcome =
-    locked(index, ws, fn(lock, token) {
-      case index.ready(index, ws.key) {
-        Ok(True) -> {
-          let _ =
-            redis.command(index.client, ["DEL", index.cooldown_key(ws.key)])
-          Ok(None)
-        }
-        _ -> reconcile(index, ws, lock, token) |> result.map(Some)
+  locked(index, ws, fn(lock, token) {
+    case index.ready(index, ws.key) {
+      Ok(True) -> {
+        let _ = redis.command(index.client, ["DEL", index.cooldown_key(ws.key)])
+        Ok(None)
       }
-    })
-  case outcome {
-    Error(Unreachable(_)) -> redis.taint(index.client, ws.key)
-    _ -> Nil
-  }
-  outcome
+      _ -> reconcile(index, ws, lock, token) |> result.map(Some)
+    }
+  })
 }
 
 /// Build or reconcile the workspace's index from its storage, holding the
@@ -237,40 +194,22 @@ fn locked(
   ws: Workspace,
   work: fn(String, String) -> Result(a, ReconcileError),
 ) -> Result(a, ReconcileError) {
-  locked_for(index, ws, lock_ms, work)
-}
-
-/// `locked`, with a lock taken for `ttl_ms` (tests take a short one).
-@internal
-pub fn locked_for(
-  index: Index,
-  ws: Workspace,
-  ttl_ms: Int,
-  work: fn(String, String) -> Result(a, ReconcileError),
-) -> Result(a, ReconcileError) {
   let lock = index.lock_key(ws.key)
   let token =
     crypto.strong_random_bytes(16)
     |> bit_array.base16_encode
     |> string.lowercase
-  let ttl = int.to_string(int.max(1, ttl_ms / 1000))
-  case call(index, ["SET", lock, token, "NX", "EX", ttl]) {
-    Error(e) -> Error(e)
+  case
+    redis.command(index.client, ["SET", lock, token, "NX", "EX", lock_seconds])
+  {
+    Error(why) -> Error(Failed(why))
     Ok(redis.Null) -> Error(Busy)
     Ok(_) -> {
       let outcome = work(lock, token)
       // Released only if it is still ours (it may have expired meanwhile,
-      // or the build's end released it); settled, so that neither a lost
-      // connection nor an error answered keeps it.  Kept for a lock's term
-      // from now: the work renews the lock as it goes, so a term from when
-      // it was taken may be long over.  (Sent again after the lock expired,
-      // it finds another token and does nothing.)
+      // or the build's end released it).
       let _ =
-        redis.settle(
-          index.client,
-          ["EVAL", unlock_script, "1", lock, token],
-          monotonic_ms() + ttl_ms,
-        )
+        redis.command(index.client, ["EVAL", unlock_script, "1", lock, token])
       outcome
     }
   }
@@ -295,7 +234,7 @@ fn send_all(
           ["EVAL", renew_script, "1", lock, token, lock_seconds],
         ]),
       )
-      |> result.map_error(Unreachable),
+      |> result.map_error(Failed),
     )
     case list.last(replies) {
       Ok(redis.Integer(1)) -> {
@@ -358,62 +297,23 @@ fn batches(
   }
 }
 
-/// Build or reconcile, and end it (`finish`): again, up to `rounds` times,
-/// while updates are lost meanwhile.  Each round renews the lock first.
+/// Build or reconcile, and end it (`finish`).  Updates lost meanwhile give
+/// it up: the index stays not `ready`, and the next use builds it again.
 fn reconcile(
   index: Index,
   ws: Workspace,
   lock: String,
   token: String,
 ) -> Result(Outcome, ReconcileError) {
-  reconcile_round(index, ws, lock, token, now_ms(), 1)
-}
-
-fn reconcile_round(
-  index: Index,
-  ws: Workspace,
-  lock: String,
-  token: String,
-  started: Int,
-  round: Int,
-) -> Result(Outcome, ReconcileError) {
-  use renewed <- result.try(
-    call(index, ["EVAL", renew_script, "1", lock, token, lock_seconds]),
-  )
-  use _ <- result.try(case renewed {
-    redis.Integer(1) -> Ok(Nil)
-    _ -> Error(Failed("lost the workspace's index lock"))
-  })
-  // Read before anything else: an update lost from now on changes it.
-  use gen <- result.try(
-    call(index, ["GET", index.gen_key(ws.key)])
-    |> result.map(fn(r) { redis.text(r) |> option.unwrap("0") }),
-  )
-  use #(outcome, done) <- result.try(walk(index, ws, lock, token, started))
-  case finish(index, ws.key, lock, token, done, gen) {
-    Ok(Finished) -> Ok(outcome)
-    Ok(Lost) if round < rounds ->
-      reconcile_round(index, ws, lock, token, started, round + 1)
-    Ok(Lost) ->
-      Error(Failed(
-        "updates to the index were lost in each of "
-        <> int.to_string(rounds)
-        <> " rounds: superseded",
-      ))
-    Error(e) -> Error(e)
-  }
-}
-
-/// One pass over the workspace: everything but the end.
-fn walk(
-  index: Index,
-  ws: Workspace,
-  lock: String,
-  token: String,
-  started: Int,
-) -> Result(#(Outcome, Int), ReconcileError) {
+  let started = now_ms()
   let id = ws.key
   let send = fn(groups) { send_all(index, lock, token, groups) }
+  // Read before anything else: an update lost from now on changes it.
+  use gen <- result.try(
+    redis.command(index.client, ["GET", index.gen_key(id)])
+    |> result.map_error(Failed)
+    |> result.map(fn(r) { redis.text(r) |> option.unwrap("0") }),
+  )
   // Search is optional: listing works on any Redis.
   let _ = index.ensure_fts(index)
   // What the index holds is read first, the storage after: whatever is
@@ -515,17 +415,15 @@ fn walk(
     ),
   )
   let done = now_ms()
-  Ok(#(
-    Outcome(
-      docs: list.length(entries),
-      folders: list.length(folders),
-      reindexed: list.length(stale) - set.size(vanished),
-      removed: list.length(gone_docs) + list.length(gone_dirs),
-      skipped: refused,
-      took_ms: done - started,
-    ),
-    done,
-  ))
+  use _ <- result.map(finish(index, id, lock, token, done, gen))
+  Outcome(
+    docs: list.length(entries),
+    folders: list.length(folders),
+    reindexed: list.length(stale) - set.size(vanished),
+    removed: list.length(gone_docs) + list.length(gone_dirs),
+    skipped: refused,
+    took_ms: done - started,
+  )
 }
 
 /// What a document's hash held when a build looked.
@@ -550,7 +448,7 @@ fn observe(
         ["HMGET", index.doc_key(id, p), "size", "updated_at", "stamp"]
       }),
     )
-    |> result.map_error(Unreachable)
+    |> result.map_error(Failed)
     |> result.map(fn(replies) {
       list.zip(part, replies)
       |> list.map(fn(pair) {
@@ -573,15 +471,11 @@ fn stamp_of(seen: dict.Dict(String, Seen), at: String) -> Option(String) {
   }
 }
 
-type End {
-  Finished
-  /// Updates were lost while it ran: not `ready`, the lock still held.
-  Lost
-}
-
 /// Mark the index `ready` and release the lock, in one script and only while
 /// the lock is still `token` and the index's `gen` still `gen`
-/// (`finish_script`).
+/// (`finish_script`).  Updates lost while it ran give the build up
+/// (`superseded`): the index stays not `ready`, and `locked` releases the
+/// lock.
 fn finish(
   index: Index,
   id: String,
@@ -589,7 +483,7 @@ fn finish(
   token: String,
   done: Int,
   gen: String,
-) -> Result(End, ReconcileError) {
+) -> Result(Nil, ReconcileError) {
   let command = [
     "EVAL",
     finish_script,
@@ -605,17 +499,13 @@ fn finish(
     id,
     gen,
   ]
-  // Not settled: when the connection is lost around it, the build fails
-  // (`Unreachable`), its lock is released (settled) and its workspace
-  // tainted, so it is built again once Redis is back, whether this ran or
-  // not (if it did, the index was ready and is built once more).
-  case call(index, command) {
-    Ok(redis.Integer(1)) -> Ok(Finished)
-    Ok(redis.Integer(2)) -> Ok(Lost)
+  case redis.command(index.client, command) {
+    Ok(redis.Integer(1)) -> Ok(Nil)
+    Ok(redis.Integer(2)) -> Error(Failed("superseded"))
     // Not ours any more: whoever has it ends the build.
     Ok(redis.Integer(_)) -> Error(Failed("lost the workspace's index lock"))
     Ok(_) -> Error(Failed("unexpected reply to the build's end"))
-    Error(e) -> Error(e)
+    Error(why) -> Error(Failed(why))
   }
 }
 
@@ -643,13 +533,13 @@ fn read(ws: Workspace, entry: service.Entry) -> Result(service.Doc, Nil) {
 }
 
 fn members(index: Index, key: String) -> Result(List(String), ReconcileError) {
-  case call(index, ["ZRANGEBYLEX", key, "-", "+"]) {
+  case redis.command(index.client, ["ZRANGEBYLEX", key, "-", "+"]) {
     Ok(redis.Array(items)) ->
       Ok(
         list.filter_map(items, fn(i) { redis.text(i) |> option.to_result(Nil) }),
       )
     Ok(_) -> Ok([])
-    Error(e) -> Error(e)
+    Error(why) -> Error(Failed(why))
   }
 }
 

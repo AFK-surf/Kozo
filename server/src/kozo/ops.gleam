@@ -1462,7 +1462,7 @@ fn documents() -> List(Op) {
             )
           Error(reconcile.Busy) ->
             Error(Conflict("a rebuild of this workspace's index is running"))
-          Error(reconcile.Failed(why)) | Error(reconcile.Unreachable(why)) ->
+          Error(reconcile.Failed(why)) ->
             Error(index_failure(index.Unavailable(why)))
         }
       },

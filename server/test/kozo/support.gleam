@@ -116,7 +116,6 @@ pub fn with_index(
         <> "@127.0.0.1:"
         <> int.to_string(redis_mock.port(mock)),
       ),
-      redis_fts_dialect: None,
       redis_reconcile_seconds: 0,
     )
   let assert Ok(Some(idx)) =

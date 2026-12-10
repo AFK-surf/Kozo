@@ -167,8 +167,7 @@ start_of_text(_) -> 0.
 %% whitespace, and `string:trim` takes every whitespace byte after it.  This is
 %% what OTP does, not what grapheme rules alone would say: a prepended
 %% character and a space are one grapheme, yet `string:trim(<<"x", 16#600/utf8,
-%% " ">>, trailing)` takes the space.  `markdown_differential_test` holds
-%% `trail` to OTP on such lines, so a change in OTP shows there.
+%% " ">>, trailing)` takes the space.
 trail(_Bin, 0) -> 0;
 trail(Bin, End) ->
     C = binary:at(Bin, End - 1),

@@ -96,8 +96,8 @@ fn non_empty(s: String) -> Option(String) {
   }
 }
 
-/// Start the client; it connects in the background, so a server that is
-/// down does not stop Kozo from starting.
+/// Start the client, linked to the caller; it connects in the background,
+/// so a server that is down does not stop Kozo from starting.
 @external(erlang, "kozo_redis_ffi", "start")
 pub fn start(settings: Settings) -> Result(Client, String)
 
@@ -119,25 +119,6 @@ pub fn send(
   workspace: String,
   commands: List(List(String)),
 ) -> Nil
-
-/// One command whose effect must not be lost (an idempotent script: a
-/// lock's release).  When it cannot be answered now, or Redis answers it an
-/// error, the client keeps it and sends it again (first on each new
-/// connection, and each second while connected) until it is answered
-/// without an error or `deadline_ms` (`erlang:monotonic_time`, ms) has
-/// passed.  The answer is the first try's.
-@external(erlang, "kozo_redis_ffi", "settle")
-pub fn settle(
-  client: Client,
-  args: List(String),
-  deadline_ms: Int,
-) -> Result(Reply, String)
-
-/// A build of `workspace` was cut off with Redis: once Redis is reachable
-/// again its `state` is deleted, and its `cooldown` too (at most once a
-/// minute), so it is built again on its next use.
-@external(erlang, "kozo_redis_ffi", "taint")
-pub fn taint(client: Client, workspace: String) -> Nil
 
 @external(erlang, "kozo_redis_ffi", "recall")
 pub fn recall(client: Client, key: String) -> Result(String, Nil)
