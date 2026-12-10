@@ -933,7 +933,7 @@ fn imported_answer(
     Ok(done) ->
       Ok(
         json.object([
-          #("docs", json.array(done.docs, fn(d) { json.string(d.path) })),
+          #("docs", json.array(done.docs, json.string)),
           #("assets", json.int(done.assets)),
           #("warnings", json.array(done.warnings, json.string)),
         ]),

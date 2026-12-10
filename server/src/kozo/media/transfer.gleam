@@ -13,14 +13,15 @@ import gleam/string
 import gleam/uri
 import kozo/doc/markdown
 import kozo/doc/path
-import kozo/doc/service.{type Doc, type DocError, type Workspace}
+import kozo/doc/service.{type DocError, type Workspace}
 import kozo/media/asset
 import kozo/media/zip.{type ZipError}
 import kozo/storage/port
 
 pub type Imported {
   Imported(
-    docs: List(Doc),
+    /// The path of each document written, in archive order.
+    docs: List(String),
     /// Media files stored (the same file linked twice counts once).
     assets: Int,
     /// What was left as it was, and why.
@@ -57,7 +58,7 @@ pub fn import_markdown(
     |> result.map_error(Doc),
   )
   service.announce(ws, "import", actor)
-  Imported([doc], 0, [])
+  Imported([doc.path], 0, [])
 }
 
 fn text_of(name: String, content: BitArray) -> Result(String, TransferError) {
@@ -95,6 +96,10 @@ fn is_junk(name: String) -> Bool {
 /// path are stored as assets and the links rewritten to
 /// `assets/<h0..2>/<sha256>.<ext>`; a link to anything else stays as it is and
 /// is reported.
+///
+/// The archive is checked whole first (`zip.open`), then its documents go
+/// through one at a time: a file's bytes are inflated when it is written or
+/// linked, and dropped after, so what is held is the archive and one document.
 pub fn import_zip(
   ws: Workspace,
   folder folder: String,
@@ -102,9 +107,11 @@ pub fn import_zip(
   limits limits: zip.Limits,
   actor actor: String,
 ) -> Result(Imported, TransferError) {
-  use files <- result.try(zip.read(archive, limits) |> result.map_error(Zip))
+  use checked <- result.try(zip.open(archive, limits) |> result.map_error(Zip))
   let files =
-    list.filter(files, fn(f) { !is_junk(f.0) })
+    zip.files(checked)
+    |> list.map(fn(f) { #(zip.name(f), f) })
+    |> list.filter(fn(f) { !is_junk(f.0) })
     |> strip_common_root
   let #(documents, others) = list.partition(files, fn(f) { is_markdown(f.0) })
   let others = dict.from_list(others)
@@ -115,7 +122,7 @@ pub fn import_zip(
       let #(done, placed) =
         list.fold(documents, #(Imported([], 0, []), []), fn(acc, document) {
           let #(done, placed) = acc
-          let #(name, bytes) = document
+          let #(name, member) = document
           let #(dir, file) = path.split(name)
           let skipped = fn(why) {
             #(
@@ -126,7 +133,7 @@ pub fn import_zip(
               placed,
             )
           }
-          case text_of(name, bytes) {
+          case text_of(name, zip.contents(member)) {
             Error(_) -> skipped("not UTF-8 text")
             Ok(text) -> {
               let #(text, stored, warnings) =
@@ -134,7 +141,7 @@ pub fn import_zip(
                   case find_linked(others, dir, src) {
                     Error(_) -> Error(Nil)
                     Ok(#(linked, media)) ->
-                      case asset.put(storage, media) {
+                      case asset.put(storage, zip.contents(media)) {
                         Ok(a) -> Ok(Ok(asset.path_of(a.hash, a.ext)))
                         Error(asset.Unsupported) ->
                           Ok(Error(
@@ -161,7 +168,7 @@ pub fn import_zip(
                 Ok(doc) -> #(
                   Imported(
                     ..done,
-                    docs: [doc, ..done.docs],
+                    docs: [doc.path, ..done.docs],
                     warnings: list.append(list.reverse(warnings), done.warnings),
                   ),
                   list.append(stored, placed),
@@ -183,9 +190,7 @@ pub fn import_zip(
 }
 
 /// `Export-123/a.md`, `Export-123/img/x.png` -> `a.md`, `img/x.png`.
-fn strip_common_root(
-  files: List(#(String, BitArray)),
-) -> List(#(String, BitArray)) {
+fn strip_common_root(files: List(#(String, a))) -> List(#(String, a)) {
   let roots =
     list.map(files, fn(f) {
       case string.split_once(f.0, "/") {
@@ -205,10 +210,10 @@ fn strip_common_root(
 /// The archive member a link in a document in `dir` points to: relative to the
 /// document, else to the archive root.
 fn find_linked(
-  others: Dict(String, BitArray),
+  others: Dict(String, a),
   dir: String,
   src: String,
-) -> Result(#(String, BitArray), Nil) {
+) -> Result(#(String, a), Nil) {
   let external =
     string.contains(src, "://")
     || string.starts_with(src, "data:")
@@ -257,6 +262,21 @@ fn normalize(name: String) -> Result(String, Nil) {
 /// `Ok(Ok(new))` to rewrite it, `Ok(Error(warning))` to leave it and say why.
 /// Returns the new source, the destinations written, and the warnings.
 fn relink(
+  source: String,
+  place: fn(String) -> Result(Result(String, String), Nil),
+) -> #(String, List(String), List(String)) {
+  case string.contains(source, "![") {
+    // Nothing to rewrite: the source as it is (`serialize(parse(md)) == md`).
+    False -> #(source, [], [])
+    True -> relink_blocks(source, place)
+  }
+}
+
+/// `relink` by blocks, for any source.  On one without `![` it gives the
+/// source back byte for byte, which `relink` takes for granted
+/// (`markdown_differential_test` holds it to that).
+@internal
+pub fn relink_blocks(
   source: String,
   place: fn(String) -> Result(Result(String, String), Nil),
 ) -> #(String, List(String), List(String)) {
