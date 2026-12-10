@@ -12,24 +12,38 @@
 %% can be injected: `down` (connections closed and refused), `failing`
 %% (every command answers an error), `stalled` (nothing is answered until
 %% the fault clears), and, once each, `cut_before:<script>` (the connection
-%% is closed when a script whose first line is <script> arrives, before it
-%% runs) and `cut_after:<script>` (it runs, and the connection is closed
-%% before its answer); the fault is `none` again once the cut happened.
--export([start/2, port/1, set_fault/2, fault/1, flush/1, commands/1, stop/1,
+%% is closed when a script whose first line is <script>, or a command named
+%% <script>, arrives, before it runs) and `cut_after:<script>` (it runs, and
+%% the connection is closed before its answer); the fault is `none` again
+%% once the cut happened.
+-export([start/2, start/3, port/1, set_fault/2, fault/1, flush/1, commands/1, stop/1,
          keys/1]).
 
 -record(db, {mode, password, strings = #{}, hashes = #{}, zsets = #{},
              sets = #{}, indexes = #{}, fault = none, log = [], conns = []}).
 
 %% {ok, Mock} where Mock is {Port, DbPid, ListenerPid}.
-start(Mode, Password) ->
+start(Mode, Password) -> start(Mode, Password, 0).
+
+%% On a given port (0: any free one).
+start(Mode, Password, Port0) ->
     Db = spawn(fun() -> db_loop(#db{mode = binary_to_atom(Mode), password = Password}) end),
-    {ok, L} = gen_tcp:listen(0, [binary, {active, false}, {reuseaddr, true},
-                                 {ip, {127, 0, 0, 1}}]),
+    {ok, L} = listen(Port0, 100),
     {ok, Port} = inet:port(L),
     Acceptor = spawn(fun() -> accept(L, Db) end),
     ok = gen_tcp:controlling_process(L, Acceptor),
     {Port, Db, Acceptor}.
+
+%% A port just let go of (`stop/1` kills the process holding it, and the
+%% socket closes after) may still be taken for a moment.
+listen(Port, Tries) ->
+    case gen_tcp:listen(Port, [binary, {active, false}, {reuseaddr, true},
+                               {ip, {127, 0, 0, 1}}]) of
+        {error, eaddrinuse} when Port =/= 0, Tries > 0 ->
+            timer:sleep(20),
+            listen(Port, Tries - 1);
+        Other -> Other
+    end.
 
 port({Port, _, _}) -> Port.
 
@@ -86,7 +100,7 @@ conn(S, Db, Buf, Authed) ->
             wait_unstalled(Db),
             Cut = case Upper of
                       <<"EVAL">> -> call(Db, {cut, hd(binary:split(lists:nth(2, Args), <<"\n">>))});
-                      _ -> none
+                      _ -> call(Db, {cut, Upper})
                   end,
             case Cut of
                 before -> gen_tcp:close(S), exit(normal);
@@ -162,11 +176,19 @@ handle({cmd, [Name | _] = Cmd}, Db0) ->
     Db = Db0#db{log = [Name | Db0#db.log]},
     case Db#db.fault of
         failing -> {{redis_error, <<"ERR injected failure">>}, Db};
-        {refuse, Text} when Name =:= <<"HSET">> ->
-            [_, Key | _] = Cmd,
-            case binary:match(Key, Text) of
-                nomatch -> run(Cmd, Db);
-                _ -> {{redis_error, <<"ERR value too large">>}, Db}
+        {refuse, Text} when Name =:= <<"HSET">>; Name =:= <<"EVAL">> ->
+            %% A document's hash written alone, or by a build's script.
+            Key = case Cmd of
+                      [<<"EVAL">>, Script, _, K | _] ->
+                          case hd(binary:split(Script, <<"\n">>)) of
+                              <<"-- kozo:reindex v1">> -> K;
+                              _ -> <<>>
+                          end;
+                      [_, K | _] -> K
+                  end,
+            case Key =/= <<>> andalso binary:match(Key, Text) =/= nomatch of
+                false -> run(Cmd, Db);
+                true -> {{redis_error, <<"ERR value too large">>}, Db}
             end;
         _ -> run(Cmd, Db)
     end.
@@ -196,6 +218,11 @@ command([<<"SET">>, K, V | Opts], Db) ->
         _ -> {null, Db}
     end;
 command([<<"EXPIRE">>, K, _], Db) -> {{integer, bool(exists(K, Db))}, Db};
+command([<<"INCR">>, K], Db) ->
+    N = binary_to_integer(maps:get(K, Db#db.strings, <<"0">>)) + 1,
+    {{integer, N}, Db#db{strings = (Db#db.strings)#{K => integer_to_binary(N)}}};
+command([<<"HGET">>, K, F], Db) ->
+    {case maps:find(F, maps:get(K, Db#db.hashes, #{})) of {ok, V} -> {bulk, V}; error -> null end, Db};
 command([<<"DEL">> | Ks], Db) ->
     N = length([K || K <- Ks, exists(K, Db)]),
     {{integer, N}, lists:foldl(fun del/2, Db, Ks)};
@@ -296,16 +323,43 @@ script(<<"-- kozo:unlock v1">>, [Lock], [Token], Db) ->
         {ok, Token} -> command([<<"DEL">>, Lock], Db);
         _ -> {{integer, 0}, Db}
     end;
-script(<<"-- kozo:finish v1">>, [Lock, State, Reconciled, All, Cooldown], [Token, At, Ws], Db0) ->
-    case maps:find(Lock, Db0#db.strings) of
-        {ok, Token} ->
+script(<<"-- kozo:invalidate v1">>, [Gen, State], [], Db0) ->
+    {_, Db1} = command([<<"INCR">>, Gen], Db0),
+    {_, Db2} = command([<<"DEL">>, State], Db1),
+    {{integer, 1}, Db2};
+script(<<"-- kozo:finish v2">>, [Lock, State, Reconciled, All, Cooldown, Gen], [Token, At, Ws, G0], Db0) ->
+    case {maps:find(Lock, Db0#db.strings), maps:get(Gen, Db0#db.strings, <<"0">>)} of
+        {{ok, Token}, G0} ->
             {_, Db1} = command([<<"SET">>, State, <<"ready">>], Db0),
             {_, Db2} = command([<<"SET">>, Reconciled, At], Db1),
             {_, Db3} = command([<<"SADD">>, All, Ws], Db2),
             {_, Db4} = command([<<"DEL">>, Cooldown], Db3),
             {_, Db5} = command([<<"DEL">>, Lock], Db4),
             {{integer, 1}, Db5};
+        {{ok, Token}, _} -> {{integer, 2}, Db0};
         _ -> {{integer, 0}, Db0}
+    end;
+script(<<"-- kozo:reindex v1">>, [Doc, Docs, AllDocs, Assets], [Prefix, Path, Seen, New | Fields], Db0) ->
+    case still(Doc, Seen, Db0) of
+        false -> {{integer, 0}, Db0};
+        true ->
+            {_, Db1} = script(<<"-- kozo:assets v1">>, [Doc, Assets], [Prefix, Path, New], Db0),
+            {_, Db2} = command([<<"HSET">>, Doc | Fields], Db1),
+            {_, Db3} = command([<<"ZADD">>, Docs, <<"0">>, Path], Db2),
+            {_, Db4} = command([<<"ZADD">>, AllDocs, <<"0">>, Path], Db3),
+            {{integer, 1}, Db4}
+    end;
+script(<<"-- kozo:drop-if v1">>, [Doc, Docs, AllDocs], [Prefix, Path, Seen], Db0) ->
+    case still(Doc, Seen, Db0) of
+        false -> {{integer, 0}, Db0};
+        true ->
+            H = maps:get(Doc, Db0#db.hashes, #{}),
+            Db1 = lists:foldl(fun(Hash, D) -> element(2, command([<<"SREM">>, <<Prefix/binary, Hash/binary>>, Path], D)) end,
+                              Db0, words(maps:get(<<"assets">>, H, <<>>))),
+            {_, Db2} = command([<<"DEL">>, Doc], Db1),
+            {_, Db3} = command([<<"ZREM">>, Docs, Path], Db2),
+            {_, Db4} = command([<<"ZREM">>, AllDocs, Path], Db3),
+            {{integer, 1}, Db4}
     end;
 script(<<"-- kozo:renew v1">>, [Lock], [Token, _Secs], Db) ->
     case maps:find(Lock, Db#db.strings) of
@@ -314,6 +368,16 @@ script(<<"-- kozo:renew v1">>, [Lock], [Token, _Secs], Db) ->
     end;
 script(Name, _, _, Db) ->
     {{redis_error, <<"ERR unknown script: ", Name/binary>>}, Db}.
+
+%% Whether a document's hash still has the `stamp` a build saw (`<<>>`: none).
+still(Doc, Seen, Db) ->
+    Cur = maps:find(<<"stamp">>, maps:get(Doc, Db#db.hashes, #{})),
+    case {Seen, Cur} of
+        {<<>>, error} -> true;
+        {<<>>, _} -> false;
+        {_, {ok, Seen}} -> true;
+        _ -> false
+    end.
 
 bool(true) -> 1;
 bool(false) -> 0.

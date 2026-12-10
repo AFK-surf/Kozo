@@ -11,7 +11,8 @@
 %% again with backoff, and at most ?MAX_PENDING commands wait at a time (more
 %% is refused at once).  Index updates sent without waiting (`send/3`) that
 %% cannot be delivered mark their workspace dirty; once connected again, its
-%% `state` key is deleted, so the workspace is rebuilt from the storage (the
+%% `gen` is incremented and its `state` key deleted, so the workspace is
+%% rebuilt from the storage (the
 %% only source of truth) on its next use.  A workspace whose build was cut
 %% off with Redis (`taint/2`) also has its `cooldown` deleted then, so that
 %% it is built again at once, but at most once a ?COOLDOWN_MS: a flapping
@@ -329,13 +330,20 @@ recover(St = #st{recover = false}) -> St;
 recover(St) ->
     enqueue(recover, [[<<"SMEMBERS">>, <<"kozo:idx:v1:workspaces">>]], St#st{recover = false}).
 
-%% Delete the `state` of workspaces whose updates were lost.
+%% Delete the `state` of workspaces whose updates were lost, after counting
+%% it in their `gen`: a build that began before does not mark them `ready`
+%% (`kozo:finish`).  One script, so both happen or neither (a Redis out of
+%% memory refuses the `INCR` and may still take the `DEL`); refused, the
+%% workspace stays dirty and is tried again a tick later.
+-define(INVALIDATE, <<"-- kozo:invalidate v1\nredis.call('INCR', KEYS[1])\nredis.call('DEL', KEYS[2])\nreturn 1">>).
 invalidate([], St) -> St;
 invalidate([W | Rest], St = #st{sock = undefined, dirty = D}) ->
     invalidate(Rest, St#st{dirty = D#{W => true}});
 invalidate([W | Rest], St) when is_binary(W) ->
     %% Marked dirty again if even this fails.
-    invalidate(Rest, enqueue({cast, W}, [[<<"DEL">>, <<"kozo:idx:v1:", W/binary, ":state">>]], St));
+    invalidate(Rest, enqueue({cast, W}, [[<<"EVAL">>, ?INVALIDATE, <<"2">>,
+                                          <<"kozo:idx:v1:", W/binary, ":gen">>,
+                                          <<"kozo:idx:v1:", W/binary, ":state">>]], St));
 invalidate([_ | Rest], St) -> invalidate(Rest, St).
 
 %% Connected (again): the cooldown of each workspace whose build was cut off

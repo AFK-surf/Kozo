@@ -23,12 +23,21 @@
 //// A build cut off (midway, or around its end) is given up and its
 //// workspace tainted: the next use builds it again.
 ////
+//// A build never hides an update: it reads the index's `gen` before
+//// anything else, and its end marks the index `ready` only if `gen` has not
+//// moved (an update lost meanwhile: `INCR gen`, then `DEL state`); else it
+//// goes round again (`rounds`).  And it never writes over a newer one: it
+//// indexes or drops a document only if the document's `stamp` in the
+//// index (new at each write) is still the one it saw before listing the
+//// storage (`kozo:reindex`, `kozo:drop-if`).
+////
 //// Writes go on meanwhile.  The index's members are read before the storage
 //// is listed, so a document created in between is never taken for a ghost;
 //// a document gone when it is read is dropped, never indexed empty.
 
 import gleam/bit_array
 import gleam/crypto
+import gleam/dict
 import gleam/erlang/process
 import gleam/int
 import gleam/list
@@ -104,20 +113,26 @@ pub const unlock_script =
   "-- kozo:unlock v1
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 
-/// The end of a build, while the lock (`KEYS[1]`) is still `ARGV[1]`: the
-/// index is `ready`, reconciled at `ARGV[2]`, listed among the workspaces
-/// (`ARGV[3]`), its cooldown cleared and the lock released, all at once.
-/// `0`, and nothing written, when the lock is no longer its own (the build
-/// ended already, or the lock expired).
+/// The end of a build, while the lock (`KEYS[1]`) is still `ARGV[1]` and
+/// the index has lost no update since the build began (`KEYS[6]`, its `gen`,
+/// is still `ARGV[4]`): the index is `ready`, reconciled at `ARGV[2]`, listed
+/// among the workspaces (`ARGV[3]`), its cooldown cleared and the lock
+/// released, all at once.  `0`, and nothing written, when the lock is no
+/// longer its own; `2`, nothing written and the lock kept, when updates were
+/// lost meanwhile (the build goes round again).
 pub const finish_script =
-  "-- kozo:finish v1
+  "-- kozo:finish v2
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+if (redis.call('GET', KEYS[6]) or '0') ~= ARGV[4] then return 2 end
 redis.call('SET', KEYS[2], 'ready')
 redis.call('SET', KEYS[3], ARGV[2])
 redis.call('SADD', KEYS[4], ARGV[3])
 redis.call('DEL', KEYS[5])
 redis.call('DEL', KEYS[1])
 return 1"
+
+/// How many times a build goes round when updates are lost while it runs.
+const rounds = 3
 
 pub const renew_script =
   "-- kozo:renew v1
@@ -343,13 +358,60 @@ fn batches(
   }
 }
 
+/// Build or reconcile, and end it (`finish`): again, up to `rounds` times,
+/// while updates are lost meanwhile.  Each round renews the lock first.
 fn reconcile(
   index: Index,
   ws: Workspace,
   lock: String,
   token: String,
 ) -> Result(Outcome, ReconcileError) {
-  let started = now_ms()
+  reconcile_round(index, ws, lock, token, now_ms(), 1)
+}
+
+fn reconcile_round(
+  index: Index,
+  ws: Workspace,
+  lock: String,
+  token: String,
+  started: Int,
+  round: Int,
+) -> Result(Outcome, ReconcileError) {
+  use renewed <- result.try(
+    call(index, ["EVAL", renew_script, "1", lock, token, lock_seconds]),
+  )
+  use _ <- result.try(case renewed {
+    redis.Integer(1) -> Ok(Nil)
+    _ -> Error(Failed("lost the workspace's index lock"))
+  })
+  // Read before anything else: an update lost from now on changes it.
+  use gen <- result.try(
+    call(index, ["GET", index.gen_key(ws.key)])
+    |> result.map(fn(r) { redis.text(r) |> option.unwrap("0") }),
+  )
+  use #(outcome, done) <- result.try(walk(index, ws, lock, token, started))
+  case finish(index, ws.key, lock, token, done, gen) {
+    Ok(Finished) -> Ok(outcome)
+    Ok(Lost) if round < rounds ->
+      reconcile_round(index, ws, lock, token, started, round + 1)
+    Ok(Lost) ->
+      Error(Failed(
+        "updates to the index were lost in each of "
+        <> int.to_string(rounds)
+        <> " rounds: superseded",
+      ))
+    Error(e) -> Error(e)
+  }
+}
+
+/// One pass over the workspace: everything but the end.
+fn walk(
+  index: Index,
+  ws: Workspace,
+  lock: String,
+  token: String,
+  started: Int,
+) -> Result(#(Outcome, Int), ReconcileError) {
   let id = ws.key
   let send = fn(groups) { send_all(index, lock, token, groups) }
   // Search is optional: listing works on any Redis.
@@ -359,6 +421,11 @@ fn reconcile(
   // request, never taken for a ghost.
   use indexed_docs <- result.try(members(index, index.all_docs_key(id)))
   use indexed_dirs <- result.try(members(index, index.all_dirs_key(id)))
+  // What each indexed document's hash says (its size, mtime and `stamp`),
+  // once, before the storage is listed: what is unchanged is not read
+  // again, and a ghost is removed or a document written only if nobody
+  // wrote it since.
+  use seen_before <- result.try(observe(index, id, indexed_docs))
   use #(folders, entries) <- result.try(
     service.scan_all(ws)
     |> result.map_error(fn(e) { Failed("storage: " <> string.inspect(e)) }),
@@ -371,57 +438,59 @@ fn reconcile(
     list.filter(indexed_dirs, fn(p) { !set.contains(dir_paths, p) })
   use _ <- result.try(
     send(list.append(
-      list.map(gone_docs, fn(p) { #(p, index.drop_commands(id, [p])) }),
+      list.map(gone_docs, fn(p) {
+        #(p, index.drop_if_commands(id, p, stamp_of(seen_before, p)))
+      }),
       list.map(gone_dirs, fn(f) { #(f, index.drop_folder_commands(id, [f])) }),
     )),
   )
-  // Re-read only what is new or changed since it was indexed.
-  use stale <- result.try(
-    list.sized_chunk(entries, chunk)
-    |> list.try_map(fn(part) {
-      use replies <- result.map(
-        redis.pipeline(
-          index.client,
-          list.map(part, fn(e) {
-            ["HMGET", index.doc_key(id, e.path), "size", "updated_at"]
-          }),
-        )
-        |> result.map_error(Unreachable),
-      )
-      list.zip(part, replies)
-      |> list.filter_map(fn(pair) {
-        let #(e, reply) = pair
-        case reply {
-          redis.Array([size, mtime]) ->
-            case
-              redis.text(size) == Some(int.to_string(e.size))
-              && redis.text(mtime) == Some(int.to_string(e.mtime_ms))
-            {
-              True -> Error(Nil)
-              False -> Ok(e)
-            }
-          _ -> Ok(e)
-        }
-      })
-    })
-    |> result.map(list.flatten),
+  // A listed document the index does not list may still have a hash (a
+  // write cut off between its `HSET` and its `ZADD`s, the set lost): seen
+  // now, before it is read, like the others.
+  use seen_before <- result.try(
+    list.filter(entries, fn(e) { !dict.has_key(seen_before, e.path) })
+    |> list.map(fn(e) { e.path })
+    |> observe(index, id, _)
+    |> result.map(dict.merge(seen_before, _)),
   )
+  // Re-read only what is new or changed since it was indexed, writing over
+  // the hash it was seen with only.
+  let stale =
+    list.filter_map(entries, fn(e) {
+      case dict.get(seen_before, e.path) {
+        Ok(Seen(size: Some(size), mtime: Some(mtime), ..))
+          if size == e.size && mtime == e.mtime_ms
+        -> Error(Nil)
+        Ok(seen) -> Ok(#(e, seen.stamp))
+        Error(_) -> Ok(#(e, None))
+      }
+    })
   use #(refused, vanished) <- result.try(
     list.sized_chunk(stale, 50)
     |> list.try_fold(#(0, set.new()), fn(acc, part) {
-      let read_back = list.map(part, fn(e) { #(e, read(ws, e)) })
+      let read_back =
+        list.map(part, fn(entry) {
+          let #(e, seen) = entry
+          #(e, seen, read(ws, e))
+        })
       let groups =
-        list.map(read_back, fn(pair) {
-          case pair {
-            #(e, Ok(doc)) -> #(e.path, index.put_commands(id, doc))
+        list.map(read_back, fn(r) {
+          case r {
+            #(e, seen, Ok(doc)) -> #(
+              e.path,
+              index.reindex_commands(id, doc, seen),
+            )
             // Gone since the listing: dropped, never indexed empty.
-            #(e, Error(_)) -> #(e.path, index.drop_commands(id, [e.path]))
+            #(e, seen, Error(_)) -> #(
+              e.path,
+              index.drop_if_commands(id, e.path, seen),
+            )
           }
         })
       let gone =
-        list.fold(read_back, acc.1, fn(gone, pair) {
-          case pair {
-            #(e, Error(_)) -> set.insert(gone, e.path)
+        list.fold(read_back, acc.1, fn(gone, r) {
+          case r {
+            #(e, _, Error(_)) -> set.insert(gone, e.path)
             _ -> gone
           }
         })
@@ -446,45 +515,103 @@ fn reconcile(
     ),
   )
   let done = now_ms()
-  use _ <- result.map(finish(index, id, lock, token, done))
-  Outcome(
-    docs: list.length(entries),
-    folders: list.length(folders),
-    reindexed: list.length(stale) - set.size(vanished),
-    removed: list.length(gone_docs) + list.length(gone_dirs),
-    skipped: refused,
-    took_ms: done - started,
-  )
+  Ok(#(
+    Outcome(
+      docs: list.length(entries),
+      folders: list.length(folders),
+      reindexed: list.length(stale) - set.size(vanished),
+      removed: list.length(gone_docs) + list.length(gone_dirs),
+      skipped: refused,
+      took_ms: done - started,
+    ),
+    done,
+  ))
+}
+
+/// What a document's hash held when a build looked.
+type Seen {
+  Seen(size: Option(Int), mtime: Option(Int), stamp: Option(String))
+}
+
+/// The size, mtime and `stamp` each of `paths` has in the index.
+fn observe(
+  index: Index,
+  id: String,
+  paths: List(String),
+) -> Result(dict.Dict(String, Seen), ReconcileError) {
+  let number = fn(r) {
+    option.then(redis.text(r), fn(t) { int.parse(t) |> option.from_result })
+  }
+  list.sized_chunk(paths, chunk)
+  |> list.try_map(fn(part) {
+    redis.pipeline(
+      index.client,
+      list.map(part, fn(p) {
+        ["HMGET", index.doc_key(id, p), "size", "updated_at", "stamp"]
+      }),
+    )
+    |> result.map_error(Unreachable)
+    |> result.map(fn(replies) {
+      list.zip(part, replies)
+      |> list.map(fn(pair) {
+        let seen = case pair.1 {
+          redis.Array([size, mtime, stamp]) ->
+            Seen(number(size), number(mtime), redis.text(stamp))
+          _ -> Seen(None, None, None)
+        }
+        #(pair.0, seen)
+      })
+    })
+  })
+  |> result.map(fn(parts) { dict.from_list(list.flatten(parts)) })
+}
+
+fn stamp_of(seen: dict.Dict(String, Seen), at: String) -> Option(String) {
+  case dict.get(seen, at) {
+    Ok(s) -> s.stamp
+    Error(_) -> None
+  }
+}
+
+type End {
+  Finished
+  /// Updates were lost while it ran: not `ready`, the lock still held.
+  Lost
 }
 
 /// Mark the index `ready` and release the lock, in one script and only while
-/// the lock is still `token` (`finish_script`).
+/// the lock is still `token` and the index's `gen` still `gen`
+/// (`finish_script`).
 fn finish(
   index: Index,
   id: String,
   lock: String,
   token: String,
   done: Int,
-) -> Result(Nil, ReconcileError) {
+  gen: String,
+) -> Result(End, ReconcileError) {
   let command = [
     "EVAL",
     finish_script,
-    "5",
+    "6",
     lock,
     index.state_key(id),
     index.reconciled_key(id),
     index.workspaces_key,
     index.cooldown_key(id),
+    index.gen_key(id),
     token,
     int.to_string(done),
     id,
+    gen,
   ]
   // Not settled: when the connection is lost around it, the build fails
   // (`Unreachable`), its lock is released (settled) and its workspace
   // tainted, so it is built again once Redis is back, whether this ran or
   // not (if it did, the index was ready and is built once more).
   case call(index, command) {
-    Ok(redis.Integer(1)) -> Ok(Nil)
+    Ok(redis.Integer(1)) -> Ok(Finished)
+    Ok(redis.Integer(2)) -> Ok(Lost)
     // Not ours any more: whoever has it ends the build.
     Ok(redis.Integer(_)) -> Error(Failed("lost the workspace's index lock"))
     Ok(_) -> Error(Failed("unexpected reply to the build's end"))

@@ -183,12 +183,17 @@ fn setup(mode: Option(String)) -> Api {
   let #(mock, idx) = case mode {
     None -> #(None, None)
     Some(m) -> {
-      let mock = redis_mock.start(m, Some("s3cret"))
+      // A password of its own: a client another test left behind cannot
+      // talk to this test's server, even on the same port.
+      let password = "s3cret-" <> support.unique()
+      let mock = redis_mock.start(m, Some(password))
       let cfg =
         config.Config(
           ..config.load(),
           redis_url: Some(
-            "redis://default:s3cret@127.0.0.1:"
+            "redis://default:"
+            <> password
+            <> "@127.0.0.1:"
             <> int.to_string(redis_mock.port(mock))
             <> "/2",
           ),
@@ -257,6 +262,19 @@ fn setup(mode: Option(String)) -> Api {
     mock:,
     access: lin.access,
   )
+}
+
+/// The end of a test: its Redis client stopped (none is left reconnecting
+/// to a port a later test's server may get), then its server.
+fn stop(api: Api) -> Nil {
+  case api.index {
+    Some(idx) -> redis.stop(idx.client)
+    None -> Nil
+  }
+  case api.mock {
+    Some(mock) -> redis_mock.stop(mock)
+    None -> Nil
+  }
 }
 
 fn create(api: Api, ws: String, folder: String, title: String, body: String) {
@@ -491,12 +509,11 @@ fn search_and_listing(mode: String, query_command: String) {
   assert list.contains(sent, query_command)
   // Signed in (the server refuses anything else before AUTH), database 2.
   assert list.contains(sent, "SELECT")
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 pub fn redis_without_search_still_lists_test() {
   let api = setup(Some("plain"))
-  let assert Some(mock) = api.mock
   seed(api)
   wait_ready(api, api.ws_id)
   let _ = scans(api)
@@ -505,7 +522,7 @@ pub fn redis_without_search_still_lists_test() {
   let #(status, answer) = api.rest(Get, "/search?q=quick", None)
   assert status == 503 && code(answer) == "search_unavailable"
   assert scans(api) == #([], [])
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 pub fn writes_never_depend_on_redis_test() {
@@ -562,7 +579,7 @@ pub fn writes_never_depend_on_redis_test() {
   wait_hits(api, "walrus", ["while-down.md"], 300)
   wait_hits(api, "narwhal", ["while-failing.md"], 300)
   wait_hits(api, "okapi", ["while-stalled.md"], 300)
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 /// The connection drops as a build ends (before or after its last step, or
@@ -572,8 +589,8 @@ pub fn writes_never_depend_on_redis_test() {
 pub fn a_build_cut_off_leaves_no_lock_test() {
   list.each(
     [
-      "cut_before:-- kozo:finish v1",
-      "cut_after:-- kozo:finish v1",
+      "cut_before:-- kozo:finish v2",
+      "cut_after:-- kozo:finish v2",
       "cut_before:-- kozo:unlock v1",
       "cut_after:-- kozo:unlock v1",
       "cut_before:-- kozo:renew v1",
@@ -626,7 +643,7 @@ fn build_cut_off(cut: String) -> Nil {
   wait_hits(api, "pangolin", ["after-the-cut.md"], 300)
   let assert Ok(redis.Null) =
     redis.command(idx.client, ["GET", index.lock_key(api.ws_id)])
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 /// A lock held past its first term (renewed as a long build goes) is still
@@ -668,7 +685,343 @@ pub fn a_long_held_lock_is_released_test() {
     },
     100,
   )
-  redis_mock.stop(mock)
+  stop(api)
+}
+
+// --- a build and the writes around it -----------------------------------------
+
+/// `files` running `hook` once for each token in `fire` right after a read
+/// of `at` (the build has the file's bytes from before the hook).
+fn on_read(files: Storage, at: String, fire: Subject(Nil), hook: fn() -> Nil) {
+  let after = fn(read) {
+    case process.receive(fire, 0) {
+      Ok(_) -> hook()
+      Error(_) -> Nil
+    }
+    read
+  }
+  port.Storage(
+    ..files,
+    read_all: fn(p) {
+      case p == at {
+        True -> after(files.read_all(p))
+        False -> files.read_all(p)
+      }
+    },
+    read_range: fn(p, offset, length) {
+      case p == at {
+        True -> after(files.read_range(p, offset, length))
+        False -> files.read_range(p, offset, length)
+      }
+    },
+  )
+}
+
+/// `files` running `hook` once for each token in `fire` right after the
+/// workspace's top folder is listed (a build has its listing from before).
+fn on_list(files: Storage, fire: Subject(Nil), hook: fn() -> Nil) {
+  port.Storage(..files, list: fn(dir) {
+    let listed = files.list(dir)
+    case dir == "" {
+      True ->
+        case process.receive(fire, 0) {
+          Ok(_) -> hook()
+          Error(_) -> Nil
+        }
+      False -> Nil
+    }
+    listed
+  })
+}
+
+type Race {
+  Race(
+    api: Api,
+    mock: Mock,
+    idx: Index,
+    /// The workspace's files, and the workspace as Kozo's writes see it
+    /// (indexed as they go).
+    files: Storage,
+    writer: service.Workspace,
+    /// The workspace as a build sees it: `hook` after each read of `a.md`,
+    /// as many times as `times`.
+    build: fn(Int, fn() -> Nil) ->
+      Result(reconcile.Outcome, reconcile.ReconcileError),
+  )
+}
+
+/// An index built and ready, `a.md` changed behind it (so that a build reads
+/// it again).
+fn race() -> Race {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  seed(api)
+  wait_ready(api, api.ws_id)
+  // No other build running: only the one each test starts touches it.
+  wait_until(
+    fn() {
+      redis.command(idx.client, ["GET", index.lock_key(api.ws_id)])
+      == Ok(redis.Null)
+    },
+    300,
+  )
+  let files = context.workspace_storage(api.root, api.ws_id)
+  let assert Ok(_) = files.write_atomic("a.md", <<"old words\n":utf8>>)
+  let writer =
+    service.Workspace(
+      ..service.workspace(api.ws_id, files, fn(_) { Nil }, fn(_) { Nil }),
+      index: index.indexer(idx, api.ws_id),
+    )
+  let build = fn(times, hook) {
+    let fire = process.new_subject()
+    list.each(support.seq(1, times), fn(_) { process.send(fire, Nil) })
+    let ws =
+      service.workspace(
+        api.ws_id,
+        on_read(files, "a.md", fire, hook),
+        fn(_) { Nil },
+        fn(_) { Nil },
+      )
+    reconcile.run(idx, ws)
+  }
+  Race(api:, mock:, idx:, files:, writer:, build:)
+}
+
+fn rewrite(r: Race, at: String, content: String) -> String {
+  let rev = case service.get(r.writer, at) {
+    Ok(doc) -> Some(doc.rev)
+    Error(_) -> None
+  }
+  let assert Ok(doc) = service.write(r.writer, at, content, rev, "lin")
+  doc.rev
+}
+
+fn gen(r: Race) -> Int {
+  case redis.command(r.idx.client, ["GET", index.gen_key(r.api.ws_id)]) {
+    Ok(redis.Bulk(n)) -> int.parse(n) |> result_or(0)
+    _ -> 0
+  }
+}
+
+fn result_or(r: Result(a, b), default: a) -> a {
+  case r {
+    Ok(v) -> v
+    Error(_) -> default
+  }
+}
+
+fn state_gone(r: Race) -> Bool {
+  redis.command(r.idx.client, ["GET", index.state_key(r.api.ws_id)])
+  == Ok(redis.Null)
+}
+
+/// An update Redis refuses while a build runs: the build does not mark the
+/// index `ready` with it missing; it goes round again.
+pub fn an_update_refused_during_a_build_is_not_hidden_test() {
+  let r = race()
+  let assert Ok(_) =
+    r.build(1, fn() {
+      redis_mock.set_fault(r.mock, "refuse:a.md")
+      let _ = rewrite(r, "a.md", "aardvark\n")
+      // Counted as lost, and `state` deleted.
+      wait_until(fn() { state_gone(r) }, 300)
+      redis_mock.set_fault(r.mock, "none")
+    })
+  wait_hits(r.api, "aardvark", ["a.md"], 300)
+  stop(r.api)
+}
+
+/// The connection drops between two of a build's round trips and is back
+/// before the next: the build never sees it, but updates were lost while it
+/// was away.
+pub fn an_update_lost_with_the_connection_during_a_build_is_not_hidden_test() {
+  let r = race()
+  let assert Ok(_) =
+    r.build(1, fn() {
+      redis_mock.set_fault(r.mock, "down")
+      wait_until(
+        fn() {
+          redis.command(r.idx.client, ["PING"]) != Ok(redis.Simple("PONG"))
+        },
+        300,
+      )
+      let _ = rewrite(r, "bobcat.md", "bobcat\n")
+      redis_mock.set_fault(r.mock, "none")
+      wait_connected(r.api)
+      wait_until(fn() { state_gone(r) }, 300)
+    })
+  wait_hits(r.api, "bobcat", ["bobcat.md"], 300)
+  stop(r.api)
+}
+
+/// A write that reaches the index after a build read the file, before the
+/// build writes what it read: the newer one stays, even when it is as long
+/// as the older text (and, on a storage counting seconds, as old).
+pub fn a_build_does_not_write_over_a_newer_update_test() {
+  let r = race()
+  let assert Ok(_) =
+    r.build(1, fn() {
+      let rev = rewrite(r, "a.md", "zebra one\n")
+      wait_until(
+        fn() {
+          redis.command(r.idx.client, [
+            "HGET",
+            index.doc_key(r.api.ws_id, "a.md"),
+            "rev",
+          ])
+          == Ok(redis.Bulk(rev))
+        },
+        300,
+      )
+    })
+  wait_hits(r.api, "zebra", ["a.md"], 300)
+  // Changed behind Kozo's back, so the next build reads it; the write that
+  // beats it is as long as what it read (and may be as old, to the second):
+  // still the newer one stays.
+  let assert Ok(_) = r.files.write_atomic("a.md", <<"zebra 1111\n":utf8>>)
+  let assert Ok(_) =
+    r.build(1, fn() {
+      let rev = rewrite(r, "a.md", "zebra 2222\n")
+      wait_until(
+        fn() {
+          redis.command(r.idx.client, [
+            "HGET",
+            index.doc_key(r.api.ws_id, "a.md"),
+            "rev",
+          ])
+          == Ok(redis.Bulk(rev))
+        },
+        300,
+      )
+    })
+  let assert Ok(doc) = service.get(r.writer, "a.md")
+  let assert Ok(redis.Bulk(indexed)) =
+    redis.command(r.idx.client, [
+      "HGET",
+      index.doc_key(r.api.ws_id, "a.md"),
+      "rev",
+    ])
+  assert indexed == doc.rev
+  stop(r.api)
+}
+
+/// A document gone from the storage (behind Kozo's back) and written again,
+/// word for word, after a build listed the storage: the build, which saw
+/// it gone, does not drop it (its text, `rev`, is the same as before; its
+/// `stamp` is not).
+pub fn a_build_does_not_drop_a_document_restored_meanwhile_test() {
+  let r = race()
+  let _ = rewrite(r, "a.md", "kept as it was\n")
+  wait_hits(r.api, "kept", ["a.md"], 300)
+  let assert Ok(_) = r.files.delete("a.md")
+  let fire = process.new_subject()
+  process.send(fire, Nil)
+  let ws =
+    service.workspace(
+      r.api.ws_id,
+      on_list(r.files, fire, fn() {
+        let stamp = fn() {
+          redis.command(r.idx.client, [
+            "HGET",
+            index.doc_key(r.api.ws_id, "a.md"),
+            "stamp",
+          ])
+        }
+        let before = stamp()
+        let _ = rewrite(r, "a.md", "kept as it was\n")
+        wait_until(fn() { stamp() != before }, 300)
+      }),
+      fn(_) { Nil },
+      fn(_) { Nil },
+    )
+  let assert Ok(_) = reconcile.run(r.idx, ws)
+  let #(status, answer) = r.api.rest(Get, "/search?q=kept", None)
+  assert status == 200 && paths(answer, "hits") == ["a.md"]
+  stop(r.api)
+}
+
+/// A document whose hash is in the index but whose path is not in its sets
+/// (its write cut off after the `HSET`, or a set lost) and whose file
+/// changed since: a build takes over the hash it finds, and indexes the file.
+pub fn a_build_takes_over_a_hash_its_sets_do_not_list_test() {
+  let r = race()
+  let assert Ok(_) =
+    redis.command(r.idx.client, [
+      "HSET",
+      index.doc_key(r.api.ws_id, "orphan.md"),
+      "ws",
+      r.api.ws_id,
+      "path",
+      "orphan.md",
+      "folder",
+      "",
+      "title",
+      "orphan",
+      "search_title",
+      "orphan",
+      "search_body",
+      "stale",
+      "rev",
+      "0",
+      "size",
+      "1",
+      "updated_at",
+      "1",
+      "stamp",
+      "an-old-write",
+    ])
+  let assert Ok(_) = r.files.write_atomic("orphan.md", <<"fresh\n":utf8>>)
+  let assert Ok(_) =
+    reconcile.run(
+      r.idx,
+      service.workspace(r.api.ws_id, r.files, fn(_) { Nil }, fn(_) { Nil }),
+    )
+  let #(_, answer) = r.api.rest(Get, "/search?q=fresh", None)
+  assert paths(answer, "hits") == ["orphan.md"]
+  stop(r.api)
+}
+
+/// The same, as it happens: a write cut off after its `HSET`, then a later
+/// one lost with the connection; the rebuild indexes the later text.
+pub fn a_write_cut_off_midway_is_rebuilt_test() {
+  let r = race()
+  redis_mock.set_fault(r.mock, "cut_after:HSET")
+  let _ = rewrite(r, "cut.md", "first\n")
+  wait_until(fn() { redis_mock.fault(r.mock) == "none" }, 300)
+  wait_connected(r.api)
+  redis_mock.set_fault(r.mock, "down")
+  wait_until(
+    fn() { redis.command(r.idx.client, ["PING"]) != Ok(redis.Simple("PONG")) },
+    300,
+  )
+  let _ = rewrite(r, "cut.md", "second\n")
+  redis_mock.set_fault(r.mock, "none")
+  wait_connected(r.api)
+  wait_hits(r.api, "second", ["cut.md"], 300)
+  stop(r.api)
+}
+
+/// Updates lost in every round: the build gives up, the index is not
+/// `ready` and the lock is released.
+pub fn a_build_superseded_every_round_gives_up_test() {
+  let r = race()
+  let assert Error(reconcile.Failed(why)) =
+    r.build(3, fn() {
+      let before = gen(r)
+      redis_mock.set_fault(r.mock, "refuse:a.md")
+      // A size of its own each round: a build finds it changed even
+      // within the same second.
+      let _ = rewrite(r, "a.md", string.repeat("again ", before + 2) <> "\n")
+      // Counted as lost (each round: `state` is gone from the first).
+      wait_until(fn() { gen(r) > before }, 300)
+      redis_mock.set_fault(r.mock, "none")
+    })
+  assert string.contains(why, "superseded")
+  assert state_gone(r)
+  let assert Ok(redis.Null) =
+    redis.command(r.idx.client, ["GET", index.lock_key(r.api.ws_id)])
+  stop(r.api)
 }
 
 pub fn flushdb_rebuild_and_orphans_test() {
@@ -716,12 +1069,11 @@ pub fn flushdb_rebuild_and_orphans_test() {
   let #(status, _) = api.rest(Post, "/index/rebuild", None)
   assert status == 409
   let assert Ok(_) = redis.command(idx.client, ["DEL", lock])
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 pub fn assets_in_use_come_from_the_index_test() {
   let api = setup(Some("redisearch"))
-  let assert Some(mock) = api.mock
   let hash = "ab" <> string.repeat("0", 62)
   let assert Ok(_) =
     api.root.mkdir_p("workspaces/" <> api.ws_id <> "/assets/ab")
@@ -774,7 +1126,7 @@ pub fn assets_in_use_come_from_the_index_test() {
   assert status == 200
   let #(status, _) = api.rest(Delete, "/assets/" <> hash, None)
   assert status == 200
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 pub fn index_words_are_capped_test() {
@@ -818,7 +1170,6 @@ fn field_of(fields: List(String), name: String) -> Result(String, Nil) {
 /// deleted between the listing and its read is dropped, never indexed empty.
 pub fn reconcile_races_with_writes_test() {
   let api = setup(Some("redisearch"))
-  let assert Some(mock) = api.mock
   let assert Some(idx) = api.index
   seed(api)
   wait_ready(api, api.ws_id)
@@ -868,7 +1219,7 @@ pub fn reconcile_races_with_writes_test() {
   let #(_, answer) = api.rest(Get, "/docs?recursive=false", None)
   assert !string.contains(answer, "vanish.md")
   assert string.contains(answer, "late.md")
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 pub fn one_refused_document_does_not_stop_the_rest_test() {
@@ -886,13 +1237,12 @@ pub fn one_refused_document_does_not_stop_the_rest_test() {
   redis_mock.set_fault(mock, "none")
   let #(_, answer) = api.rest(Get, "/search?q=lucky", None)
   assert paths(answer, "hits") == ["good.md"]
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 /// A build that cannot run is not started again by every request.
 pub fn failed_builds_cool_down_test() {
   let api = setup(Some("redisearch"))
-  let assert Some(mock) = api.mock
   let assert Some(idx) = api.index
   seed(api)
   let lock = index.lock_key(api.ws_id)
@@ -921,7 +1271,7 @@ pub fn failed_builds_cool_down_test() {
     )
   let slow = index.Index(..idx, reconcile_ms: 3_600_000)
   let assert Ok(None) = reconcile.run_periodic(slow, ws)
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 /// A deleted workspace's text does not stay in Redis.
@@ -954,7 +1304,7 @@ pub fn deleted_workspaces_leave_redis_test() {
   assert theirs() != []
   reconcile.sweep(idx, fn(_) { Error(Nil) })
   assert theirs() == []
-  redis_mock.stop(mock)
+  stop(api)
 }
 
 /// The client never shows its password, survives garbage and comes back
@@ -979,7 +1329,65 @@ pub fn the_client_keeps_secrets_and_recovers_test() {
   assert worker(idx.client) != before
   wait_until(fn() { index.ready(idx, api.ws_id) == Ok(False) }, 300)
   wait_hits(api, "quick", ["quick-brown-fox.md", "notes/daily/monday.md"], 300)
-  redis_mock.stop(mock)
+  stop(api)
+}
+
+/// A client a test leaves behind keeps reconnecting to its old port, and a
+/// later test's server may get that port.  With the same password, the old
+/// client (restarted, so it rebuilds every workspace it finds) talks to the
+/// new server and drops the new test's `state`; with a password of its own
+/// (as `setup` and `support.with_index` give each server) it never does.
+pub fn a_client_left_behind_cannot_reach_a_later_server_test() {
+  let state = "kozo:idx:v1:ws_LATER:state"
+  let try = fn(new_password) {
+    let old = redis_mock.start("plain", Some("pw-old"))
+    let port = redis_mock.port(old)
+    let settings = fn(password) {
+      redis.Settings(
+        "127.0.0.1",
+        port,
+        False,
+        Some("default"),
+        Some(password),
+        0,
+      )
+    }
+    let assert Ok(left) = redis.start(settings("pw-old"))
+    wait_until(
+      fn() { redis.command(left, ["PING"]) == Ok(redis.Simple("PONG")) },
+      300,
+    )
+    // Its test ends without stopping it.  A later test's server gets the
+    // port and holds that test's index.
+    redis_mock.stop(old)
+    let new = redis_mock.start_on("plain", Some(new_password), port)
+    let assert Ok(own) = redis.start(settings(new_password))
+    wait_until(
+      fn() { redis.command(own, ["PING"]) == Ok(redis.Simple("PONG")) },
+      300,
+    )
+    let assert Ok(_) = redis.command(own, ["SET", state, "ready"])
+    let assert Ok(_) =
+      redis.command(own, ["SADD", index.workspaces_key, "ws_LATER"])
+    // The client left behind is restarted: once connected, it rebuilds
+    // every workspace the server lists.
+    kill_worker(left)
+    #(left, own, new)
+  }
+  // The same password: the client left behind finds the new server.
+  let #(left, own, new) = try("pw-old")
+  wait_until(fn() { redis.command(own, ["GET", state]) == Ok(redis.Null) }, 600)
+  redis.stop(left)
+  redis.stop(own)
+  redis_mock.stop(new)
+  // A password of its own: refused, it never reaches it (its retries back
+  // off to 5 s: 6 s cover one).
+  let #(left, own, new) = try("pw-new")
+  process.sleep(6000)
+  assert redis.command(own, ["GET", state]) == Ok(redis.Bulk("ready"))
+  redis.stop(left)
+  redis.stop(own)
+  redis_mock.stop(new)
 }
 
 @external(erlang, "kozo_index_test_ffi", "status_text")
