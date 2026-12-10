@@ -75,18 +75,8 @@ pub fn is_safe(name: String) -> Bool {
   && name != ""
 }
 
-/// The files of an archive as `#(name, bytes)`, directories left out.
-/// One unsafe name refuses the whole archive: nothing of it is trusted then.
-pub fn read(
-  archive: BitArray,
-  limits: Limits,
-) -> Result(List(#(String, BitArray)), ZipError) {
-  use checked <- result.map(open(archive, limits))
-  list.map(checked.files, fn(file) { #(file.name, contents(file)) })
-}
-
-/// An archive every file of which has been read once and found whole: what
-/// `read` answers, without holding every file's bytes at once.
+/// An archive every file of which has been read once and found whole,
+/// without holding every file's bytes at once.
 pub opaque type Checked {
   Checked(files: List(File))
 }
@@ -96,8 +86,9 @@ pub opaque type File {
   File(name: String, archive: BitArray, entry: Entry, size: Int)
 }
 
-/// Check an archive as `read` does (the same errors for the same archive),
-/// keeping only where each file is.
+/// Check an archive, keeping only where each file is: directories are left
+/// out, and one unsafe name refuses the whole archive (nothing of it is
+/// trusted then).
 pub fn open(archive: BitArray, limits: Limits) -> Result(Checked, ZipError) {
   use entries <- result.try(
     zip_entries(archive, limits.max_entries)

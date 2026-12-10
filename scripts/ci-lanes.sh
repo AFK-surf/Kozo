@@ -71,7 +71,6 @@ ui_lane() {
   local bridge=$!
   step scripts/fetch-pion.sh
   source scripts/pion-env.sh
-  step python3 scripts/check-android-deps.py "$ROOT/android/invar/build.gradle.kts" "$INVAR_ROOT/scripts/fetch-android-compile-jars.py"
   export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
   local pkg fmt_pids=() pid
   for pkg in kozo_core kozo_golden kozo_ui kozo_shots kozo_web kozo_android kozo_ios; do

@@ -1,7 +1,7 @@
 %% The checks behind `kozo smoke`.  Each one asserts by matching, so any
 %% deviation crashes the check's process and is reported with its stack.
 -module(kozo_smoke).
--export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0, sftp_server/0, stop_sftp_server/1]).
+-export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0, zlib/0]).
 
 %% ssh key callbacks: keys stay in memory, as the instance SSH key does.
 -behaviour(ssh_server_key_api).
@@ -41,23 +41,23 @@ timed(Check) ->
         end,
     {erlang:monotonic_time(millisecond) - Start, Outcome}.
 
+%% What the product uses: SHA-256 (revs, hashes; one-shot and streamed),
+%% SHA-1 (the index's keys), HMAC-SHA256 (tokens, SigV4) and random bytes.
 crypto() ->
     {ok, _} = application:ensure_all_started(crypto),
-    Message = crypto:strong_rand_bytes(4096),
-    {Public, Private} = crypto:generate_key(eddsa, ed25519),
-    Signature = crypto:sign(eddsa, none, Message, [Private, ed25519]),
-    64 = byte_size(Signature),
-    true = crypto:verify(eddsa, none, Message, Signature, [Public, ed25519]),
-    false = crypto:verify(eddsa, none, <<Message/binary, 0>>, Signature, [Public, ed25519]),
-    Key = crypto:strong_rand_bytes(32),
-    Iv = crypto:strong_rand_bytes(12),
-    Aad = <<"workspace">>,
-    {Cipher, Tag} =
-        crypto:crypto_one_time_aead(aes_256_gcm, Key, Iv, Message, Aad, true),
-    Message = crypto:crypto_one_time_aead(aes_256_gcm, Key, Iv, Cipher, Aad, Tag, false),
-    error = crypto:crypto_one_time_aead(aes_256_gcm, Key, Iv, Cipher, <<"other">>, Tag, false),
+    <<16#ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad:256>> =
+        crypto:hash(sha256, <<"abc">>),
+    <<16#a9993e364706816aba3e25717850c26c9cd0d89d:160>> = crypto:hash(sha, <<"abc">>),
+    %% RFC 4231, test case 2.
+    <<16#5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843:256>> =
+        crypto:mac(hmac, sha256, <<"Jefe">>, <<"what do ya want for nothing?">>),
+    Body = crypto:strong_rand_bytes(300000),
+    {A, B} = split_binary(Body, 123456),
+    Streamed = crypto:hash_final(crypto:hash_update(crypto:hash_update(crypto:hash_init(sha256), A), B)),
+    Streamed = crypto:hash(sha256, Body),
+    true = crypto:strong_rand_bytes(32) =/= crypto:strong_rand_bytes(32),
     [{_, _, OpenSsl}] = crypto:info_lib(),
-    {ok, text("ed25519 sign/verify, aes-256-gcm seal/open (~ts)", [OpenSsl])}.
+    {ok, text("sha256 (one-shot, streamed), sha1, hmac-sha256 vectors, random bytes (~ts)", [OpenSsl])}.
 
 ssh_sftp() ->
     %% The refused connections below are reported at info level.
@@ -110,27 +110,6 @@ ssh_sftp(Root) ->
     ok = ssh:stop_daemon(Daemon),
     {ok, <<"ed25519 auth, host pinning, write/pread/rename/list/delete over ssh:daemon">>}.
 
-%% An SFTP server for the control-plane check: {Server, Port, HostFingerprint,
-%% ClientPrivateKey}.
-sftp_server() ->
-    ok = logger:set_primary_config(level, warning),
-    {ok, _} = application:ensure_all_started(ssh),
-    Root = scratch_dir(),
-    [HostKey, UserKey] = [public_key:generate_key({namedCurve, ed25519}) || _ <- [1, 2]],
-    {ok, Daemon} = ssh:daemon(?LOOPBACK, 0, [
-        {key_cb, {?MODULE, [{host, HostKey}, {authorized, public(UserKey)}]}},
-        {auth_methods, "publickey"},
-        {subsystems, [ssh_sftpd:subsystem_spec([{root, Root}])]}
-    ]),
-    {ok, Info} = ssh:daemon_info(Daemon),
-    Fp = list_to_binary(ssh:hostkey_fingerprint(sha256, public(HostKey))),
-    {{Daemon, Root}, proplists:get_value(port, Info), Fp, UserKey}.
-
-stop_sftp_server({Daemon, Root}) ->
-    ok = ssh:stop_daemon(Daemon),
-    _ = file:del_dir_r(Root),
-    nil.
-
 ssl() ->
     {ok, _} = application:ensure_all_started(ssl),
     ok = public_key:cacerts_load(),
@@ -160,6 +139,26 @@ ssl() ->
     ok = ssl:close(Socket),
     {ok, text("~b system CAs loaded, verified TLS 1.3 loopback, unknown CA rejected",
               [length(SystemCas)])}.
+
+%% ZIP import's raw inflate (`safeInflate`, window -15) and export's `zip`.
+zlib() ->
+    Data = iolist_to_binary([[<<"# Paper and ink\n\n">>, crypto:strong_rand_bytes(4), <<"\n">>]
+                             || _ <- lists:seq(1, 4000)]),
+    Z = zlib:open(),
+    ok = zlib:deflateInit(Z, default, deflated, -15, 8, default),
+    Deflated = iolist_to_binary(zlib:deflate(Z, Data, finish)),
+    ok = zlib:deflateEnd(Z),
+    true = byte_size(Deflated) < byte_size(Data),
+    ok = zlib:inflateInit(Z, -15),
+    Data = inflate_all(Z, zlib:safeInflate(Z, Deflated), []),
+    ok = zlib:close(Z),
+    {ok, {_, Zip}} = zip:create("smoke.zip", [{"a.md", Data}], [memory]),
+    {ok, [{"a.md", Data}]} = zip:unzip(Zip, [memory]),
+    {ok, text("raw deflate ~b -> ~b B and safeInflate back, zip create/unzip in memory",
+              [byte_size(Data), byte_size(Deflated)])}.
+
+inflate_all(Z, {continue, Out}, Acc) -> inflate_all(Z, zlib:safeInflate(Z, []), [Acc, Out]);
+inflate_all(_, {finished, Out}, Acc) -> iolist_to_binary([Acc, Out]).
 
 echo_server(Listen) ->
     {ok, Accepted} = ssl:transport_accept(Listen, ?TIMEOUT),

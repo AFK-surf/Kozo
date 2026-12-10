@@ -41,7 +41,7 @@ Open <http://127.0.0.1:8080> and sign in with the password Kozo generated on its
 KOZO_PASSWORD='a long passphrase' ./kozo serve
 ```
 
-`./kozo version` prints the version and `./kozo smoke` checks the executable on this machine (crypto, SSH/SFTP, TLS, S3 SigV4, documents). SIGTERM stops it with status 0. Put TLS in front with any reverse proxy and set `KOZO_PUBLIC_URL` to the address browsers use.
+`./kozo version` prints the version and `./kozo smoke` checks the executable's OTP subsystems on this machine (crypto, SSH/SFTP, TLS, zlib). SIGTERM stops it with status 0. Put TLS in front with any reverse proxy and set `KOZO_PUBLIC_URL` to the address browsers use.
 
 **On Cloudflare Workers.** The same server also runs on your Cloudflare account, its storage an R2 bucket (`KOZO_STORAGE=r2://`) and one instance per continent in a Durable Object; it needs only Node.js and `npm`, no Gleam, OTP or beamc. Download `kozo-workers.tar.gz` from the same Releases page and follow its `README.md` (in the repository: `workers/release/README.md`; the full guide is `docs/workers-deploy.md`).
 

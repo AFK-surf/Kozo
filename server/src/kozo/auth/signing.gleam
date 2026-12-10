@@ -4,16 +4,16 @@
 //// start (and replica) reads it back, so tokens survive restarts and work
 //// on every replica.
 ////
-//// Two replicas starting together on an empty storage may both generate a
-//// key; each re-reads after writing and the file's last writer wins.  A
-//// token signed with the losing key names an unknown `kid` on the other
-//// replica, which then reloads the file (at most every few seconds); if the
-//// key is still unknown the token is refused and the browser refreshes it.
+//// A start holds the one key it read (or wrote and read back) for its whole
+//// life.  Replicas started together on an empty storage may each write a key
+//// before either reads the other's: a replica whose read came before the
+//// last write keeps its own key until it restarts, and the replicas refuse
+//// each other's access tokens (the browser refreshes them) and OAuth states.
+//// Start one replica first on a new storage.
 
 import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
-import gleam/erlang/process
 import gleam/json
 import gleam/option.{None, Some}
 import gleam/result
@@ -25,10 +25,8 @@ import kozo/store/id
 pub const key_path = ".kozo/signing_key.json"
 
 pub opaque type Keyring {
-  Keyring(kid: String, key: BitArray, known: Known, control: Control)
+  Keyring(kid: String, key: BitArray)
 }
-
-type Known
 
 pub fn load_or_create(c: Control) -> Result(Keyring, StorageError) {
   use found <- result.try(read_file(c))
@@ -48,14 +46,11 @@ pub fn load_or_create(c: Control) -> Result(Keyring, StorageError) {
       ))
       // Another replica may have written at the same moment: use what
       // the storage holds now.
-      process.sleep(50)
       use again <- result.map(read_file(c))
       option.unwrap(again, #(kid, key))
     }
   })
-  let known = new_known()
-  remember(known, kid, key)
-  Keyring(kid:, key:, known:, control: c)
+  Keyring(kid:, key:)
 }
 
 fn read_file(
@@ -69,7 +64,6 @@ fn read_file(
       Error(_) -> decode.failure(#(kid, <<>>), "base64 key")
     }
   }
-  // Uncached: this must see other replicas' writes.
   case c |> control.storage |> fn(s) { s.read_all(key_path) } {
     Ok(bytes) ->
       json.parse_bits(bytes, decoder)
@@ -93,10 +87,9 @@ pub fn sign(ring: Keyring, payload: String) -> String {
 /// The payload of a token this instance signed.
 pub fn verify(ring: Keyring, token: String) -> Result(String, Nil) {
   case string.split(token, ".") {
-    [kid, payload, mac] -> {
-      use key <- result.try(key_for(ring, kid))
+    [kid, payload, mac] if kid == ring.kid -> {
       let body = kid <> "." <> payload
-      let expected = b64(crypto.hmac(<<body:utf8>>, crypto.Sha256, key))
+      let expected = b64(crypto.hmac(<<body:utf8>>, crypto.Sha256, ring.key))
       case crypto.secure_compare(<<expected:utf8>>, <<mac:utf8>>) {
         False -> Error(Nil)
         True ->
@@ -108,40 +101,6 @@ pub fn verify(ring: Keyring, token: String) -> Result(String, Nil) {
   }
 }
 
-fn key_for(ring: Keyring, kid: String) -> Result(BitArray, Nil) {
-  case lookup(ring.known, kid) {
-    Ok(key) -> Ok(key)
-    Error(_) ->
-      case may_reload(ring.known) {
-        False -> Error(Nil)
-        True ->
-          case read_file(ring.control) {
-            Ok(Some(#(k, key))) -> {
-              remember(ring.known, k, key)
-              case k == kid {
-                True -> Ok(key)
-                False -> Error(Nil)
-              }
-            }
-            _ -> Error(Nil)
-          }
-      }
-  }
-}
-
 fn b64(bits: BitArray) -> String {
   bit_array.base64_url_encode(bits, False)
 }
-
-@external(erlang, "kozo_signing_ffi", "new_known")
-fn new_known() -> Known
-
-@external(erlang, "kozo_signing_ffi", "remember")
-fn remember(known: Known, kid: String, key: BitArray) -> Nil
-
-@external(erlang, "kozo_signing_ffi", "lookup")
-fn lookup(known: Known, kid: String) -> Result(BitArray, Nil)
-
-/// True at most once every few seconds.
-@external(erlang, "kozo_signing_ffi", "may_reload")
-fn may_reload(known: Known) -> Bool

@@ -11,6 +11,7 @@ import kozo/media/transfer
 import kozo/media/zip
 import kozo/media_fixtures as fx
 import kozo/mem_storage.{type Tree}
+import kozo/support
 
 fn world() -> #(Tree, Workspace) {
   let #(tree, storage) = mem_storage.new()
@@ -78,8 +79,8 @@ pub fn zip_round_trips_names_in_any_script_test() {
   let assert Ok(archive) = zip.create(files)
   // Deflated: ten thousand zero bytes take far less.
   assert bit_array.byte_size(archive) < 2000
-  assert zip.read(archive, zip.default_limits) == Ok(files)
-  assert zip.read(stored_zip("a.md", <<"hi":utf8>>, 2), zip.default_limits)
+  assert support.unzip(archive, zip.default_limits) == Ok(files)
+  assert support.unzip(stored_zip("a.md", <<"hi":utf8>>, 2), zip.default_limits)
     == Ok([#("a.md", <<"hi":utf8>>)])
 }
 
@@ -90,7 +91,7 @@ pub fn zip_refuses_paths_that_leave_the_archive_test() {
     "a\\..\\b.md", "..",
   ])
   assert !zip.is_safe(name)
-  assert zip.read(stored_zip(name, <<"x":utf8>>, 1), zip.default_limits)
+  assert support.unzip(stored_zip(name, <<"x":utf8>>, 1), zip.default_limits)
     == Error(zip.UnsafePath(name))
   // And nothing of such an archive is imported.
   let #(tree, ws) = world()
@@ -104,24 +105,27 @@ pub fn zip_stops_at_its_limits_test() {
   let limits = zip.Limits(max_entries: 2, max_total_bytes: 1000)
   // Honest and too large: refused from the directory alone.
   let assert Ok(big) = zip.create([#("a.bin", <<0:size(16_000)>>)])
-  assert zip.read(big, limits) == Error(zip.TooLarge)
+  assert support.unzip(big, limits) == Error(zip.TooLarge)
   // A member that claims 10 bytes and inflates to 2000: stopped while inflating.
   let assert Ok(honest) = zip.create([#("a.bin", <<0:size(16_000)>>)])
-  assert zip.read(lie_about_size(honest, 2000, 10), limits)
+  assert support.unzip(lie_about_size(honest, 2000, 10), limits)
     == Error(zip.TooLarge)
   // Two members that fit one by one but not together.
   let assert Ok(two) =
     zip.create([#("a", <<0:size(4800)>>), #("b", <<0:size(4800)>>)])
-  assert zip.read(lie_about_size(lie_about_size(two, 600, 1), 600, 1), limits)
+  assert support.unzip(
+      lie_about_size(lie_about_size(two, 600, 1), 600, 1),
+      limits,
+    )
     == Error(zip.TooLarge)
   let assert Ok(three) = zip.create([#("a", <<>>), #("b", <<>>), #("c", <<>>)])
-  assert zip.read(three, limits) == Error(zip.TooLarge)
+  assert support.unzip(three, limits) == Error(zip.TooLarge)
   let assert Error(zip.NotZip(_)) =
-    zip.read(<<"not a zip at all":utf8>>, limits)
-  let assert Error(zip.NotZip(_)) = zip.read(<<>>, limits)
+    support.unzip(<<"not a zip at all":utf8>>, limits)
+  let assert Error(zip.NotZip(_)) = support.unzip(<<>>, limits)
   // A flipped byte in the data fails the checksum.
   let assert Error(zip.Damaged("a.md")) =
-    zip.read(stored_zip("a.md", <<"hi":utf8>>, 2) |> flip(34), limits)
+    support.unzip(stored_zip("a.md", <<"hi":utf8>>, 2) |> flip(34), limits)
 }
 
 /// Replace the first little-endian 32-bit `size` in the archive's directory
@@ -248,14 +252,14 @@ pub fn exports_round_trip_through_import_test() {
 
   let assert Ok(one) = transfer.export_doc_zip(ws, doc.path)
   assert one.name == "带图.zip" && one.content_type == "application/zip"
-  assert zip.read(one.bytes, zip.default_limits)
+  assert support.unzip(one.bytes, zip.default_limits)
     == Ok([
       #("带图.md", <<doc.content:utf8>>),
       #(asset.path_of(a.hash, "png"), png),
     ])
 
   let assert Ok(all) = transfer.export_workspace_zip(ws)
-  let assert Ok(files) = zip.read(all.bytes, zip.default_limits)
+  let assert Ok(files) = support.unzip(all.bytes, zip.default_limits)
   // Documents at their paths and the assets they use: no trash, no orphans.
   assert list.map(files, fn(f) { f.0 })
     == ["notes/带图.md", "plain.md", asset.path_of(a.hash, "png")]

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Copy the one file scripts/build-server-beamc.sh built ALONE into an empty directory and
-# prove that HTTP, the embedded web app, crypto, ssh_sftp and ssl work in it, then run the
+# prove that HTTP, the embedded web app, crypto, ssh_sftp, ssl and zlib work in it, then run the
 # end-to-end walk (scripts/e2e-single-file.py) over local://, ssh:// and s3://.
 #
 # It runs with an empty environment and a PATH without Erlang, and the engine it reports
@@ -57,13 +57,13 @@ for run in $(seq 1 100); do
 done
 echo "PASS kozo $version, 100 of 100 starts with nothing else on stdout or stderr"
 
-# crypto, ssh_sftp, ssl, the stateless control plane and documents over OtpSsh
+# The OTP subsystems an AOT build is most likely to break: crypto, ssh_sftp, ssl, zlib
 # perl's alarm is the portable `timeout` (macOS has none).
 (cd "$ISOLATED" && "${native[@]}" perl -e 'alarm shift; exec @ARGV or die' 60 ./kozo smoke) | tee "$WORK/smoke.log"
 if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$EXE")" "$WORK/smoke.log"; then
   fail "the checks did not run in the isolated executable"
 fi
-if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 6 ]; then fail "expected 6 passing checks"; fi
+if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 4 ]; then fail "expected 4 passing checks"; fi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"

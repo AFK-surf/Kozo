@@ -1,4 +1,4 @@
-%% A loopback S3 for `kozo smoke` and the tests: path-style requests on
+%% A loopback S3 for the tests: path-style requests on
 %% 127.0.0.1, objects in memory, and every request's AWS SigV4 signature
 %% checked from the raw request with its own canonicalisation (not
 %% kozo/storage/s3_sigv4's), so a client signing wrongly is refused with
