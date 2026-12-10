@@ -11,7 +11,7 @@ name: ios-testflight
 #
 # A release, not CI: never on pull requests or branch pushes, AFK-surf/Kozo's main alone (no other branch's code reaches
 # the signing secrets), one at a time and never cancelled midway (an upload half done), checked by
-# scripts/ci-policy/kozo_rules.py instead of the Pion CI linter.
+# scripts/ci-policy/kozo_rules.py and the org gate instead of the 3-minute Pion profile.
 
 on:
   workflow_dispatch:
@@ -49,6 +49,9 @@ jobs:
       IOS_BUNDLE_ID: ${{ vars.IOS_BUNDLE_ID || 'surf.afk.kozo' }}
       IOS_TESTFLIGHT_WAIT: ${{ inputs.wait && '1' || '0' }}
     steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
@@ -87,3 +90,12 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_PRIVATE_KEY_B64: ${{ secrets.ASC_PRIVATE_KEY_B64 }}
         run: scripts/ios-testflight.sh --app dist/ios-iphoneos/Kozo.app --out dist/ios-testflight
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job testflight duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::testflight took ${ELAPSED}s (a release, run by hand)"
+          fi

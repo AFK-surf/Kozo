@@ -9,6 +9,7 @@ RELEASE = ".github/workflows/release.yml"
 DEPLOY = ".github/workflows/deploy.yml"
 TESTFLIGHT = ".github/workflows/ios-testflight.yml"
 LANES = "scripts/ci-lanes.sh"
+LINTER = "scripts/ci-policy/pion-check-ci-policy.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
 PION = "scripts/pion-env.sh"
@@ -19,7 +20,7 @@ IOS = "ui/packages/kozo_ios/pion.toml"
 AGENTS = "AGENTS.md"
 OPS = "server/src/kozo/ops.gleam"
 SERVICE = "server/src/kozo/doc/service.gleam"
-FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, LANES, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
+FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
 # The only server modules that may walk a whole workspace (`service.scan_all`): its
 # definition, the index's build/reconciliation, and the whole-workspace export.
 SCAN_ALLOWED = {SERVICE, "server/src/kozo/index/reconcile.gleam", "server/src/kozo/media/transfer.gleam"}
@@ -93,8 +94,38 @@ def check(files):
     need("cancel-in-progress: false" in tf, f"{TESTFLIGHT}: never cancel an upload in progress")
     need(re.findall(r"^    runs-on: *(\S+)", tf, re.M) == ["macos-latest"], f"{TESTFLIGHT}: runs on macos-latest")
     need("scripts/ios-testflight.sh" in tf, f"{TESTFLIGHT}: uploads with scripts/ios-testflight.sh")
+    need(re.findall(r"timeout-minutes: *(\S+)", tf) == ["60"], f"{TESTFLIGHT}: timeout-minutes must be 60")
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)
-    need(jobs == ["ci"], f"ci.yml must have the single job `ci`, found {jobs}")
+    need(jobs == ["ci-policy", "ci"], f"ci.yml must have the `ci-policy` gate and the single job `ci`, found {jobs}")
+    # `ci-policy` only calls the org-wide linter, at the AFK-surf/pion revision the vendored copy
+    # (what scripts/check-ci-policy.sh runs locally) and every setup-pion come from, with the same arguments.
+    policy = re.search(
+        r"^  ci-policy:\n    uses: AFK-surf/pion/\.github/workflows/reusable-ci-policy\.yml@([0-9a-f]{40})\n"
+        r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 60\n      forbid-pr-cache-save: true\n"
+        r"      allow-notarize-timeouts: release\.yml:web release\.yml:build release\.yml:android\n\n",
+        ci, re.M)
+    need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 60, "
+         "forbid-pr-cache-save: true and the release jobs' notarize timeouts")
+    if policy:
+        sha = policy.group(1)
+        need(policy.group(2) == sha, "ci.yml `ci-policy`: policy-ref must equal the reusable workflow's sha")
+        need(f"AFK-surf/pion scripts/check-ci-policy.sh @ {sha} (MIT)" in files[LINTER],
+             f"{LINTER} must be vendored from the `ci-policy` sha {sha}")
+        for name in (CI, DEPLOY, RELEASE):
+            pins = set(re.findall(r"uses: AFK-surf/pion/\.github/actions/setup-pion@(\S+)", files[name]))
+            need(pins == {sha}, f"{name}: setup-pion must be pinned to the `ci-policy` sha {sha}, found {pins}")
+    # main runs keep the caches warm: never cancelled, and the only writers of source-keyed caches.
+    need("  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" in ci,
+         "ci.yml must never cancel runs on main")
+    need(re.findall(r"^\s+mode: save\n", ci, re.M) == ["          mode: save\n"] and "save-on-pr" not in ci,
+         "ci.yml: setup-pion saves once, from main only (no save-on-pr)")
+    for name in (DEPLOY, RELEASE):
+        need("mode: save" not in files[name]
+             and not re.search(r"actions/cache(/save)?@\S+.*\n\s+with:\n\s+path: ~/\.cache/kozo/cas\n", files[name]),
+             f"{name}: restores the Pion CAS only (ci.yml on main is its only writer)")
+    server_save = block(ci, "      - name: Save Gleam packages, Gleam build and beamc objects\n", "\n\n")
+    need("        if: github.ref == 'refs/heads/main' && " in server_save,
+         "ci.yml: the source-keyed server build cache is saved from main only")
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
     need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "timeout-minutes must be 3")
     need("continue-on-error" not in ci, "no continue-on-error")
@@ -164,6 +195,20 @@ def load(root):
 def self_test(files):
     mutations = [
         ("second job", CI, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("ci-policy unpinned", CI, "reusable-ci-policy.yml@", "reusable-ci-policy.yml@main #"),
+        ("ci-policy ref drift", CI, "      policy-ref: ", "      policy-ref: 0"),
+        ("ci-policy allows PR cache saves", CI, "forbid-pr-cache-save: true", "forbid-pr-cache-save: false"),
+        ("ci-policy timeout raised", CI, "      max-timeout: 60\n", "      max-timeout: 90\n"),
+        ("setup-pion drift", DEPLOY, "setup-pion@", "setup-pion@main #"),
+        ("setup-pion drift in release", RELEASE, "setup-pion@", "setup-pion@main #"),
+        ("vendored linter drift", LINTER, " @ ", " @ x"),
+        ("main runs cancelled", CI, "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", "cancel-in-progress: true"),
+        ("Pion CAS saved from pull requests", CI, "          mode: save\n", "          mode: save\n          save-on-pr: true\n"),
+        ("server cache saved from pull requests", CI, "        if: github.ref == 'refs/heads/main' && steps.server-build", "        if: steps.server-build"),
+        ("deploy writes the Pion CAS", DEPLOY, "          mode: restore\n", "          mode: save\n"),
+        ("deploy saves the Pion CAS by hand", DEPLOY, None,
+         "\n      - uses: actions/cache/save@x # v4\n        with:\n          path: ~/.cache/kozo/cas\n          key: k\n"),
+        ("testflight timeout raised", TESTFLIGHT, "timeout-minutes: 60", "timeout-minutes: 90"),
         ("deploy on pull requests", DEPLOY, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
         ("deploy from any branch", DEPLOY, "    branches: [main]\n", "    branches: ['**']\n"),
         ("deploy from forks", DEPLOY, "    if: github.repository == 'AFK-surf/Kozo'\n", ""),
