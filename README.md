@@ -88,9 +88,9 @@ export KOZO_SSH_HOST_KEY_FP=SHA256:...                     # pinned: a different
 
 Writes are atomic on every backend (`posix-rename@openssh.com` over SFTP where the server offers it).
 
-## Search and the Redis index (optional)
+## Search, the Redis index and live events between instances (optional)
 
-The storage above is the only source of truth. Full-text search and listing a whole workspace come from an optional index in Redis, derived from the storage and never the other way round: set `KOZO_REDIS_URL` and Kozo keeps it up to date after every change (best effort: a Redis that is down, slow or failing never fails or delays a write), builds it from the storage on first use (and again after a `FLUSHDB` or lost updates), and reconciles it with the storage every `KOZO_REDIS_RECONCILE_SECONDS`, dropping what was deleted behind Kozo's back.
+The storage above is the only source of truth. Full-text search and listing a whole workspace come from an optional index in Redis, derived from the storage and never the other way round: set `KOZO_REDIS_URL` and Kozo keeps it up to date after every change (best effort: a Redis that is down, slow or failing never fails or delays a write), builds it from the storage on first use (and again after a `FLUSHDB` or lost updates), and reconciles it with the storage every `KOZO_REDIS_RECONCILE_SECONDS` (not on Workers, which has no periodic reconciliation), dropping what was deleted behind Kozo's back. The same Redis also relays live events between instances: with several replicas (or Workers objects on several continents) a change made on one reaches the editors and listings open on every other; without it each instance pushes only its own events, and the others see a change on their next reload. Neither the index nor the relay is a source of truth: an event is not replayed on another instance, where a reconnecting client resyncs.
 
 ```sh
 # Upstash Redis (TLS; Redis Search with SEARCH.*)
@@ -177,7 +177,7 @@ All configuration is environment variables, read once at start.
 | `KOZO_S3_REGION` | `AWS_REGION`, `AWS_DEFAULT_REGION`, else `auto` with an endpoint, `us-east-1` without | the SigV4 signing region |
 | `KOZO_S3_PATH_STYLE` | `true` with an endpoint or a bucket name with a `.`, else `false` | `https://endpoint/bucket/key` instead of `https://bucket.endpoint/key` |
 | `KOZO_S3_PART_SIZE` | `8388608` (8 MiB) | uploads up to this size are one `PUT`; larger ones are multipart in parts of this size (at least 5 MiB) |
-| `KOZO_REDIS_URL` | — | the optional index: `redis://[user:password@]host[:port][/db]`, or `rediss://` for TLS (Upstash: `rediss://default:<password>@<name>.upstash.io:6379`); without it search answers 503 |
+| `KOZO_REDIS_URL` | — | the optional index and relay of live events between instances: `redis://[user:password@]host[:port][/db]`, or `rediss://` for TLS (Upstash: `rediss://default:<password>@<name>.upstash.io:6379`); without it search and recursive listings answer 503 |
 | `KOZO_REDIS_RECONCILE_SECONDS` | `3600` | how often every indexed workspace is reconciled with the storage; `0` only builds on first use and on `index.rebuild` |
 
 There are no signing-key or encryption-key variables: the instance signing key is created in `.kozo/signing_key.json` of the storage on first start.
