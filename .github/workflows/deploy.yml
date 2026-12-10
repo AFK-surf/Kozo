@@ -41,7 +41,7 @@ env:
 jobs:
   deploy:
     if: github.repository == 'AFK-surf/Kozo'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Record job start
@@ -57,7 +57,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/.setup-beam
-          key: beam-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
+          key: beam-v2-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
 
       - name: Install OTP, Gleam and rebar3 (cache miss only)
         if: steps.beam.outputs.cache-hit != 'true'
@@ -121,7 +121,7 @@ jobs:
 
       # The same keys as ci.yml's setup-pion restore; ci.yml on main is the only writer.
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}

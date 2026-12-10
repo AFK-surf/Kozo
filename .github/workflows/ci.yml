@@ -26,15 +26,15 @@ jobs:
   # ios-testflight's 60 and the release jobs' tag/manual timeouts are allowed; scripts/check-ci-policy.sh
   # and kozo_rules.py still hold ci.yml (and release.yml's PR/branch path) to 3 minutes.
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
     with:
-      policy-ref: 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+      policy-ref: d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
       max-timeout: 60
       forbid-pr-cache-save: true
       allow-notarize-timeouts: release.yml:web release.yml:build release.yml:workers release.yml:android
 
   ci:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 3
     steps:
       - name: Record job start
@@ -55,7 +55,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/.setup-beam
-          key: beam-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
+          key: beam-v2-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
 
       - name: Install OTP, Gleam and rebar3 (cache miss only)
         if: steps.beam.outputs.cache-hit != 'true'
@@ -129,7 +129,7 @@ jobs:
       # pinned PION_REV as pion-id instead of hashing pionc. One snapshot per lock state per UTC
       # day, saved from main only (the save step below); ssa/ is kept for the wasm32 web build.
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -225,7 +225,7 @@ jobs:
           key: ${{ steps.server-build.outputs.cache-primary-key }}
 
       - name: Save Pion CAS and git dependency cache (main only, within the job time budget)
-        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
         with:
           mode: save
 

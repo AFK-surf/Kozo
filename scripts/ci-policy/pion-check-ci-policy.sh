@@ -1,5 +1,5 @@
 #!/bin/sh
-# Vendored verbatim from AFK-surf/pion scripts/check-ci-policy.sh @ 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf (MIT).
+# Vendored verbatim from AFK-surf/pion scripts/check-ci-policy.sh @ d2e6b5223e74792f3331d3cae6abe74f84b6fb1b (MIT).
 # Static CI policy linter for Pion ecosystem GitHub Actions workflows.
 # Zero external dependencies (POSIX sh + Python 3 standard library; no PyYAML).
 #
@@ -11,7 +11,11 @@
 # Defaults are the Pion profile (`timeout-minutes <= 3`, JOB_START_EPOCH + `CI duration > 60s` timing).
 # Other org repositories keep every org-wide hard rule but may pass `--max-timeout 5 --no-require-timing`.
 # Org-wide rules: [timeout] [no-shard] [cache-warm] [cache-negation] [shell-wait] [concurrency]
-# [concurrency-main] [macos-image-version] [empty-env-image-version]; opt-in: [pr-cache-save].
+# [concurrency-main] [macos-image-version] [empty-env-image-version] [cache-parity]; opt-in: [pr-cache-save].
+# [cache-parity] (repository-wide): every `setup-pion` `mode: restore` needs a job that saves the same
+# prefix/slot (else it is a dead restore), on a key-compatible runner. Today that means the same static
+# `runs-on` label set, because the current CAS key carries os/arch and the host C toolchain fingerprint;
+# it follows the upstream key derivation (`setup_pion_cache_compatible`), not a fixed org rule.
 set -eu
 
 exec python3 - "$@" <<'PYEOF'
@@ -1385,6 +1389,139 @@ def has_default_branch_guard(if_val, default_branch: str) -> bool:
     return any(re.fullmatch(g, a) for g in guards for a in atoms)
 
 
+# ---------------------------------------------------------------------------
+# [cache-parity]: every `setup-pion` restore must be able to hit what some job saves.
+# ---------------------------------------------------------------------------
+
+# Mirrors `.github/actions/setup-pion/action.yml` (`prefix` default) and `setup-pion-ci.py` `token()`.
+SETUP_PION_DEFAULT_PREFIX = "pion"
+SETUP_PION_TOKEN_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def is_setup_pion_uses(uses: str) -> bool:
+    return "/.github/actions/setup-pion@" in uses or uses.rstrip("/") == "./.github/actions/setup-pion"
+
+
+def setup_pion_token(val: str) -> str:
+    return SETUP_PION_TOKEN_RE.sub("-", val).strip("-") or "none"
+
+
+def setup_pion_input(w: dict, name: str, default: str):
+    """A setup-pion input as the action resolves it; None when it is an expression (not static)."""
+    raw = w.get(name)
+    val = "" if raw is None else str(raw).strip()
+    if "${{" in val:
+        return None
+    return setup_pion_token(val or default)
+
+
+def normalize_runs_on(val):
+    """A job's `runs-on` as a sorted label tuple; None when it cannot be resolved statically
+    (expressions, matrices, `group:`/`labels:` mappings, missing)."""
+    if isinstance(val, (str, int, float)):
+        labels = [str(val).strip()]
+    elif isinstance(val, list) and val and all(isinstance(v, (str, int, float)) for v in val):
+        labels = [str(v).strip() for v in val]
+    else:
+        return None
+    if any(not lab or "${{" in lab for lab in labels):
+        return None
+    return tuple(sorted(set(labels)))
+
+
+def show_runs_on(labels) -> str:
+    return labels[0] if len(labels) == 1 else "[" + ", ".join(labels) + "]"
+
+
+def setup_pion_cache_compatible(saver_runs_on, reader_runs_on) -> bool:
+    """Can a `setup-pion` restore on `reader_runs_on` hit a CAS entry saved on `saver_runs_on`?
+
+    This mirrors what `setup-pion-ci.py` (and `pionc cache key`) put into the CAS key TODAY:
+    `os_arch` plus `cc_abi` (the host C toolchain fingerprint), both of which only static runner
+    labels pin, so the answer is "the same normalized label set" (`ubuntu-latest` and `ubuntu-24.04`
+    resolve to different images and compilers over time). When the upstream key derivation drops or
+    narrows `cc_abi`, relax this function in the SAME pull request (e.g. to "same os/arch"); nothing
+    else in [cache-parity] depends on how the key is derived.
+    """
+    return saver_runs_on == reader_runs_on
+
+
+def collect_setup_pion_cache_users(job_loc: str, job_id: str, job: dict, steps):
+    """Return (restores, savers) of one job's `setup-pion` steps.
+
+    restores: (prefix, slot, runs_on) per static `mode: restore` step that no later `mode: save` (before
+    the next restore) saves. savers: (prefix, slot, runs_on) per restore that is saved. `mode: save`
+    reuses the keys the latest restore exported, so a save belongs to the restore before it. Any field
+    is None when it is not statically known (expressions); such entries never produce a finding.
+    """
+    runs_on = normalize_runs_on(job.get("runs-on"))
+    restores, savers = [], []
+    pending = None  # the latest restore not yet saved
+    for st in steps:
+        if not isinstance(st, dict) or not is_setup_pion_uses(str(st.get("uses") or "").strip()):
+            continue
+        w = st.get("with") if isinstance(st.get("with"), dict) else {}
+        mode = str(w.get("mode") or "").strip()
+        here = (
+            setup_pion_input(w, "prefix", SETUP_PION_DEFAULT_PREFIX),
+            setup_pion_input(w, "slot", job_id),
+            runs_on,
+        )
+        if "${{" in mode:
+            # Either mode at run time: it may save the pending restore or restore+save its own slot.
+            if pending is not None:
+                savers.append(pending)
+            savers.append(here)
+            pending = None
+        elif mode == "restore":
+            if pending is not None:
+                restores.append(pending)
+            pending = here
+        elif mode == "save" and pending is not None:
+            savers.append(pending)
+            pending = None
+    if pending is not None:
+        restores.append(pending)
+    return (
+        [(job_loc,) + r for r in restores if r[0] is not None and r[1] is not None],
+        [(job_loc,) + s for s in savers],
+    )
+
+
+def check_cache_parity(restores, savers):
+    errors = []
+    seen = set()
+    for loc, prefix, slot, runs_on in restores:
+        what = f"setup-pion slot '{slot}'" + ("" if prefix == SETUP_PION_DEFAULT_PREFIX else f" (prefix '{prefix}')")
+        matching = [
+            s for s in savers if (s[1] is None or s[1] == prefix) and (s[2] is None or s[2] == slot)
+        ]
+        if not matching:
+            msg = (
+                f"{loc}: [cache-parity] restores {what}, but no job in this repository saves it "
+                f"(a `mode: save` step after a `mode: restore` with the same prefix/slot): the restore can never "
+                f"hit; save that slot from a default-branch job on the same runner label, or drop the restore"
+            )
+        elif runs_on is None or any(s[3] is None for s in matching):
+            continue  # runner not statically known on one side: zero false positives
+        elif not any(setup_pion_cache_compatible(s[3], runs_on) for s in matching):
+            exact = [s for s in matching if s[1] == prefix and s[2] == slot] or matching
+            labels = sorted({show_runs_on(s[3]) for s in exact})
+            locs = ", ".join(sorted({s[0] for s in exact}))
+            msg = (
+                f"{loc}: [cache-parity] restores {what} on '{show_runs_on(runs_on)}', but it is saved only on "
+                f"{' / '.join(repr(lab) for lab in labels)} ({locs}): the current setup-pion CAS key carries os/arch "
+                f"and the host C toolchain fingerprint, so this restore can never hit; run it on the saver's "
+                f"runner label"
+            )
+        else:
+            continue
+        if msg not in seen:
+            seen.add(msg)
+            errors.append(msg)
+    return errors
+
+
 def check_workflow_file(
     wf_path: str,
     allow_legacy_shards: dict,
@@ -1393,7 +1530,10 @@ def check_workflow_file(
     max_timeout: int = 3,
     require_timing: bool = True,
     forbid_pr_cache_save: bool = False,
+    setup_pion_cache_users=None,
 ):
+    """Check one workflow file. `setup_pion_cache_users`, when a `(restores, savers)` pair of lists,
+    collects this file's `setup-pion` restores/savers for the repository-level [cache-parity] rule."""
     if allow_notarize_timeouts is None:
         allow_notarize_timeouts = set()
     errors = []
@@ -1518,6 +1658,11 @@ def check_workflow_file(
         if not isinstance(steps, list) or not steps:
             errors.append(f"{loc}: [timing] job has no steps")
             steps = []
+
+        if setup_pion_cache_users is not None:
+            job_restores, job_savers = collect_setup_pion_cache_users(loc, job_id, job, steps)
+            setup_pion_cache_users[0].extend(job_restores)
+            setup_pion_cache_users[1].extend(job_savers)
 
         # Rule (a): timeout-minutes
         tm_raw = job.get("timeout-minutes")
@@ -1659,6 +1804,38 @@ def check_workflow_file(
                         f"`actions/cache/restore` + `actions/cache/save` with "
                         f"`if: github.ref == 'refs/heads/{default_branch}'`"
                     )
+            if forbid_pr_cache_save and pr_active and is_setup_pion_uses(uses):
+                w = st.get("with") if isinstance(st.get("with"), dict) else {}
+                # Anything but an explicit false (an expression included) may save from PRs.
+                save_on_pr = str(w.get("save-on-pr") or "").strip().lower()
+                if (
+                    save_on_pr not in ("", "false", "0", "no", "off")
+                    and not has_default_branch_guard(st.get("if"), default_branch)
+                    and not has_default_branch_guard(job.get("if"), default_branch)
+                ):
+                    errors.append(
+                        f"{loc}: [pr-cache-save] step {idx} (`{uses}`) sets `save-on-pr: {w.get('save-on-pr')}`, "
+                        f"so pull_request runs save the Pion CAS/git caches (evicting default-branch caches); "
+                        f"drop `save-on-pr` or guard the step with `if: github.ref == 'refs/heads/{default_branch}'`"
+                    )
+            if forbid_pr_cache_save and pr_active and uses.startswith("msys2/setup-msys2@"):
+                w = st.get("with") if isinstance(st.get("with"), dict) else {}
+                # setup-msys2 defaults to `cache: true` and saves its pacman package cache from every
+                # run whose package set differs (one ~80-180 MB entry per PR ref); only an explicit
+                # false or a default-branch-guarded value keeps pull_request runs from saving.
+                cache_val = w.get("cache")
+                if (
+                    str(cache_val if cache_val is not None else "").strip().lower() != "false"
+                    and not has_default_branch_guard(cache_val, default_branch)
+                    and not has_default_branch_guard(st.get("if"), default_branch)
+                    and not has_default_branch_guard(job.get("if"), default_branch)
+                ):
+                    shown = "omitted (defaults to true)" if cache_val is None else f"`cache: {cache_val}`"
+                    errors.append(
+                        f"{loc}: [pr-cache-save] step {idx} (`{uses}`) has {shown}, so pull_request runs "
+                        f"save `msys2-pkgs-*` package caches per PR ref (evicting default-branch caches); "
+                        f"set `cache: false` or `cache: ${{{{ github.ref == 'refs/heads/{default_branch}' }}}}`"
+                    )
             run_text = st.get("run")
             if isinstance(run_text, str) and run_defines_env_image_version(strip_shell_comments(run_text)):
                 env_image_version_set = True
@@ -1716,6 +1893,7 @@ def check_repo(
         return [f"{wf_dir}: no .yml/.yaml workflow files found"]
     branch = default_branch or detect_default_branch(repo_root)
     all_errors = []
+    cache_users = ([], [])
     for wf in wf_files:
         all_errors.extend(
             check_workflow_file(
@@ -1726,8 +1904,10 @@ def check_repo(
                 max_timeout=max_timeout,
                 require_timing=require_timing,
                 forbid_pr_cache_save=forbid_pr_cache_save,
+                setup_pion_cache_users=cache_users,
             )
         )
+    all_errors.extend(check_cache_parity(*cache_users))
     return all_errors
 
 
@@ -2617,6 +2797,84 @@ jobs:
                 {"forbid_pr_cache_save": True},
             ),
         ]
+        setup_pion_step = (
+            "      - uses: AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567\n"
+            "        with:\n"
+            "          mode: save\n"
+        )
+        setup_pion_job = GOOD_SINGLE_JOB.replace(
+            "      - name: Check 60s duration target\n", setup_pion_step + "      - name: Check 60s duration target\n"
+        )
+        org_negatives += [
+            (
+                "pr-cache-save-setup-pion-save-on-pr",
+                "[pr-cache-save]",
+                setup_pion_job.replace("          mode: save\n", "          mode: save\n          save-on-pr: true\n"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-local-setup-pion-yes",
+                "[pr-cache-save]",
+                setup_pion_job.replace(
+                    "AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567", "./.github/actions/setup-pion"
+                ).replace("          mode: save\n", "          mode: save\n          save-on-pr: 'yes'\n"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-setup-pion-on",
+                "[pr-cache-save]",
+                setup_pion_job.replace("          mode: save\n", "          mode: save\n          save-on-pr: 'on'\n"),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-setup-pion-expr",
+                "[pr-cache-save]",
+                setup_pion_job.replace(
+                    "          mode: save\n", "          mode: save\n          save-on-pr: ${{ github.event_name == 'pull_request' }}\n"
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+            (
+                "pr-cache-save-setup-pion-or-guard",
+                "[pr-cache-save]",
+                setup_pion_job.replace(
+                    "          mode: save\n", "          mode: save\n          save-on-pr: '1'\n"
+                ).replace(
+                    setup_pion_step.splitlines()[0] + "\n",
+                    setup_pion_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main' || always()\n",
+                ),
+                {"forbid_pr_cache_save": True},
+            ),
+        ]
+        msys2_step = (
+            "      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2\n"
+            "        with:\n"
+            "          msystem: UCRT64\n"
+            "          update: false\n"
+            "          install: mingw-w64-ucrt-x86_64-gcc\n"
+        )
+        msys2_job = GOOD_SINGLE_JOB.replace(
+            "      - uses: actions/checkout@v4\n", "      - uses: actions/checkout@v4\n" + msys2_step
+        )
+
+        def msys2_cache(val):
+            return msys2_job.replace("          update: false\n", f"          update: false\n          cache: {val}\n")
+
+        org_negatives += [
+            ("pr-cache-save-msys2-default", "[pr-cache-save]", msys2_job, {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-true", "[pr-cache-save]", msys2_cache("true"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-quoted-true", "[pr-cache-save]", msys2_cache("'true'"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-or-guard", "[pr-cache-save]", msys2_cache(
+                "${{ github.ref == 'refs/heads/main' || github.event_name == 'pull_request' }}"
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-push-guard", "[pr-cache-save]", msys2_cache(
+                "${{ github.event_name == 'push' }}"
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-step-or-guard", "[pr-cache-save]", msys2_job.replace(
+                msys2_step.splitlines()[0] + "\n",
+                msys2_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main' || always()\n",
+            ), {"forbid_pr_cache_save": True}),
+        ]
         for case_name, expected_tag, body, kw in org_negatives:
             p = os.path.join(wf_dir, f"bad-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:
@@ -2701,6 +2959,45 @@ jobs:
                 "            ~/.cache/pion/cas\n            out/pionc\n", "            ~/.cargo/registry/index\n"
             ), {"forbid_pr_cache_save": True}),
         ]
+        org_positives += [
+            ("pr-cache-save-setup-pion-default", setup_pion_job, {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-false", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: false\n"
+            ), {"forbid_pr_cache_save": True}),
+            *[
+                (f"pr-cache-save-setup-pion-falsy-{v}", setup_pion_job.replace(
+                    "          mode: save\n", f"          mode: save\n          save-on-pr: '{v}'\n"
+                ), {"forbid_pr_cache_save": True})
+                for v in ("0", "no", "off")
+            ],
+            ("pr-cache-save-setup-pion-other-local-action", setup_pion_job.replace(
+                "AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567", "./.github/actions/setup-pion-foo"
+            ).replace("          mode: save\n", "          mode: save\n          save-on-pr: true\n"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-step-guard", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
+            ).replace(
+                setup_pion_step.splitlines()[0] + "\n",
+                setup_pion_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main'\n",
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-job-guard", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
+            ).replace(
+                "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    if: github.ref == 'refs/heads/main'\n"
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-setup-pion-flag-off", setup_pion_job.replace(
+                "          mode: save\n", "          mode: save\n          save-on-pr: true\n"
+            ), {}),
+            ("pr-cache-save-msys2-false", msys2_cache("false"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-false-comment", msys2_cache("false # no package cache"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-quoted-false", msys2_cache("'False'"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-main-expr", msys2_cache("${{ github.ref == 'refs/heads/main' }}"), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-step-guard", msys2_job.replace(
+                msys2_step.splitlines()[0] + "\n",
+                msys2_step.splitlines()[0] + "\n        if: github.ref == 'refs/heads/main'\n",
+            ), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-no-pr", msys2_job.replace("  pull_request:\n", ""), {"forbid_pr_cache_save": True}),
+            ("pr-cache-save-msys2-flag-off", msys2_job, {}),
+        ]
         for case_name, body, kw in org_positives:
             p = os.path.join(wf_dir, f"good-{case_name}.yml")
             with open(p, "w", encoding="utf-8") as f:
@@ -2743,11 +3040,142 @@ jobs:
                 print(f"SELF-TEST FAIL (main({argv}) returned {got}, want {want})", file=sys.stderr)
                 return 1
 
+        # 9. [cache-parity]: repository-wide setup-pion restore/save pairing across workflow files
+        sp_remote = "AFK-surf/pion/.github/actions/setup-pion@0123456789abcdef0123456789abcdef01234567"
+        sp_local = "./.github/actions/setup-pion"
+
+        def sp_with(mode, slot=None, prefix=None):
+            body = f"          mode: {mode}\n"
+            if slot is not None:
+                body += f"          slot: {slot}\n"
+            if prefix is not None:
+                body += f"          prefix: {prefix}\n"
+            return body
+
+        def sp_wf(job_id, runs_on, restores, save=True, uses=sp_remote):
+            """One GOOD_SINGLE_JOB workflow whose job `job_id` runs setup-pion restores (+ a final save)."""
+            steps = "".join(
+                f"      - uses: {uses}\n        with:\n{sp_with('restore', *r)}" for r in restores
+            )
+            body = GOOD_SINGLE_JOB.replace("jobs:\n  linux:\n", f"jobs:\n  {job_id}:\n").replace(
+                "    runs-on: ubuntu-latest\n", f"    runs-on: {runs_on}\n"
+            ).replace("      - uses: actions/checkout@v4\n", "      - uses: actions/checkout@v4\n" + steps)
+            if save:
+                body = body.replace(
+                    "      - name: Check 60s duration target\n",
+                    f"      - uses: {uses}\n        with:\n{sp_with('save')}      - name: Check 60s duration target\n",
+                )
+            return body
+
+        saver = ("ci.yml", sp_wf("ci", "ubuntu-latest", [("kozo",)]))
+        matrix_runs_on = "${{ matrix.os }}\n    strategy:\n      matrix:\n        os: [ubuntu-24.04]"
+        # (name, {file: body}, [expected "<file>:<job>" with [cache-parity]], required message substring)
+        parity_cases = [
+            ("same-label", dict([saver, ("release.yml", sp_wf("web", "ubuntu-latest", [("kozo",)], save=False))]), [], ""),
+            ("different-label", dict([saver, ("release.yml", sp_wf("web", "ubuntu-24.04", [("kozo",)], save=False))]),
+             ["release.yml:web"], "restores setup-pion slot 'kozo' on 'ubuntu-24.04', but it is saved only on 'ubuntu-latest' (ci.yml:ci)"),
+            ("no-saver", {"release.yml": sp_wf("web", "ubuntu-latest", [("kozo",)], save=False)},
+             ["release.yml:web"], "no job in this repository saves it"),
+            ("restore-without-save-same-job", {"ci.yml": sp_wf("ci", "ubuntu-latest", [("kozo",)], save=False)},
+             ["ci.yml:ci"], "no job in this repository saves it"),
+            ("default-slot-job-id", {
+                "ci.yml": sp_wf("build", "ubuntu-latest", [()]),
+                "release.yml": sp_wf("build", "ubuntu-latest", [()], save=False),
+                "deploy.yml": sp_wf("deploy", "ubuntu-latest", [("build",)], save=False),
+            }, [], ""),
+            ("default-slot-other-job-id", {
+                "ci.yml": sp_wf("build", "ubuntu-latest", [()]),
+                "release.yml": sp_wf("web", "ubuntu-latest", [()], save=False),
+            }, ["release.yml:web"], "slot 'web'"),
+            ("slot-token-normalized", {
+                "ci.yml": sp_wf("ci", "ubuntu-latest", [("'Kozo App'",)]),
+                "release.yml": sp_wf("web", "ubuntu-latest", [("Kozo-App",)], save=False),
+            }, [], ""),
+            ("prefix-independent", {
+                "ci.yml": sp_wf("ci", "ubuntu-latest", [("kozo", "pkgs")]),
+                "ci2.yml": sp_wf("ci2", "ubuntu-24.04", [("kozo",)]),
+                "release.yml": sp_wf("web", "ubuntu-latest", [("kozo", "pkgs")], save=False),
+                "deploy.yml": sp_wf("deploy", "ubuntu-24.04", [("kozo", "pion")], save=False),
+            }, [], ""),
+            ("prefix-no-saver", dict([saver, ("release.yml", sp_wf("web", "ubuntu-latest", [("kozo", "pkgs")], save=False))]),
+             ["release.yml:web"], "slot 'kozo' (prefix 'pkgs'), but no job in this repository saves it"),
+            ("matrix-reader-skipped", dict([saver, ("release.yml", sp_wf("web", matrix_runs_on, [("kozo",)], save=False))]), [], ""),
+            ("matrix-saver-skipped", {
+                "ci.yml": sp_wf("ci", matrix_runs_on, [("kozo",)]),
+                "release.yml": sp_wf("web", "ubuntu-latest", [("kozo",)], save=False),
+            }, [], ""),
+            ("matrix-reader-no-saver", {"release.yml": sp_wf("web", matrix_runs_on, [("kozo",)], save=False)},
+             ["release.yml:web"], "no job in this repository saves it"),
+            ("expression-slot-reader-skipped", {"release.yml": sp_wf("web", "ubuntu-24.04", [("${{ matrix.slot }}",)], save=False)}, [], ""),
+            ("expression-slot-saver-may-match", {
+                "ci.yml": sp_wf("ci", "ubuntu-latest", [("${{ inputs.slot }}",)]),
+                "release.yml": sp_wf("web", "ubuntu-latest", [("kozo",)], save=False),
+            }, [], ""),
+            ("local-action-different-label", {
+                "ci.yml": sp_wf("ci", "ubuntu-latest", [("kozo",)], uses=sp_local),
+                "release.yml": sp_wf("android", "ubuntu-24.04", [("kozo",)], save=False, uses=sp_local + "/"),
+            }, ["release.yml:android"], "saved only on 'ubuntu-latest' (ci.yml:ci)"),
+            ("other-local-action-ignored", {"release.yml": sp_wf("web", "ubuntu-24.04", [("kozo",)], save=False, uses=sp_local + "-foo")}, [], ""),
+            ("runs-on-sequence-same-set", {
+                "ci.yml": sp_wf("ci", "[self-hosted, linux, x64]", [("kozo",)]),
+                "release.yml": sp_wf("web", "[x64, self-hosted, linux]", [("kozo",)], save=False),
+                "deploy.yml": sp_wf("deploy", "[ubuntu-latest]", [("solo",)]),
+                "pages.yml": sp_wf("pages", "ubuntu-latest", [("solo",)], save=False),
+            }, [], ""),
+            ("runs-on-sequence-different-set", {
+                "ci.yml": sp_wf("ci", "[self-hosted, linux, x64]", [("kozo",)]),
+                "release.yml": sp_wf("web", "[self-hosted, linux]", [("kozo",)], save=False),
+            }, ["release.yml:web"], "on '[linux, self-hosted]', but it is saved only on '[linux, self-hosted, x64]'"),
+            ("any-saver-label-matches", {
+                "ci.yml": sp_wf("ci", "ubuntu-latest", [("kozo",)]),
+                "ci-arm.yml": sp_wf("arm", "ubuntu-24.04-arm", [("kozo",)]),
+                "release.yml": sp_wf("web", "ubuntu-24.04-arm", [("kozo",)], save=False),
+            }, [], ""),
+            ("save-belongs-to-latest-restore", {
+                "ci.yml": sp_wf("ci", "ubuntu-latest", [("tools",), ("kozo",)]),
+            }, ["ci.yml:ci"], "slot 'tools', but no job in this repository saves it"),
+        ]
+        for case_name, files, want_locs, want_sub in parity_cases:
+            repo = os.path.join(tmp, f"parity-{case_name}")
+            os.makedirs(os.path.join(repo, ".github", "workflows"))
+            for fname, body in files.items():
+                with open(os.path.join(repo, ".github", "workflows", fname), "w", encoding="utf-8") as f:
+                    f.write(body)
+            errs = check_repo(repo, {}, "main")
+            other = [e for e in errs if "[cache-parity]" not in e]
+            got_locs = sorted(e.split(": [cache-parity]")[0] for e in errs if "[cache-parity]" in e)
+            if other or got_locs != sorted(want_locs) or (want_sub and not all(want_sub in e for e in errs)):
+                print(
+                    f"SELF-TEST FAIL (cache-parity case {case_name}: want {want_locs} containing {want_sub!r}, got {errs})",
+                    file=sys.stderr,
+                )
+                return 1
+        # Always on: no flag disables it, and main() fails the repository.
+        split_repo = os.path.join(tmp, "parity-different-label")
+        devnull = open(os.devnull, "w")
+        saved_out, saved_err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = devnull, devnull
+        try:
+            parity_cli = [
+                (["--default-branch", "main", split_repo], 1),
+                (["--default-branch", "main", "--max-timeout", "5", "--no-require-timing", split_repo], 1),
+                (["--default-branch", "main", os.path.join(tmp, "parity-same-label")], 0),
+            ]
+            parity_cli_results = [(argv, want, main(argv)) for argv, want in parity_cli]
+        finally:
+            sys.stdout, sys.stderr = saved_out, saved_err
+            devnull.close()
+        for argv, want, got in parity_cli_results:
+            if got != want:
+                print(f"SELF-TEST FAIL (cache-parity main({argv}) returned {got}, want {want})", file=sys.stderr)
+                return 1
+
     print(
         f"PASS: check-ci-policy.sh --self-test "
         f"({len(positives) + 2 + len(org_positives)} positive + "
         f"{len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 1 + len(anchor_fail_cases) + len(org_negatives)} negative "
-        f"+ {len(cli_results)} CLI + branch, legacy-cap & yaml-anchor cases)"
+        f"+ {len(cli_results) + len(parity_cli_results)} CLI + {len(parity_cases)} cache-parity repository "
+        f"+ branch, legacy-cap & yaml-anchor cases)"
     )
     return 0
 
