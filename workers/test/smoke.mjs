@@ -116,11 +116,16 @@ async function walk(w) {
   // --- the VM, its logger, its transport ------------------------------------------------
   const health = await anon.request('GET', '/healthz');
   check(health.status === 200 && (await health.text()) === 'ok', `healthz ${health.status}`);
-  const head = await anon.request('HEAD', '/healthz');
-  check(head.status === 405 && head.headers.get('allow') === 'GET', `HEAD /healthz ${head.status}`);
+  // HEAD answers what GET does, without the body (`/` is Workers Static Assets', the API Kozo's).
+  const appHead = await anon.request('HEAD', '/');
+  check(appHead.status === 200 && (await appHead.arrayBuffer()).byteLength === 0, `HEAD / ${appHead.status}`);
+  const apiLength = (await (await anon.request('GET', '/api/v1/openapi.json')).arrayBuffer()).byteLength;
+  const api = await anon.request('HEAD', '/api/v1/openapi.json');
+  const apiHead = [api.status, api.headers.get('content-length'), (await api.arrayBuffer()).byteLength];
+  check(JSON.stringify(apiHead) === JSON.stringify([200, String(apiLength), 0]), `HEAD /api/v1/openapi.json: ${apiHead}`);
   const bad = await anon.request('POST', '/mcp', { body: new Uint8Array([255, 254]), headers: { 'content-type': 'application/json' } });
   check(bad.status === 400 && (await bad.text()) === 'Bad request: Invalid UTF-8', `invalid UTF-8 ${bad.status}`);
-  ok('VM up; HEAD 405; invalid UTF-8 400');
+  ok('VM up; HEAD as GET without the body; invalid UTF-8 400');
 
   const providers = await anon.json('GET', '/api/v1/auth/providers');
   check(providers.providers.map(p => p.id).join() === 'github,password', JSON.stringify(providers));

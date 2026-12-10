@@ -97,6 +97,14 @@ check "POST /mcp tools/list" \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$base/mcp"
 
+# HEAD answers what GET does, without the body.
+for path in / /api/v1/openapi.json; do
+  length="$(curl -sS -m 10 "$base$path" | wc -c | tr -d ' ')"
+  got="$(curl -sS -m 10 -I "$base$path" | tr -d '\r' | awk 'NR == 1 { s = $2 } tolower($1) == "content-length:" { l = $2 } END { print s, l }')"
+  if [ "$got" != "200 $length" ]; then fail "HEAD $path: $got, expected 200 $length"; fi
+  echo "PASS http HEAD $path: 200 and the GET's length, no body"
+done
+
 status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' "$base/api/v1/auth/me")" || fail "auth.me: no answer"
 if [ "$status" != 401 ]; then fail "anonymous GET /api/v1/auth/me: HTTP $status, expected 401"; fi
 echo "PASS http anonymous GET /api/v1/auth/me is 401"

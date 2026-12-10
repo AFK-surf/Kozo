@@ -13,7 +13,7 @@ import gleam/bytes_tree
 import gleam/dict
 import gleam/dynamic
 import gleam/dynamic/decode
-import gleam/http.{type Method, Get, Post, Put}
+import gleam/http.{type Method, Get, Head, Post, Put}
 import gleam/http/request
 import gleam/http/response
 import gleam/int
@@ -228,6 +228,32 @@ fn shared(req: In, services: Services, found: share.Route) -> Reply {
 /// else is an ordinary request and response.  Transports wrap this in
 /// `transport.rescue`, which answers a crash with 500.
 pub fn handle(req: In, services: Services) -> Reply {
+  case req.method {
+    Head -> without_body(dispatch(request.set_method(req, Get), services))
+    _ -> dispatch(req, services)
+  }
+}
+
+/// A `HEAD`: what the `GET` answers, its status and headers and the length of
+/// its body, without the body.  What the `GET` reads to answer is read the
+/// same (a small file whole, a range); only a file sent in `Pieces` is never
+/// read, and an event stream never opened, as both happen only as a transport
+/// sends them.  A 204 or 304 has no length.
+fn without_body(reply: Reply) -> Reply {
+  let reply = case reply.status, reply.body {
+    204, _ | 304, _ -> reply
+    _, transport.Bytes(tree) -> length(reply, bytes_tree.byte_size(tree))
+    _, transport.Pieces(size:, ..) -> length(reply, size)
+    _, transport.Events(..) -> reply
+  }
+  response.set_body(reply, transport.Bytes(bytes_tree.new()))
+}
+
+fn length(reply: Reply, size: Int) -> Reply {
+  response.set_header(reply, "content-length", int.to_string(size))
+}
+
+fn dispatch(req: In, services: Services) -> Reply {
   case route(req.method, segments(req)) {
     InfraRoute(AssetUpload, args) -> {
       use ws <- streaming(req, services, args, model.ScopeWrite)
@@ -768,6 +794,11 @@ fn redirect(url: String) -> Reply {
 }
 
 fn method_not_allowed(allowed: List(Method)) -> Reply {
+  // A route with GET takes HEAD too (`handle`).
+  let allowed = case list.contains(allowed, Get) {
+    True -> [Head, ..allowed]
+    False -> allowed
+  }
   let allow =
     allowed
     |> list.map(http.method_to_string)
