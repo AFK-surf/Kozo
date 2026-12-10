@@ -55,7 +55,7 @@ scripts/
   build-ios-app.sh      # Kozo.app: pionc staticlib + ios/ bridge linked with clang, fonts, actool icons; simulator or device
   ios-testflight.sh     # device app -> checked profile, signed, Kozo.ipa, App Store Connect (ios-testflight-asc.sh), TestFlight
   ci-lanes.sh           # The three CI lanes (server, workers, ui)
-  build-workers.sh      # the Workers reactor (no kernel, closed-world check) + web app + @beamc/wasm -> workers/build/
+  build-workers.sh      # the Workers reactor (no kernel) + web app + @beamc/wasm -> workers/build/
   smoke-workers.sh      # the Workers build end to end in real workerd (wrangler dev --env test)
   bench-workers.sh      # workerd against the native binary, under load
 workers/                # Kozo on Cloudflare Workers (docs/workers-deploy.md): Gleam entry, ingress transport,

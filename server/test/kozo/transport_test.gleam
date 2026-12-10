@@ -76,13 +76,29 @@ pub fn healthz_and_head_test() {
   assert status == 200
   assert text(body) == "ok"
   assert list.key_find(headers, "content-type") == Ok("text/plain")
-  // HEAD is no method of any route: 405 with the methods that are.
-  let #(status, headers, _) = http_call(Head, base <> "/healthz", [], <<>>)
+  // HEAD answers what GET does, without the body.
+  let #(status, headers, body) = http_call(Head, base <> "/healthz", [], <<>>)
+  assert status == 200 && body == <<>>
+  assert list.key_find(headers, "content-type") == Ok("text/plain")
+  assert list.key_find(headers, "content-length") == Ok("2")
+  let #(_, _, document) =
+    http_call(Get, base <> "/api/v1/openapi.json", [], <<>>)
+  let #(status, headers, body) =
+    http_call(Head, base <> "/api/v1/openapi.json", [], <<>>)
+  assert status == 200 && body == <<>>
+  assert list.key_find(headers, "content-length")
+    == Ok(int.to_string(bit_array.byte_size(document)))
+  let #(status, _, body) = http_call(Head, base <> "/w/notes", [], <<>>)
+  assert status == 200 && body == <<>>
+  // A route without GET is 405 to HEAD too; no route is 404.
+  let #(status, headers, _) = http_call(Head, base <> "/mcp", [], <<>>)
   assert status == 405
-  assert list.key_find(headers, "allow") == Ok("GET")
-  // A HEAD of a web app path is not the app's page either.
-  let #(status, _, _) = http_call(Head, base <> "/w/notes", [], <<>>)
-  assert status == 404
+  assert list.key_find(headers, "allow") == Ok("POST")
+  let #(status, headers, _) = http_call(Post, base <> "/healthz", [], <<>>)
+  assert status == 405
+  assert list.key_find(headers, "allow") == Ok("GET, HEAD")
+  let #(status, _, body) = http_call(Head, base <> "/api/v1/nope", [], <<>>)
+  assert status == 404 && body == <<>>
 }
 
 pub fn body_limits_and_utf8_test() {
@@ -204,8 +220,27 @@ pub fn range_206_and_416_test() {
   assert status == 416
   assert list.key_find(headers, "content-range")
     == Ok("bytes */" <> int.to_string(size))
-  let #(status, _, body) = http_call(Get, url, auth, <<>>)
+  let #(status, headers, body) = http_call(Get, url, auth, <<>>)
   assert status == 200 && body == movie
+  let assert Ok(etag) = list.key_find(headers, "etag")
+  // HEAD: the file's length without its bytes, a 304 without a length, the
+  // event stream's headers without the stream.
+  let #(status, headers, body) = http_call(Head, url, auth, <<>>)
+  assert status == 200 && body == <<>>
+  assert list.key_find(headers, "content-length") == Ok(int.to_string(size))
+  let #(status, headers, body) =
+    http_call(Head, url, [#("if-none-match", etag), ..auth], <<>>)
+  assert status == 304 && body == <<>>
+  assert list.key_find(headers, "content-length") == Error(Nil)
+  let #(status, headers, body) =
+    http_call(
+      Head,
+      base <> "/api/v1/workspaces/" <> ws.id <> "/events",
+      auth,
+      <<>>,
+    )
+  assert status == 200 && body == <<>>
+  assert list.key_find(headers, "content-type") == Ok("text/event-stream")
 }
 
 @external(erlang, "kozo_media_test_ffi", "head_only")

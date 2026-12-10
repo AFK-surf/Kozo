@@ -96,8 +96,10 @@ fn body(host: HostRequest) -> Reader {
 }
 
 /// The host's absolute URL, split by hand: `uri_string` would validate an
-/// IP-literal host with `inet`, which this build has not.  The router reads
-/// the path and the query only; the URL is the host's own, already checked.
+/// IP-literal host with `inet`, which this build has not.  This is how it
+/// stays: the kernel-less build has no `inet`, and beamc will not provide a
+/// stand-in for it.  The router reads the path and the query only; the URL is
+/// the host's own, already checked.
 fn to_request(host: HostRequest) -> Result(Request(Nil), Nil) {
   let #(method, url, headers) = head_of(host)
   use #(scheme, rest) <- result.try(string.split_once(url, "://"))

@@ -43,6 +43,8 @@ KOZO_PASSWORD='a long passphrase' ./kozo serve
 
 `./kozo version` prints the version and `./kozo smoke` checks the executable on this machine (crypto, SSH/SFTP, TLS, S3 SigV4, documents). SIGTERM stops it with status 0. Put TLS in front with any reverse proxy and set `KOZO_PUBLIC_URL` to the address browsers use.
 
+**On Cloudflare Workers.** The same server also runs on your Cloudflare account, its storage an R2 bucket (`KOZO_STORAGE=r2://`) and one instance per continent in a Durable Object; it needs only Node.js and `npm`, no Gleam, OTP or beamc. Download `kozo-workers.tar.gz` from the same Releases page and follow its `README.md` (in the repository: `workers/release/README.md`; the full guide is `docs/workers-deploy.md`).
+
 ## Storage backends
 
 The storage is chosen once per deployment by `KOZO_STORAGE`. The layout is the same on all three: `.kozo/` holds the control plane (users, workspaces, tokens, sessions, shares as JSON files) and `workspaces/<id>/` holds each workspace's Markdown and media.
