@@ -120,6 +120,11 @@ pub fn send(
   commands: List(List(String)),
 ) -> Nil
 
+/// Send commands without waiting, for something that may be lost (the
+/// relay of live events): nothing is marked or redone when they are.
+@external(erlang, "kozo_redis_ffi", "fire")
+pub fn fire(client: Client, commands: List(List(String))) -> Nil
+
 @external(erlang, "kozo_redis_ffi", "recall")
 pub fn recall(client: Client, key: String) -> Result(String, Nil)
 

@@ -212,8 +212,8 @@ fn setup(mode: Option(String)) -> Api {
           redis_url: Some(url),
           redis_reconcile_seconds: 0,
         )
-      let assert Ok(Some(idx)) = app.start_index(cfg, root, services.control)
-      #(mock, Some(idx))
+      let assert Ok(Some(r)) = app.start_redis(cfg, root, services.control)
+      #(mock, Some(r.index))
     }
   }
   let services = context.Services(..services, index: idx)

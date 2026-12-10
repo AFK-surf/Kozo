@@ -1,7 +1,9 @@
 //// What happens in a workspace, as told to its SSE subscribers.  A document is
 //// named by its path.
 
+import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
+import gleam/result
 
 pub type Event {
   /// A document was created, written, edited or restored.
@@ -67,4 +69,59 @@ pub fn to_json(event: Event) -> Json {
       ..common(actor, ts)
     ]
   })
+}
+
+/// An event from its `name` and the JSON of `to_json` (as another instance
+/// relayed it, `kozo/events/relay`).
+pub fn from_json(name: String, data: String) -> Result(Event, Nil) {
+  case decoder(name) {
+    Ok(d) -> json.parse(data, d) |> result.replace_error(Nil)
+    Error(_) -> Error(Nil)
+  }
+}
+
+fn decoder(name: String) -> Result(Decoder(Event), Nil) {
+  let str = fn(key, next) { decode.field(key, decode.string, next) }
+  let common = fn(make) {
+    use actor <- str("actor")
+    use ts <- decode.field("ts", decode.int)
+    decode.success(make(actor, ts))
+  }
+  case name {
+    "doc.changed" ->
+      Ok({
+        use path <- str("path")
+        use rev <- str("rev")
+        common(fn(actor, ts) { DocChanged(path, rev, actor, ts) })
+      })
+    "doc.moved" ->
+      Ok({
+        use from <- str("from")
+        use to <- str("to")
+        use rev <- str("rev")
+        common(fn(actor, ts) { DocMoved(from, to, rev, actor, ts) })
+      })
+    "doc.deleted" ->
+      Ok({
+        use path <- str("path")
+        common(fn(actor, ts) { DocDeleted(path, actor, ts) })
+      })
+    "folder.moved" ->
+      Ok({
+        use from <- str("from")
+        use to <- str("to")
+        common(fn(actor, ts) { FolderMoved(from, to, actor, ts) })
+      })
+    "folder.deleted" ->
+      Ok({
+        use path <- str("path")
+        common(fn(actor, ts) { FolderDeleted(path, actor, ts) })
+      })
+    "workspace.changed" ->
+      Ok({
+        use reason <- str("reason")
+        common(fn(actor, ts) { WorkspaceChanged(reason, actor, ts) })
+      })
+    _ -> Error(Nil)
+  }
 }
