@@ -1,0 +1,55 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "paragraph",
+      "text": "Before.",
+      "raw": "Before.\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "#tag | x\n---|---\n\n"
+    },
+    {
+      "type": "heading",
+      "level": 1,
+      "text": "H | x",
+      "raw": "# H | x\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "---|---",
+      "raw": "---|---\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "#tag | x\n---|---\na | b\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": " #tag | w\n---|---\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "  #tag | y\n---|---\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "   #tag | z\n---|---\n\n"
+    },
+    {
+      "type": "raw_block",
+      "raw": "####### a | b\n---|---\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "####### a | b\nmore",
+      "raw": "####### a | b\nmore\n\n"
+    },
+    {
+      "type": "paragraph",
+      "text": "After.",
+      "raw": "After.\n"
+    }
+  ]
+}
