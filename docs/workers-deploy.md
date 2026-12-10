@@ -85,8 +85,9 @@ there, each fixed and simple:
    one request). An answer that was already streaming ends short. A trap fails the same way;
    only a runtime defect (`beamc: internal: …`, which a retry would repeat) answers 500.
 
-Measured on workerd (beamc v2026.12.15), documents of 10 KiB: one object is one thread, so
-throughput stops growing above 64 in the VM (about 300 ok/s for reads at 64 clients with any
+Measured on workerd at Kozo `2b06fce` (beamc v2026.12.15, before Redis on Workers, so
+without `KOZO_REDIS_URL`), documents of 10 KiB: one object is one thread, so throughput
+stops growing above 64 in the VM (about 300 ok/s for reads at 64 clients with any
 limit of 64 or more); what the limit sets is how many wait inside and how much linear memory
 they hold. With 128, 64 clients get no 503, 256 clients a p99 of about 1.1 s and some 503
 `busy`, and linear memory peaks at 50–59 MiB; with 256 an ordinary mixed load already peaks
@@ -194,7 +195,9 @@ scripts/bench-workers.sh --quick   # workerd against the native binary, about 5 
 pick a continent by header and read the reactor's memory, end the VM or reset the object. It
 is never deployed.
 
-Local workerd evicts a Durable Object after 10 s of inactivity (Cloudflare: 70–140 s). It has
-been observed (not yet fully explained) that after a request of 10 s or more with nothing else
-connected, the next request found a fresh object (no error, no abort reason). Keep an event
-stream open while measuring memory across such requests.
+Local workerd evicts an idle Durable Object after 10 s (Cloudflare: 70–140 s), unless
+something keeps it: an open event stream, an open outbound TCP connection or a pending timer.
+It has been observed that after a request of 10 s or more with nothing else connected, the
+next request found a fresh object (no error, no abort reason): consistent with that idle
+eviction if its 10 s count from the last request's arrival (that starting point was not
+verified separately). Keep an event stream open while measuring memory across such requests.

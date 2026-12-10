@@ -33,7 +33,7 @@ kb() { # PATH... -> total KiB of the existing ones
   for p in "$@"; do [ -e "$p" ] && du -sk "$p"; done 2>/dev/null | awk '{ s += $1 } END { print s + 0 }'
 }
 
-mb() { awk -v k="$1" 'BEGIN { printf "%.1f MB", k / 1024 }'; }
+mb() { awk -v k="$1" 'BEGIN { printf "%.1f MiB", k / 1024 }'; }
 
 mark() {
   state=$1
@@ -110,7 +110,7 @@ $a"
     packs=$(kb "$dir/packs")
     if [ "$packs" -gt $((PACKS_MAX_MB * 1024)) ]; then
       rm -rf "$dir/packs"
-      echo "::notice title=beamc cache trim::$dir/packs was $(mb "$packs"), above the $PACKS_MAX_MB MB ceiling: deleted (the next compiling build runs without packs)"
+      echo "::notice title=beamc cache trim::$dir/packs was $(mb "$packs"), above the $PACKS_MAX_MB MiB ceiling: deleted (the next compiling build runs without packs)"
     fi
     after=$(kb "$dir")
     files=$(find "$dir" -type f | wc -l | tr -d ' ')
@@ -188,7 +188,7 @@ self_test() {
     build
     TRIM_PACKS_MAX_MB=1 sh "$me" trim "$work/s" "$work/c" > "$work/out"
     [ ! -e "$work/c/packs" ] || fail "packs above the ceiling were kept"
-    grep -q "above the 1 MB ceiling" "$work/out" || fail "no notice for packs above the ceiling"
+    grep -q "above the 1 MiB ceiling" "$work/out" || fail "no notice for packs above the ceiling"
     [ -f "$work/c/ab/used.o" ] || fail "the pack ceiling deleted an object"
     setup
     sh "$me" mark "$work/s" "$work/c" > /dev/null
