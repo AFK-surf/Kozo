@@ -36,6 +36,9 @@ jobs:
   ci:
     runs-on: ubuntu-24.04
     timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: write # scripts/ci-prune-caches.sh deletes superseded server-v1 caches (main only)
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -48,6 +51,8 @@ jobs:
         run: |
           sh scripts/check-ci-policy.sh
           sh scripts/check-ci-policy.sh --self-test
+          sh scripts/test-ci-prune-caches.sh
+          sh scripts/ci-trim-beamc-cache.sh --self-test
 
       # --- toolchains: keyed on their pins only; a miss is filled here or by the lanes
       - name: Restore OTP, Gleam and rebar3
@@ -120,6 +125,11 @@ jobs:
           restore-keys: |
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
+      # beamc's object caches never evict: mark what was restored so the trim below keeps only what this
+      # build read or wrote, instead of carrying every older build's objects into the next save.
+      - name: Mark the restored beamc objects
+        run: sh scripts/ci-trim-beamc-cache.sh mark "$RUNNER_TEMP/beamc-cache-trim" server/build/beamc-cache workers/build/beamc-cache
+
       - name: Pin the Pion toolchain identity
         run: |
           source scripts/pion-env.sh
@@ -154,6 +164,11 @@ jobs:
         id: lanes
         run: bash scripts/ci-lanes.sh
 
+      - name: Trim the beamc objects this build did not use
+        run: >-
+          sh scripts/ci-trim-beamc-cache.sh trim "$RUNNER_TEMP/beamc-cache-trim" server/build/beamc-cache workers/build/beamc-cache
+          --report server/build/packages server/build/dev workers/build/packages workers/build/dev "$HOME/.cache/gleam" "$HOME/.cache/rebar3"
+
       # --- saves, only of what this run had to build
       - name: Save OTP, Gleam and rebar3
         if: steps.beam.outputs.cache-hit != 'true'
@@ -170,6 +185,7 @@ jobs:
           key: ${{ steps.npm.outputs.cache-primary-key }}
 
       - name: Save beamc
+        id: beamc-save
         if: steps.beamc.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -210,6 +226,7 @@ jobs:
 
       # Keyed by the server sources: pull requests restore main's newest and never save one.
       - name: Save Gleam packages, Gleam build and beamc objects
+        id: server-save
         if: github.ref == 'refs/heads/main' && steps.server-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
@@ -228,6 +245,17 @@ jobs:
         uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
         with:
           mode: save
+
+      # main keeps the newest 2 server-v1 entries of these pins, across manifest and beamc hashes, and the newest
+      # 2 beamc toolchains; pull requests only list what main would delete.
+      - name: Prune superseded server build caches (main keeps 2)
+        if: steps.server-save.outcome == 'success' || steps.beamc-save.outcome == 'success' || github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}
+        run: sh scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 "server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-" "beamc-v1-${{ runner.os }}-"
 
       - name: Check 60s duration target
         if: always()

@@ -136,8 +136,41 @@ def check(files):
     need("        if: github.ref == 'refs/heads/main' && " in server_save,
          "ci.yml: the source-keyed server build cache is saved from main only")
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
-    need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "timeout-minutes must be 3")
-    need("continue-on-error" not in ci, "no continue-on-error")
+    # The one step allowed a timeout of its own and continue-on-error is the best-effort cache prune.
+    prune = block(ci, "      - name: Prune superseded server build caches (main keeps 2)\n", "\n\n")
+    need(re.findall(r"timeout-minutes: *(\S+)", ci.replace(prune, "")) == ["3"], "timeout-minutes must be 3")
+    need("continue-on-error" not in ci.replace(prune, ""), "no continue-on-error")
+    # The server build cache stays bounded: the trim keeps only the beamc objects this build used (marked
+    # right after the restore, trimmed before the save), and main keeps the newest 2 `server-v1-*` entries;
+    # the prune deletes on main only and is the only reason for the job's `actions: write`.
+    order = [ci.find(s) for s in ("      - name: Restore Gleam packages, Gleam build and beamc objects\n",
+                                  "run: sh scripts/ci-trim-beamc-cache.sh mark ", "run: bash scripts/ci-lanes.sh\n",
+                                  "sh scripts/ci-trim-beamc-cache.sh trim ", "      - name: Save Gleam packages, Gleam build and beamc objects\n")]
+    need(-1 not in order and order == sorted(order),
+         "ci.yml must mark the beamc caches after their restore and trim them after the lanes, before the save")
+    for cache in ("server/build/beamc-cache", "workers/build/beamc-cache"):
+        need(all(cache in block(ci, s, "\n\n") for s in ("run: sh scripts/ci-trim-beamc-cache.sh mark ",
+                                                          "sh scripts/ci-trim-beamc-cache.sh trim ")),
+             f"ci.yml: the beamc trim must mark and trim {cache}")
+    # The prune (up to ~50 s when the cache API is slow) runs after the Pion CAS save, never eating its budget.
+    pion_save_at = ci.find("      - name: Save Pion CAS and git dependency cache")
+    need(prune != "" and -1 < pion_save_at < ci.find(prune), "ci.yml: the cache prune must run after the Pion CAS save")
+    need("        id: server-save\n" in server_save, "ci.yml: the server cache save needs `id: server-save` (the prune's gate)")
+    need("        id: beamc-save\n" in block(ci, "      - name: Save beamc\n", "\n\n"),
+         "ci.yml: the beamc save needs `id: beamc-save` (the prune's gate)")
+    need("        if: steps.server-save.outcome == 'success' || steps.beamc-save.outcome == 'success'"
+         " || github.event_name == 'pull_request'\n" in prune
+         and "        continue-on-error: true\n" in prune and "        timeout-minutes: 1\n" in prune
+         and "          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}\n" in prune
+         and 'run: sh scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 2 '
+             '"server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-" "beamc-v1-${{ runner.os }}-"'
+             in prune,
+         "ci.yml `Prune superseded server build caches (main keeps 2)` must keep 2 server-v1 entries per pins and 2 beamc-v1, "
+         "after a successful save (dry run on pull requests), within 1 minute and continue-on-error")
+    need(re.findall(r"^ *actions: *(\S+)", ci, re.M) == ["write"]
+         and "    permissions:\n      contents: read\n      actions: write" in ci
+         and "\npermissions:\n  contents: read\n\n" in ci,
+         "ci.yml: only the ci job gets `actions: write` (for the cache prune); the workflow stays contents: read")
     need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run every lane of ci-lanes.sh")
     for command in LANE_COMMANDS:
         need(command in lanes, f"ci-lanes.sh no longer runs `{command}`")
@@ -234,6 +267,21 @@ def self_test(files):
         ("release builds beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          cargo install beamc\n"),
         ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
         ("longer timeout", CI, "timeout-minutes: 3", "timeout-minutes: 5"),
+        ("continue-on-error outside the prune", CI, "        id: lanes\n", "        id: lanes\n        continue-on-error: true\n"),
+        ("step timeout outside the prune", CI, "        id: lanes\n", "        id: lanes\n        timeout-minutes: 2\n"),
+        ("prune timeout raised", CI, "        timeout-minutes: 1\n", "        timeout-minutes: 3\n"),
+        ("prune that fails the job", CI, "        continue-on-error: true\n", ""),
+        ("prune deleting on pull requests", CI, "          PRUNE_DRY_RUN: ${{ github.event_name == 'pull_request' && '1' || '0' }}\n", ""),
+        ("prune keeping 1", CI, '+ 50 ))" 2 "server-v1-', '+ 50 ))" 1 "server-v1-'),
+        ("prune without a gate", CI, "        if: steps.server-save.outcome == 'success' || steps.beamc-save.outcome == 'success' || github.event_name == 'pull_request'\n", ""),
+        ("prune before the Pion CAS save", CI, "      - name: Save Pion CAS and git dependency cache", "      - name: Saved Pion CAS and git dependency cache"),
+        ("prune not after a beamc save", CI, " || steps.beamc-save.outcome == 'success'", ""),
+        ("beamc toolchains unpruned", CI, ' "beamc-v1-${{ runner.os }}-"\n', "\n"),
+        ("beamc trim removed", CI, "sh scripts/ci-trim-beamc-cache.sh trim ", "true "),
+        ("beamc mark removed", CI, "run: sh scripts/ci-trim-beamc-cache.sh mark ", "run: true "),
+        ("workers beamc cache untrimmed", CI, "trim \"$RUNNER_TEMP/beamc-cache-trim\" server/build/beamc-cache workers/build/beamc-cache",
+         "trim \"$RUNNER_TEMP/beamc-cache-trim\" server/build/beamc-cache"),
+        ("actions: write for the workflow", CI, "\npermissions:\n  contents: read\n", "\npermissions:\n  contents: read\n  actions: write\n"),
         ("one lane only", CI, "run: bash scripts/ci-lanes.sh\n", "run: bash scripts/ci-lanes.sh ui\n"),
         ("real Redis optional", LANES, "KOZO_TEST_REDIS_REQUIRED=1", "KOZO_TEST_REDIS_REQUIRED=0"),
         ("Redis image by tag", LANES, "redis:8.12.2@sha256:", "redis:8.12.2 #"),
