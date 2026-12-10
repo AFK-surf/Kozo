@@ -457,27 +457,6 @@ fn read_blocks_into(lines : Lines, at : Int, emit : (Block, Int, Int) -> Unit) -
           Block::Paragraph(t)
         }
       }
-    } else if ca < b && src.code_unit_at(ca) == 35 {
-      match heading_range(src, ca, b) {
-        Some(h) => {
-          i += 1
-          h
-        }
-        None => {
-          let mut j = i + 1
-          while j < n && continues_range(src, starts[j], text_ends[j], false) {
-            j += 1
-          }
-          if j < n && is_setext_range(src, starts[j], text_ends[j]) {
-            i = j + 1
-            Block::RawBlock
-          } else {
-            let t = text_of(lines, i, j)
-            i = j
-            Block::Paragraph(t)
-          }
-        }
-      }
     } else {
       match start_range(src, ca, b, width, lines, i + 1) {
         Start::Single(blk) => {
