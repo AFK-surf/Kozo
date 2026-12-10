@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The three CI lanes, in parallel on one runner, fail-fast:
 #
-#   server: gleam format, build, test; the single-file executable (beamc, static crypto NIFs,
+#   server: gleam format, build, test (index_test also on a real Redis); the single-file executable (beamc, static crypto NIFs,
 #           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
 #   workers: the Workers build (scripts/build-workers.sh: Gleam export of workers/, beamc to
 #           wasm32), its end-to-end smoke test in real workerd (scripts/smoke-workers.sh) and
@@ -28,10 +28,19 @@ server_lane() {
   local beamc=$!
   step scripts/fetch-otp-src.sh &
   local otp_src=$!
+  # A real Redis for index_test (KOZO_TEST_REDIS_URL): the production Lua scripts and the
+  # main path run on it, not only on the mock.
+  step real_redis > "$LANE_DIR/redis.log" 2>&1 &
+  local redis=$!
   cd server
   step gleam format --check src test
   step gleam build --warnings-as-errors
+  if ! wait "$redis"; then cat "$LANE_DIR/redis.log"; return 1; fi
+  echo "[${SECONDS}s] Redis ready"
+  # Required: index_test fails instead of skipping its real-Redis tests, and searches there.
+  export KOZO_TEST_REDIS_URL="redis://127.0.0.1:6390" KOZO_TEST_REDIS_REQUIRED=1
   step gleam test
+  stop_redis
   wait "$beamc"
   wait "$otp_src"
   cd "$ROOT"
@@ -43,6 +52,31 @@ server_lane() {
   fi
   step scripts/build-server-beamc.sh
   step scripts/smoke-beamc.sh
+}
+
+# A real Redis on 127.0.0.1:6390, nothing saved: the official `redis:8.12.2` image, pinned by digest
+# (its query engine runs the full-text search too). No Docker is a failure, not a skip.
+real_redis() {
+  stop_redis
+  timeout 60 docker run -d --rm --name kozo-ci-redis -p 127.0.0.1:6390:6379 \
+    redis:8.12.2@sha256:ff2d5c1a874e9405c678240a9ba675906e78947d50cd564d34bcf6ba4c6125da --save '' --appendonly no > /dev/null
+  local reply
+  for _ in $(seq 1 100); do
+    if { exec 3<> /dev/tcp/127.0.0.1/6390; } 2> /dev/null; then
+      printf 'PING\r\n' >&3
+      reply=""
+      if ! read -r -t 1 reply <&3; then reply=""; fi
+      exec 3>&-
+      if [ "${reply%$'\r'}" = "+PONG" ]; then return 0; fi
+    fi
+    sleep 0.1
+  done
+  echo "no Redis answered on 127.0.0.1:6390" >&2
+  return 1
+}
+
+stop_redis() {
+  docker rm -f kozo-ci-redis > /dev/null 2>/dev/null || true
 }
 
 workers_lane() {
@@ -127,7 +161,9 @@ kill_tree() {
 
 lane_main() {
   SECONDS=0
-  trap 'rc=$?; echo "$rc" > "$LANE_DIR/$LANE_NAME.rc"; echo "$LANE_NAME ${SECONDS}s rc=$rc" > "$LANE_DIR/$LANE_NAME.timing"' EXIT
+  # The server lane's Redis container goes however the lane ends; TERM (a cancel) ends it through here too.
+  trap 'rc=$?; if [ "$LANE_NAME" = server ]; then stop_redis; fi; echo "$rc" > "$LANE_DIR/$LANE_NAME.rc"; echo "$LANE_NAME ${SECONDS}s rc=$rc" > "$LANE_DIR/$LANE_NAME.timing"' EXIT
+  trap 'exit 143' TERM
   "$1"
 }
 
@@ -186,7 +222,7 @@ run_lanes() {
   return "$fail"
 }
 
-export -f server_lane workers_lane ui_lane
+export -f server_lane workers_lane ui_lane real_redis stop_redis
 only="${1:-}"
 case "$only" in
   "" | server | workers | ui) ;;
