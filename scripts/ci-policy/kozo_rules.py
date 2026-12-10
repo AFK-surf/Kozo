@@ -8,6 +8,7 @@ CI = ".github/workflows/ci.yml"
 RELEASE = ".github/workflows/release.yml"
 DEPLOY = ".github/workflows/deploy.yml"
 TESTFLIGHT = ".github/workflows/ios-testflight.yml"
+ANDROID_CACHES = ".github/workflows/android-caches.yml"
 LANES = "scripts/ci-lanes.sh"
 LINTER = "scripts/ci-policy/pion-check-ci-policy.sh"
 BEAMC = "scripts/fetch-beamc.sh"
@@ -20,13 +21,25 @@ IOS = "ui/packages/kozo_ios/pion.toml"
 AGENTS = "AGENTS.md"
 OPS = "server/src/kozo/ops.gleam"
 SERVICE = "server/src/kozo/doc/service.gleam"
-FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
+FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
 # The only server modules that may walk a whole workspace (`service.scan_all`): its
 # definition, the index's build/reconciliation, and the whole-workspace export.
 SCAN_ALLOWED = {SERVICE, "server/src/kozo/index/reconcile.gleam", "server/src/kozo/media/transfer.gleam"}
 # What a request's search must never do to the storage.
 STORAGE_SCANS = ["scan_all(", "service.list_page(", "storage.list(", ".list(\"\")", "read_all(",
                  "service.get(", "walk("]
+
+# release.yml android's Gradle cache, as android-caches.yml looks it up and saves it and release.yml restores it.
+ANDROID_GRADLE_CACHE = """          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/*/kotlin-dsl
+            ~/.gradle/caches/*/generated-gradle-jars
+            ~/.gradle/caches/*/transforms
+          key: android-gradle-v1-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+"""
+ANDROID_NDK_KEY = "android-ndk-v1-${{ runner.os }}-"
 
 LANE_COMMANDS = [
     "gleam format --check src test",
@@ -60,8 +73,8 @@ def check(files):
 
     ci, lanes = files[CI], files[LANES]
     workflows = [f for f in files if f.startswith(".github/workflows/")]
-    need(sorted(workflows) == [CI, DEPLOY, TESTFLIGHT, RELEASE],
-         f"the workflows must be {CI}, {RELEASE}, {DEPLOY} and {TESTFLIGHT}, found {workflows}")
+    need(sorted(workflows) == [ANDROID_CACHES, CI, DEPLOY, TESTFLIGHT, RELEASE],
+         f"the workflows must be {CI}, {RELEASE}, {DEPLOY}, {TESTFLIGHT} and {ANDROID_CACHES}, found {workflows}")
     # The release workflow never runs for a branch or a pull request: PR CI is ci.yml alone.
     release_on = files[RELEASE].split("\non:\n", 1)[-1].split("\n\n", 1)[0]
     need(re.findall(r"^  ([\w-]+):", release_on, re.M) == ["push", "workflow_dispatch"]
@@ -90,6 +103,70 @@ def check(files):
     need("cargo" not in deploy, f"{DEPLOY}: beamc is never built from source")
     # TestFlight uploads run by hand alone (never a pull request or a branch push), from AFK-surf/Kozo alone, in its
     # `ios-testflight` environment (the signing secrets'), one at a time and never cancelled midway.
+    # release.yml android's caches (Gradle, the pinned NDK): a tag saves nothing another tag reads and an unread cache
+    # expires after 7 days, so android-caches.yml, on every push to main and by hand, from AFK-surf/Kozo alone, in one
+    # job of its own, looks them up, fills one found missing, saves it and keeps the newest; release.yml restores the
+    # very same paths and keys and never saves, and clears a cache that was not an exact hit (only what it holds).
+    def step(text, name):
+        return block(text, f"      - name: {name}\n", "\n\n") + "\n"
+    caches = files[ANDROID_CACHES]
+    android = block(release, "\n  android:\n", "\n\n  publish:")
+    sdk = step(android, "Android SDK (platform 36, build-tools 36, NDK r27)")
+    ndk_pins = set(re.findall(r"ndk[;/]([0-9][0-9.]*[0-9])", sdk))
+    need(len(ndk_pins) == 1, f"{RELEASE}: the android job's SDK step must install one NDK version, found {sorted(ndk_pins)}")
+    ndk_pin = next(iter(ndk_pins), "?")
+    ndk_path = f"          path: /usr/local/lib/android/sdk/ndk/{ndk_pin}\n"
+    ndk_cache = f"{ndk_path}          key: {ANDROID_NDK_KEY}{ndk_pin}\n"
+    caches_on = caches.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
+    need(re.findall(r"^  ([\w-]+):", caches_on, re.M) == ["push", "workflow_dispatch"]
+         and "  push:\n    branches: [main]\n" in caches_on,
+         f"{ANDROID_CACHES} must trigger only on push to main and workflow_dispatch")
+    need(re.findall(r"^  ([\w-]+):\s*$", caches.split("\njobs:\n", 1)[-1], re.M) == ["android-caches"]
+         and "    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'\n" in caches
+         and re.findall(r"timeout-minutes: *(\S+)", caches) == ["10"]
+         and "\nconcurrency:\n  group: android-caches\n" in caches
+         and "\npermissions:\n  contents: read\n\n" in caches
+         and "    permissions:\n      contents: read\n      actions: write" in caches,
+         f"{ANDROID_CACHES}: one job `android-caches`, AFK-surf/Kozo's main only, 10 minutes, its own concurrency group, "
+         "`actions: write` on the job alone")
+    lookups = (step(caches, "Look up the android Gradle cache"), step(caches, "Look up the pinned NDK cache"))
+    restores = (step(android, "Restore the android Gradle cache"), step(android, "Restore the pinned NDK"))
+    saves = (step(caches, "Save the android Gradle cache"), step(caches, "Save the pinned NDK"))
+    for name, lookup, restore, save, cache in zip(("gradle", "ndk"), lookups, restores, saves, (ANDROID_GRADLE_CACHE, ndk_cache)):
+        need(cache in lookup and "          lookup-only: true\n" in lookup and f"        id: android-{name}\n" in lookup,
+             f"{ANDROID_CACHES}: the android {name} cache is looked up (lookup-only) with the paths and key release.yml restores")
+        need(cache in restore and "actions/cache/restore@" in restore and f"        id: android-{name}\n" in restore,
+             f"{RELEASE}: the android job restores the very paths and key android-caches.yml saves")
+        need(cache.split("          key:")[0] in save and "actions/cache/save@" in save
+             and f"        if: steps.android-{name}.outputs.cache-hit != 'true'\n" in save
+             and f"          key: ${{{{ steps.android-{name}.outputs.cache-primary-key }}}}\n" in save,
+             f"{ANDROID_CACHES}: the android {name} cache is saved on a miss only, under the key its lookup computed")
+    need(f'"ndk;{ndk_pin}"' in step(caches, "Install the pinned NDK (miss only)"),
+         f"{ANDROID_CACHES}: installs release.yml's NDK pin {ndk_pin}")
+    need("kozoResolve" in step(caches, "Fill the android Gradle cache (miss only)"),
+         f"{ANDROID_CACHES}: fills the Gradle cache with kozoResolve (nothing built)")
+    prune = step(caches, "Prune superseded android caches (main keeps 1)")
+    need("        if: steps.android-gradle-save.outcome == 'success' || steps.android-ndk-save.outcome == 'success'\n" in prune
+         and 'run: sh scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 1 "android-gradle-v1-${{ runner.os }}-" '
+             '"android-ndk-v1-${{ runner.os }}-"\n' in prune,
+         f"{ANDROID_CACHES}: after a save, the prune keeps the newest 1 android-gradle-v1 and android-ndk-v1")
+    need("actions/cache/save@" not in release and "mode: save" not in release, f"{RELEASE}: a release never saves a cache")
+    for name in (CI, DEPLOY):
+        need(not any(x in files[name] for x in ("android-gradle-v1", "android-ndk-v1", "kozoResolve")),
+             f"{name}: the android caches are android-caches.yml's alone")
+    gradle_dirs = ("~/.gradle/wrapper/dists ~/.gradle/caches/modules-2/files-* ~/.gradle/caches/modules-2/metadata-* \\\n"
+                   "              ~/.gradle/caches/*/kotlin-dsl ~/.gradle/caches/*/generated-gradle-jars ~/.gradle/caches/*/transforms\n")
+    need("          GRADLE_HIT: ${{ steps.android-gradle.outputs.cache-hit }}\n" in sdk
+         and "          NDK_HIT: ${{ steps.android-ndk.outputs.cache-hit }}\n" in sdk
+         and f'          if [ "$GRADLE_HIT" != true ]; then\n            rm -rf {gradle_dirs}          fi\n' in sdk
+         and f'          if [ "$NDK_HIT" != true ]; then rm -rf "$ANDROID_HOME/ndk/{ndk_pin}"; fi\n' in sdk
+         and '"$HOME/.gradle"' not in sdk and "~/.gradle;" not in sdk
+         and -1 < sdk.find('rm -rf "$ANDROID_HOME/ndk/') < sdk.find("pkgs=()"),
+         f"{RELEASE}: the android SDK step clears exactly the directories of a cache that was not an exact hit, first")
+    build = step(android, "Build and check kozo-android.apk")
+    need('timeout -k 10 180 android/bridge-test.sh > "$RUNNER_TEMP/bridge-test.log" 2>&1 & bridge=$!\n' in build
+         and 'if ! wait "$bridge"; then cat "$RUNNER_TEMP/bridge-test.log"; exit 1; fi\n' in build,
+         f"{RELEASE}: the android build runs the bridge tests beside it, 3 minutes at most, and fails with them")
     tf = files[TESTFLIGHT]
     tf_on = tf.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
     need(re.findall(r"^  ([\w-]+):", tf_on, re.M) == ["workflow_dispatch"],
@@ -267,6 +344,32 @@ def self_test(files):
         ("release builds beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          cargo install beamc\n"),
         ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
         ("longer timeout", CI, "timeout-minutes: 3", "timeout-minutes: 5"),
+        ("android caches on pull requests", ANDROID_CACHES, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
+        ("android caches from any branch", ANDROID_CACHES, "    branches: [main]\n", "    branches: ['**']\n"),
+        ("android caches from forks", ANDROID_CACHES, "github.repository == 'AFK-surf/Kozo' && ", ""),
+        ("android caches off main", ANDROID_CACHES, " && github.ref == 'refs/heads/main'\n", "\n"),
+        ("android caches timeout raised", ANDROID_CACHES, "timeout-minutes: 10", "timeout-minutes: 30"),
+        ("android caches without a concurrency group", ANDROID_CACHES, "\nconcurrency:\n  group: android-caches\n", "\n"),
+        ("actions: write for the android caches workflow", ANDROID_CACHES, "\npermissions:\n  contents: read\n", "\npermissions:\n  contents: read\n  actions: write\n"),
+        ("second android caches job", ANDROID_CACHES, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("android Gradle cache saved on a hit", ANDROID_CACHES, "        if: steps.android-gradle.outputs.cache-hit != 'true'\n        uses: actions/cache/save", "        uses: actions/cache/save"),
+        ("android Gradle cache saved under another key", ANDROID_CACHES, "key: ${{ steps.android-gradle.outputs.cache-primary-key }}", "key: android-gradle-v1-x"),
+        ("NDK cache saved under another key", ANDROID_CACHES, "key: ${{ steps.android-ndk.outputs.cache-primary-key }}", "key: ${{ steps.android-gradle.outputs.cache-primary-key }}"),
+        ("android Gradle lookup paths drift", ANDROID_CACHES, "            ~/.gradle/caches/*/transforms\n          key: android-gradle-v1", "          key: android-gradle-v1"),
+        ("NDK installed on another version", ANDROID_CACHES, '"ndk;27.2.12479018"', '"ndk;27.3.13750724"'),
+        ("android prune keeping 2", ANDROID_CACHES, ' + 50 ))" 1 "android-gradle-v1-', ' + 50 ))" 2 "android-gradle-v1-'),
+        ("NDK caches unpruned", ANDROID_CACHES, ' "android-ndk-v1-${{ runner.os }}-"\n', "\n"),
+        ("android caches in deploy.yml", DEPLOY, None, "\n# android-gradle-v1\n"),
+        ("android caches in ci.yml", CI, None, "\n# android-gradle-v1\n"),
+        ("release saves a cache", RELEASE, None, "\n      - uses: actions/cache/save@x # v4\n        with:\n          path: ~/.gradle\n          key: k\n"),
+        ("release Gradle key drifts", RELEASE, "'android/gradle.properties', 'android/gradle/wrapper", "'android/gradle.properties', 'android/x/wrapper"),
+        ("release Gradle paths drift", RELEASE, "            ~/.gradle/caches/*/transforms\n          key: android-gradle", "          key: android-gradle"),
+        ("NDK pin drifts from its cache", RELEASE, 'pkgs+=("ndk;27.2.12479018")', 'pkgs+=("ndk;27.3.13750724")'),
+        ("release bridge tests dropped", RELEASE, '          timeout -k 10 180 android/bridge-test.sh > "$RUNNER_TEMP/bridge-test.log" 2>&1 & bridge=$!\n', ""),
+        ("bridge tests without their timeout", RELEASE, "timeout -k 10 180 android/bridge-test.sh", "android/bridge-test.sh"),
+        ("half-restored NDK taken as installed", RELEASE, '          if [ "$NDK_HIT" != true ]; then rm -rf "$ANDROID_HOME/ndk/27.2.12479018"; fi\n', ""),
+        ("half-restored Gradle cache kept", RELEASE, "            rm -rf ~/.gradle/wrapper/dists", "            true ~/.gradle/wrapper/dists"),
+        ("all of ~/.gradle cleared", RELEASE, "            rm -rf ~/.gradle/wrapper/dists", '            rm -rf "$HOME/.gradle" ~/.gradle/wrapper/dists'),
         ("continue-on-error outside the prune", CI, "        id: lanes\n", "        id: lanes\n        continue-on-error: true\n"),
         ("step timeout outside the prune", CI, "        id: lanes\n", "        id: lanes\n        timeout-minutes: 2\n"),
         ("prune timeout raised", CI, "        timeout-minutes: 1\n", "        timeout-minutes: 3\n"),

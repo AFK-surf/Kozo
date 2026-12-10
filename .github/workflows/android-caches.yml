@@ -1,0 +1,122 @@
+name: android-caches
+
+# release.yml android's two caches, kept by main: Gradle's (the wrapper distribution, the dependencies and Gradle's own
+# derived files for them: compiled build scripts, the Gradle API jar, plugin instrumentation; no build output, no
+# daemon) and the pinned NDK's. A tag's run saves nothing another tag reads and an unread cache expires after 7 days,
+# so every push to main looks them up and fills a missing one. A workflow of its own: its failure is its own red,
+# never a deployment's, a CI run's or a release's.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-caches
+  cancel-in-progress: false
+
+jobs:
+  android-caches:
+    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write # scripts/ci-prune-caches.sh deletes the superseded android caches
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Look up the android Gradle cache
+        id: android-gradle
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          lookup-only: true
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/*/kotlin-dsl
+            ~/.gradle/caches/*/generated-gradle-jars
+            ~/.gradle/caches/*/transforms
+          key: android-gradle-v1-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle.properties', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+
+      - name: Look up the pinned NDK cache
+        id: android-ndk
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          lookup-only: true
+          path: /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: android-ndk-v1-${{ runner.os }}-27.2.12479018
+
+      # The Gradle build needs invar's Java sources (the checkout pinned in scripts/pion-env.sh).
+      - name: Restore pionc and invar
+        if: steps.android-gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/kozo/pion-*
+            ~/.cache/kozo/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      # `kozoResolve` (android/build.gradle.kts) configures every project and resolves every configuration: what a
+      # build downloads and derives, with nothing built.
+      - name: Fill the android Gradle cache (miss only)
+        if: steps.android-gradle.outputs.cache-hit != 'true'
+        run: |
+          scripts/fetch-pion.sh > /dev/null
+          source scripts/pion-env.sh
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          cd android && ./gradlew --no-daemon -q kozoResolve -Pkozo.invarDir="$KOZO_INVAR_DIR"
+
+      - name: Install the pinned NDK (miss only)
+        if: steps.android-ndk.outputs.cache-hit != 'true'
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.2.12479018" > /dev/null
+          test -x "$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+
+      - name: Save the android Gradle cache
+        id: android-gradle-save
+        if: steps.android-gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/wrapper/dists
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+            ~/.gradle/caches/*/kotlin-dsl
+            ~/.gradle/caches/*/generated-gradle-jars
+            ~/.gradle/caches/*/transforms
+          key: ${{ steps.android-gradle.outputs.cache-primary-key }}
+
+      - name: Save the pinned NDK
+        id: android-ndk-save
+        if: steps.android-ndk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: /usr/local/lib/android/sdk/ndk/27.2.12479018
+          key: ${{ steps.android-ndk.outputs.cache-primary-key }}
+
+      # A release restores its own commit's exact key and builds cold without it: the newest of each is enough.
+      - name: Prune superseded android caches (main keeps 1)
+        if: steps.android-gradle-save.outcome == 'success' || steps.android-ndk-save.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh scripts/ci-prune-caches.sh "$(( $(date +%s) + 50 ))" 1 "android-gradle-v1-${{ runner.os }}-" "android-ndk-v1-${{ runner.os }}-"
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job android-caches duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::android-caches took ${ELAPSED}s (cache upkeep, not CI)"
+          fi
