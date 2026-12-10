@@ -2,14 +2,20 @@
 //// both full-text dialects end to end through REST and MCP against the
 //// loopback RESP2 server (`redis_mock`), with the storage counted so that
 //// no request scans it, and the storage staying the source of truth when
-//// Redis is down, failing, stalled or flushed.
+//// Redis is down, failing, stalled or flushed.  With `KOZO_TEST_REDIS_URL`
+//// set (CI's server lane), the production Lua scripts and the main path also
+//// run on that real Redis; without it those tests say they were skipped,
+//// unless `KOZO_TEST_REDIS_REQUIRED=1` (CI): then they fail, and the real
+//// Redis must have full-text search.
 
+import envoy
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/http.{type Method, Delete, Get, Post, Put}
 import gleam/http/request
 import gleam/int
+import gleam/io
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -180,24 +186,34 @@ fn setup(mode: Option(String)) -> Api {
   let #(mock, idx) = case mode {
     None -> #(None, None)
     Some(m) -> {
-      // A password of its own: a client another test left behind cannot
-      // talk to this test's server, even on the same port.
-      let password = "s3cret-" <> support.unique()
-      let mock = redis_mock.start(m, Some(password))
+      let #(mock, url) = case m {
+        "real" -> {
+          let assert Ok(url) = envoy.get(real_redis)
+          #(None, url)
+        }
+        _ -> {
+          // A password of its own: a client another test left behind cannot
+          // talk to this test's server, even on the same port.
+          let password = "s3cret-" <> support.unique()
+          let mock = redis_mock.start(m, Some(password))
+          #(
+            Some(mock),
+            "redis://default:"
+              <> password
+              <> "@127.0.0.1:"
+              <> int.to_string(redis_mock.port(mock))
+              <> "/2",
+          )
+        }
+      }
       let cfg =
         config.Config(
           ..config.load(),
-          redis_url: Some(
-            "redis://default:"
-            <> password
-            <> "@127.0.0.1:"
-            <> int.to_string(redis_mock.port(mock))
-            <> "/2",
-          ),
+          redis_url: Some(url),
           redis_reconcile_seconds: 0,
         )
       let assert Ok(Some(idx)) = app.start_index(cfg, root, services.control)
-      #(Some(mock), Some(idx))
+      #(mock, Some(idx))
     }
   }
   let services = context.Services(..services, index: idx)
@@ -1157,6 +1173,312 @@ pub fn deleted_workspaces_leave_redis_test() {
   reconcile.sweep(idx, fn(_) { Error(Nil) })
   assert theirs() == []
   stop(api)
+}
+
+// --- a real Redis ------------------------------------------------------------
+
+const real_redis = "KOZO_TEST_REDIS_URL"
+
+/// CI's: a real Redis with full-text search is there, never skipped.
+fn real_redis_required() -> Bool {
+  envoy.get("KOZO_TEST_REDIS_REQUIRED") == Ok("1")
+  || envoy.get("GITHUB_ACTIONS") == Ok("true")
+}
+
+/// `run` with a client of the real Redis `KOZO_TEST_REDIS_URL` names, or a
+/// line saying the test was skipped.
+fn with_real_redis(name: String, run: fn(redis.Client) -> Nil) -> Nil {
+  case envoy.get(real_redis) {
+    Error(_) -> {
+      assert !real_redis_required()
+        as "a real Redis is required here (CI) but KOZO_TEST_REDIS_URL is not set"
+      io.println_error(
+        "skipped " <> name <> ": no " <> real_redis <> " (a real Redis)",
+      )
+    }
+    Ok(url) -> {
+      let assert Ok(settings) = redis.parse_url(url)
+      let assert Ok(client) = redis.start(settings)
+      wait_until(
+        fn() { redis.command(client, ["PING"]) == Ok(redis.Simple("PONG")) },
+        300,
+      )
+      run(client)
+      redis.stop(client)
+    }
+  }
+}
+
+/// Every Lua script Kozo sends, run by Redis itself: each answer and what it
+/// leaves behind (the mock knows them only by name).
+pub fn real_redis_runs_the_production_scripts_test() {
+  use client <- with_real_redis("real_redis_runs_the_production_scripts_test")
+  let p = "kozo:test:" <> support.unique() <> ":"
+  let do = fn(args) {
+    let assert Ok(reply) = redis.command(client, args)
+    reply
+  }
+  let eval = fn(script, keys, args) {
+    do(
+      ["EVAL", script, int.to_string(list.length(keys)), ..keys]
+      |> list.append(args),
+    )
+  }
+  let lock = p <> "lock"
+
+  // unlock and renew: only with the lock's own token.
+  let _ = do(["SET", lock, "tok", "EX", "10"])
+  assert eval(reconcile.renew_script, [lock], ["other", "300"])
+    == redis.Integer(0)
+  assert eval(reconcile.renew_script, [lock], ["tok", "300"])
+    == redis.Integer(1)
+  let assert redis.Integer(ttl) = do(["TTL", lock])
+  assert ttl > 10
+  assert eval(reconcile.unlock_script, [lock], ["other"]) == redis.Integer(0)
+  assert do(["GET", lock]) == redis.Bulk("tok")
+  assert eval(reconcile.unlock_script, [lock], ["tok"]) == redis.Integer(1)
+  assert do(["GET", lock]) == redis.Null
+
+  // finish: 0 without the lock, 2 when updates were lost, else all at once.
+  let #(state, gen, cooldown) = #(p <> "state", p <> "gen", p <> "cooldown")
+  let workspaces = p <> "workspaces"
+  let keys = [lock, state, p <> "reconciled", workspaces, cooldown, gen]
+  let _ = do(["SET", lock, "tok"])
+  let _ = do(["SET", cooldown, "1"])
+  assert eval(reconcile.finish_script, keys, ["other", "5", "ws", "0"])
+    == redis.Integer(0)
+  let _ = do(["SET", gen, "1"])
+  assert eval(reconcile.finish_script, keys, ["tok", "5", "ws", "0"])
+    == redis.Integer(2)
+  assert do(["GET", state]) == redis.Null
+  assert do(["GET", lock]) == redis.Bulk("tok")
+  assert eval(reconcile.finish_script, keys, ["tok", "5", "ws", "1"])
+    == redis.Integer(1)
+  assert do(["GET", state]) == redis.Bulk("ready")
+  assert do(["GET", p <> "reconciled"]) == redis.Bulk("5")
+  assert do(["SISMEMBER", workspaces, "ws"]) == redis.Integer(1)
+  assert do(["GET", cooldown]) == redis.Null
+  assert do(["GET", lock]) == redis.Null
+  // No `gen` yet reads as 0.
+  let _ = do(["DEL", gen])
+  let _ = do(["SET", lock, "tok"])
+  assert eval(reconcile.finish_script, keys, ["tok", "6", "ws", "0"])
+    == redis.Integer(1)
+
+  // assets: a document's path moves between its assets' sets.
+  let #(doc, assets, asset) = #(p <> "doc", p <> "assets", p <> "asset:")
+  assert eval(index.assets_script, [doc, assets], [asset, "a.md", "h1 h2"])
+    == redis.Integer(1)
+  assert do(["SISMEMBER", asset <> "h1", "a.md"]) == redis.Integer(1)
+  assert do(["SISMEMBER", assets, "h2"]) == redis.Integer(1)
+  assert do(["HGET", doc, "assets"]) == redis.Bulk("h1 h2")
+  assert eval(index.assets_script, [doc, assets], [asset, "a.md", "h2"])
+    == redis.Integer(1)
+  assert do(["SISMEMBER", asset <> "h1", "a.md"]) == redis.Integer(0)
+  assert do(["SISMEMBER", asset <> "h2", "a.md"]) == redis.Integer(1)
+  assert eval(index.assets_script, [doc, assets], [asset, "a.md", ""])
+    == redis.Integer(1)
+  assert do(["SISMEMBER", asset <> "h2", "a.md"]) == redis.Integer(0)
+  assert do(["HEXISTS", doc, "assets"]) == redis.Integer(0)
+
+  // reindex: only while the stamp is the one the build saw.
+  let #(folder, all) = #(p <> "dir", p <> "all")
+  let doc = p <> "doc2"
+  let reindex = fn(seen, stamp) {
+    eval(index.reindex_script, [doc, folder, all, assets], [
+      asset,
+      "b.md",
+      seen,
+      "h3",
+      "stamp",
+      stamp,
+      "title",
+      "B " <> stamp,
+    ])
+  }
+  assert reindex("", "s1") == redis.Integer(1)
+  assert do(["HGET", doc, "stamp"]) == redis.Bulk("s1")
+  assert do(["HGET", doc, "title"]) == redis.Bulk("B s1")
+  assert do(["ZSCORE", folder, "b.md"]) == redis.Bulk("0")
+  assert do(["ZSCORE", all, "b.md"]) == redis.Bulk("0")
+  assert do(["SISMEMBER", asset <> "h3", "b.md"]) == redis.Integer(1)
+  // A newer write is there: the build's read leaves it.
+  assert reindex("", "s9") == redis.Integer(0)
+  assert reindex("s0", "s9") == redis.Integer(0)
+  assert do(["HGET", doc, "stamp"]) == redis.Bulk("s1")
+  assert reindex("s1", "s2") == redis.Integer(1)
+  assert do(["HGET", doc, "stamp"]) == redis.Bulk("s2")
+  assert do(["SISMEMBER", assets, "h3"]) == redis.Integer(1)
+  // Its assets change: out of the old set, into the new one; none at all.
+  let reindex_with = fn(seen, stamp, hashes) {
+    eval(index.reindex_script, [doc, folder, all, assets], [
+      asset, "b.md", seen, hashes, "stamp", stamp,
+    ])
+  }
+  assert reindex_with("s2", "s3", "h4") == redis.Integer(1)
+  assert do(["SISMEMBER", asset <> "h3", "b.md"]) == redis.Integer(0)
+  assert do(["SISMEMBER", asset <> "h4", "b.md"]) == redis.Integer(1)
+  assert do(["SISMEMBER", assets, "h4"]) == redis.Integer(1)
+  assert reindex_with("s3", "s4", "") == redis.Integer(1)
+  assert do(["SISMEMBER", asset <> "h4", "b.md"]) == redis.Integer(0)
+  assert do(["HEXISTS", doc, "assets"]) == redis.Integer(0)
+  assert reindex_with("s4", "s5", "h3") == redis.Integer(1)
+
+  // drop-if: only while the stamp is the one the build saw.
+  let drop = fn(seen) {
+    eval(index.drop_if_script, [doc, folder, all], [asset, "b.md", seen])
+  }
+  assert drop("s1") == redis.Integer(0)
+  // `''` (none seen) leaves one that has a stamp now.
+  assert drop("") == redis.Integer(0)
+  assert do(["EXISTS", doc]) == redis.Integer(1)
+  assert drop("s5") == redis.Integer(1)
+  assert do(["EXISTS", doc]) == redis.Integer(0)
+  assert do(["ZSCORE", folder, "b.md"]) == redis.Null
+  assert do(["ZSCORE", all, "b.md"]) == redis.Null
+  assert do(["SISMEMBER", asset <> "h3", "b.md"]) == redis.Integer(0)
+
+  // `''` for one that is not there (nor its hash): dropped from the sets.
+  let _ = do(["ZADD", folder, "0", "b.md"])
+  assert drop("") == redis.Integer(1)
+  assert do(["ZSCORE", folder, "b.md"]) == redis.Null
+
+  // invalidate: an update Redis refused counts in the workspace's `gen`
+  // and takes its `state` away.
+  let ws = "test" <> support.unique()
+  let _ = do(["SET", index.state_key(ws), "ready"])
+  let _ = do(["SET", p <> "string", "x"])
+  redis.send(client, ws, [["HSET", p <> "string", "f", "v"]])
+  wait_until(
+    fn() {
+      redis.command(client, ["GET", index.state_key(ws)]) == Ok(redis.Null)
+      && redis.command(client, ["GET", index.gen_key(ws)])
+      == Ok(redis.Bulk("1"))
+    },
+    300,
+  )
+  let _ = do(["DEL", index.gen_key(ws)])
+  let assert redis.Integer(_) =
+    do([
+      "DEL",
+      ..[
+        lock,
+        state,
+        gen,
+        cooldown,
+        workspaces,
+        doc,
+        assets,
+        folder,
+        all,
+        p <> "reconciled",
+        p <> "string",
+        asset <> "h1",
+        asset <> "h2",
+        asset <> "h3",
+        asset <> "h4",
+        p <> "doc",
+      ]
+    ])
+  Nil
+}
+
+/// The main path on a real Redis: first build, writes, a move and a delete
+/// reach the listings (and the search, when that Redis has one), and no
+/// request reads the storage.
+pub fn real_redis_builds_and_lists_test() {
+  use _ <- with_real_redis("real_redis_builds_and_lists_test")
+  let api = setup(Some("real"))
+  seed(api)
+  wait_ready(api, api.ws_id)
+  wait_ready(api, api.other_ws)
+  let _ = scans(api)
+  let #(status, answer) = api.rest(Get, "/docs?recursive=true", None)
+  assert status == 200
+  assert paths(answer, "docs")
+    == ["notes/daily/monday.md", "notes/纸与墨.md", "quick-brown-fox.md"]
+  let #(_, answer) =
+    api.rest(Get, "/docs?folder=notes/daily&recursive=false", None)
+  assert string.contains(answer, "\"title\":\"Real Monday\"")
+  assert scans(api) == #([], [])
+  let #(status, answer) = api.rest(Get, "/search?q=QUICK", None)
+  io.println_error(case status {
+    200 -> "real_redis_builds_and_lists_test: searched on the real Redis"
+    _ -> "real_redis_builds_and_lists_test: that Redis has no full-text search"
+  })
+  assert case status {
+    200 ->
+      paths(answer, "hits") == ["quick-brown-fox.md", "notes/daily/monday.md"]
+    _ ->
+      !real_redis_required()
+      && status == 503
+      && code(answer) == "search_unavailable"
+  }
+  let #(status, _) =
+    api.rest(
+      Put,
+      "/doc",
+      Some(
+        json.object([
+          #("path", json.string("notes/fresh.md")),
+          #("content", json.string("# Fresh\n\nzebra crossing\n")),
+        ]),
+      ),
+    )
+  assert status == 200 || status == 201
+  let #(status, _) =
+    api.rest(
+      Post,
+      "/folders/move",
+      Some(
+        json.object([
+          #("from", json.string("notes")),
+          #("to", json.string("archive")),
+        ]),
+      ),
+    )
+  assert status == 200
+  let #(status, _) = api.rest(Delete, "/doc?path=archive/daily/monday.md", None)
+  assert status == 200
+  let _ = scans(api)
+  let listed = fn() {
+    let #(_, answer) = api.rest(Get, "/docs?recursive=true", None)
+    paths(answer, "docs")
+  }
+  wait_until(
+    fn() {
+      listed() == ["archive/fresh.md", "archive/纸与墨.md", "quick-brown-fox.md"]
+    },
+    300,
+  )
+  assert scans(api) == #([], [])
+  let assert Some(idx) = api.index
+  forget(idx.client, api.ws_id)
+  forget(idx.client, api.other_ws)
+  stop(api)
+}
+
+/// Every key of `ws`'s index (a real Redis is shared: nothing is left).
+fn forget(client: redis.Client, ws: String) -> Nil {
+  let _ = redis.command(client, ["SREM", index.workspaces_key, ws])
+  forget_from(client, index.doc_prefix <> ws <> ":*", "0")
+  forget_from(client, "kozo:idx:v1:" <> ws <> ":*", "0")
+}
+
+fn forget_from(client: redis.Client, pattern: String, cursor: String) -> Nil {
+  let assert Ok(redis.Array([redis.Bulk(next), redis.Array(found)])) =
+    redis.command(client, ["SCAN", cursor, "MATCH", pattern, "COUNT", "1000"])
+  case list.filter_map(found, fn(k) { option.to_result(redis.text(k), Nil) }) {
+    [] -> Nil
+    keys -> {
+      let assert Ok(_) = redis.command(client, ["DEL", ..keys])
+      Nil
+    }
+  }
+  case next {
+    "0" -> Nil
+    _ -> forget_from(client, pattern, next)
+  }
 }
 
 /// The client never shows its password and survives garbage.

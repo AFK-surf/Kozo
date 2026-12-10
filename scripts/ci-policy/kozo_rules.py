@@ -141,6 +141,11 @@ def check(files):
     need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run every lane of ci-lanes.sh")
     for command in LANE_COMMANDS:
         need(command in lanes, f"ci-lanes.sh no longer runs `{command}`")
+    # index_test's real-Redis tests run in CI, never skipped, on an image pinned by digest.
+    need("KOZO_TEST_REDIS_REQUIRED=1" in lanes, "ci-lanes.sh must require the real Redis of index_test")
+    images = re.findall(r"^\s+(\S+:\S+) --save", lanes, re.M)
+    need(images != [] and all(re.search(r"@sha256:[0-9a-f]{64}$", i) for i in images),
+         f"ci-lanes.sh: the Redis image must be pinned by digest, found {images}")
     for name in (CI, LANES, BEAMC, BUILD):
         need("cargo" not in files[name], f"{name}: beamc is never built from source")
         need(not re.search(r"[})]\s*\|\|\s*\w+=|\|\|\s*(true|:)\s*$", strip_kills(files[name]), re.M),
@@ -230,6 +235,8 @@ def self_test(files):
         ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
         ("longer timeout", CI, "timeout-minutes: 3", "timeout-minutes: 5"),
         ("one lane only", CI, "run: bash scripts/ci-lanes.sh\n", "run: bash scripts/ci-lanes.sh ui\n"),
+        ("real Redis optional", LANES, "KOZO_TEST_REDIS_REQUIRED=1", "KOZO_TEST_REDIS_REQUIRED=0"),
+        ("Redis image by tag", LANES, "redis:8.12.2@sha256:", "redis:8.12.2 #"),
         ("swallowed failure", LANES, "  step scripts/smoke-beamc.sh\n", "  step scripts/smoke-beamc.sh || true\n"),
         ("beamc from source", BEAMC, None, "\ncargo build --release\n"),
         ("gleam drift", CI, 'GLEAM_VERSION: "', 'GLEAM_VERSION: "9'),
