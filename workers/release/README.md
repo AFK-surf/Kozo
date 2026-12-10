@@ -34,5 +34,6 @@ than the native `kozo`: operation bodies 8 MiB (ZIP imports included), documents
 media 100 MB (Cloudflare's request body limit on Free and Pro). At most `KOZO_MAX_IN_FLIGHT`
 (128) requests run in an object at once: one more answers 503 `busy` (retry). A VM that runs
 out of memory answers what was waiting on it 503 `restarted` (retry): the next request
-starts a new one with the same data. There is no search (no Redis index), and a change reaches the event
+starts a new one with the same data. A runtime defect (`beamc: internal:`) answers 500
+`internal` instead, not to be retried: a retry would only repeat it. There is no search (no Redis index), and a change reaches the event
 streams of the same continent's object only.

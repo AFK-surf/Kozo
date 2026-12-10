@@ -22,7 +22,7 @@ set -euo pipefail
 # Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.14}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.15}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 WORK="$ROOT/server/build/native-work${KOZO_TARGET:+-$KOZO_TARGET}"
 OUT="${KOZO_OUT:-$ROOT/server/build/native/kozo}"

@@ -75,14 +75,16 @@ there, each fixed and simple:
    head; a body that streams afterwards (a download, an event stream) holds one process in
    the VM, not a place. One object is one thread, so more requests at once add waiting, not
    throughput.
-3. **If linear memory still runs out, the VM fails as a whole**: `BeamDurableObject` aborts
-   the object, the Worker answers every request waiting on it 503 `restarted` with
-   `retry-after: 1` (`forward` in `workers/host/index.ts`; never retried there, since a body
-   may be half read), and the next request starts a fresh object and VM (Kozo keeps nothing in
-   it: the same data and sign-ins, in about the time of one request). An answer that was
-   already streaming ends short.
+3. **If linear memory still runs out, the VM fails as a whole**: no request gets an error of
+   its own (beamc ends the instance; there is no catchable out-of-memory), `BeamDurableObject`
+   aborts the object with the reason `beamc: enomem: …`, the Worker answers every request
+   waiting on it 503 `restarted` with `retry-after: 1` (`forward` in `workers/host/index.ts`;
+   never retried there, since a body may be half read), and the next request starts a fresh
+   object and VM (Kozo keeps nothing in it: the same data and sign-ins, in about the time of
+   one request). An answer that was already streaming ends short. A trap fails the same way;
+   only a runtime defect (`beamc: internal: …`, which a retry would repeat) answers 500.
 
-Measured on workerd (beamc v2026.12.14), documents of 10 KiB: one object is one thread, so
+Measured on workerd (beamc v2026.12.15), documents of 10 KiB: one object is one thread, so
 throughput stops growing above 64 in the VM (about 300 ok/s for reads at 64 clients with any
 limit of 64 or more); what the limit sets is how many wait inside and how much linear memory
 they hold. With 128, 64 clients get no 503, 256 clients a p99 of about 1.1 s and some 503
@@ -92,20 +94,14 @@ at 91 MiB, too close to the 96 MiB, and with 32 even 64 clients get 503 `busy`. 
 (Under `wrangler dev` some of 1,024 connections also get 500 "Network connection lost" from
 its local proxy, before the Worker.) The worst documents, `KOZO_MAX_DOC_BYTES` of short lines
 (the parser's worst shape), measured 79 MiB written 32 at once (all 200) and filled linear
-memory 64 at once; so, extrapolated from those, 128 such writes at once fill it too, with the outcome of 3. and
-of the known defect below: a known limit of the default, traded
-for ordinary loads not being refused. Fresh VM each, linear memory after one request: documents of short
-lines 128 / 256 / 512 KiB 14 / 24 / 34 MiB, ordinary paragraphs 512 KiB 14 MiB; ZIP imports
-of 3 / 6 / 8 MiB bodies 23 / 37 / 43 MiB.
-
-Known beamc defect (v2026.12.14): some allocations that fail in a full linear memory do not
-fail the VM but raise a catchable `error:system_limit` (large BIF results such as
-`binary:copy` or `iolist_to_binary`, building or appending binaries, `base64:decode`,
-`term_to_binary`, `crypto:strong_rand_bytes`, a process's stack growing), and code that
-catches `error:_` turns it into its own answer: a valid ZIP import can answer 400
-"`data_base64` is not base64" (gleam's `bit_array.base64_decode`), another request 500 or
-502 (its handler ended without an answer). Later beamc releases fail the VM instead (3.
-above).
+memory 64 at once; so, extrapolated from those, 128 such writes at once fill it too, with the outcome of 3.: a known limit of the default, traded
+for ordinary loads not being refused. Fresh VM each, linear memory after one request (sizes
+over the defaults measured with the limits raised): documents of short lines 128 / 256 /
+512 KiB 14 / 24 / 35 MiB, 1 / 2 MiB 68 / 88 MiB, and 4 MiB fills it, with the outcome of 3.
+(503 `restarted`, the next request served by a fresh object), never a wrong answer; ordinary
+paragraphs 512 KiB / 4 MiB 14 / 45 MiB; ZIP imports of 10 KiB documents, 5 / 10 / 21 MiB
+bodies 24 / 47 / 78 MiB, about 3.7 MiB per MiB of body, so an import far above the 8 MiB
+default fails the VM the same way once other requests hold memory beside it.
 
 A client that leaves an event stream is noticed at the stream's next write (workerd's
 HTTP/1.1 half-close), so its process ends at most one keepalive period (15 s) later.
@@ -159,3 +155,8 @@ scripts/bench-workers.sh --quick   # workerd against the native binary, about 5 
 `wrangler.toml`'s `[env.test]` is the same Worker with `host/test-entry.ts`, which lets a test
 pick a continent by header and read the reactor's memory, end the VM or reset the object. It
 is never deployed.
+
+Local workerd evicts a Durable Object after 10 s of inactivity (Cloudflare: 70–140 s). It has
+been observed (not yet fully explained) that after a request of 10 s or more with nothing else
+connected, the next request found a fresh object (no error, no abort reason). Keep an event
+stream open while measuring memory across such requests.
