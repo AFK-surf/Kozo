@@ -1,7 +1,8 @@
 name: ci
 
 # One job, hard 3-minute cap, warning above 60 s (AGENTS.md §1.7). Never split this job or
-# add a matrix: make the lanes in scripts/ci-lanes.sh faster instead.
+# add a matrix: make the lanes in scripts/ci-lanes.sh faster instead. `ci-policy` is not a CI
+# shard: it only calls the org-wide static workflow linter pinned below.
 
 on:
   push:
@@ -13,7 +14,7 @@ permissions:
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   OTP_VERSION: "29.1.2"
@@ -21,6 +22,17 @@ env:
   REBAR3_VERSION: "3.27.3"
 
 jobs:
+  # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow: max-timeout is
+  # ios-testflight's 60 and the release jobs' tag/manual timeouts are allowed; scripts/check-ci-policy.sh
+  # and kozo_rules.py still hold ci.yml (and release.yml's PR/branch path) to 3 minutes.
+  ci-policy:
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+    with:
+      policy-ref: 2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
+      max-timeout: 60
+      forbid-pr-cache-save: true
+      allow-notarize-timeouts: release.yml:web release.yml:build release.yml:android
+
   ci:
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -105,14 +117,22 @@ jobs:
           restore-keys: |
             server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
 
-      - name: Restore Pion object cache
-        id: pion-cas
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Pin the Pion toolchain identity
+        run: |
+          source scripts/pion-env.sh
+          echo "PION_REV=$PION_REV" >> "$GITHUB_ENV"
+
+      # pionc may only be built inside the ui lane (toolchain cache miss), so the CAS key uses the
+      # pinned PION_REV as pion-id instead of hashing pionc. One snapshot per lock state per UTC
+      # day, saved from main only (the save step below); ssa/ is kept for the wasm32 web build.
+      - name: Restore Pion CAS and git dependency cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
         with:
-          path: ~/.cache/kozo/cas
-          key: pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-${{ hashFiles('ui/**/pion.toml', 'ui/**/pion.lock', 'ui/**/*.pion') }}
-          restore-keys: |
-            pion-cas-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh') }}-
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+          slot: kozo
+          locks: ui/**/pion.lock
+          cas-dir: ~/.cache/kozo/cas
 
       - name: Server ∥ UI
         id: lanes
@@ -165,8 +185,9 @@ jobs:
           path: ~/.cache/kozo/fonts-v1
           key: ${{ steps.fonts.outputs.cache-primary-key }}
 
+      # Keyed by the server sources: pull requests restore main's newest and never save one.
       - name: Save Gleam packages, Gleam build and beamc objects
-        if: steps.server-build.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.server-build.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
@@ -177,12 +198,10 @@ jobs:
             ~/.cache/rebar3
           key: ${{ steps.server-build.outputs.cache-primary-key }}
 
-      - name: Save Pion object cache
-        if: steps.pion-cas.outputs.cache-hit != 'true'
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - name: Save Pion CAS and git dependency cache (main only, within the job time budget)
+        uses: AFK-surf/pion/.github/actions/setup-pion@2a7e43f0e3ffe6346edc1f1ee2030ff8d247ebdf
         with:
-          path: ~/.cache/kozo/cas
-          key: ${{ steps.pion-cas.outputs.cache-primary-key }}
+          mode: save
 
       - name: Check 60s duration target
         if: always()
