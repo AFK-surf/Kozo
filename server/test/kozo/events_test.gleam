@@ -17,8 +17,8 @@ import kozo/http/transport
 import kozo/mem_storage
 import mist
 
-fn hub(capacity: Int) -> Hub {
-  let assert Ok(started) = hub.start(capacity)
+fn hub() -> Hub {
+  let assert Ok(started) = hub.start()
   started.data
 }
 
@@ -40,7 +40,7 @@ fn drain(inbox: Subject(Delivery)) -> List(Delivery) {
 }
 
 pub fn every_subscriber_gets_every_event_in_order_test() {
-  let h = hub(8)
+  let h = hub()
   let a = listen(h, None)
   // A second subscriber in a process of its own.
   let relay = process.new_subject()
@@ -61,11 +61,7 @@ pub fn every_subscriber_gets_every_event_in_order_test() {
       DocDeleted("d1.md", "u", 2),
       WorkspaceChanged("doc.deleted", "u", 3),
     ]
-  // Ids are <epoch>-1, -2, -3.
-  let assert [Delivery(first, _), ..] = got
-  let assert Ok(#(epoch, "1")) = string.split_once(first, "-")
-  assert list.map(got, fn(d) { d.id })
-    == [epoch <> "-1", epoch <> "-2", epoch <> "-3"]
+  assert list.map(got, fn(d) { d.id }) == ["1", "2", "3"]
   let assert Ok(theirs) = process.receive(relay, 2000)
   assert theirs == got
   // A subscriber that dies is forgotten.
@@ -97,37 +93,23 @@ fn wait_loop(condition: fn() -> Bool, tries: Int) -> Nil {
   }
 }
 
-pub fn last_event_id_replays_what_was_missed_test() {
-  let h = hub(3)
+pub fn a_reconnecting_listener_is_told_to_resync_test() {
+  let h = hub()
   let first = listen(h, None)
-  list.each([1, 2, 3, 4, 5], fn(n) { hub.publish(h, changed(n)) })
-  let assert [d1, d2, d3, d4, d5] = drain(first)
-  // Nothing missed, some missed, and exactly as far back as the buffer goes.
-  assert drain(listen(h, Some(d5.id))) == []
-  assert drain(listen(h, Some(d4.id))) == [d5]
-  assert drain(listen(h, Some(d2.id))) == [d3, d4, d5]
-  // Older than the buffer, an id of another hub, nonsense, the future: one
-  // resync that carries the current id.
-  list.each([d1.id, "0badc0de-2", "garbage", d5.id <> "9"], fn(stale) {
+  list.each([1, 2], fn(n) { hub.publish(h, changed(n)) })
+  let assert [_, d2] = drain(first)
+  // Any last id, current or not: nothing replayed, one resync with the
+  // current id.
+  list.each([d2.id, "1", "garbage"], fn(seen) {
     let assert [Delivery(id, WorkspaceChanged("resync", "", _))] =
-      drain(listen(h, Some(stale)))
-    assert id == d5.id
+      drain(listen(h, Some(seen)))
+    assert id == d2.id
   })
-  // And no last id means only what comes next.
+  // No last id means only what comes next.
   let fresh = listen(h, None)
   assert drain(fresh) == []
-  hub.publish(h, changed(6))
-  let assert [Delivery(_, DocChanged("d6.md", ..))] = drain(fresh)
-}
-
-pub fn a_new_hub_resyncs_on_first_reconnect_test() {
-  let h = hub(4)
-  let assert [Delivery(id, WorkspaceChanged("resync", ..))] =
-    drain(listen(h, Some("0badc0de-7")))
-  assert string.ends_with(id, "-0")
-  // That id is then a valid place to continue from.
-  hub.publish(h, changed(1))
-  let assert [Delivery(_, DocChanged("d1.md", ..))] = drain(listen(h, Some(id)))
+  hub.publish(h, changed(3))
+  let assert [Delivery("3", DocChanged("d3.md", ..))] = drain(fresh)
 }
 
 pub fn frames_are_sse_test() {
@@ -159,7 +141,7 @@ pub fn frames_are_sse_test() {
 
 /// The document service publishes through the hub.
 pub fn document_changes_reach_subscribers_test() {
-  let h = hub(16)
+  let h = hub()
   let #(_, storage) = mem_storage.new()
   let ws =
     service.workspace("events-test", storage, hub.publish(h, _), fn(_) { Nil })
@@ -199,8 +181,8 @@ fn close(socket: Socket) -> Nil
 
 type Socket
 
-pub fn the_stream_carries_events_keepalives_and_replays_test() {
-  let h = hub(16)
+pub fn the_stream_carries_events_keepalives_and_resyncs_test() {
+  let h = hub()
   let port_inbox = process.new_subject()
   let assert Ok(_) =
     mist.new(
@@ -244,7 +226,8 @@ pub fn the_stream_carries_events_keepalives_and_replays_test() {
   close(client)
   wait_for(fn() { hub.subscriber_count(h) == 0 })
 
-  // Reconnecting with Last-Event-ID gets what was missed, then what is new.
+  // Reconnecting with Last-Event-ID gets a resync, not what was missed, then
+  // what is new.
   hub.publish(h, changed(3))
   let client =
     open(
@@ -253,9 +236,13 @@ pub fn the_stream_carries_events_keepalives_and_replays_test() {
         <> first_id
         <> "\r\n\r\n",
     )
-  let assert Ok(replayed) = read_until(client, "\"path\":\"d3.md\"", 2000)
-  assert string.contains(replayed, "\"path\":\"d2.md\"")
-  assert !string.contains(replayed, "\"path\":\"d1.md\"")
+  let assert Ok(resync) =
+    read_until(
+      client,
+      "event: workspace.changed\ndata: {\"reason\":\"resync\"",
+      2000,
+    )
+  assert !string.contains(resync, "\"path\":\"d")
   hub.publish(h, changed(4))
   let assert Ok(_) = read_until(client, "\"path\":\"d4.md\"", 2000)
   close(client)

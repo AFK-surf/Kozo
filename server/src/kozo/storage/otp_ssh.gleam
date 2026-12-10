@@ -37,9 +37,6 @@ pub type Config {
     private_key: PrivateKey,
     /// Concurrent SFTP channels on the one connection.
     max_channels: Int,
-    /// `False` forces the rename fallback for servers without
-    /// `posix-rename@openssh.com` (tests exercise it this way).
-    posix_rename: Bool,
   )
 }
 
@@ -59,7 +56,6 @@ pub fn config(
     pinned_fingerprint:,
     private_key:,
     max_channels: 4,
-    posix_rename: True,
   )
 }
 
@@ -98,7 +94,7 @@ pub fn storage(workspace_id: String, cfg: Config) -> Storage {
         True -> Error(port.InvalidPath("reserved file name: " <> p))
         False ->
           on(workspace_id, c, p, fn(ch, target) {
-            sftp_write_atomic(ch, target, data, c)
+            sftp_write_atomic(ch, target, data)
           })
       }
     },
@@ -226,7 +222,6 @@ fn cfg_map(cfg: Config) -> CfgMap {
     }),
     #(atom("private_key"), coerce(cfg.private_key)),
     #(atom("max_channels"), coerce(cfg.max_channels)),
-    #(atom("posix_rename"), coerce(cfg.posix_rename)),
   ])
 }
 
@@ -274,7 +269,6 @@ fn sftp_write_atomic(
   ch: Channel,
   target: Target,
   data: BitArray,
-  cfg: CfgMap,
 ) -> Result(Nil, StorageError)
 
 @external(erlang, "kozo_ssh_ffi", "delete")

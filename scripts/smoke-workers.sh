@@ -3,7 +3,7 @@
 # Objects; nothing reaches Cloudflare): sign-in (stand-in GitHub, password), refresh
 # rotation, documents, ZIP export/import and the op body limit, media uploads under, at and
 # over one multipart part read back by Range, an upload the client abandons, public share,
-# MCP, event streams (live, Last-Event-ID), the six
+# MCP, event streams (live, Last-Event-ID resync), the six
 # continents' objects, a VM or object that ends coming back on the next request, a request in
 # an object that fails answered 503, and the in-flight limit.
 #

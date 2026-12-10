@@ -28,8 +28,8 @@ server_lane() {
   local beamc=$!
   step scripts/fetch-otp-src.sh &
   local otp_src=$!
-  # A real Redis for index_test (KOZO_TEST_REDIS_URL): the production Lua scripts and the
-  # main path run on it, not only on the mock.
+  # A real Redis for index_test (KOZO_TEST_REDIS_URL): every index test runs on it, behind
+  # a proxy that injects faults (server/test/kozo_redis_mock.erl).
   step real_redis kozo-ci-redis 6390 > "$LANE_DIR/redis.log" 2>&1 &
   local redis=$!
   cd server
