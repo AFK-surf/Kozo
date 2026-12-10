@@ -1,0 +1,169 @@
+//// The native server's transport: `mist` sockets carry the router's requests
+//// and responses (`kozo/http/transport`).  A stored file goes out in 1 MiB
+//// pieces, each read from storage only once the previous one is sent, and an
+//// event stream runs in the process that owns the socket.
+
+import gleam/bytes_tree
+import gleam/erlang/process.{type Subject}
+import gleam/http/request.{type Request}
+import gleam/http/response.{type Response}
+import gleam/int
+import gleam/option.{type Option}
+import gleam/result
+import kozo/auth/context.{type Services}
+import kozo/events/hub.{type Delivery, type Hub}
+import kozo/events/sse
+import kozo/http/router
+import kozo/http/transport.{type In, type Reader, type Reply}
+import logging
+import mist.{type Connection, type ResponseData}
+
+/// How much of a stored file is read and sent at a time.
+pub const piece_bytes = 1_048_576
+
+/// The server's entry point: the router over this connection.
+pub fn serve(
+  req: Request(Connection),
+  services: Services,
+) -> Response(ResponseData) {
+  handler(router.handle(_, services))(req)
+}
+
+/// Any transport-neutral handler over `mist`; a crash is logged and answered
+/// 500.
+pub fn handler(
+  handle: fn(In) -> Reply,
+) -> fn(Request(Connection)) -> Response(ResponseData) {
+  fn(req: Request(Connection)) {
+    let reply =
+      transport.rescue(fn() { handle(request.set_body(req, reader(req))) }, log)
+    send(req, reply)
+  }
+}
+
+fn log(text: String) -> Nil {
+  logging.log(logging.Error, text)
+}
+
+/// The body, read only once the handler asks for it: `mist.stream` answers
+/// `Expect: 100-continue`, which a request refused before its body is read (too
+/// large, not signed in) must never get.
+fn reader(req: Request(Connection)) -> Reader {
+  fn(size) {
+    case mist.stream(req) {
+      // The body cannot be read (a failed `100 Continue`): reading it fails,
+      // as the upload route always answered (400), not an empty body.
+      Error(_) -> Error(Nil)
+      Ok(consume) -> wrap(consume)(size)
+    }
+  }
+}
+
+fn wrap(consume: fn(Int) -> Result(mist.Chunk, mist.ReadError)) -> Reader {
+  fn(size) {
+    case consume(size) {
+      Error(_) -> Error(Nil)
+      Ok(mist.Done) -> Ok(transport.Done)
+      Ok(mist.Chunk(data:, consume:)) ->
+        Ok(transport.Chunk(data, wrap(consume)))
+    }
+  }
+}
+
+fn send(req: Request(Connection), reply: Reply) -> Response(ResponseData) {
+  case reply.body {
+    transport.Bytes(tree) -> response.set_body(reply, mist.Bytes(tree))
+    transport.Pieces(size:, read:) ->
+      pieces(req, response.set_body(reply, Nil), size, read)
+    transport.Events(hub:, last_event_id:, keepalive_ms:) ->
+      events(
+        req,
+        response.set_body(reply, Nil),
+        hub,
+        last_event_id,
+        keepalive_ms,
+      )
+  }
+}
+
+fn pieces(
+  req: Request(Connection),
+  head: Response(Nil),
+  size: Int,
+  read: fn(Int, Int) -> Result(BitArray, Nil),
+) -> Response(ResponseData) {
+  mist.chunked(
+    request: req,
+    response: response.set_body(head, mist.Bytes(bytes_tree.new())),
+    init: fn(self) {
+      process.send(self, 0)
+      self
+    },
+    loop: fn(self, offset, connection) {
+      let length = int.min(piece_bytes, size - offset)
+      case
+        read(offset, length)
+        |> result.try(fn(bytes) {
+          mist.send_chunk(connection, bytes) |> result.replace_error(Nil)
+        })
+      {
+        Ok(_) if offset + length < size -> {
+          process.send(self, offset + length)
+          mist.ChunkContinue(self)
+        }
+        Ok(_) -> mist.ChunkStop
+        // Storage failed or the client left: the stream just ends short.
+        Error(_) -> mist.ChunkAbort("the download was cut off")
+      }
+    },
+  )
+}
+
+type Message {
+  Deliver(Delivery)
+  Tick
+}
+
+type State {
+  State(self: Subject(Message), keepalive_ms: Int)
+}
+
+/// A hub's events to this client until it goes away.
+fn events(
+  req: Request(Connection),
+  head: Response(Nil),
+  hub: Hub,
+  seen: Option(String),
+  keepalive_ms: Int,
+) -> Response(ResponseData) {
+  mist.chunked(
+    request: req,
+    response: response.set_body(head, mist.Bytes(bytes_tree.new())),
+    init: fn(self) {
+      // In the process that owns the socket from here on.
+      hub.subscribe(
+        hub,
+        process.self(),
+        fn(d) { process.send(self, Deliver(d)) },
+        seen,
+      )
+      process.send(self, Tick)
+      State(self:, keepalive_ms:)
+    },
+    loop: fn(state: State, message, connection) {
+      let sent = case message {
+        Deliver(delivery) ->
+          mist.send_chunk(connection, <<sse.frame(delivery):utf8>>)
+        Tick -> {
+          process.send_after(state.self, state.keepalive_ms, Tick)
+          mist.send_chunk(connection, <<sse.keepalive:utf8>>)
+        }
+      }
+      case sent {
+        Ok(_) -> mist.ChunkContinue(state)
+        // The client closed: stopping ends the subscription with us.
+        Error(_) -> mist.ChunkStop
+      }
+    },
+  )
+}

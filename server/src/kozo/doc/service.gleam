@@ -139,13 +139,29 @@ pub type DocError {
   Exists(path: String)
   /// The folder still holds `entries` documents, folders or other files.
   NotEmpty(path: String, entries: Int)
-  /// The file is not UTF-8 text or is larger than `max_doc_bytes`.
+  /// The file is not UTF-8 text or is larger than `max_doc_bytes()`.
   NotText(path: String)
   Storage(StorageError)
 }
 
-/// A document larger than this is listed but not opened or searched.
-pub const max_doc_bytes = 16_777_216
+/// A document larger than `max_doc_bytes()` is listed but not opened or
+/// searched, and never written: 16 MiB unless the deployment says otherwise
+/// (`KOZO_MAX_DOC_BYTES`; the Workers build sets less, so that no document
+/// reaches the parser that its reactor cannot hold).
+pub const default_max_doc_bytes = 16_777_216
+
+/// The limit of this deployment (`set_max_doc_bytes`, once at start).
+@external(erlang, "kozo_doc_ffi", "max_doc_bytes")
+pub fn max_doc_bytes() -> Int
+
+@external(erlang, "kozo_doc_ffi", "set_max_doc_bytes")
+pub fn set_max_doc_bytes(bytes: Int) -> Nil
+
+fn too_large() -> DocError {
+  Invalid(
+    "the document is larger than " <> int.to_string(max_doc_bytes()) <> " bytes",
+  )
+}
 
 /// How much of a file a listing reads to learn its title, font and tags.
 const summary_bytes = 4096
@@ -446,7 +462,7 @@ pub fn get(ws: Workspace, at: String) -> Result(Doc, DocError) {
 
 fn read(ws: Workspace, at: String) -> Result(Doc, DocError) {
   use stat <- result.try(io(ws.storage.stat(at)))
-  case stat.is_dir, stat.size > max_doc_bytes {
+  case stat.is_dir, stat.size > max_doc_bytes() {
     True, _ -> Error(NotFound)
     _, True -> Error(NotText(at))
     False, False -> {
@@ -570,8 +586,8 @@ fn one_line(text: String) -> String {
 
 fn store(ws: Workspace, at: String, content: String) -> Result(Doc, DocError) {
   let bytes = <<content:utf8>>
-  case bit_array.byte_size(bytes) > max_doc_bytes {
-    True -> Error(Invalid("the document is larger than 16 MiB"))
+  case bit_array.byte_size(bytes) > max_doc_bytes() {
+    True -> Error(too_large())
     False -> {
       use _ <- result.try(make_folder(ws, path.split(at).0))
       use _ <- result.try(io(ws.storage.write_atomic(at, bytes)))
@@ -890,8 +906,8 @@ fn replace_or_rename(
                 True -> replace(ws, current, content, actor)
                 False -> {
                   let bytes = <<content:utf8>>
-                  case bit_array.byte_size(bytes) > max_doc_bytes {
-                    True -> Error(Invalid("the document is larger than 16 MiB"))
+                  case bit_array.byte_size(bytes) > max_doc_bytes() {
+                    True -> Error(too_large())
                     False -> {
                       let folder = path.split(current.path).0
                       use dest <- result.try(choose_rename_dest(
@@ -1203,7 +1219,7 @@ const copy_piece = 1_048_576
 /// (memory stays at one piece).  The target's folder must exist.
 fn copy_file(ws: Workspace, from: String, to: String) -> Result(Nil, DocError) {
   use stat <- result.try(io(ws.storage.stat(from)))
-  case stat.size <= max_doc_bytes {
+  case stat.size <= max_doc_bytes() {
     True -> {
       use bytes <- result.try(io(ws.storage.read_all(from)))
       io(ws.storage.write_atomic(to, bytes))

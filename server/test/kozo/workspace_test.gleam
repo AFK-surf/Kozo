@@ -14,12 +14,12 @@ import kozo/auth/problem.{Conflict, Forbidden, Invalid, Missing}
 import kozo/auth/session
 import kozo/auth/users
 import kozo/http/router
+import kozo/sim as simulate
 import kozo/storage/port
 import kozo/store/model
 import kozo/support
 import kozo/workspace/access
 import kozo/workspace/workspace
-import wisp/simulate
 
 fn user_id(ctx: context.AuthContext) -> String {
   let assert Some(u) = ctx.user

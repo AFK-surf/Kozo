@@ -5,9 +5,10 @@
 
 import gleam/bytes_tree
 import gleam/http/request
+import gleam/http/response
 import gleam/list
 import gleam/string
-import wisp.{type Request, type Response}
+import kozo/http/transport.{type In, type Reply}
 
 /// The stylesheet of the self-hosted fonts (also linked by public shares).
 pub const fonts_css = "/fonts/kozo-fonts.css"
@@ -49,16 +50,16 @@ fn lookup_asset(
 
 /// What a `GET` of `path` answers: the file, else (for a path that does not
 /// name a file) the app's page, which reads its route from the location.
-pub fn serve(req: Request, path: String) -> Response {
+pub fn serve(req: In, path: String) -> Reply {
   case lookup(path) {
     Ok(asset) -> respond(req, asset)
     Error(Nil) ->
       case names_a_file(path) {
-        True -> wisp.not_found()
+        True -> not_found()
         False ->
           case lookup("/index.html") {
             Ok(index) -> respond(req, index)
-            Error(Nil) -> wisp.not_found()
+            Error(Nil) -> not_found()
           }
       }
   }
@@ -77,7 +78,13 @@ fn names_a_file(path: String) -> Bool {
   )
 }
 
-fn respond(req: Request, asset: Asset) -> Response {
+fn not_found() -> Reply {
+  response.new(404)
+  |> response.set_header("content-type", "text/plain")
+  |> response.set_body(transport.Bytes(bytes_tree.from_string("Not found")))
+}
+
+fn respond(req: In, asset: Asset) -> Reply {
   let not_modified = case request.get_header(req, "if-none-match") {
     Ok(tags) ->
       string.split(tags, ",")
@@ -86,14 +93,17 @@ fn respond(req: Request, asset: Asset) -> Response {
     Error(Nil) -> False
   }
   let resp = case not_modified {
-    True -> wisp.response(304)
+    True ->
+      response.new(304) |> response.set_body(transport.Bytes(bytes_tree.new()))
     False ->
-      wisp.response(200)
-      |> wisp.set_header("content-type", asset.content_type)
-      |> wisp.set_body(wisp.Bytes(bytes_tree.from_bit_array(asset.bytes)))
+      response.new(200)
+      |> response.set_header("content-type", asset.content_type)
+      |> response.set_body(
+        transport.Bytes(bytes_tree.from_bit_array(asset.bytes)),
+      )
   }
   resp
-  |> wisp.set_header("etag", asset.etag)
-  |> wisp.set_header("cache-control", asset.cache_control)
-  |> wisp.set_header("x-content-type-options", "nosniff")
+  |> response.set_header("etag", asset.etag)
+  |> response.set_header("cache-control", asset.cache_control)
+  |> response.set_header("x-content-type-options", "nosniff")
 }

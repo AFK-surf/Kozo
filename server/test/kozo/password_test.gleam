@@ -16,11 +16,11 @@ import kozo/auth/password
 import kozo/auth/session
 import kozo/config
 import kozo/http/router
+import kozo/http/transport
+import kozo/sim as simulate
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
 import kozo/support
-import wisp
-import wisp/simulate
 
 fn start(
   storage: Storage,
@@ -49,14 +49,14 @@ fn fresh_storage() -> Storage {
   storage
 }
 
-fn sign_in(services, body: String) -> Response(wisp.Body) {
+fn sign_in(services, body: String) -> Response(transport.Out) {
   simulate.request(Post, "/auth/password")
   |> simulate.string_body(body)
   |> request.set_header("content-type", "application/json")
   |> router.handle(services)
 }
 
-fn with_password(services, given: String) -> Response(wisp.Body) {
+fn with_password(services, given: String) -> Response(transport.Out) {
   sign_in(
     services,
     json.to_string(json.object([#("password", json.string(given))])),

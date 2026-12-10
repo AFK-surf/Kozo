@@ -11,6 +11,8 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import kozo/doc/service.{type Workspace}
+import kozo/http/mist_adapter
+import kozo/http/transport
 import kozo/media/asset.{Bytes, Reply}
 import kozo/media_fixtures as fx
 import kozo/mem_storage.{type Tree}
@@ -487,14 +489,17 @@ pub fn the_routes_over_http_test() {
   let assert Ok(made) = share.create(w.shares, w.ws, "ws1", "live.md", "u")
   let port_inbox = process.new_subject()
   let assert Ok(_) =
-    mist.new(fn(req) {
-      case route(request.path_segments(req), share_http.accept(req)) {
-        Ok(route) ->
-          share_http.handle(req, w.shares, fn(_) { Ok(w.ws) }, site, route)
-        Error(_) ->
-          response.new(418) |> response.set_body(mist.Bytes(bytes_tree.new()))
-      }
-    })
+    mist.new(
+      mist_adapter.handler(fn(req) {
+        case route(request.path_segments(req), share_http.accept(req)) {
+          Ok(route) ->
+            share_http.handle(req, w.shares, fn(_) { Ok(w.ws) }, site, route)
+          Error(_) ->
+            response.new(418)
+            |> response.set_body(transport.Bytes(bytes_tree.new()))
+        }
+      }),
+    )
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
     |> mist.after_start(fn(port, _, _) { process.send(port_inbox, port) })

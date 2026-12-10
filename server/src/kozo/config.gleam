@@ -58,8 +58,22 @@ pub type Config {
     /// `KOZO_REDIS_RECONCILE_SECONDS`, default 3600: how often every indexed
     /// workspace is reconciled with the storage; 0 turns that off.
     redis_reconcile_seconds: Int,
+    /// `KOZO_MAX_OP_BODY_BYTES`, default 64 MiB: the largest request body an
+    /// operation reads (a 16 MiB document, an archive imported as base64).
+    /// The Workers build sets 8 MiB (workers/wrangler.toml).
+    max_op_body_bytes: Int,
+    /// `KOZO_MAX_DOC_BYTES`, default 16 MiB: the largest document opened or
+    /// written (a larger file is listed, never parsed). The Workers build sets
+    /// 512 KiB: its requests share one bounded memory (docs/workers-deploy.md).
+    max_doc_bytes: Int,
+    /// `KOZO_MAX_ASSET_BYTES`, default 2 GiB: the largest image or video
+    /// uploaded. The Workers build sets 100 MB, Cloudflare's request body
+    /// limit on the Free and Pro plans.
+    max_asset_bytes: Int,
   )
 }
+
+pub const default_max_op_body_bytes = 67_108_864
 
 pub fn load() -> Config {
   let bind = env("KOZO_BIND", "127.0.0.1")
@@ -102,6 +116,18 @@ pub fn load() -> Config {
       |> result.try(int.parse)
       |> result.unwrap(3600)
       |> int.max(0),
+    max_op_body_bytes: envoy.get("KOZO_MAX_OP_BODY_BYTES")
+      |> result.try(int.parse)
+      |> result.unwrap(default_max_op_body_bytes)
+      |> int.max(1),
+    max_doc_bytes: envoy.get("KOZO_MAX_DOC_BYTES")
+      |> result.try(int.parse)
+      |> result.unwrap(16_777_216)
+      |> int.max(1),
+    max_asset_bytes: envoy.get("KOZO_MAX_ASSET_BYTES")
+      |> result.try(int.parse)
+      |> result.unwrap(2_147_483_648)
+      |> int.max(1),
   )
 }
 

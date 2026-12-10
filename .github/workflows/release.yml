@@ -5,7 +5,10 @@ name: release
 # with dry_run unticked and version naming an existing tag. The tag or that version is what
 # `kozo version` prints (KOZO_VERSION).
 #
-# Beside them, kozo-android.apk (scripts/build-android-apk.sh): the same program natively for arm64-v8a and x86_64,
+# Beside them, kozo-workers.tar.gz (scripts/package-workers.sh): the Workers form, a directory that
+# `npm ci && npx wrangler deploy` deploys with no other toolchain, checked that way before it is published.
+#
+# And kozo-android.apk (scripts/build-android-apk.sh): the same program natively for arm64-v8a and x86_64,
 # signed with the release keystore when its secrets are set (KOZO_ANDROID_KEYSTORE_BASE64, …_PASSWORD, …_KEY_ALIAS,
 # …_KEY_PASSWORD), else with the public self-hosted one, checked (apksigner, aapt2, its libraries' NDK-only needs)
 # before it is published.
@@ -192,6 +195,68 @@ jobs:
             echo "::warning title=CI duration > 60s::release ${{ matrix.asset }} took ${ELAPSED}s (a release job, gated on a tag or a manual run)"
           fi
 
+  # kozo-workers.tar.gz: the Workers form (scripts/build-workers.sh, the pinned beamc release
+  # only), packed to deploy with Node alone and checked that way (scripts/package-workers.sh).
+  workers:
+    needs: web
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 15 || 3 }}
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          version-type: strict
+          otp-version: ${{ env.OTP_VERSION }}
+          gleam-version: ${{ env.GLEAM_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: web
+          path: ${{ runner.temp }}
+
+      - name: Unpack the web build
+        timeout-minutes: 3
+        run: mkdir "$RUNNER_TEMP/web" && tar -C "$RUNNER_TEMP/web" -xf "$RUNNER_TEMP/web.tar"
+
+      - name: Build, pack and check kozo-workers.tar.gz
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        env:
+          KOZO_WEB_DIR: ${{ runner.temp }}/web
+        run: |
+          scripts/fetch-beamc.sh
+          if ! command -v wasm-ld > /dev/null && ! compgen -c wasm-ld- > /dev/null; then
+            sudo apt-get install -y -qq lld > /dev/null
+          fi
+          scripts/build-workers.sh
+          scripts/package-workers.sh dist/kozo-workers.tar.gz
+          scripts/package-workers.sh --check dist/kozo-workers.tar.gz
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kozo-workers.tar.gz
+          path: dist/kozo-workers.tar.gz
+          retention-days: 7
+
+      - name: Check 60s duration target
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job workers duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::release workers took ${ELAPSED}s (a release job, gated on a tag or a manual run)"
+          fi
+
   android:
     runs-on: ubuntu-24.04
     timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 25 || 3 }}
@@ -270,7 +335,7 @@ jobs:
           fi
 
   publish:
-    needs: [build, android]
+    needs: [build, workers, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 3
     permissions:
@@ -290,7 +355,7 @@ jobs:
         run: |
           cd dist
           ls -l
-          test "$(ls | wc -l)" = 6
+          test "$(ls | wc -l)" = 7
           chmod +x kozo-*-*
           sha256sum kozo-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -312,7 +377,7 @@ jobs:
           fi
           gh release create "$KOZO_VERSION" dist/kozo-* dist/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --title "Kozo $KOZO_VERSION" \
-            --notes "Single-file kozo for Linux (amd64, arm64), macOS (arm64) and OpenBSD (amd64, arm64), and kozo-android.apk (Android 8+, arm64 and x86_64) to connect to any Kozo server. Check with: sha256sum -c SHA256SUMS.txt --ignore-missing"
+            --notes "Single-file kozo for Linux (amd64, arm64), macOS (arm64) and OpenBSD (amd64, arm64), kozo-workers.tar.gz (Kozo on Cloudflare Workers: npm ci && npx wrangler deploy, see its README.md), and kozo-android.apk (Android 8+, arm64 and x86_64) to connect to any Kozo server. Check with: sha256sum -c SHA256SUMS.txt --ignore-missing"
 
       - name: Check 60s duration target
         if: always()

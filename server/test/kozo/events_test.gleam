@@ -12,6 +12,8 @@ import kozo/doc/service
 import kozo/events/event.{DocChanged, DocDeleted, WorkspaceChanged}
 import kozo/events/hub.{type Delivery, type Hub, Delivery}
 import kozo/events/sse
+import kozo/http/mist_adapter
+import kozo/http/transport
 import kozo/mem_storage
 import mist
 
@@ -205,13 +207,16 @@ pub fn the_stream_carries_events_keepalives_and_replays_test() {
   let h = hub(16)
   let port_inbox = process.new_subject()
   let assert Ok(_) =
-    mist.new(fn(req) {
-      case request.path_segments(req) {
-        ["events"] -> sse.stream(req, h, 40)
-        _ ->
-          response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
-      }
-    })
+    mist.new(
+      mist_adapter.handler(fn(req) {
+        case request.path_segments(req) {
+          ["events"] -> sse.stream(req, h, 40)
+          _ ->
+            response.new(404)
+            |> response.set_body(transport.Bytes(bytes_tree.new()))
+        }
+      }),
+    )
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
     |> mist.after_start(fn(port, _, _) { process.send(port_inbox, port) })

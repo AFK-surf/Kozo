@@ -12,6 +12,8 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import kozo/doc/service
+import kozo/http/mist_adapter
+import kozo/http/transport
 import kozo/media/asset.{Bytes, From, Reply, Suffix, Whole}
 import kozo/media/http as media_http
 import kozo/media/sniff
@@ -315,14 +317,17 @@ pub fn media_streams_both_ways_over_http_test() {
   let #(tree, storage) = mem_storage.new()
   let port_inbox = process.new_subject()
   let assert Ok(_) =
-    mist.new(fn(req) {
-      case req.method, request.path_segments(req) {
-        http.Put, ["assets"] -> media_http.upload(req, storage, 12_000_000)
-        http.Get, ["assets", name] -> media_http.download(req, storage, name)
-        _, _ ->
-          response.new(404) |> response.set_body(mist.Bytes(bytes_tree.new()))
-      }
-    })
+    mist.new(
+      mist_adapter.handler(fn(req) {
+        case req.method, request.path_segments(req) {
+          http.Put, ["assets"] -> media_http.upload(req, storage, 12_000_000)
+          http.Get, ["assets", name] -> media_http.download(req, storage, name)
+          _, _ ->
+            response.new(404)
+            |> response.set_body(transport.Bytes(bytes_tree.new()))
+        }
+      }),
+    )
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
     |> mist.after_start(fn(port, _, _) { process.send(port_inbox, port) })
@@ -343,7 +348,7 @@ pub fn media_streams_both_ways_over_http_test() {
     text,
     "\"markdown\":\"![](" <> asset.path_of(hash, "mp4") <> ")\"",
   )
-  assert mem_storage.largest_chunk(tree) <= media_http.piece_bytes
+  assert mem_storage.largest_chunk(tree) <= media_http.upload_read_bytes
   assert mem_storage.temps(tree) == 0
   let assert Ok(stat) = storage.stat(asset.path_of(hash, "mp4"))
   assert stat.size == bit_array.byte_size(movie)

@@ -20,11 +20,11 @@ import kozo/doc/service.{type Workspace, Workspace}
 import kozo/events/event.{type Event}
 import kozo/http/router
 import kozo/mem_storage.{type Tree}
+import kozo/sim as simulate
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
 import kozo/support
 import kozo/workspace/workspace
-import wisp/simulate
 
 type World {
   World(

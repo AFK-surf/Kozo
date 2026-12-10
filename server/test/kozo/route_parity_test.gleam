@@ -12,9 +12,9 @@ import kozo/http/router.{InfraRoute, MethodNotAllowed, NotFound, OpRoute}
 import kozo/mcp
 import kozo/openapi
 import kozo/ops
+import kozo/sim as simulate
 import kozo/support
 import simplifile
-import wisp/simulate
 
 /// The only non-business routes the project allows.  Growing this list is an
 /// architecture decision, not a way to make the test pass.
@@ -171,4 +171,42 @@ pub fn rest_and_mcp_agree_test() {
 fn anon() -> context.AuthContext {
   let services = support.services()
   context.anonymous(services)
+}
+
+/// On Workers, Static Assets answer every path the Worker is not asked to run
+/// first (workers/wrangler.toml `run_worker_first`), the web app's page for an
+/// unknown one: every server route must be under one of those patterns, or it
+/// would silently become the app's page there.
+pub fn workers_run_every_server_route_first_test() {
+  let assert Ok(toml) = simplifile.read("../workers/wrangler.toml")
+  let lists =
+    string.split(toml, "\n")
+    |> list.filter(fn(line) { string.starts_with(line, "run_worker_first = [") })
+    |> list.map(fn(line) {
+      let assert Ok(#(_, rest)) = string.split_once(line, "[")
+      let assert Ok(#(items, _)) = string.split_once(rest, "]")
+      string.split(items, ",")
+      |> list.map(fn(item) { string.trim(item) |> string.replace("\"", "") })
+    })
+  // [assets] and [env.test.assets]
+  assert list.length(lists) == 2
+  let covered = fn(patterns: List(String), path: String) {
+    list.any(patterns, fn(pattern) {
+      case string.ends_with(pattern, "/*") {
+        True -> string.starts_with(path, string.drop_end(pattern, 1))
+        False -> path == pattern
+      }
+    })
+  }
+  let paths =
+    list.filter_map(router.infra_routes(), fn(r) {
+      case r.2 {
+        router.WebApp -> Error(Nil)
+        _ -> Ok(r.1)
+      }
+    })
+    |> list.append(list.map(ops.all(), fn(op) { op.path }))
+  use patterns <- list.each(lists)
+  use path <- list.each(paths)
+  assert covered(patterns, path) as path
 }

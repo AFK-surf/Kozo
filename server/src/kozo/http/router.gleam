@@ -1,8 +1,15 @@
 //// HTTP routing.  Business routes exist only as entries of `ops.all()`;
 //// everything else is one of the `Infra` routes listed in `infra_routes`,
 //// which `route_parity_test` holds to the AGENTS.md §1.4 whitelist.
+////
+//// The router speaks `kozo/http/transport` only: the native server carries it
+//// over `mist` (`kozo/http/mist_adapter`) and the Workers build over the host's
+//// `beamc:ingress/1` (`kozo_workers/ingress`), so every route,
+//// credential check and operation exists once, here.
 
+import gleam/bit_array
 import gleam/bool
+import gleam/bytes_tree
 import gleam/dict
 import gleam/dynamic
 import gleam/dynamic/decode
@@ -26,21 +33,19 @@ import kozo/auth/users
 import kozo/doc/service
 import kozo/events/hubs
 import kozo/events/sse
+import kozo/http/transport.{type In, type Reply}
 import kozo/http/web
 import kozo/mcp
-import kozo/media/asset
 import kozo/media/http as media_http
 import kozo/openapi
 import kozo/ops.{type Op}
+import kozo/share/html
 import kozo/share/http as share_http
 import kozo/share/share
 import kozo/share/store as share_store
 import kozo/store/control
 import kozo/store/model
 import kozo/workspace/access
-import mist
-import wisp.{type Request, type Response}
-import wisp/wisp_mist
 
 pub type Infra {
   Healthz
@@ -156,43 +161,6 @@ fn segments(req: request.Request(body)) -> List(String) {
   request.path_segments(req)
 }
 
-/// The server's entry point.  Media, events and shares are answered on the
-/// connection itself, so that nothing large is ever held whole; everything
-/// else is an ordinary request and response.
-pub fn serve(
-  req: request.Request(mist.Connection),
-  services: Services,
-  secret_key_base: String,
-) -> response.Response(mist.ResponseData) {
-  case route(req.method, segments(req)) {
-    InfraRoute(AssetUpload, args) -> {
-      use ws <- streaming(req, services, args, model.ScopeWrite)
-      media_http.upload(req, ws.storage, asset.max_bytes)
-    }
-    InfraRoute(AssetDownload, args) -> {
-      use ws <- streaming(req, services, args, model.ScopeRead)
-      media_http.download(req, ws.storage, arg(args, "hash"))
-    }
-    InfraRoute(Events, args) -> {
-      use _ <- streaming(req, services, args, model.ScopeRead)
-      case hubs.of(services.events, arg(args, "workspace_id")) {
-        Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
-        Error(_) ->
-          media_http.problem(503, "unavailable", "events are not available")
-      }
-    }
-    InfraRoute(SharePage, args) ->
-      shared(
-        req,
-        services,
-        share.page_route(arg(args, "token"), share_http.accept(req)),
-      )
-    InfraRoute(ShareAsset, args) ->
-      shared(req, services, share.Asset(arg(args, "token"), arg(args, "hash")))
-    _ -> wisp_mist.handler(handle(_, services), secret_key_base)(req)
-  }
-}
-
 fn arg(args: List(#(String, String)), name: String) -> String {
   list.key_find(args, name) |> result.unwrap("")
 }
@@ -200,12 +168,12 @@ fn arg(args: List(#(String, String)), name: String) -> String {
 /// A workspace the caller may use with `scope`, for the streamed routes: the
 /// same credentials and the same roles as the operations.
 fn streaming(
-  req: request.Request(mist.Connection),
+  req: In,
   services: Services,
   args: List(#(String, String)),
   scope: model.Scope,
-  next: fn(service.Workspace) -> response.Response(mist.ResponseData),
-) -> response.Response(mist.ResponseData) {
+  next: fn(service.Workspace) -> Reply,
+) -> Reply {
   let ws_id = arg(args, "workspace_id")
   let allowed = {
     use ctx <- result.try(identify(req, services))
@@ -233,11 +201,7 @@ fn refusal(problem: auth_problem.Problem) -> Refusal {
 }
 
 /// A public share: no credentials, the token is the capability.
-fn shared(
-  req: request.Request(mist.Connection),
-  services: Services,
-  found: share.Route,
-) -> response.Response(mist.ResponseData) {
+fn shared(req: In, services: Services, found: share.Route) -> Reply {
   share_http.handle(
     req,
     share_store.shares(services.control),
@@ -259,17 +223,44 @@ fn shared(
   )
 }
 
-pub fn handle(req: Request, services: Services) -> Response {
-  use <- wisp.rescue_crashes
+/// Answer a request.  Media, events and shares stream (`transport.Pieces`,
+/// `transport.Events`), so that nothing large is ever held whole; everything
+/// else is an ordinary request and response.  Transports wrap this in
+/// `transport.rescue`, which answers a crash with 500.
+pub fn handle(req: In, services: Services) -> Reply {
   case route(req.method, segments(req)) {
-    InfraRoute(Healthz, _) -> wisp.ok() |> wisp.string_body("ok")
+    InfraRoute(AssetUpload, args) -> {
+      use ws <- streaming(req, services, args, model.ScopeWrite)
+      media_http.upload(req, ws.storage, services.max_asset_bytes)
+    }
+    InfraRoute(AssetDownload, args) -> {
+      use ws <- streaming(req, services, args, model.ScopeRead)
+      media_http.download(req, ws.storage, arg(args, "hash"))
+    }
+    InfraRoute(Events, args) -> {
+      use _ <- streaming(req, services, args, model.ScopeRead)
+      case hubs.of(services.events, arg(args, "workspace_id")) {
+        Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
+        Error(_) ->
+          media_http.problem(503, "unavailable", "events are not available")
+      }
+    }
+    InfraRoute(SharePage, args) ->
+      shared(
+        req,
+        services,
+        share.page_route(arg(args, "token"), share_http.accept(req)),
+      )
+    InfraRoute(ShareAsset, args) ->
+      shared(req, services, share.Asset(arg(args, "token"), arg(args, "hash")))
+    InfraRoute(Healthz, _) -> text(200, "ok")
     InfraRoute(OpenApi, _) -> respond(200, openapi.document())
     InfraRoute(Mcp, _) -> {
       use ctx <- authenticated(req, services)
-      use body <- wisp.require_string_body(req)
+      use body <- string_body(req, transport.default_max_body_bytes)
       case mcp.handle(body, ctx) {
         #(status, Some(answer)) -> respond(status, answer)
-        #(status, None) -> wisp.response(status)
+        #(status, None) -> empty(status)
       }
     }
     InfraRoute(SignIn, args) -> sign_in_start(req, services, args)
@@ -278,22 +269,11 @@ pub fn handle(req: Request, services: Services) -> Response {
     InfraRoute(Refresh, _) -> refresh(req, services)
     InfraRoute(Logout, _) -> logout(req, services)
     InfraRoute(WebApp, args) -> web.serve(req, arg(args, "path"))
-    // Streamed routes need the connection: only `serve` answers them.
-    InfraRoute(AssetUpload, _)
-    | InfraRoute(AssetDownload, _)
-    | InfraRoute(Events, _)
-    | InfraRoute(SharePage, _)
-    | InfraRoute(ShareAsset, _) ->
-      problem(
-        501,
-        "not_streamed",
-        "this route is only served over a connection",
-      )
     OpRoute(op, path_args) -> {
       use ctx <- authenticated(req, services)
-      run_op(req, ctx, op, path_args)
+      run_op(req, ctx, op, path_args, services.max_op_body_bytes)
     }
-    MethodNotAllowed(allowed) -> wisp.method_not_allowed(allowed)
+    MethodNotAllowed(allowed) -> method_not_allowed(allowed)
     NotFound -> problem(404, "not_found", "no such route")
   }
 }
@@ -400,10 +380,10 @@ fn identify(
 }
 
 fn authenticated(
-  req: Request,
+  req: In,
   services: Services,
-  next: fn(AuthContext) -> Response,
-) -> Response {
+  next: fn(AuthContext) -> Reply,
+) -> Reply {
   case identify(req, services) {
     Ok(ctx) -> next(ctx)
     Error(Refusal(status:, code:, message:, headers:)) ->
@@ -426,11 +406,7 @@ fn cookie(name: String, value: String, path: String, max_age_s: Int) -> String {
 }
 
 /// The two `Set-Cookie` headers of a new pair.
-fn with_pair(
-  resp: Response,
-  services: Services,
-  pair: session.Pair,
-) -> Response {
+fn with_pair(resp: Reply, services: Services, pair: session.Pair) -> Reply {
   resp
   |> response.prepend_header(
     "set-cookie",
@@ -452,7 +428,7 @@ fn with_pair(
   )
 }
 
-fn clear_pair(resp: Response) -> Response {
+fn clear_pair(resp: Reply) -> Reply {
   resp
   |> response.prepend_header(
     "set-cookie",
@@ -478,17 +454,17 @@ fn provider_of(
 }
 
 fn sign_in_start(
-  req: Request,
+  req: In,
   services: Services,
   args: List(#(String, String)),
-) -> Response {
+) -> Reply {
   case provider_of(services, args) {
     Error(_) -> problem(404, "not_found", "no such sign-in provider")
     Ok(p) -> {
       let return_to =
-        list.key_find(wisp.get_query(req), "return_to") |> result.unwrap("/")
+        list.key_find(query(req), "return_to") |> result.unwrap("/")
       let start = p.start(services.keys, return_to)
-      wisp.redirect(start.url)
+      redirect(start.url)
       |> response.set_header(
         "set-cookie",
         cookie(provider.state_cookie, start.nonce, "/auth", 600),
@@ -498,10 +474,10 @@ fn sign_in_start(
 }
 
 fn sign_in_callback(
-  req: Request,
+  req: In,
   services: Services,
   args: List(#(String, String)),
-) -> Response {
+) -> Reply {
   case provider_of(services, args) {
     Error(_) -> problem(404, "not_found", "no such sign-in provider")
     Ok(p) -> finish_sign_in(req, services, p)
@@ -509,16 +485,16 @@ fn sign_in_callback(
 }
 
 fn finish_sign_in(
-  req: Request,
+  req: In,
   services: Services,
   p: provider.AuthProvider,
-) -> Response {
-  let query = wisp.get_query(req)
+) -> Reply {
+  let query = query(req)
   let nonce = cookie_of(req, provider.state_cookie) |> result.unwrap("")
   let fail_html = fn(status: Int, reason: String) {
-    wisp.html_response(
+    html_response(
       "<!doctype html><title>Sign-in failed</title><p>Sign-in failed: "
-        <> wisp.escape_html(reason)
+        <> html.escape(reason)
         <> "</p><p><a href=\""
         <> provider.login_url(p)
         <> "\">Try again</a></p>",
@@ -580,7 +556,7 @@ fn finish_sign_in(
           )
         }
         Ok(pair) ->
-          wisp.redirect(return_to)
+          redirect(return_to)
           |> with_pair(services, pair)
           |> response.prepend_header(
             "set-cookie",
@@ -593,7 +569,7 @@ fn finish_sign_in(
 
 /// Sign in with the instance password: `{"password": "..."}` answers the
 /// user, as `auth.me` does, and a new cookie pair.
-fn password_sign_in(req: Request, services: Services) -> Response {
+fn password_sign_in(req: In, services: Services) -> Reply {
   let fail = fn(e) {
     let #(status, code, message) = ops.failure_status(ops.from_problem(e))
     problem(status, code, message)
@@ -605,7 +581,7 @@ fn password_sign_in(req: Request, services: Services) -> Response {
         Ok("cross-site") ->
           problem(403, "forbidden", "cross-site request refused")
         _ -> {
-          use body <- wisp.require_string_body(req)
+          use body <- string_body(req, transport.default_max_body_bytes)
           case json.parse(body, decode.at(["password"], decode.string)) {
             Error(_) | Ok("") ->
               problem(400, "invalid_json", "send {\"password\": \"...\"}")
@@ -632,7 +608,7 @@ fn password_sign_in(req: Request, services: Services) -> Response {
 
 /// Trade the refresh cookie for a new pair (rotation).  Reuse of a replaced
 /// refresh token revokes its whole sign-in.
-fn refresh(req: Request, services: Services) -> Response {
+fn refresh(req: In, services: Services) -> Reply {
   case cookie_of(req, session.refresh_cookie) {
     Error(_) -> problem(401, "unauthenticated", "no refresh token")
     Ok(secret) ->
@@ -671,7 +647,7 @@ fn refresh(req: Request, services: Services) -> Response {
   }
 }
 
-fn logout(req: Request, services: Services) -> Response {
+fn logout(req: In, services: Services) -> Reply {
   let user = case cookie_of(req, session.refresh_cookie) {
     Ok(secret) -> session.sign_out(services.control, secret)
     Error(_) -> Ok(None)
@@ -686,17 +662,16 @@ fn logout(req: Request, services: Services) -> Response {
 
 // ---------------------------------------------------------------- operations
 
-const max_op_body_bytes = 67_108_864
-
 fn run_op(
-  req: Request,
+  req: In,
   ctx: AuthContext,
   op: Op,
   path_args: List(#(String, String)),
-) -> Response {
-  // A document may be 16 MiB, and an imported archive arrives as base64.
-  let req = wisp.set_max_body_size(req, max_op_body_bytes)
-  use body <- wisp.require_string_body(req)
+  max_body_bytes: Int,
+) -> Reply {
+  // A document may be 16 MiB, and an imported archive arrives as base64
+  // (`KOZO_MAX_OP_BODY_BYTES`, default 64 MiB; less on Workers).
+  use body <- string_body(req, max_body_bytes)
   let body_args = case body {
     "" -> Ok(dict.new())
     _ -> json.parse(body, decode.dict(decode.string, decode.dynamic))
@@ -706,7 +681,7 @@ fn run_op(
     Ok(args) -> {
       // Path arguments win, so a body can never redirect an operation.
       let args =
-        list.append(wisp.get_query(req), path_args)
+        list.append(query(req), path_args)
         |> list.fold(args, fn(acc, kv) {
           dict.insert(acc, kv.0, dynamic.string(kv.1))
         })
@@ -732,16 +707,76 @@ fn run_op(
   }
 }
 
-fn respond(status: Int, body: Json) -> Response {
-  wisp.json_response(json.to_string(body), status)
+fn respond(status: Int, body: Json) -> Reply {
+  response.new(status)
+  |> response.set_header("content-type", "application/json; charset=utf-8")
+  |> response.set_body(
+    transport.Bytes(bytes_tree.from_string(json.to_string(body))),
+  )
 }
 
-fn problem(status: Int, code: String, message: String) -> Response {
+fn problem(status: Int, code: String, message: String) -> Reply {
   respond(
     status,
     json.object([
       #("code", json.string(code)),
       #("message", json.string(message)),
     ]),
+  )
+}
+
+// ---------------------------------------------------------------- plumbing
+// What `wisp` used to give the router, with the same answers.
+
+fn query(req: request.Request(body)) -> List(#(String, String)) {
+  request.get_query(req) |> result.unwrap([])
+}
+
+/// The body read whole as text: 413 over `max` bytes (or unreadable), 400
+/// when it is not UTF-8.
+fn string_body(req: In, max: Int, next: fn(String) -> Reply) -> Reply {
+  case transport.read_all(req.body, max) {
+    Error(transport.Unreadable) -> text(413, "Content too large")
+    Ok(bytes) ->
+      case bit_array.to_string(bytes) {
+        Ok(body) -> next(body)
+        Error(Nil) -> text(400, "Bad request: Invalid UTF-8")
+      }
+  }
+}
+
+fn text(status: Int, body: String) -> Reply {
+  response.new(status)
+  |> response.set_header("content-type", "text/plain")
+  |> response.set_body(transport.Bytes(bytes_tree.from_string(body)))
+}
+
+fn empty(status: Int) -> Reply {
+  response.new(status) |> response.set_body(transport.Bytes(bytes_tree.new()))
+}
+
+fn html_response(body: String, status: Int) -> Reply {
+  response.new(status)
+  |> response.set_header("content-type", "text/html; charset=utf-8")
+  |> response.set_body(transport.Bytes(bytes_tree.from_string(body)))
+}
+
+/// 303 See Other.
+fn redirect(url: String) -> Reply {
+  text(303, "You are being redirected: " <> url)
+  |> response.set_header("location", url)
+}
+
+fn method_not_allowed(allowed: List(Method)) -> Reply {
+  let allow =
+    allowed
+    |> list.map(http.method_to_string)
+    |> list.sort(string.compare)
+    |> string.join(", ")
+    |> string.uppercase
+  response.new(405)
+  |> response.set_header("allow", allow)
+  |> response.set_body(
+    transport.Bytes(bytes_tree.from_string("Method not allowed")),
   )
 }

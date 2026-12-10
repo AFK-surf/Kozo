@@ -1,16 +1,18 @@
 //// Server-sent events: the wire format, and the long-lived response that
-//// carries a hub's events to one client.
+//// carries a hub's events to one client.  Each transport runs the stream
+//// (`kozo/http/mist_adapter`, `kozo_workers/ingress`): it subscribes its
+//// connection's process with `hub.subscribe`, sends `frame` per delivery and
+//// `keepalive` every `keepalive_ms`, until the client goes away.
 
-import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
-import gleam/http/response.{type Response}
+import gleam/http/response
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import kozo/events/event
 import kozo/events/hub.{type Delivery, type Hub}
-import mist
+import kozo/http/transport.{type Reply}
 
 /// A comment line: keeps proxies from closing an idle stream, and tells the
 /// server when the client has gone.
@@ -48,56 +50,13 @@ pub fn last_event_id(req: Request(body)) -> Option(String) {
   }
 }
 
-type Message {
-  Deliver(Delivery)
-  Tick
-}
-
-type State {
-  State(self: Subject(Message), keepalive_ms: Int)
-}
-
-/// Answer `req` with the hub's events until the client goes away.  The caller
-/// has already decided that this client may read the workspace.
-pub fn stream(
-  req: Request(mist.Connection),
-  hub: Hub,
-  keepalive_ms: Int,
-) -> Response(mist.ResponseData) {
-  let seen = last_event_id(req)
-  let headers =
-    response.new(200)
-    |> response.set_header("content-type", "text/event-stream")
-    |> response.set_header("cache-control", "no-cache, no-transform")
-    |> response.set_header("x-accel-buffering", "no")
-  mist.chunked(
-    request: req,
-    response: headers,
-    init: fn(self) {
-      // In the process that owns the socket from here on.
-      hub.subscribe(
-        hub,
-        process.self(),
-        fn(d) { process.send(self, Deliver(d)) },
-        seen,
-      )
-      process.send(self, Tick)
-      State(self:, keepalive_ms:)
-    },
-    loop: fn(state: State, message, connection) {
-      let sent = case message {
-        Deliver(delivery) ->
-          mist.send_chunk(connection, <<frame(delivery):utf8>>)
-        Tick -> {
-          process.send_after(state.self, state.keepalive_ms, Tick)
-          mist.send_chunk(connection, <<keepalive:utf8>>)
-        }
-      }
-      case sent {
-        Ok(_) -> mist.ChunkContinue(state)
-        // The client closed: stopping ends the subscription with us.
-        Error(_) -> mist.ChunkStop
-      }
-    },
-  )
+/// The response that carries a hub's events to one client until it goes
+/// away.  The caller has already decided that this client may read the
+/// workspace; the transport runs the stream (`transport.Events`).
+pub fn stream(req: Request(body), hub: Hub, keepalive_ms: Int) -> Reply {
+  response.new(200)
+  |> response.set_header("content-type", "text/event-stream")
+  |> response.set_header("cache-control", "no-cache, no-transform")
+  |> response.set_header("x-accel-buffering", "no")
+  |> response.set_body(transport.Events(hub, last_event_id(req), keepalive_ms))
 }

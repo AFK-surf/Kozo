@@ -34,6 +34,8 @@ LANE_COMMANDS = [
     "gleam test",
     "scripts/build-server-beamc.sh",
     "scripts/smoke-beamc.sh",
+    "scripts/build-workers.sh",
+    "scripts/smoke-workers.sh",
     'grep -rn "Glass::liquid" ui/',
     '"$PIONC" fmt --check',
     '"$PIONC" check --locked',
@@ -65,6 +67,13 @@ def check(files):
     need(re.findall(r"^  ([\w-]+):", release_on, re.M) == ["push", "workflow_dispatch"]
          and re.findall(r"^    ([\w-]+):", release_on, re.M) == ["tags", "inputs"],
          f"{RELEASE} must trigger only on tags and workflow_dispatch")
+    # The release's Workers package is built from the pinned beamc release and checked as it
+    # is deployed (Node alone) before it is published.
+    release = files[RELEASE]
+    need("cargo" not in release, f"{RELEASE}: beamc is never built from source")
+    need("scripts/package-workers.sh --check dist/kozo-workers.tar.gz" in release
+         and "scripts/fetch-beamc.sh\n" in block(release, "  workers:\n", "\n\n  android:"),
+         f"{RELEASE}: kozo-workers.tar.gz must be built with the pinned beamc and checked (scripts/package-workers.sh --check)")
     # The deployment runs for main and manual runs only, from AFK-surf/Kozo alone, one at a
     # time without cancelling a rollout; its Pion-linter exemption covers nothing more.
     deploy = files[DEPLOY]
@@ -102,7 +111,7 @@ def check(files):
     policy = re.search(
         r"^  ci-policy:\n    uses: AFK-surf/pion/\.github/workflows/reusable-ci-policy\.yml@([0-9a-f]{40})\n"
         r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 60\n      forbid-pr-cache-save: true\n"
-        r"      allow-notarize-timeouts: release\.yml:web release\.yml:build release\.yml:android\n\n",
+        r"      allow-notarize-timeouts: release\.yml:web release\.yml:build release\.yml:workers release\.yml:android\n\n",
         ci, re.M)
     need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 60, "
          "forbid-pr-cache-save: true and the release jobs' notarize timeouts")
@@ -129,7 +138,7 @@ def check(files):
     need(not re.search(r"^\s*(strategy|matrix):", ci, re.M), "no strategy or matrix")
     need(re.findall(r"timeout-minutes: *(\S+)", ci) == ["3"], "timeout-minutes must be 3")
     need("continue-on-error" not in ci, "no continue-on-error")
-    need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run both lanes of ci-lanes.sh")
+    need("run: bash scripts/ci-lanes.sh\n" in ci, "ci.yml must run every lane of ci-lanes.sh")
     for command in LANE_COMMANDS:
         need(command in lanes, f"ci-lanes.sh no longer runs `{command}`")
     for name in (CI, LANES, BEAMC, BUILD):
@@ -216,6 +225,8 @@ def self_test(files):
         ("second deploy job", DEPLOY, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
         ("release on pull requests", RELEASE, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
         ("release on branches", RELEASE, '    tags: ["', '    branches: [main]\n    tags: ["'),
+        ("release Workers package unchecked", RELEASE, "          scripts/package-workers.sh --check dist/kozo-workers.tar.gz\n", ""),
+        ("release builds beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          cargo install beamc\n"),
         ("matrix", CI, "    timeout-minutes: 3\n", "    timeout-minutes: 3\n    strategy:\n      matrix: {a: [1]}\n"),
         ("longer timeout", CI, "timeout-minutes: 3", "timeout-minutes: 5"),
         ("one lane only", CI, "run: bash scripts/ci-lanes.sh\n", "run: bash scripts/ci-lanes.sh ui\n"),

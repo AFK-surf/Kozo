@@ -6,16 +6,16 @@ import gleam/http.{Get, Post}
 import gleam/list
 import gleam/string
 import kozo/http/router.{InfraRoute, MethodNotAllowed, NotFound}
+import kozo/http/transport
 import kozo/http/web
+import kozo/sim as simulate
 import kozo/support
-import wisp
-import wisp/simulate
 
 fn get(path: String) {
   router.handle(simulate.request(Get, path), support.services())
 }
 
-fn header(resp: wisp.Response, name: String) -> String {
+fn header(resp: transport.Reply, name: String) -> String {
   let assert Ok(value) = list.key_find(resp.headers, name) as name
   value
 }

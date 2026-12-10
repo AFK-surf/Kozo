@@ -246,9 +246,12 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
   }
   // No answer of Kozo's: it never left, its answer never came, or something in between answered (a proxy with no server
   // behind it, a network's own sign-in page: not JSON). An export or an upload the page itself could not do has its
-  // own code.
+  // own code. A Workers object too busy to take it (`busy`, never run) or that failed while answering (`restarted`,
+  // perhaps half done: a write's text is remembered, so its late landing is not taken for a conflict) is the same
+  // for the person: try again later. Other 503s keep their own meaning (`unavailable`, `search_unavailable`).
   let code = s(v, "code")
-  if code == "offline" || (code == "" && (status == 0 || status == 502 || status == 503 || status == 504)) {
+  if code == "offline" || (code == "" && (status == 0 || status == 502 || status == 503 || status == 504)) ||
+  (status == 503 && (code == "busy" || code == "restarted")) {
     return [ApiEvent::Offline(cmd)]
   }
   if status < 200 || status >= 300 {
