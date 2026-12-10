@@ -6,6 +6,7 @@
 //// waits at most 5 s, a connection attempt at most 3 s (and never in a
 //// caller), and a broken connection is made again with backoff.
 
+import gleam/erlang/atom.{type Atom}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -37,50 +38,88 @@ pub type Settings {
 pub type Client
 
 /// `redis://[user:password@]host[:port][/db]`, or `rediss://` for TLS
-/// (Upstash: `rediss://default:<password>@<name>.upstash.io:6379`).
+/// (Upstash: `rediss://default:<password>@<name>.upstash.io:6379`).  Read by
+/// hand, not with `gleam/uri`: OTP's `uri_string` asks `inet` (kernel) about
+/// an IP address, and the Workers build has no kernel.
 pub fn parse_url(url: String) -> Result(Settings, String) {
   let bad = fn(why) { Error("KOZO_REDIS_URL: " <> why) }
-  case uri.parse(url) {
-    Error(_) -> bad("not a URL")
-    Ok(u) -> {
-      let tls = case u.scheme {
-        Some("redis") -> Ok(False)
-        Some("rediss") -> Ok(True)
-        _ -> Error(Nil)
-      }
-      case tls, u.host {
-        Error(_), _ -> bad("the scheme must be redis:// or rediss://")
-        _, None | _, Some("") -> bad("no host")
-        Ok(tls), Some(host) -> {
-          let #(user, password) = case u.userinfo {
-            None -> #(None, None)
-            Some(info) ->
-              case string.split_once(info, ":") {
-                Ok(#(user, password)) -> #(
-                  non_empty(decode(user)),
-                  non_empty(decode(password)),
-                )
-                Error(_) -> #(None, non_empty(decode(info)))
-              }
-          }
-          let db = case string.drop_start(u.path, 1) {
-            "" -> Ok(0)
-            n -> int.parse(n) |> result.replace_error(Nil)
-          }
-          case db {
-            Error(_) -> bad("the path must be a database number")
-            Ok(db) ->
-              Ok(Settings(
-                host: string.replace(string.replace(host, "[", ""), "]", ""),
-                port: option.unwrap(u.port, 6379),
-                tls:,
-                user:,
-                password:,
-                db:,
-              ))
-          }
+  // What follows `?` or `#` (a host's options) says nothing Kozo uses.
+  let url = case string.split_once(url, "#") {
+    Ok(#(before, _)) -> before
+    Error(_) -> url
+  }
+  let url = case string.split_once(url, "?") {
+    Ok(#(before, _)) -> before
+    Error(_) -> url
+  }
+  let #(scheme, rest) = case string.split_once(url, "://") {
+    Ok(parts) -> parts
+    Error(_) -> #("", url)
+  }
+  let tls = case string.lowercase(scheme) {
+    "redis" -> Ok(False)
+    "rediss" -> Ok(True)
+    _ -> Error(Nil)
+  }
+  // The authority ends at the first `/`; the userinfo at its last `@`.
+  let #(authority, path) = case string.split_once(rest, "/") {
+    Ok(#(a, p)) -> #(a, p)
+    Error(_) -> #(rest, "")
+  }
+  let #(userinfo, hostport) = case string.split(authority, "@") {
+    [_] -> #(None, authority)
+    parts -> {
+      let assert [hostport, ..before] = list.reverse(parts)
+      #(Some(string.join(list.reverse(before), "@")), hostport)
+    }
+  }
+  let port_of = fn(p) {
+    case p {
+      "" -> Ok(6379)
+      _ ->
+        case int.parse(p) {
+          Ok(n) if n >= 1 && n <= 65_535 -> Ok(n)
+          _ -> Error(Nil)
         }
+    }
+  }
+  let #(host, port) = case hostport {
+    "[" <> v6 ->
+      case string.split_once(v6, "]") {
+        Ok(#(h, "")) -> #(h, Ok(6379))
+        Ok(#(h, ":" <> p)) -> #(h, port_of(p))
+        _ -> #("", Error(Nil))
       }
+    _ ->
+      case string.split_once(hostport, ":") {
+        Ok(#(h, p)) -> #(h, port_of(p))
+        Error(_) -> #(hostport, Ok(6379))
+      }
+  }
+  // Host names in lower case, the form the Workers host's policy compares.
+  let host = string.lowercase(host)
+  let db = case path {
+    "" -> Ok(0)
+    n -> int.parse(n) |> result.replace_error(Nil)
+  }
+  case tls, host, port, db {
+    Error(_), _, _, _ -> bad("the scheme must be redis:// or rediss://")
+    _, "", _, _ -> bad("no host")
+    _, _, Error(_), _ -> bad("the port must be a number from 1 to 65535")
+    _, _, _, Error(_) -> bad("the path must be a database number")
+    Ok(tls), host, Ok(port), Ok(db) -> {
+      let #(user, password) = case userinfo {
+        None -> #(None, None)
+        Some(info) ->
+          case string.split_once(info, ":") {
+            Ok(#(user, password)) -> #(
+              non_empty(decode(user)),
+              non_empty(decode(password)),
+            )
+            Error(_) -> #(None, non_empty(decode(info)))
+          }
+      }
+      Ok(Settings(host:, port:, tls:, user:, password:, db:))
     }
   }
 }
@@ -100,6 +139,12 @@ fn non_empty(s: String) -> Option(String) {
 /// so a server that is down does not stop Kozo from starting.
 @external(erlang, "kozo_redis_ffi", "start")
 pub fn start(settings: Settings) -> Result(Client, String)
+
+/// `start` over another transport than OTP's `gen_tcp`/`ssl`: the module
+/// (`kozo_redis_ffi` says what it exports), the Workers build's
+/// `kozo_redis_wasm`.
+@external(erlang, "kozo_redis_ffi", "start")
+pub fn start_over(settings: Settings, transport: Atom) -> Result(Client, String)
 
 @external(erlang, "kozo_redis_ffi", "stop")
 pub fn stop(client: Client) -> Nil

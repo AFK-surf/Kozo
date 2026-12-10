@@ -22,7 +22,7 @@
 #                          the Workers isolate's 128 MB with room for the JavaScript heap)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.15}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.16}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 W="$ROOT/workers"
 OUT="$W/build"

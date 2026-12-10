@@ -35,6 +35,58 @@ async function readEvents(body, until, ms = 10_000) {
   return text;
 }
 
+// A Redis (CI: required) for the index and the relay of events between the objects.
+const REDIS = process.env.KOZO_TEST_REDIS_URL;
+const REDIS_REQUIRED = process.env.KOZO_TEST_REDIS_REQUIRED === '1';
+if (REDIS_REQUIRED && !REDIS) {
+  console.error('FAIL KOZO_TEST_REDIS_REQUIRED=1 without KOZO_TEST_REDIS_URL');
+  process.exit(1);
+}
+
+/** One command on a connection of its own: the reply's text (a bulk or simple string). */
+async function redis(args) {
+  const { createConnection } = await import('node:net');
+  const u = new URL(REDIS);
+  const sock = createConnection({ host: u.hostname, port: Number(u.port || 6379) });
+  const parts = [...(u.password ? [['AUTH', ...(u.username ? [u.username] : []), decodeURIComponent(u.password)]] : []), args];
+  sock.write(parts.map(a => `*${a.length}\r\n` + a.map(x => `$${Buffer.byteLength(x)}\r\n${x}\r\n`).join('')).join(''));
+  let buf = Buffer.alloc(0);
+  const replies = [];
+  for await (const chunk of sock) {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length) {
+      const nl = buf.indexOf('\r\n');
+      if (nl < 0) break;
+      const line = buf.subarray(0, nl).toString();
+      if (line[0] === '$') {
+        const n = Number(line.slice(1));
+        if (buf.length < nl + 2 + n + 2) break;
+        replies.push(buf.subarray(nl + 2, nl + 2 + n).toString());
+        buf = buf.subarray(nl + 2 + n + 2);
+      } else {
+        replies.push(line.slice(1));
+        buf = buf.subarray(nl + 2);
+      }
+    }
+    if (replies.length === parts.length) break;
+  }
+  sock.destroy();
+  return replies[replies.length - 1];
+}
+
+/** The objects' event readers connected to Redis now (`kozo-relay-<instance>`). */
+async function readers() {
+  return ((await redis(['CLIENT', 'LIST'])).match(/name=kozo-relay-/g) ?? []).length;
+}
+
+async function until(what, ok, ms = 10_000) {
+  const deadline = Date.now() + ms;
+  while (!(await ok())) {
+    if (Date.now() > deadline) throw new Error(`${what}: not within ${ms} ms`);
+    await new Promise(r => setTimeout(r, 100));
+  }
+}
+
 async function main() {
   const gh = await fakeGitHub();
   const w = await startWorker({
@@ -47,6 +99,7 @@ async function main() {
       KOZO_GITHUB_TOKEN_URL: `${gh.url}/login/oauth/access_token`,
       KOZO_GITHUB_API_URL: `${gh.url}/api`,
       KOZO_PASSWORD: 'correct horse battery',
+      ...(REDIS ? { KOZO_REDIS_URL: REDIS } : {}),
     },
   });
   try {
@@ -68,8 +121,13 @@ async function main() {
 /** A second Worker that runs two requests at once: a third answers 503 busy at once and never
  *  reaches the VM; a body without a length is still bounded by the op body limit. */
 async function small() {
+  // With a Redis whose password is wrong (when there is a Redis): Kozo starts and writes as
+  // without one; search answers 503.
+  const wrong = REDIS && new URL(REDIS);
+  if (wrong) wrong.password = 'not-the-password';
   const w = await startWorker({ quiet: !process.env.KOZO_SMOKE_VERBOSE,
-    vars: { KOZO_PASSWORD: 'pw', KOZO_PUBLIC_URL: 'http://localhost', KOZO_MAX_IN_FLIGHT: '2' } });
+    vars: { KOZO_PASSWORD: 'pw', KOZO_PUBLIC_URL: 'http://localhost', KOZO_MAX_IN_FLIGHT: '2',
+      ...(wrong ? { KOZO_REDIS_URL: wrong.href } : {}) } });
   try {
     const c = new Client(w.base);
     await c.json('POST', '/auth/password', { password: 'pw' });
@@ -106,6 +164,15 @@ async function small() {
       .then(async r => r.status, () => 'connection closed');
     check(nolen === 413 || nolen === 'connection closed', `9 MiB without a length: ${nolen}`);
     ok(`2 requests at once: a third 503 busy in ${ms} ms (retry-after), never run; a 9 MiB body without a length ${nolen}`);
+    if (wrong) {
+      // A wrong Redis password: the handshake is refused, writes go on, search answers 503.
+      await c.json('PUT', `/api/v1/workspaces/${ws}/doc`, { path: 'after.md', content: 'still written\n' });
+      const search = await c.request('GET', `/api/v1/workspaces/${ws}/search?q=written`);
+      const searchText = await search.text();
+      check(search.status === 503, `search with a wrong Redis password: ${search.status} ${searchText.slice(0, 200)}`);
+      check(w.lines.some(l => l.includes('the Redis index is unreachable')), 'no word of the refused Redis');
+      ok(`a wrong Redis password: writes go on, search 503 (${JSON.parse(searchText).code}), the refusal reported`);
+    }
   } finally {
     await w.stop();
   }
@@ -288,6 +355,40 @@ async function walk(w) {
   const call = await mcp('tools/call', { name: 'doc_get', arguments: { workspace_id: ws, path } });
   check(call.result.structuredContent.doc.content === got.content, JSON.stringify(call).slice(0, 300));
   ok(`MCP: tools/list (${tools.result.tools.length} tools), tools/call doc_get with a PAT`);
+
+  // --- Redis: events between the continents' objects, search ----------------------------------------
+  if (REDIS) {
+    const EU = { 'x-kozo-test-continent': 'EU' }, AS = { 'x-kozo-test-continent': 'AS' };
+    check(await readers() === 0, 'an event reader before anyone listens');
+    const eu = await c.request('GET', `${wsb}/events`, { headers: { accept: 'text/event-stream', ...EU } });
+    check(eu.status === 200, `EU events ${eu.status}`);
+    await until('the EU object\'s reader', async () => await readers() === 1);
+    // Written on the AS object, heard on the EU one (again until the reader has its place).
+    let heard = '';
+    for (let n = 0; !heard && n < 5; n++) {
+      await c.json('PUT', `${wsb}/doc`, { path: `far-${n}.md`, content: `from Asia ${n}\n` }, 200, { headers: AS });
+      heard = await readEvents(eu.body, t => t.includes(`"path":"far-${n}.md"`), 2000).catch(() => '');
+    }
+    check(heard.includes('event: doc.changed'), 'EU never heard of the AS write');
+    // The listener leaves: noticed at the stream's next write, then the reader ends within a read.
+    await eu.body.cancel();
+    await c.json('PUT', `${wsb}/doc`, { path: 'flush.md', content: 'flush\n' }, 200, { headers: EU });
+    await until('the reader to end', async () => await readers() === 0);
+    ok('Redis: a write on the AS object reaches a listener of the EU object; its reader ends with its listener');
+    // Search, from the index the objects keep (built in the background at first use).
+    let found;
+    await until('search', async () => {
+      const r = await c.request('GET', `${wsb}/search?q=flush`, { headers: AS });
+      found = { status: r.status, body: await r.text() };
+      return r.status === 200 || (!REDIS_REQUIRED && found.body.includes('search_unavailable'));
+    }, 20_000);
+    if (found.status === 200) {
+      check(found.body.includes('flush.md'), `search: ${found.body.slice(0, 300)}`);
+      ok('Redis: search on Workers finds flush.md');
+    } else {
+      console.log('skipped: search (this Redis has no full-text search)');
+    }
+  }
 
   // --- events: live, replayed by Last-Event-ID ---------------------------------------------------------
   const ev = await c.request('GET', `${wsb}/events`, { headers: { accept: 'text/event-stream' } });

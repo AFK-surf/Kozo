@@ -10,8 +10,8 @@ operations, storage layout):
 | Storage | `local://`, `ssh://`, `s3://` | `r2://`: an R2 binding through the host driver `kozo:r2/1` |
 | Sign-in HTTP | OTP `httpc` | the host's `fetch` (`beamc:http/1`) |
 | Web app | embedded in the executable | Workers Static Assets |
-| Redis index | optional | not available (listing per folder; search answers 503) |
-| Events (SSE) | every replica's own listeners | listeners of the same Durable Object only |
+| Redis (`KOZO_REDIS_URL`) | optional: index, events between replicas | optional, through the host's TCP (`beamc:tcp/1`): index without periodic reconciliation, events between the continents' objects |
+| Events (SSE) | every replica's listeners (others' with Redis) | the object's listeners (every object's with Redis) |
 
 ## Shape
 
@@ -20,7 +20,8 @@ browser ── Worker (host/index.ts, stateless) ──► Durable Object "NA" |
    │                                               one beamc reactor (the Kozo VM) each
    └── Static Assets (web app, fonts)                    │
                                                          ├─ kozo:r2/1 ──► R2 bucket (KOZO_BUCKET)
-                                                         └─ beamc:http/1 ──► github.com (sign-in)
+                                                         ├─ beamc:http/1 ──► github.com (sign-in)
+                                                         └─ beamc:tcp/1 ──► Redis (KOZO_REDIS_URL, optional)
 ```
 
 - The Worker routes each request by `request.cf.continent` to the Durable Object named after
@@ -134,9 +135,46 @@ is the default topology here:
   one are then refused by the other and refreshed, until the disagreeing object's VM starts
   again (DESIGN.md D8); after `.kozo/signing_key.json` is deleted or replaced, reset every object.
   Send the first request from one place before opening it up.
-- A change reaches the event streams of the same object only; listeners on other objects
-  see it on their next reload. There is no Redis index: listing is folder by folder,
-  `doc.search` and `recursive=true` answer 503, as natively without `KOZO_REDIS_URL`.
+- Without `KOZO_REDIS_URL` a change reaches the event streams of the same object only;
+  listeners on other objects see it on their next reload. Listing is folder by folder,
+  `doc.search` and `recursive=true` answer 503, as natively without it.
+
+## Redis (`KOZO_REDIS_URL`, optional)
+
+With a Redis reachable over TCP from Workers (`rediss://` for TLS, e.g. Upstash; the TLS
+server name is the URL's host), each object runs the index and the relay of live events
+(DESIGN.md D15, D18) as a native replica does, through the host's TCP driver
+(`tcpDriver(workersTcp())`), whose policy lets the VM reach that host and port alone:
+
+- a change reaches the event streams of every object; an object reads the others' events only
+  while it has listeners;
+- `doc.search` and `recursive=true` answer from the index;
+- **no periodic reconciliation** (`KOZO_REDIS_RECONCILE_SECONDS` is not used): its timer
+  would keep the object from being evicted. The index follows Kozo's own writes, and a
+  workspace whose updates were lost is rebuilt at its next use; files changed in the bucket
+  behind Kozo's back (another tool) are indexed only by `index.rebuild` (an admin's op).
+
+An open TCP connection keeps a Durable Object from being evicted, and billed for duration,
+for up to 15 minutes per connection (Cloudflare's TCP sockets and Durable Object lifecycle
+documents, as @beamc/wasm's README cites them; on workerd, 25 s idle with a socket open
+kept the object, without one it was evicted after 10 s), so
+neither connection stays open for nothing, and nothing connects in the background: the
+index's closes after 30 s without a command and is made again by the next command, in the
+client's own process (a 3 s connect, then `AUTH`/`SELECT`), so searches and recursive listings
+that come meanwhile wait behind it and, at worst, time out; writes never wait for it. While
+Redis is unreachable a command tries again only once the backoff after the last failure
+has passed (up to 5 s), and fails at once before that. The events reader's connection ends
+with the object's last listener.
+
+A timer that waits in the VM (`erlang:send_after`, `process.sleep`) keeps the object from
+being evicted too, as an open connection does (measured on workerd): nothing here may keep
+one for nothing. The Redis client's 1 s watch runs only while it has a connection, and the
+periodic reconciliation does not run. So an update to the index that could not be sent while
+Redis was away waits in the VM's memory for the next command; if the object is evicted first
+it is lost, as with an instance restart natively, and the index catches up at the
+workspace's next use only if it had been marked unbuilt, else at `index.rebuild`.
+`workers/test/eviction.mjs` (not in CI: a minute per case) checks that an object with a
+Redis is evicted after a write, and after its last listener left.
 
 ## Release
 
