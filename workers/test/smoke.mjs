@@ -24,7 +24,9 @@ async function readEvents(body, until, ms = 10_000) {
   while (!until(text)) {
     const left = deadline - Date.now();
     if (left <= 0) throw new Error(`event stream: nothing matched in ${ms} ms; got ${JSON.stringify(text.slice(-300))}`);
-    const next = await Promise.race([reader.read(), new Promise(r => setTimeout(() => r({ timeout: true }), left))]);
+    let timer;
+    const next = await Promise.race([reader.read(), new Promise(r => { timer = setTimeout(() => r({ timeout: true }), left); })]);
+    clearTimeout(timer);
     if (next.timeout) continue;
     if (next.done) throw new Error(`event stream ended: ${JSON.stringify(text.slice(-300))}`);
     text += decoder.decode(next.value, { stream: true });

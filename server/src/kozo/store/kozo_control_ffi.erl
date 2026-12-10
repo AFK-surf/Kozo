@@ -1,18 +1,7 @@
 %% The control plane's process-local helpers: per-entity locks serializing
-%% read-modify-write cycles in this node, and an ETS table owned by a parked
-%% process (the signing keyring) so it outlives its creator.
+%% read-modify-write cycles in this node.
 -module(kozo_control_ffi).
--export([new_cache/0, with_lock/2, is_alnum/1, read_text_file/1]).
-
-new_cache() ->
-    Self = self(),
-    Ref = make_ref(),
-    spawn(fun() ->
-        T = ets:new(kozo_keyring, [public, set, {read_concurrency, true}]),
-        Self ! {Ref, T},
-        receive stop -> ok end
-    end),
-    receive {Ref, T} -> T end.
+-export([with_lock/2, is_alnum/1, read_text_file/1]).
 
 with_lock(Key, Fun) -> kozo_lock:with_lock({kozo_control, Key}, Fun).
 

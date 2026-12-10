@@ -3,6 +3,7 @@
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import kozo/app
 import kozo/auth/context
 import kozo/auth/login
@@ -12,6 +13,7 @@ import kozo/auth/users
 import kozo/config
 import kozo/doc/service
 import kozo/index/reconcile
+import kozo/media/zip
 import kozo/redis_mock
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
@@ -178,4 +180,15 @@ pub fn ctx(
     via: context.WebSession(access.sid),
     token_scopes: context.all_scopes,
   )
+}
+
+/// The files of an archive as `#(name, bytes)`, as an import reads them.
+pub fn unzip(
+  archive: BitArray,
+  limits: zip.Limits,
+) -> Result(List(#(String, BitArray)), zip.ZipError) {
+  use checked <- result.map(zip.open(archive, limits))
+  list.map(zip.files(checked), fn(file) {
+    #(zip.name(file), zip.contents(file))
+  })
 }

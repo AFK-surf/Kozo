@@ -6,7 +6,8 @@ For each storage (default: all three) it starts `kozo serve` from that directory
 empty environment and walks what a person and an agent do: the embedded web app and
 fonts, GitHub sign-in (against a stand-in GitHub on loopback), a workspace, doc.write and
 doc.edit, a streamed media upload read back with Range, a public share page and its
-Markdown, a personal access token and MCP doc.list / doc.get.
+Markdown, a write arriving on the event stream, a personal access token and MCP doc.list /
+doc.get.
 
 `ssh` runs an OpenSSH sshd as this user on a loopback port (sshd and ssh-keygen must be
 installed) and points KOZO_STORAGE at it, pinned with `kozo ssh-fingerprint`.
@@ -416,6 +417,37 @@ def walk(port, label, image_side=700):
     if status != 200 or md.decode() != doc["content"]:
         fail(f"{label} share markdown: {status} {md[:200]!r}")
     ok(f"{label} public share /s/{share['token'][:6]}…: page with /fonts/kozo-fonts.css, .md is the file")
+    # Events: the stream opens with a keepalive, then a write arrives on it as doc.changed.
+    events = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    events.request("GET", f"{base}/events", headers={
+        "accept": "text/event-stream", "cookie": "; ".join(f"{k}={v}" for k, v in c.cookies.items())})
+    stream = events.getresponse()
+    if stream.status != 200 or stream.getheader("content-type") != "text/event-stream":
+        fail(f"{label} events: {stream.status} {stream.getheader('content-type')}")
+
+    def frames(text):
+        for frame in text.split("\n\n")[:-1]:  # the last one may be cut short
+            fields = dict(line.split(": ", 1) for line in frame.split("\n") if ": " in line)
+            if "event" in fields and "data" in fields:
+                yield fields["event"], json.loads(fields["data"])
+
+    def read_until(found):
+        text, deadline = "", time.monotonic() + 10
+        while not found(text):
+            try:
+                chunk = stream.read1(65536) if time.monotonic() < deadline else b""
+            except TimeoutError:
+                chunk = b""
+            if not chunk:
+                fail(f"{label} events: not seen in 10 s; got {text[-300:]!r}")
+            text += chunk.decode()
+
+    read_until(lambda text: ": keepalive" in text)
+    c.json("PUT", f"{base}/doc", {"path": "notes/live.md", "content": "live\n"})
+    read_until(lambda text: ("doc.changed", "notes/live.md") in
+               [(name, data.get("path")) for name, data in frames(text) if isinstance(data, dict)])
+    events.close()
+    ok(f"{label} events: keepalive, then doc.changed for a write")
     secret = c.json("POST", "/api/v1/tokens", {"name": "agent", "scopes": ["read"]})["secret"]
 
     def tool(name, arguments):

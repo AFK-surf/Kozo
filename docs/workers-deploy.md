@@ -130,10 +130,14 @@ is the default topology here:
   changes continent) are not serialized: both may pass the same `base_rev` check and the
   later write replaces the earlier. Control-plane files (user records, a refresh token's
   rotation) likewise.
-- Each VM keeps the instance's signing keys it has seen (`kozo_signing_ffi`; an unknown key
-  id reloads `.kozo/signing_key.json` at most every 5 s), nothing else: an access token is
-  stateless and valid for its 15 minutes wherever it was issued, a revoked session's or a
-  rotated refresh token's effect is read from R2 on the next refresh, on any object.
+- Each VM keeps the instance's signing key, read from `.kozo/signing_key.json` when it
+  starts, nothing else: an access token is stateless and valid for its 15 minutes wherever
+  it was issued, a revoked session's or a rotated refresh token's effect is read from R2 on
+  the next refresh, on any object. On a new, empty bucket, objects of two continents that
+  start at the same moment may each create a key (R2 writes are unconditional): tokens of
+  one are then refused by the other and refreshed, until the disagreeing object's VM starts
+  again (DESIGN.md D8); after `.kozo/signing_key.json` is deleted or replaced, reset every object.
+  Send the first request from one place before opening it up.
 - A change reaches the event streams of the same object only; listeners on other objects
   see it on their next reload. There is no Redis index: listing is folder by folder,
   `doc.search` and `recursive=true` answer 503, as natively without `KOZO_REDIS_URL`.

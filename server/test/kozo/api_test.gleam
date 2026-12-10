@@ -438,7 +438,7 @@ pub fn import_export_and_mcp_test() {
   let #(status, body) = call(api, api.reader, http.Get, "/export/workspace", [])
   assert status == 200 && field(body, ["name"]) == "workspace.zip"
   let assert Ok(bytes) = bit_array.base64_decode(field(body, ["data_base64"]))
-  let assert Ok(files) = zip.read(bytes, zip.default_limits)
+  let assert Ok(files) = support.unzip(bytes, zip.default_limits)
   let hash = service.rev_of(png)
   assert list.map(files, fn(f) { f.0 })
     == [

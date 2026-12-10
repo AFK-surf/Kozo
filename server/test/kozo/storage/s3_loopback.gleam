@@ -1,4 +1,4 @@
-//// A loopback S3 (`kozo_s3_loopback.erl`) for `kozo smoke` and the tests:
+//// A loopback S3 (`kozo_s3_loopback.erl`) for the tests:
 //// in-memory objects, path-style, every request's SigV4 signature checked.
 
 import gleam/option.{type Option, None}

@@ -14,7 +14,7 @@ name: release
 # before it is published.
 #
 # Each binary is checked before it is published: the native three run alone in an empty
-# directory (scripts/smoke-beamc.sh: smoke + end-to-end walk over local:// and ssh://), the
+# directory (scripts/smoke-beamc.sh: smoke + end-to-end walk over local://, ssh:// and s3://), the
 # two OpenBSD cross builds are inspected with llvm-readelf (scripts/build-release.sh).
 #
 # Never part of PR CI: ci.yml stays the one 3-minute job. A release build may run longer

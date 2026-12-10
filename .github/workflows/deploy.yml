@@ -1,7 +1,9 @@
 name: deploy
 
 # https://kozo.afk.surf on Railway: every push to main (and any manual run) builds the
-# single-file `kozo` exactly as ci.yml does, checks it alone in an empty directory, and
+# single-file `kozo` exactly as ci.yml does, checks that very file alone in an empty
+# directory (`kozo version`, `kozo smoke`, then scripts/e2e-single-file.py over local://, ssh://
+# and s3://), and
 # uploads only that file with deploy/railway/{Dockerfile,railway.toml} to the `kozo`
 # service. RAILWAY_TOKEN is the project token of kozo / production. Forks never deploy.
 #
@@ -157,16 +159,25 @@ jobs:
       - name: Gate - the file alone in an empty directory
         run: |
           gate="$(mktemp -d)" work="$(mktemp -d)"
-          cd "$gate"
-          native=(env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin)
-          version="$("${native[@]}" "$KOZO_BIN" version)"
+          version="$(cd "$gate" && env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin "$KOZO_BIN" version)"
           echo "$version"
           if [ "$version" != "kozo $KOZO_VERSION" ]; then
             echo "::error::kozo version printed '$version', expected $KOZO_VERSION"
             exit 1
           fi
-          "${native[@]}" "$KOZO_BIN" smoke
-          if [ -n "$(ls -A)" ]; then echo "::error::kozo wrote beside itself: $(ls -A)"; exit 1; fi
+          # The OTP subsystems (crypto, ssh_sftp, TLS with the system CAs, zlib) in this very file.
+          (cd "$gate" && env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin "$KOZO_BIN" smoke)
+          if [ -n "$(ls -A "$gate")" ]; then echo "::error::kozo wrote beside itself: $(ls -A "$gate")"; exit 1; fi
+          # e2e's ssh:// storage needs the runner's OpenSSH server (not installed here).
+          for tool in sshd ssh-keygen; do
+            if ! command -v "$tool" > /dev/null && [ ! -x "/usr/sbin/$tool" ]; then
+              echo "::error::$tool is not on this runner: e2e-single-file.py needs it for ssh://"
+              exit 1
+            fi
+          done
+          # The whole walk (web app, sign-in, documents, media, a share, events, PAT + MCP)
+          # over the three storages, each from an empty directory of its own.
+          python3 -I scripts/e2e-single-file.py "$KOZO_BIN"
 
       - name: Assemble the Railway upload (kozo, Dockerfile, railway.toml only)
         run: |

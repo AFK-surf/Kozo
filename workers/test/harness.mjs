@@ -93,9 +93,10 @@ export async function startWorker({ vars = {}, quiet = true, dir = WORKERS } = {
     waitFor(re, ms = 10_000, seen = false) {
       if (seen) { const hit = lines.find(l => re.test(l)); if (hit) return Promise.resolve(hit); }
       return new Promise((resolve, reject) => {
-        const w = { re, resolve };
+        // Cleared once it matched: a pending timer would keep the process alive until it fires.
+        const timer = setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error(`no line matching ${re} in ${ms} ms`)); } }, ms);
+        const w = { re, resolve: line => { clearTimeout(timer); resolve(line); } };
         waiters.push(w);
-        setTimeout(() => { const i = waiters.indexOf(w); if (i >= 0) { waiters.splice(i, 1); reject(new Error(`no line matching ${re} in ${ms} ms`)); } }, ms);
       });
     },
     async stop() {
