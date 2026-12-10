@@ -12,7 +12,16 @@
 %% is refused at once).  Index updates sent without waiting (`send/3`) that
 %% cannot be delivered mark their workspace dirty; once connected again, its
 %% `state` key is deleted, so the workspace is rebuilt from the storage (the
-%% only source of truth) on its next use.
+%% only source of truth) on its next use.  A workspace whose build was cut
+%% off with Redis (`taint/2`) also has its `cooldown` deleted then, so that
+%% it is built again at once, but at most once a ?COOLDOWN_MS: a flapping
+%% connection does not start a build each time it comes back.
+%%
+%% A command that must take effect although its caller may be gone by then
+%% (a lock's release: `settle/3`, idempotent scripts only) is kept when its
+%% connection is lost or Redis answers it an error, and sent again first on
+%% every new connection and each second while connected, until it is
+%% answered without an error or its deadline passes.
 %%
 %% The connection process is restarted by a keeper if it ever crashes; the
 %% handle (`{kozo_redis, Ref}`) finds the current one.  After such a restart
@@ -21,7 +30,8 @@
 %% replies (document text).
 -behaviour(gen_server).
 
--export([start/1, pipeline/2, send/3, recall/2, remember/3, stop/1]).
+-export([start/1, pipeline/2, send/3, settle/3, taint/2, recall/2, remember/3,
+         stop/1]).
 -export([encode/1, parse/1]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          format_status/1]).
@@ -31,6 +41,8 @@
 -define(MAX_BACKOFF, 5000).
 -define(MAX_PENDING, 10000).
 -define(WARN_EVERY, 60000).
+%% `kozo/index/reconcile`'s cooldown: how seldom a reconnection may lift it.
+-define(COOLDOWN_MS, 60000).
 
 %% Settings: {settings, Host, Port, Tls, User, Password, Db} as the Gleam type
 %% `redis.Settings` (User and Password are `none` or `{some, Bin}`).
@@ -106,6 +118,33 @@ send(Client, Ws, Cmds) ->
         Pid -> gen_server:cast(Pid, {send, Ws, Cmds}), nil
     end.
 
+%% One command whose effect must not be lost: {ok, Reply} or {error, Why}, the
+%% first try's.  Kept, when it could not be answered or was answered an error,
+%% and sent again first on each new connection and each second while
+%% connected, until answered without an error or `Deadline` (monotonic ms)
+%% has passed.  Nobody hears those answers.  Only for commands that may run
+%% twice, at any time.
+settle(Client, Cmd, Deadline) ->
+    case worker(Client) of
+        undefined -> {error, <<"the Redis client is restarting">>};
+        Pid ->
+            try gen_server:call(Pid, {settle, Cmd, Deadline}, ?COMMAND_TIMEOUT + 1000) of
+                {ok, [Reply]} -> {ok, Reply};
+                {error, Why} -> {error, Why}
+            catch
+                exit:{timeout, _} -> {error, <<"timeout">>};
+                exit:_ -> {error, <<"the Redis client is restarting">>}
+            end
+    end.
+
+%% A build of Ws was cut off with Redis: its `state` is deleted once Redis is
+%% reachable again, and its `cooldown` (at most once a ?COOLDOWN_MS).
+taint(Client, Ws) ->
+    case worker(Client) of
+        undefined -> nil;
+        Pid -> gen_server:cast(Pid, {taint, Ws}), nil
+    end.
+
 %% A value the client keeps for its owner (the detected search dialect).
 recall(Client, Key) ->
     try gen_server:call(worker(Client), {recall, Key}, 1000) of
@@ -125,7 +164,7 @@ remember(Client, Key, Value) ->
 -record(st, {settings, sock = undefined, transport, buf = <<>>, need = 0,
              pending = queue:new(), waiting = 0, dirty = #{}, backoff = 100,
              connecting = false, memo = #{}, recover = false, warned = 0,
-             down = false}).
+             down = false, settling = [], tainted = #{}, lifted = #{}}).
 
 init({Settings, Recover}) ->
     process_flag(trap_exit, true),
@@ -145,6 +184,12 @@ redact(#st{sock = Sock, waiting = W, dirty = D}) ->
     #{connected => Sock =/= undefined, waiting => W, dirty => map_size(D)};
 redact(_) -> redacted.
 
+handle_call({settle, Cmd, Deadline}, _From, St = #st{sock = undefined}) ->
+    {reply, {error, <<"disconnected">>}, keep({Cmd, Deadline}, St)};
+handle_call({settle, Cmd, Deadline}, _From, St = #st{waiting = W}) when W >= ?MAX_PENDING ->
+    {reply, {error, <<"overloaded">>}, keep({Cmd, Deadline}, St)};
+handle_call({settle, Cmd, Deadline}, From, St) ->
+    {noreply, enqueue({settle, From, {Cmd, Deadline}}, [Cmd], St)};
 handle_call({cmds, _}, _From, St = #st{sock = undefined}) ->
     {reply, {error, <<"disconnected">>}, St};
 handle_call({cmds, _}, _From, St = #st{waiting = W}) when W >= ?MAX_PENDING ->
@@ -161,6 +206,8 @@ handle_cast({send, Ws, _}, St = #st{waiting = W, dirty = D}) when W >= ?MAX_PEND
     {noreply, St#st{dirty = D#{Ws => true}}};
 handle_cast({send, Ws, Cmds}, St) ->
     {noreply, enqueue({cast, Ws}, Cmds, St)};
+handle_cast({taint, Ws}, St = #st{dirty = D, tainted = T}) ->
+    {noreply, St#st{dirty = D#{Ws => true}, tainted = T#{Ws => true}}};
 handle_cast({remember, Key, Value}, St = #st{memo = M}) ->
     {noreply, St#st{memo = M#{Key => Value}}}.
 
@@ -193,9 +240,12 @@ handle_info({connect_result, {ok, T, Sock}}, St = #st{dirty = D}) ->
                 false -> ok
             end,
             St1 = St#st{sock = Sock, transport = T, buf = <<>>, need = 0,
-                        connecting = false, backoff = 100, dirty = #{}, down = false},
-            %% Whatever could not be sent while we were away is rebuilt.
-            {noreply, recover(invalidate(maps:keys(D), St1))};
+                        connecting = false, backoff = 100, dirty = #{}, down = false,
+                        settling = []},
+            %% What must take effect first (a build's end, a lock's release),
+            %% then whatever could not be sent while we were away is rebuilt.
+            St2 = resend(lists:reverse(St#st.settling), St1),
+            {noreply, recover(lift(invalidate(maps:keys(D), St2)))};
         Why ->
             close(T, Sock),
             {noreply, retry(Why, St)}
@@ -225,8 +275,15 @@ handle_info(tick, St = #st{pending = P, sock = Sock}) ->
     Now = erlang:monotonic_time(millisecond),
     St1 = case queue:peek(P) of
               {value, {_, _, _, At}} when Now - At > ?COMMAND_TIMEOUT -> lost(St);
-              _ when Sock =/= undefined, map_size(St#st.dirty) > 0 ->
-                  invalidate(maps:keys(St#st.dirty), St#st{dirty = #{}});
+              _ when Sock =/= undefined ->
+                  %% Errors answered to what must settle: again, first.
+                  St0 = resend(lists:reverse(St#st.settling), St#st{settling = []}),
+                  St00 = case map_size(St0#st.dirty) > 0 andalso St0#st.sock =/= undefined of
+                             true -> invalidate(maps:keys(St0#st.dirty), St0#st{dirty = #{}});
+                             false -> St0
+                         end,
+                  %% A build cut off after we were connected again.
+                  lift(St00);
               _ -> St
           end,
     {noreply, St1};
@@ -281,6 +338,37 @@ invalidate([W | Rest], St) when is_binary(W) ->
     invalidate(Rest, enqueue({cast, W}, [[<<"DEL">>, <<"kozo:idx:v1:", W/binary, ":state">>]], St));
 invalidate([_ | Rest], St) -> invalidate(Rest, St).
 
+%% Connected (again): the cooldown of each workspace whose build was cut off
+%% is lifted, unless it was lifted less than a ?COOLDOWN_MS ago.  (A refused
+%% update, or a failing storage, never lifts it.)
+lift(St = #st{sock = undefined}) -> St;
+lift(St = #st{tainted = T, lifted = L0}) ->
+    Now = erlang:monotonic_time(millisecond),
+    L = maps:filter(fun(_, At) -> Now - At < ?COOLDOWN_MS end, L0),
+    Due = [W || W <- maps:keys(T), is_binary(W), not maps:is_key(W, L)],
+    St1 = St#st{tainted = #{}, lifted = maps:merge(L, maps:from_keys(Due, Now))},
+    lists:foldl(fun(W, Acc) ->
+                        enqueue({cast, W}, [[<<"DEL">>, <<"kozo:idx:v1:", W/binary, ":cooldown">>]], Acc)
+                end, St1, Due).
+
+%% Keep a command to settle later (newest first), unless its deadline has
+%% passed; those whose deadline has passed go meanwhile, so what is kept never
+%% outgrows what was released within one lock's term.
+keep(Item = {_Cmd, Deadline}, St = #st{settling = S}) ->
+    Now = erlang:monotonic_time(millisecond),
+    Live = [I || I = {_, D} <- S, Now < D],
+    case Now < Deadline of
+        true -> St#st{settling = [Item | Live]};
+        false -> St#st{settling = Live}
+    end.
+
+resend([], St) -> St;
+resend([Item = {Cmd, Deadline} | Rest], St) ->
+    case erlang:monotonic_time(millisecond) < Deadline of
+        true -> resend(Rest, enqueue({settle, none, Item}, [Cmd], St));
+        false -> resend(Rest, St)
+    end.
+
 %% The connection is gone: everyone waiting hears so, and we connect again.
 lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     case Sock of
@@ -298,6 +386,12 @@ lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     St1.
 
 fail({call, From}, Why, St) -> gen_server:reply(From, {error, Why}), St;
+fail({settle, From, Item}, Why, St) ->
+    case From of
+        none -> ok;
+        _ -> gen_server:reply(From, {error, Why})
+    end,
+    keep(Item, St);
 fail(recover, _Why, St) -> St#st{recover = true};
 fail({cast, Ws}, _Why, St = #st{dirty = D}) -> St#st{dirty = D#{Ws => true}}.
 
@@ -320,6 +414,16 @@ drain(St = #st{buf = Buf, pending = P, waiting = W}) ->
     end.
 
 finish({call, From}, Replies, St) -> gen_server:reply(From, {ok, Replies}), St;
+%% Answered: it took effect; an error answered is kept, to be sent again.
+finish({settle, From, Item}, Replies, St) ->
+    case From of
+        none -> ok;
+        _ -> gen_server:reply(From, {ok, Replies})
+    end,
+    case Replies of
+        [{redis_error, _}] -> keep(Item, St);
+        _ -> St
+    end;
 finish(recover, [{array, Members}], St) ->
     invalidate([M || {bulk, M} <- Members], St);
 finish(recover, _, St) -> St#st{recover = true};

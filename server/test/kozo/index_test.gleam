@@ -565,6 +565,112 @@ pub fn writes_never_depend_on_redis_test() {
   redis_mock.stop(mock)
 }
 
+/// The connection drops as a build ends (before or after its last step, or
+/// its lock release, runs) or in its middle: the lock is never left behind,
+/// so once Redis answers again an index that lost updates is built again on
+/// its next use, at once.
+pub fn a_build_cut_off_leaves_no_lock_test() {
+  list.each(
+    [
+      "cut_before:-- kozo:finish v1",
+      "cut_after:-- kozo:finish v1",
+      "cut_before:-- kozo:unlock v1",
+      "cut_after:-- kozo:unlock v1",
+      "cut_before:-- kozo:renew v1",
+    ],
+    build_cut_off,
+  )
+}
+
+fn build_cut_off(cut: String) -> Nil {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  seed(api)
+  redis_mock.set_fault(mock, cut)
+  // The first use starts the build, which is cut off where `cut` says.
+  let _ = api.rest(Get, "/search?q=quick", None)
+  wait_until(fn() { redis_mock.fault(mock) == "none" }, 300)
+  wait_connected(api)
+  let get = fn(key) { redis.command(idx.client, ["GET", key]) }
+  let lock = index.lock_key(api.ws_id)
+  case string.contains(cut, "unlock") {
+    // The build ended (`ready`, lock released by its end); only the
+    // separate release was cut, and it finds nothing to release.
+    True -> {
+      let assert Ok(redis.Bulk("ready")) = get(index.state_key(api.ws_id))
+      wait_until(fn() { get(lock) == Ok(redis.Null) }, 300)
+    }
+    // Cut off before its end was answered: given up, the lock released,
+    // and, once Redis answers again, `state` and `cooldown` gone, so the
+    // next use builds it at once (once more, if its end had run).
+    False ->
+      wait_until(
+        fn() {
+          get(lock) == Ok(redis.Null)
+          && get(index.state_key(api.ws_id)) == Ok(redis.Null)
+          && get(index.cooldown_key(api.ws_id)) == Ok(redis.Null)
+        },
+        300,
+      )
+  }
+  // An update lost while Redis is away: the index is built again.
+  redis_mock.set_fault(mock, "down")
+  wait_until(
+    fn() { redis.command(idx.client, ["PING"]) != Ok(redis.Simple("PONG")) },
+    300,
+  )
+  let _ = create(api, api.ws_id, "", "After The Cut", "pangolin\n")
+  redis_mock.set_fault(mock, "none")
+  wait_connected(api)
+  wait_hits(api, "pangolin", ["after-the-cut.md"], 300)
+  let assert Ok(redis.Null) =
+    redis.command(idx.client, ["GET", index.lock_key(api.ws_id)])
+  redis_mock.stop(mock)
+}
+
+/// A lock held past its first term (renewed as a long build goes) is still
+/// released when the release is cut off: it is kept for a term from when it
+/// was sent, not from when the lock was taken.
+pub fn a_long_held_lock_is_released_test() {
+  let api = setup(Some("redisearch"))
+  let assert Some(mock) = api.mock
+  let assert Some(idx) = api.index
+  let ws =
+    service.workspace(
+      api.ws_id,
+      context.workspace_storage(api.root, api.ws_id),
+      fn(_) { Nil },
+      fn(_) { Nil },
+    )
+  wait_connected(api)
+  redis_mock.set_fault(mock, "cut_before:-- kozo:unlock v1")
+  // A term of 300 ms; the work renews the lock for 30 s and outlasts it.
+  let assert Ok(Nil) =
+    reconcile.locked_for(idx, ws, 300, fn(lock, token) {
+      let assert Ok(redis.Integer(1)) =
+        redis.command(idx.client, [
+          "EVAL",
+          reconcile.renew_script,
+          "1",
+          lock,
+          token,
+          "30",
+        ])
+      process.sleep(500)
+      Ok(Nil)
+    })
+  wait_until(fn() { redis_mock.fault(mock) == "none" }, 300)
+  wait_until(
+    fn() {
+      redis.command(idx.client, ["GET", index.lock_key(api.ws_id)])
+      == Ok(redis.Null)
+    },
+    100,
+  )
+  redis_mock.stop(mock)
+}
+
 pub fn flushdb_rebuild_and_orphans_test() {
   let api = setup(Some("upstash"))
   let assert Some(mock) = api.mock

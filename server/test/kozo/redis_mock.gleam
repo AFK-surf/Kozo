@@ -19,6 +19,10 @@ pub fn port(mock: Mock) -> Int
 pub fn set_fault(mock: Mock, fault: String) -> Nil
 
 /// `FLUSHDB`, full-text indexes included.
+/// The fault now (`none` once a `cut_before:` / `cut_after:` happened).
+@external(erlang, "kozo_redis_mock", "fault")
+pub fn fault(mock: Mock) -> String
+
 @external(erlang, "kozo_redis_mock", "flush")
 pub fn flush(mock: Mock) -> Nil
 
