@@ -13,19 +13,23 @@
 ////   `folder`, `title`, `scope` (a word per folder it is in), `search_title`
 ////   and `search_body` (`kozo/index/tokenize` words), `snippet_src` (the
 ////   start of the file), `font`, `tags` (one per line), `rev`,
-////   `updated_at`, `size`;
+////   `updated_at`, `size`, `stamp` (new at each write: what a build's
+////   writes compare);
 //// - `kozo:idx:v1:<ws>:dir:<folder>:dirs` / `:docs`: sorted sets (all
 ////   scores 0, ordered by path) of a folder's own folders and documents
 ////   (`<folder>` empty for the top);
 //// - `kozo:idx:v1:<ws>:all:dirs` / `:docs`: every folder and document;
 //// - `kozo:idx:v1:<ws>:state` (`ready` once built), `:reconciled_at`,
-////   `:lock` (the one replica building or reconciling it);
+////   `:lock` (the one replica building or reconciling it), `:gen` (how
+////   often it lost updates), `:cooldown`;
 //// - `kozo:idx:v1:workspaces`: the workspaces with an index.
 ////
 //// Full-text search is the `kozo_docs_v1` index over the document hashes:
 //// Upstash Redis Search (`SEARCH.*`) or RediSearch / Redis 8 (`FT.*`),
 //// detected once (`KOZO_REDIS_FTS_DIALECT=auto`) or named.
 
+import gleam/bit_array
+import gleam/crypto
 import gleam/dict
 import gleam/int
 import gleam/json
@@ -153,6 +157,13 @@ pub fn assets_key(ws: String) -> String {
   ws_key(ws, "assets")
 }
 
+/// Incremented each time the index of `ws` is found to have lost updates
+/// (with `state` deleted after it): a build that saw another value when it
+/// started does not mark the index `ready`.
+pub fn gen_key(ws: String) -> String {
+  ws_key(ws, "gen")
+}
+
 pub fn lock_key(ws: String) -> String {
   ws_key(ws, "lock")
 }
@@ -234,59 +245,173 @@ fn assets_command(
   ]
 }
 
-/// The commands that index one document.
+/// A document's hash fields (all but `assets`) and the asset hashes it
+/// mentions.
+fn doc_fields(ws: String, doc: Doc) -> #(List(String), List(String)) {
+  let folder = path.split(doc.path).0
+  let hashes = list.map(doc.assets, fn(a) { a.0 })
+  // The asset hashes first, so the cut never drops them.
+  let body =
+    tokenize.cap_words(
+      string.join(hashes, " ")
+        <> " "
+        <> tokenize.index_words(doc.content, body_bytes),
+      body_words_bytes,
+    )
+  #(
+    [
+      "ws",
+      ws,
+      "path",
+      doc.path,
+      "folder",
+      folder,
+      "title",
+      doc.title,
+      "scope",
+      string.join(list.map(ancestors(folder), scope_word), " "),
+      "search_title",
+      tokenize.index_words(doc.title <> " " <> path.stem(doc.path), 4096),
+      "search_body",
+      body,
+      "snippet_src",
+      tokenize.utf8_prefix(doc.content, snippet_bytes),
+      "font",
+      option.map(doc.font, markdown.font_name) |> option.unwrap(""),
+      "tags",
+      string.join(doc.tags, "\n"),
+      "rev",
+      doc.rev,
+      "updated_at",
+      int.to_string(doc.mtime_ms),
+      "size",
+      int.to_string(doc.size),
+      "stamp",
+      new_stamp(),
+    ],
+    hashes,
+  )
+}
+
+/// A value of its own for each write of a document's hash (`stamp`): a
+/// build writes over, or drops, only the hash it saw, even when the
+/// document's text (`rev`) came back to what it was.  A hash written before
+/// stamps has none, and a build takes it over as one with no hash.
+fn new_stamp() -> String {
+  crypto.strong_random_bytes(8) |> bit_array.base16_encode
+}
+
+/// The commands that index one document (a write: it is the newest).
 pub fn put_commands(ws: String, doc: Doc) -> List(List(String)) {
   case path.is_doc(doc.path) {
     False -> []
     True -> {
       let folder = path.split(doc.path).0
-      let hashes = list.map(doc.assets, fn(a) { a.0 })
-      // The asset hashes first, so the cut never drops them.
-      let body =
-        tokenize.cap_words(
-          string.join(hashes, " ")
-            <> " "
-            <> tokenize.index_words(doc.content, body_bytes),
-          body_words_bytes,
-        )
+      let #(fields, hashes) = doc_fields(ws, doc)
       [
         assets_command(ws, doc.path, hashes),
-        [
-          "HSET",
-          doc_key(ws, doc.path),
-          "ws",
-          ws,
-          "path",
-          doc.path,
-          "folder",
-          folder,
-          "title",
-          doc.title,
-          "scope",
-          string.join(list.map(ancestors(folder), scope_word), " "),
-          "search_title",
-          tokenize.index_words(doc.title <> " " <> path.stem(doc.path), 4096),
-          "search_body",
-          body,
-          "snippet_src",
-          tokenize.utf8_prefix(doc.content, snippet_bytes),
-          "font",
-          option.map(doc.font, markdown.font_name) |> option.unwrap(""),
-          "tags",
-          string.join(doc.tags, "\n"),
-          "rev",
-          doc.rev,
-          "updated_at",
-          int.to_string(doc.mtime_ms),
-          "size",
-          int.to_string(doc.size),
-        ],
+        ["HSET", doc_key(ws, doc.path), ..fields],
         ["ZADD", docs_key(ws, folder), "0", doc.path],
         ["ZADD", all_docs_key(ws), "0", doc.path],
         ..folder_commands(ws, [folder])
       ]
     }
   }
+}
+
+/// Indexes a document read by a build, only if its hash's `stamp`
+/// (`KEYS[1]`) is still `ARGV[3]` (`''`: none) as the build saw it before
+/// reading the file: a write that reached the index meanwhile is newer, and
+/// stays.  Its
+/// assets as `assets_script` moves them, its fields (`ARGV[5..]`), and its
+/// path in its folder's set and the workspace's.  0 when it left it.
+pub const reindex_script =
+  "-- kozo:reindex v1
+local cur = redis.call('HGET', KEYS[1], 'stamp')
+if ARGV[3] == '' then
+  if cur then return 0 end
+elseif cur ~= ARGV[3] then return 0 end
+local old = redis.call('HGET', KEYS[1], 'assets') or ''
+for h in string.gmatch(old, '%S+') do redis.call('SREM', ARGV[1] .. h, ARGV[2]) end
+for h in string.gmatch(ARGV[4], '%S+') do
+  redis.call('SADD', ARGV[1] .. h, ARGV[2])
+  redis.call('SADD', KEYS[4], h)
+end
+if ARGV[4] == '' then redis.call('HDEL', KEYS[1], 'assets') else redis.call('HSET', KEYS[1], 'assets', ARGV[4]) end
+redis.call('HSET', KEYS[1], unpack(ARGV, 5))
+redis.call('ZADD', KEYS[2], 0, ARGV[2])
+redis.call('ZADD', KEYS[3], 0, ARGV[2])
+return 1"
+
+/// Removes a document a build found gone, only if its hash's `stamp` is
+/// still `ARGV[3]` (`''`: none) as the build saw it: one written meanwhile
+/// (created again, restored as it was) stays.  0 when it left it.
+pub const drop_if_script =
+  "-- kozo:drop-if v1
+local cur = redis.call('HGET', KEYS[1], 'stamp')
+if ARGV[3] == '' then
+  if cur then return 0 end
+elseif cur ~= ARGV[3] then return 0 end
+local old = redis.call('HGET', KEYS[1], 'assets') or ''
+for h in string.gmatch(old, '%S+') do redis.call('SREM', ARGV[1] .. h, ARGV[2]) end
+redis.call('DEL', KEYS[1])
+redis.call('ZREM', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[3], ARGV[2])
+return 1"
+
+/// A build's indexing of `doc`, if the index still holds `seen` (its
+/// `stamp`, `None`: none) for it: one script, and the folder sets.
+pub fn reindex_commands(
+  ws: String,
+  doc: Doc,
+  seen: Option(String),
+) -> List(List(String)) {
+  case path.is_doc(doc.path) {
+    False -> []
+    True -> {
+      let folder = path.split(doc.path).0
+      let #(fields, hashes) = doc_fields(ws, doc)
+      [
+        [
+          "EVAL",
+          reindex_script,
+          "4",
+          doc_key(ws, doc.path),
+          docs_key(ws, folder),
+          all_docs_key(ws),
+          assets_key(ws),
+          ws_key(ws, "asset:"),
+          doc.path,
+          option.unwrap(seen, ""),
+          string.join(list.unique(hashes), " "),
+          ..fields
+        ],
+        ..folder_commands(ws, [folder])
+      ]
+    }
+  }
+}
+
+/// A build's removal of the document at `at`, if the index still holds
+/// `seen` (its `stamp`, `None`: none) for it.
+pub fn drop_if_commands(
+  ws: String,
+  at: String,
+  seen: Option(String),
+) -> List(List(String)) {
+  [
+    [
+      "EVAL",
+      drop_if_script,
+      "3",
+      doc_key(ws, at),
+      docs_key(ws, path.split(at).0),
+      all_docs_key(ws),
+      ws_key(ws, "asset:"),
+      at,
+      option.unwrap(seen, ""),
+    ],
+  ]
 }
 
 pub fn drop_commands(ws: String, paths: List(String)) -> List(List(String)) {
@@ -673,6 +798,7 @@ pub fn purge(index: Index, ws: String) -> Result(Nil, String) {
         state_key(ws),
         reconciled_key(ws),
         cooldown_key(ws),
+        gen_key(ws),
       ],
     ])
   list.sized_chunk(keys, 500)

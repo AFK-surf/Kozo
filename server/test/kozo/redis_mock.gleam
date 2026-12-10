@@ -10,6 +10,10 @@ pub type Mock
 @external(erlang, "kozo_redis_mock", "start")
 pub fn start(mode: String, password: Option(String)) -> Mock
 
+/// `start`, on `port`.
+@external(erlang, "kozo_redis_mock", "start")
+pub fn start_on(mode: String, password: Option(String), port: Int) -> Mock
+
 @external(erlang, "kozo_redis_mock", "port")
 pub fn port(mock: Mock) -> Int
 

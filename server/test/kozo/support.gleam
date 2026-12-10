@@ -103,12 +103,18 @@ pub fn with_index(
   services: context.Services,
   mode: String,
 ) -> #(context.Services, redis_mock.Mock) {
-  let mock = redis_mock.start(mode, None)
+  // A password of its own: a client left behind by another test cannot
+  // talk to this server, even on the same port.
+  let password = "pw-" <> unique()
+  let mock = redis_mock.start(mode, Some(password))
   let cfg =
     config.Config(
       ..config.load(),
       redis_url: Some(
-        "redis://127.0.0.1:" <> int.to_string(redis_mock.port(mock)),
+        "redis://default:"
+        <> password
+        <> "@127.0.0.1:"
+        <> int.to_string(redis_mock.port(mock)),
       ),
       redis_fts_dialect: None,
       redis_reconcile_seconds: 0,
