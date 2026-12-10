@@ -420,21 +420,20 @@ pub fn import_export_and_mcp_test() {
       #("data_base64", s(bit_array.base64_encode(archive, True))),
     ])
   assert status == 200
-  assert string.contains(
-    body,
-    "\"docs\":[\"in/report.md\"],\"assets\":1,\"warnings\":[]",
-  )
+  // The whole answer, byte for byte: the paths, the asset count, the warnings.
+  assert body == "{\"docs\":[\"in/report.md\"],\"assets\":1,\"warnings\":[]}"
   let #(status, body) =
     call(api, api.token, http.Post, "/import/zip", [
       #("data_base64", s(bit_array.base64_encode(<<"junk":utf8>>, True))),
     ])
   assert status == 400 && string.contains(body, "cannot read the archive")
-  let #(status, _) =
+  let #(status, body) =
     call(api, api.token, http.Post, "/import/markdown", [
       #("name", s("Loose Note.md")),
       #("content", s("loose\n")),
     ])
   assert status == 200
+  assert body == "{\"docs\":[\"loose-note.md\"],\"assets\":0,\"warnings\":[]}"
 
   let #(status, body) = call(api, api.reader, http.Get, "/export/workspace", [])
   assert status == 200 && field(body, ["name"]) == "workspace.zip"

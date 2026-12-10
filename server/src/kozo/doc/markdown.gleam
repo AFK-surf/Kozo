@@ -58,8 +58,7 @@ pub fn serialize(doc: Document) -> String {
 }
 
 pub fn parse(source: String) -> Document {
-  let all =
-    list.map(lines(source), fn(raw) { Line(raw:, text: drop_newline(raw)) })
+  let all = list.map(split_lines(source), fn(l) { Line(raw: l.0, text: l.1) })
   let #(frontmatter, body) = take_frontmatter(all)
   let #(leading, rest) = list.split_while(body, is_blank)
   let blocks = case rest, leading {
@@ -87,13 +86,33 @@ type Line {
 @external(erlang, "kozo_ffi", "lines")
 fn lines(text: String) -> List(String)
 
-fn drop_newline(raw: String) -> String {
-  case string.ends_with(raw, "\r\n"), string.ends_with(raw, "\n") {
-    // CRLF is a single grapheme.
-    True, _ | _, True -> string.drop_end(raw, 1)
-    _, _ -> raw
-  }
-}
+// The parser looks at every line several times, so what it asks of a line
+// costs bytes, not graphemes: `kozo_doc_ffi` answers exactly as the
+// `gleam/string` functions named beside each would.
+
+/// Every line as `#(raw, raw without its line ending)`.
+@external(erlang, "kozo_doc_ffi", "lines")
+fn split_lines(text: String) -> List(#(String, String))
+
+/// `raw` without its `\n` or `\r\n`.
+@external(erlang, "kozo_doc_ffi", "drop_newline")
+fn drop_newline(raw: String) -> String
+
+/// `string.trim`.
+@external(erlang, "kozo_doc_ffi", "trim")
+fn trim(text: String) -> String
+
+/// `string.trim_start`.
+@external(erlang, "kozo_doc_ffi", "trim_start")
+fn trim_start(text: String) -> String
+
+/// `string.trim(text) == ""`.
+@external(erlang, "kozo_doc_ffi", "is_blank")
+fn is_blank_text(text: String) -> Bool
+
+/// Whether `text` is a thematic break, when its bytes tell.
+@external(erlang, "kozo_doc_ffi", "is_rule")
+fn is_rule(text: String) -> Result(Bool, Nil)
 
 fn raw_of(lines: List(Line)) -> String {
   string.concat(list.map(lines, fn(l) { l.raw }))
@@ -104,7 +123,7 @@ fn text_of(lines: List(Line)) -> String {
 }
 
 fn is_blank(line: Line) -> Bool {
-  string.trim(line.text) == ""
+  is_blank_text(line.text)
 }
 
 /// The width of the leading whitespace (a tab counts as 4) and the rest.
@@ -236,7 +255,7 @@ fn blocks(
           let #(more, rest) = list.split_while(rest, continues(_, True))
           let text =
             string.join(
-              [text, ..list.map(more, fn(l) { string.trim_start(l.text) })],
+              [text, ..list.map(more, fn(l) { trim_start(l.text) })],
               "\n",
             )
           #(make(list.length(parents), text), [first, ..more], rest, [
@@ -245,7 +264,7 @@ fn blocks(
           ])
         }
         RawUntil(until) -> {
-          let after_first = string.drop_start(string.trim(first.text), 2)
+          let after_first = string.drop_start(trim(first.text), 2)
           case string.contains(after_first, until) {
             True -> #(RawBlock, [first], rest, [])
             False -> {
@@ -290,15 +309,12 @@ fn start(line: Line, rest: List(Line), columns: List(Int)) -> Start {
   case width < 4 || nested {
     False -> RawRun
     True ->
-      [
-        fn() { fence(text) },
-        fn() { heading(text) },
-        fn() { divider(text) },
-        fn() { item(text, width) },
-        fn() { media(text) },
-        fn() { raw(text, rest) },
-      ]
-      |> list.find_map(fn(attempt) { attempt() })
+      fence(text)
+      |> result.lazy_or(fn() { heading(text) })
+      |> result.lazy_or(fn() { divider(text) })
+      |> result.lazy_or(fn() { item(text, width) })
+      |> result.lazy_or(fn() { media(text) })
+      |> result.lazy_or(fn() { raw(text, rest) })
       |> result.unwrap(case text {
         ">" <> _ -> Quote
         _ -> Text
@@ -337,11 +353,10 @@ fn run_length(text: String, char: String, count: Int) -> #(Int, String) {
 fn fence(text: String) -> Result(Start, Nil) {
   list.find_map(["`", "~"], fn(char) {
     let #(length, info) = run_length(text, char, 0)
-    let inline_code = char == "`" && string.contains(info, "`")
-    case length >= 3 && !inline_code {
+    case length >= 3 && !{ char == "`" && string.contains(info, "`") } {
       True -> {
         let lang =
-          string.trim(info)
+          trim(info)
           |> string.split(" ")
           |> list.first
           |> result.unwrap("")
@@ -355,14 +370,14 @@ fn fence(text: String) -> Result(Start, Nil) {
 fn closes(line: Line, char: String, length: Int) -> Bool {
   let #(width, text) = unindent(line.text, 0)
   let #(count, rest) = run_length(text, char, 0)
-  width < 4 && count >= length && string.trim(rest) == ""
+  width < 4 && count >= length && is_blank_text(rest)
 }
 
 fn heading(text: String) -> Result(Start, Nil) {
   let #(level, rest) = run_length(text, "#", 0)
   let spaced = rest == "" || string.starts_with(rest, " ")
   case level >= 1 && level <= 6 && spaced {
-    True -> Ok(Single(Heading(level, drop_closing_hashes(string.trim(rest)))))
+    True -> Ok(Single(Heading(level, drop_closing_hashes(trim(rest)))))
     False -> Error(Nil)
   }
 }
@@ -376,20 +391,26 @@ fn drop_closing_hashes(text: String) -> String {
 }
 
 fn divider(text: String) -> Result(Start, Nil) {
-  let marks = string.replace(text, " ", "") |> string.replace("\t", "")
-  let is_rule =
-    list.any(["-", "*", "_"], fn(char) {
-      let #(count, rest) = run_length(marks, char, 0)
-      count >= 3 && rest == ""
-    })
+  let is_rule = case is_rule(text) {
+    Ok(answer) -> answer
+    Error(_) -> is_rule_by_graphemes(text)
+  }
   case is_rule {
     True -> Ok(Single(Divider))
     False -> Error(Nil)
   }
 }
 
+fn is_rule_by_graphemes(text: String) -> Bool {
+  let marks = string.replace(text, " ", "") |> string.replace("\t", "")
+  list.any(["-", "*", "_"], fn(char) {
+    let #(count, rest) = run_length(marks, char, 0)
+    count >= 3 && rest == ""
+  })
+}
+
 fn is_setext(text: String) -> Bool {
-  let marks = string.trim(text)
+  let marks = trim(text)
   list.any(["=", "-"], fn(char) {
     let #(count, rest) = run_length(marks, char, 0)
     count >= 1 && rest == ""
@@ -405,7 +426,7 @@ fn item(text: String, width: Int) -> Result(Start, Nil) {
           Item(width, content, fn(i, t) { CheckItem(i, False, t) }, text)
         "[x] " <> text | "[X] " <> text ->
           Item(width, content, fn(i, t) { CheckItem(i, True, t) }, text)
-        _ -> Item(width, content, BulletItem, string.trim(rest))
+        _ -> Item(width, content, BulletItem, trim(rest))
       })
     }
     _ -> ordered_item(text, width)
@@ -429,17 +450,12 @@ fn ordered_item(text: String, width: Int) -> Result(Start, Nil) {
     False -> Error(Nil)
   })
   let content = width + string.length(marker) + 1
-  Ok(Item(
-    width,
-    content,
-    fn(i, t) { OrderedItem(i, number, t) },
-    string.trim(rest),
-  ))
+  Ok(Item(width, content, fn(i, t) { OrderedItem(i, number, t) }, trim(rest)))
 }
 
 /// `![alt](src)` and nothing else on the line.
 fn media(text: String) -> Result(Start, Nil) {
-  let text = string.trim(text)
+  let text = trim(text)
   case text {
     "![" <> rest -> {
       use #(alt, rest) <- result.try(string.split_once(rest, "]("))
@@ -502,11 +518,14 @@ fn is_tag(text: String) -> Bool {
 fn is_table(text: String, rest: List(Line)) -> Bool {
   case rest {
     [delimiter, ..] -> {
-      let marks = string.to_graphemes(string.trim(delimiter.text))
+      // The delimiter row is read only for a line that could head a table.
       string.contains(text, "|")
-      && list.contains(marks, "|")
-      && list.contains(marks, "-")
-      && list.all(marks, string.contains("|-: \t", _))
+      && {
+        let marks = string.to_graphemes(trim(delimiter.text))
+        list.contains(marks, "|")
+        && list.contains(marks, "-")
+        && list.all(marks, string.contains("|-: \t", _))
+      }
     }
     [] -> False
   }
@@ -887,35 +906,65 @@ const title_words_max = 60
 /// A paragraph's first line as a reader sees it: inline marks taken out, a
 /// link its words, cut at `title_words_max` graphemes.
 fn first_line_words(text: String) -> String {
-  let line = case string.split_once(string.trim(text), "\n") {
+  let text = trim(text)
+  let line = case string.split_once(text, "\n") {
     Ok(#(first, _)) -> first
-    Error(_) -> string.trim(text)
+    Error(_) -> text
   }
-  let words = plain_words(string.to_graphemes(line), []) |> string.trim
+  let words = plain_words(line, [], 0, 128) |> trim
   case string.length(words) > title_words_max {
     True -> string.trim_end(string.slice(words, 0, title_words_max)) <> "…"
     False -> words
   }
 }
 
-fn plain_words(rest: List(String), out: List(String)) -> String {
-  case rest {
-    [] -> list.reverse(out) |> string.concat
-    // A link or image: its words, not where it goes.
-    ["!", "[", ..tail] -> plain_words(["[", ..tail], out)
-    ["]", "(", ..tail] -> plain_words(skip_target(tail), out)
-    [c, ..tail]
-      if c == "*" || c == "_" || c == "~" || c == "`" || c == "[" || c == "]"
-    -> plain_words(tail, out)
-    [c, ..tail] -> plain_words(tail, [c, ..out])
+/// `rest` without its marks, read a grapheme at a time.  It stops early once
+/// what it has kept, trimmed, is well past `title_words_max` graphemes: only
+/// the last grapheme kept could still join what follows, so the first
+/// `title_words_max` and the cut are already what the whole line gives.
+/// (Checked at doubling counts, so a long line costs linear time.)
+fn plain_words(
+  rest: String,
+  out: List(String),
+  kept: Int,
+  check: Int,
+) -> String {
+  case kept >= check {
+    True -> {
+      let so_far = list.reverse(out) |> string.concat
+      case string.length(trim(so_far)) > title_words_max + 2 {
+        True -> so_far
+        False -> plain_words(rest, out, kept, check * 2)
+      }
+    }
+    False ->
+      case string.pop_grapheme(rest) {
+        Error(_) -> list.reverse(out) |> string.concat
+        // A link or image: its words, not where it goes.
+        Ok(#("!", tail)) ->
+          case string.pop_grapheme(tail) {
+            Ok(#("[", _)) -> plain_words(tail, out, kept, check)
+            _ -> plain_words(tail, ["!", ..out], kept + 1, check)
+          }
+        Ok(#("]", tail)) ->
+          case string.pop_grapheme(tail) {
+            Ok(#("(", target)) ->
+              plain_words(skip_target(target), out, kept, check)
+            _ -> plain_words(tail, out, kept, check)
+          }
+        Ok(#(c, tail))
+          if c == "*" || c == "_" || c == "~" || c == "`" || c == "["
+        -> plain_words(tail, out, kept, check)
+        Ok(#(c, tail)) -> plain_words(tail, [c, ..out], kept + 1, check)
+      }
   }
 }
 
-fn skip_target(rest: List(String)) -> List(String) {
-  case rest {
-    [] -> []
-    [")", ..tail] -> tail
-    [_, ..tail] -> skip_target(tail)
+fn skip_target(rest: String) -> String {
+  case string.pop_grapheme(rest) {
+    Error(_) -> ""
+    Ok(#(")", tail)) -> tail
+    Ok(#(_, tail)) -> skip_target(tail)
   }
 }
 

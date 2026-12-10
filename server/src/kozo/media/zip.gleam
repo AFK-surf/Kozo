@@ -81,6 +81,24 @@ pub fn read(
   archive: BitArray,
   limits: Limits,
 ) -> Result(List(#(String, BitArray)), ZipError) {
+  use checked <- result.map(open(archive, limits))
+  list.map(checked.files, fn(file) { #(file.name, contents(file)) })
+}
+
+/// An archive every file of which has been read once and found whole: what
+/// `read` answers, without holding every file's bytes at once.
+pub opaque type Checked {
+  Checked(files: List(File))
+}
+
+/// A file of a `Checked` archive, read again when its bytes are asked for.
+pub opaque type File {
+  File(name: String, archive: BitArray, entry: Entry, size: Int)
+}
+
+/// Check an archive as `read` does (the same errors for the same archive),
+/// keeping only where each file is.
+pub fn open(archive: BitArray, limits: Limits) -> Result(Checked, ZipError) {
   use entries <- result.try(
     zip_entries(archive, limits.max_entries)
     |> result.map_error(fn(reason) {
@@ -103,14 +121,39 @@ pub fn read(
       list.try_fold(files, #([], limits.max_total_bytes), fn(acc, entry) {
         let #(done, budget) = acc
         case zip_read(archive, entry, budget) {
-          Ok(bytes) ->
-            Ok(#([#(entry.name, bytes), ..done], budget - byte_size(bytes)))
+          Ok(bytes) -> {
+            let size = byte_size(bytes)
+            Ok(#(
+              [File(entry.name, archive, entry, size), ..done],
+              budget - size,
+            ))
+          }
           Error(TooLargeEntry) -> Error(TooLarge)
           Error(DamagedEntry) | Error(Unsupported) -> Error(Damaged(entry.name))
         }
       })
-      |> result.map(fn(acc) { list.reverse(acc.0) })
+      |> result.map(fn(acc) { Checked(list.reverse(acc.0)) })
   }
+}
+
+pub fn files(checked: Checked) -> List(File) {
+  checked.files
+}
+
+pub fn name(file: File) -> String {
+  file.name
+}
+
+/// The file's bytes, inflated again (a stored file is a slice of the
+/// archive).  `open` read these very bytes already and found them whole.
+///
+/// CPU for memory, on purpose: a deflated file is inflated twice (by `open`
+/// and here), and once more each further time it is asked for (an image a
+/// document links N times is inflated N times), so that no more than one
+/// file's bytes are held at once.
+pub fn contents(file: File) -> BitArray {
+  let assert Ok(bytes) = zip_read(file.archive, file.entry, file.size)
+  bytes
 }
 
 @external(erlang, "erlang", "byte_size")

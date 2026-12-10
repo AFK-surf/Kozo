@@ -148,8 +148,9 @@ pub fn importing_a_markdown_file_test() {
       <<0xEF, 0xBB, 0xBF, "# 标题\n\nbody\n":utf8>>,
       "u",
     )
-  let assert [doc] = done.docs
-  assert doc.path == "inbox/my-note.md" && doc.title == "标题"
+  let assert ["inbox/my-note.md" as at] = done.docs
+  let assert Ok(doc) = service.get(ws, at)
+  assert doc.title == "标题"
   // The file is what was sent, without the byte order mark.
   assert text(tree, doc.path) == "# 标题\n\nbody\n"
   let assert Error(transfer.NotText("x.md")) =
@@ -184,7 +185,7 @@ pub fn importing_a_zip_stores_media_and_rewrites_links_test() {
     transfer.import_zip(ws, "Imported", archive, zip.default_limits, "u")
 
   // The common top folder is dropped, the rest kept, names slugified.
-  assert list.map(done.docs, fn(d) { d.path })
+  assert done.docs
     == ["imported/notes/trip-report.md", "imported/notes/second.md"]
   assert done.assets == 3
   assert done.warnings
@@ -208,7 +209,8 @@ pub fn importing_a_zip_stores_media_and_rewrites_links_test() {
   assert storage.read_all(png_at) == Ok(png)
   assert storage.read_all(gif_at) == Ok(gif)
   assert storage.read_all(video_at) == Ok(video)
-  let assert [trip_meta, second_meta] = done.docs
+  let assert [Ok(trip_meta), Ok(second_meta)] =
+    list.map(done.docs, service.get(ws, _))
   assert list.map(second_meta.assets, fn(a) { a.0 }) == [service.rev_of(gif)]
   assert list.length(trip_meta.assets) == 3
   // A frontmatter comes through untouched, and the same archive again
@@ -217,7 +219,7 @@ pub fn importing_a_zip_stores_media_and_rewrites_links_test() {
     == "---\nid: KEEPME\n---\nroot-relative ![x](" <> gif_at <> ")\n"
   let assert Ok(again) =
     transfer.import_zip(ws, "Imported", archive, zip.default_limits, "u")
-  assert list.map(again.docs, fn(d) { d.path })
+  assert again.docs
     == ["imported/notes/trip-report-2.md", "imported/notes/second-2.md"]
   assert mem_storage.temps(tree) == 0
 
@@ -271,7 +273,10 @@ pub fn exports_round_trip_through_import_test() {
   let #(tree2, ws2) = world()
   let assert Ok(done) =
     transfer.import_zip(ws2, "", all.bytes, zip.default_limits, "u")
-  assert list.map(done.docs, fn(d) { #(d.path, d.rev) })
+  assert list.map(done.docs, fn(at) {
+      let assert Ok(d) = service.get(ws2, at)
+      #(d.path, d.rev)
+    })
     == [#("notes/带图.md", doc.rev), #("plain.md", plain.rev)]
   assert done.assets == 1 && done.warnings == []
   assert text(tree2, "notes/带图.md") == doc.content
