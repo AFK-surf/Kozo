@@ -7,7 +7,7 @@ set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if [ "${1:-}" != "--self-test" ]; then
   LINT="$ROOT/scripts/ci-policy/pion-check-ci-policy.sh"
-  NOTARIZE="--allow-notarize-timeout release.yml:web --allow-notarize-timeout release.yml:build --allow-notarize-timeout release.yml:workers --allow-notarize-timeout release.yml:android"
+  NOTARIZE="--allow-notarize-timeout release.yml:build --allow-notarize-timeout release.yml:android"
   # 1. The org-wide gate exactly as ci.yml's `ci-policy` job runs it: every workflow, with
   #    ios-testflight.yml's 60-minute timeout as the cap and no heavy cache saves from pull requests.
   # shellcheck disable=SC2086

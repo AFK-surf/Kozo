@@ -50,7 +50,7 @@ env:
 jobs:
   web:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 15 || 3 }}
+    timeout-minutes: 3
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -200,7 +200,7 @@ jobs:
   workers:
     needs: web
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 15 || 3 }}
+    timeout-minutes: 3
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
