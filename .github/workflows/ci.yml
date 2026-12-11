@@ -31,7 +31,7 @@ jobs:
       policy-ref: d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
       max-timeout: 60
       forbid-pr-cache-save: true
-      allow-notarize-timeouts: release.yml:web release.yml:build release.yml:workers release.yml:android
+      allow-notarize-timeouts: release.yml:build release.yml:android
 
   ci:
     runs-on: ubuntu-24.04

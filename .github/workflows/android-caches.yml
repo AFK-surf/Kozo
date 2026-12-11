@@ -22,7 +22,7 @@ jobs:
   android-caches:
     if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 3
     permissions:
       contents: read
       actions: write # scripts/ci-prune-caches.sh deletes the superseded android caches

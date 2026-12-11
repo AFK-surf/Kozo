@@ -42,7 +42,7 @@ jobs:
   deploy:
     if: github.repository == 'AFK-surf/Kozo'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 3
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"

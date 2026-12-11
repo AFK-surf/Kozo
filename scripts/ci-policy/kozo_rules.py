@@ -99,7 +99,7 @@ def check(files):
          f"{DEPLOY} must have the single job `deploy`")
     need("    if: github.repository == 'AFK-surf/Kozo'\n" in deploy, f"{DEPLOY}: forks must never deploy")
     need("cancel-in-progress: false" in deploy, f"{DEPLOY}: never cancel a deployment in progress")
-    need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
+    need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["3"], f"{DEPLOY}: timeout-minutes must be 3")
     need("cargo" not in deploy, f"{DEPLOY}: beamc is never built from source")
     # TestFlight uploads run by hand alone (never a pull request or a branch push), from AFK-surf/Kozo alone, in its
     # `ios-testflight` environment (the signing secrets'), one at a time and never cancelled midway.
@@ -123,11 +123,11 @@ def check(files):
          f"{ANDROID_CACHES} must trigger only on push to main and workflow_dispatch")
     need(re.findall(r"^  ([\w-]+):\s*$", caches.split("\njobs:\n", 1)[-1], re.M) == ["android-caches"]
          and "    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'\n" in caches
-         and re.findall(r"timeout-minutes: *(\S+)", caches) == ["10"]
+         and re.findall(r"timeout-minutes: *(\S+)", caches) == ["3"]
          and "\nconcurrency:\n  group: android-caches\n" in caches
          and "\npermissions:\n  contents: read\n\n" in caches
          and "    permissions:\n      contents: read\n      actions: write" in caches,
-         f"{ANDROID_CACHES}: one job `android-caches`, AFK-surf/Kozo's main only, 10 minutes, its own concurrency group, "
+         f"{ANDROID_CACHES}: one job `android-caches`, AFK-surf/Kozo's main only, 3 minutes, its own concurrency group, "
          "`actions: write` on the job alone")
     lookups = (step(caches, "Look up the android Gradle cache"), step(caches, "Look up the pinned NDK cache"))
     restores = (step(android, "Restore the android Gradle cache"), step(android, "Restore the pinned NDK"))
@@ -188,7 +188,7 @@ def check(files):
     policy = re.search(
         r"^  ci-policy:\n    uses: AFK-surf/pion/\.github/workflows/reusable-ci-policy\.yml@([0-9a-f]{40})\n"
         r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 60\n      forbid-pr-cache-save: true\n"
-        r"      allow-notarize-timeouts: release\.yml:web release\.yml:build release\.yml:workers release\.yml:android\n\n",
+        r"      allow-notarize-timeouts: release\.yml:build release\.yml:android\n\n",
         ci, re.M)
     need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 60, "
          "forbid-pr-cache-save: true and the release jobs' notarize timeouts")
@@ -348,7 +348,7 @@ def self_test(files):
         ("android caches from any branch", ANDROID_CACHES, "    branches: [main]\n", "    branches: ['**']\n"),
         ("android caches from forks", ANDROID_CACHES, "github.repository == 'AFK-surf/Kozo' && ", ""),
         ("android caches off main", ANDROID_CACHES, " && github.ref == 'refs/heads/main'\n", "\n"),
-        ("android caches timeout raised", ANDROID_CACHES, "timeout-minutes: 10", "timeout-minutes: 30"),
+        ("android caches timeout raised", ANDROID_CACHES, "timeout-minutes: 3", "timeout-minutes: 10"),
         ("android caches without a concurrency group", ANDROID_CACHES, "\nconcurrency:\n  group: android-caches\n", "\n"),
         ("actions: write for the android caches workflow", ANDROID_CACHES, "\npermissions:\n  contents: read\n", "\npermissions:\n  contents: read\n  actions: write\n"),
         ("second android caches job", ANDROID_CACHES, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
