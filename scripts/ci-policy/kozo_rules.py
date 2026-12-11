@@ -87,6 +87,11 @@ def check(files):
     need("scripts/package-workers.sh --check dist/kozo-workers.tar.gz" in release
          and "scripts/fetch-beamc.sh\n" in block(release, "  workers:\n", "\n\n  android:"),
          f"{RELEASE}: kozo-workers.tar.gz must be built with the pinned beamc and checked (scripts/package-workers.sh --check)")
+    # A release job takes at most 10 minutes, a whole number written as such (no notarize allowance, no
+    # expression); scripts/check-ci-policy.sh's second pass lints release.yml with --max-timeout 10 too.
+    release_timeouts = re.findall(r"timeout-minutes: *(\S+)", release)
+    need(release_timeouts and all(re.fullmatch(r"[1-9]|10", t) for t in release_timeouts),
+         f"{RELEASE}: every timeout-minutes must be an integer <= 10, found {release_timeouts}")
     # The deployment runs for main and manual runs only, from AFK-surf/Kozo alone, one at a
     # time without cancelling a rollout; its Pion-linter exemption covers nothing more.
     deploy = files[DEPLOY]
@@ -187,11 +192,10 @@ def check(files):
     # (what scripts/check-ci-policy.sh runs locally) and every setup-pion come from, with the same arguments.
     policy = re.search(
         r"^  ci-policy:\n    uses: AFK-surf/pion/\.github/workflows/reusable-ci-policy\.yml@([0-9a-f]{40})\n"
-        r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 60\n      forbid-pr-cache-save: true\n"
-        r"      allow-notarize-timeouts: release\.yml:web release\.yml:build release\.yml:workers release\.yml:android\n\n",
+        r"    with:\n      policy-ref: ([0-9a-f]{40})\n      max-timeout: 60\n      forbid-pr-cache-save: true\n\n",
         ci, re.M)
     need(policy is not None, "ci.yml `ci-policy` must call reusable-ci-policy.yml@<sha> with policy-ref, max-timeout: 60, "
-         "forbid-pr-cache-save: true and the release jobs' notarize timeouts")
+         "forbid-pr-cache-save: true and nothing else (no notarize timeouts: no job notarizes)")
     if policy:
         sha = policy.group(1)
         need(policy.group(2) == sha, "ci.yml `ci-policy`: policy-ref must equal the reusable workflow's sha")
@@ -325,6 +329,11 @@ def self_test(files):
         ("ci-policy timeout raised", CI, "      max-timeout: 60\n", "      max-timeout: 90\n"),
         ("setup-pion drift", DEPLOY, "setup-pion@", "setup-pion@main #"),
         ("setup-pion drift in release", RELEASE, "setup-pion@", "setup-pion@main #"),
+        ("a notarize timeout allowed", CI, "      forbid-pr-cache-save: true\n",
+         "      forbid-pr-cache-save: true\n      allow-notarize-timeouts: release.yml:android\n"),
+        ("release job above 10 minutes", RELEASE, "    timeout-minutes: 8\n", "    timeout-minutes: 11\n"),
+        ("release timeout as an expression", RELEASE, "    timeout-minutes: 8\n",
+         "    timeout-minutes: ${{ startsWith(github.ref, 'refs/tags/') && 20 || 3 }}\n"),
         ("vendored linter drift", LINTER, " @ ", " @ x"),
         ("main runs cancelled", CI, "cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", "cancel-in-progress: true"),
         ("Pion CAS saved from pull requests", CI, "          mode: save\n", "          mode: save\n          save-on-pr: true\n"),

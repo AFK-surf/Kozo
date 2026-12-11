@@ -17,8 +17,8 @@ name: release
 # directory (scripts/smoke-beamc.sh: smoke + end-to-end walk over local://, ssh:// and s3://), the
 # two OpenBSD cross builds are inspected with llvm-readelf (scripts/build-release.sh).
 #
-# Never part of PR CI: ci.yml stays the one 3-minute job. A release build may run longer
-# only in the steps gated on a tag or a manual run (scripts/check-ci-policy.sh).
+# Never part of PR CI: ci.yml stays the one 3-minute job. A release job may take at most 10 minutes
+# (scripts/check-ci-policy.sh's second pass); its build steps run only on a tag or a manual run.
 
 on:
   push:
@@ -50,7 +50,7 @@ env:
 jobs:
   web:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 15 || 3 }}
+    timeout-minutes: 3
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -75,7 +75,7 @@ jobs:
 
       # ci.yml's keys, restored only (ci.yml on main is the only writer).
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
+        uses: AFK-surf/pion/.github/actions/setup-pion@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -120,15 +120,15 @@ jobs:
     needs: web
     strategy:
       fail-fast: false
+      # One job per runner pool (the org gate's [no-shard]): ubuntu-24.04 builds its three targets
+      # at once (scripts/build-release-many.sh).
       matrix:
         include:
-          - { target: linux-x86_64, asset: kozo-linux-amd64, runner: ubuntu-24.04 }
-          - { target: linux-aarch64, asset: kozo-linux-arm64, runner: ubuntu-24.04-arm }
-          - { target: macos-aarch64, asset: kozo-macos-arm64, runner: macos-latest }
-          - { target: openbsd-x86_64, asset: kozo-openbsd-amd64, runner: ubuntu-24.04 }
-          - { target: openbsd-aarch64, asset: kozo-openbsd-arm64, runner: ubuntu-24.04 }
+          - { runner: ubuntu-24.04, targets: linux-x86_64 openbsd-x86_64 openbsd-aarch64 }
+          - { runner: ubuntu-24.04-arm, targets: linux-aarch64 }
+          - { runner: macos-latest, targets: macos-aarch64 }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 20 || 3 }}
+    timeout-minutes: 8
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -154,7 +154,7 @@ jobs:
         run: mkdir "$RUNNER_TEMP/web" && tar -C "$RUNNER_TEMP/web" -xf "$RUNNER_TEMP/web.tar"
 
       - name: Cross toolchain (clang 21, llvm, Rust's LLD)
-        if: startsWith(matrix.target, 'openbsd-') && startsWith(github.ref, 'refs/tags/') || startsWith(matrix.target, 'openbsd-') && github.event_name == 'workflow_dispatch'
+        if: contains(matrix.targets, 'openbsd-') && startsWith(github.ref, 'refs/tags/') || contains(matrix.targets, 'openbsd-') && github.event_name == 'workflow_dispatch'
         run: |
           # clang <= 19 crashes compiling the NIFs for aarch64 OpenBSD (its default stack
           # protector); apt.llvm.org's clang 21 does not.
@@ -169,30 +169,31 @@ jobs:
           rustc --version
 
       - name: Linux packages (static OpenSSL, sshd for the ssh:// walk)
-        if: startsWith(matrix.target, 'linux-') && startsWith(github.ref, 'refs/tags/') || startsWith(matrix.target, 'linux-') && github.event_name == 'workflow_dispatch'
+        if: contains(matrix.targets, 'linux-') && startsWith(github.ref, 'refs/tags/') || contains(matrix.targets, 'linux-') && github.event_name == 'workflow_dispatch'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq libssl-dev libzstd-dev zlib1g-dev openssh-server
 
-      - name: Build and check ${{ matrix.asset }}
+      - name: Build and check ${{ matrix.targets }}
         if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
         env:
           KOZO_WEB_DIR: ${{ runner.temp }}/web
-        run: scripts/build-release.sh "${{ matrix.target }}" "dist/${{ matrix.asset }}"
+          TARGETS: ${{ matrix.targets }}
+        run: scripts/build-release-many.sh dist $TARGETS
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ${{ matrix.asset }}
-          path: dist/${{ matrix.asset }}
+          name: kozo-build-${{ matrix.runner }}
+          path: dist/kozo-*
           retention-days: 7
 
       - name: Check 60s duration target
         if: always()
         run: |
           ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
-          echo "Job build ${{ matrix.asset }} duration: ${ELAPSED}s"
+          echo "Job build ${{ matrix.runner }} duration: ${ELAPSED}s"
           if [ "$ELAPSED" -gt 60 ]; then
-            echo "::warning title=CI duration > 60s::release ${{ matrix.asset }} took ${ELAPSED}s (a release job, gated on a tag or a manual run)"
+            echo "::warning title=CI duration > 60s::release build on ${{ matrix.runner }} took ${ELAPSED}s (a release job, gated on a tag or a manual run)"
           fi
 
   # kozo-workers.tar.gz: the Workers form (scripts/build-workers.sh, the pinned beamc release
@@ -200,7 +201,7 @@ jobs:
   workers:
     needs: web
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 15 || 3 }}
+    timeout-minutes: 3
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -259,7 +260,7 @@ jobs:
 
   android:
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 25 || 3 }}
+    timeout-minutes: 8
     steps:
       - name: Record job start
         run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
@@ -284,7 +285,7 @@ jobs:
 
       # ci.yml's keys, restored only (ci.yml on main is the only writer).
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
+        uses: AFK-surf/pion/.github/actions/setup-pion@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}

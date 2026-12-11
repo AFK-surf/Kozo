@@ -22,16 +22,15 @@ env:
   REBAR3_VERSION: "3.27.3"
 
 jobs:
-  # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow: max-timeout is
-  # ios-testflight's 60 and the release jobs' tag/manual timeouts are allowed; scripts/check-ci-policy.sh
-  # and kozo_rules.py still hold ci.yml (and release.yml's PR/branch path) to 3 minutes.
+  # Org-wide CI policy gate (AFK-surf/pion). It lints every workflow with ios-testflight's 60 as
+  # max-timeout; scripts/check-ci-policy.sh and kozo_rules.py still hold ci.yml to 3 minutes and
+  # release.yml's jobs to 10.
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
     with:
-      policy-ref: d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
+      policy-ref: b0c205c598fa901bdd4bb8ac755176a84ffd5df8
       max-timeout: 60
       forbid-pr-cache-save: true
-      allow-notarize-timeouts: release.yml:web release.yml:build release.yml:workers release.yml:android
 
   ci:
     runs-on: ubuntu-24.04
@@ -139,7 +138,7 @@ jobs:
       # pinned PION_REV as pion-id instead of hashing pionc. One snapshot per lock state per UTC
       # day, saved from main only (the save step below); ssa/ is kept for the wasm32 web build.
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
+        uses: AFK-surf/pion/.github/actions/setup-pion@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -242,7 +241,7 @@ jobs:
           key: ${{ steps.server-build.outputs.cache-primary-key }}
 
       - name: Save Pion CAS and git dependency cache (main only, within the job time budget)
-        uses: AFK-surf/pion/.github/actions/setup-pion@d2e6b5223e74792f3331d3cae6abe74f84b6fb1b
+        uses: AFK-surf/pion/.github/actions/setup-pion@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
         with:
           mode: save
 
