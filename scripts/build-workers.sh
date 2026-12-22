@@ -24,6 +24,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.25}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
+# Keep absolute source paths out of the BEAM files passed to beamc.
+export ERL_COMPILER_OPTIONS='[deterministic]'
 W="$ROOT/workers"
 OUT="$W/build"
 WORK="$OUT/work"

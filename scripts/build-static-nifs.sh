@@ -26,7 +26,8 @@ mkdir -p "$OUT/obj" "$OUT/beams"
 
 # What lib/crypto/configure decides for OpenSSL 3 and LibreSSL (both have CRYPTO_memcmp).
 cflags=(-O2 -fPIC -D_GNU_SOURCE -DSTATIC_ERLANG_NIF -DDISABLE_EVP_DH=0 -DDISABLE_EVP_HMAC=0
-  -DHAVE_OPENSSL_CRYPTO_MEMCMP -Wno-deprecated-declarations -I"$ERTS_INCLUDE")
+  -DHAVE_OPENSSL_CRYPTO_MEMCMP -Wno-deprecated-declarations -I"$ERTS_INCLUDE"
+  "-ffile-prefix-map=$SRC=otp")
 if [ -n "${KOZO_OPENSSL_INCLUDE:-}" ]; then cflags+=(-I"$KOZO_OPENSSL_INCLUDE"); fi
 
 # lib/crypto/c_src/Makefile.in: CRYPTO_OBJS + CALLBACK_OBJS (one library when static).
@@ -34,7 +35,9 @@ crypto=(crypto dh digest dss ec ecdh eddsa engine evp fips hash hmac info mac ma
   srp hash_equals pbkdf2_hmac aead aes algorithms api_ng atoms bn cipher cmac common
   crypto_callback)
 pids=()
+objects=("$OUT/obj/asn1_erl_nif.o")
 for name in "${crypto[@]}"; do
+  objects+=("$OUT/obj/crypto_$name.o")
   "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/crypto_$name.o" "$SRC/lib/crypto/c_src/$name.c" &
   pids+=("$!")
 done
@@ -43,8 +46,10 @@ pids+=("$!")
 for pid in "${pids[@]}"; do
   wait "$pid"
 done
-"$AR" rcs "$OUT/libkozo_nifs.a" "$OUT"/obj/*.o
-
+# Apple ar uses ZERO_AR_DATE, GNU and LLVM ar accept D.
+flags=rcsD
+if [[ $(uname -s) == Darwin ]]; then flags=rcs; fi
+ZERO_AR_DATE=1 "$AR" "$flags" "$OUT/libkozo_nifs.a" "${objects[@]}"
 
 # standard_error's supervisor returns before the process it spawned has registered its name.
 # kernel_sup goes on to user_drv, whose io:setopts(standard_error, _) then finds no such

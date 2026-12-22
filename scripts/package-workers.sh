@@ -128,5 +128,20 @@ cp "$W/package-lock.json" "$stage/"
 (cd "$stage" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund --loglevel=error)
 
 mkdir -p "$(dirname "$OUT")"
-tar -C "$tmp" -czf "$OUT" kozo-workers
+# tarfile visits children in sorted order. Keep staging metadata and the
+# destination filename out of both the tar members and the gzip header.
+python3 -I - "$stage" "$OUT" <<'PY'
+import gzip, sys, tarfile
+
+def canonical(info):
+    info.uid = info.gid = info.mtime = 0
+    info.uname = info.gname = ""
+    info.mode = 0o755 if info.isdir() or info.mode & 0o111 else 0o644
+    return info
+
+with open(sys.argv[2], "wb") as output:
+    with gzip.GzipFile(filename="", mode="wb", fileobj=output, mtime=0, compresslevel=6) as gz:
+        with tarfile.open(fileobj=gz, mode="w|") as archive:
+            archive.add(sys.argv[1], arcname="kozo-workers", filter=canonical)
+PY
 echo "package-workers: $OUT $(wc -c < "$OUT" | tr -d ' ') bytes ($(du -sk "$stage" | cut -f1) KB unpacked)"
