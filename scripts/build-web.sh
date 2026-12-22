@@ -15,7 +15,12 @@ if [ ! -f "$FONTS_DIR/fonts/kozo-fonts.css" ]; then
   exit 1
 fi
 
-python3 "$INVAR_ROOT/scripts/invar" web build --json --title Kozo --pkg "$ROOT/ui/packages/kozo_web" --out "$OUT" \
+# Keep the stock CI build independent of tools discovered on PATH or in ~/.moon.
+# An explicit optimizer path makes that tool an additional build input.
+if [ -z "${PION_WASM_OPT:-}" ]; then export PION_NO_WASM_OPT=1; fi
+js=--no-minify-js
+if [ -n "${INVAR_ESBUILD:-}" ]; then js=--minify-js; fi
+python3 "$INVAR_ROOT/scripts/invar" web build "$js" --json --title Kozo --pkg "$ROOT/ui/packages/kozo_web" --out "$OUT" \
   > "$OUT.build.json" || { cat "$OUT.build.json" >&2; exit 1; }
 python3 -I - "$OUT.build.json" <<'PY'
 import json, sys

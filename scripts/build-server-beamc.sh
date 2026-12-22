@@ -24,8 +24,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.25}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
+# Keep absolute source paths out of the BEAM files passed to beamc.
+export ERL_COMPILER_OPTIONS='[deterministic]'
 WORK="$ROOT/server/build/native-work${KOZO_TARGET:+-$KOZO_TARGET}"
 OUT="${KOZO_OUT:-$ROOT/server/build/native/kozo}"
+link_out="$OUT"
+if [ "$(uname -s)" = Darwin ] && [ -z "${KOZO_TARGET:-}" ]; then
+  # Match the native bridge baseline. Apple's linker derives its ad hoc
+  # identifier from the basename, so give beamc a stable output name.
+  export MACOSX_DEPLOYMENT_TARGET=13.0
+  link_out="$WORK/kozo"
+fi
 SECONDS=0
 step() { echo "[build ${SECONDS}s] $*"; }
 
@@ -103,6 +112,7 @@ while IFS= read -r input || [ -n "$input" ]; do inputs+=("$input"); done < "$WOR
   --link-extra "$WORK/nifs/libkozo_nifs.a" \
   "${link_extra[@]}" \
   --cache-dir "${BEAMC_OBJECT_CACHE:-$ROOT/server/build/beamc-cache}" \
-  -o "$OUT" "${inputs[@]}"
+  -o "$link_out" "${inputs[@]}"
+if [ "$link_out" != "$OUT" ]; then mv -f "$link_out" "$OUT"; fi
 step "beamc"
 ls -l "$OUT"
