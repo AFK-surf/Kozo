@@ -46,10 +46,10 @@ if '<head>' not in html:
 # Remove any placeholder data-URI favicon emitted by the host HTML template so only /favicon.svg remains.
 html = re.sub(r'<link\s+[^>]*rel=["\']icon["\'][^>]*href=["\']data:,["\'][^>]*/?>', '', html, flags=re.IGNORECASE)
 html = html.replace('<head>', '<head><base href="/"><link rel="icon" type="image/svg+xml" href="/favicon.svg">', 1)
-tag = '<script src="./host.js"></script>'
+tag = '<script defer src="./host.js"></script>'
 if tag not in html:
     sys.exit("build-web: index.html has no host.js tag")
-html = html.replace(tag, tag + '<script src="./kozo.js"></script>', 1)
+html = html.replace(tag, tag + '<script defer src="./kozo.js"></script>', 1)
 open(p, "w", encoding="utf-8").write(html)
 PY
 echo "web $OUT"

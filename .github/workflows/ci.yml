@@ -26,9 +26,9 @@ jobs:
   # max-timeout; scripts/check-ci-policy.sh and kozo_rules.py still hold ci.yml to 3 minutes and
   # release.yml's jobs to 10.
   ci-policy:
-    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
+    uses: AFK-surf/pion/.github/workflows/reusable-ci-policy.yml@3ce68b25c38f0c548c39889f92d0801c31f6e098
     with:
-      policy-ref: b0c205c598fa901bdd4bb8ac755176a84ffd5df8
+      policy-ref: 3ce68b25c38f0c548c39889f92d0801c31f6e098
       max-timeout: 60
       forbid-pr-cache-save: true
 
@@ -138,7 +138,7 @@ jobs:
       # pinned PION_REV as pion-id instead of hashing pionc. One snapshot per lock state per UTC
       # day, saved from main only (the save step below); ssa/ is kept for the wasm32 web build.
       - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: restore
           pion-id: ${{ env.PION_REV }}
@@ -241,7 +241,7 @@ jobs:
           key: ${{ steps.server-build.outputs.cache-primary-key }}
 
       - name: Save Pion CAS and git dependency cache (main only, within the job time budget)
-        uses: AFK-surf/pion/.github/actions/setup-pion@b0c205c598fa901bdd4bb8ac755176a84ffd5df8
+        uses: AFK-surf/pion/.github/actions/setup-pion@3ce68b25c38f0c548c39889f92d0801c31f6e098
         with:
           mode: save
 

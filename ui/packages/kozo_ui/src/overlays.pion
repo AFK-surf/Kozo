@@ -406,7 +406,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
               }, size=14.0, width=28.0)
               sidebar_icon_btn(hdr, app, "folder-plus", fn() { "New folder" }, fn() { app.folder_sheet(SheetKind::NewFolder, "") }, size=14.0, width=28.0)
             })
-            // Fixed-height O(1) virtualized folder tree: mounts only a fixed pool of visible slots (`<= 44`) and updates
+            // Fixed-height O(1) virtualized folder tree: mounts only a viewport-sized pool of slots and updates
             // them in place on fold/unfold/scroll with zero 10k-key `OrderedMap`/transition overhead.
             slot.box(fn(list : view::View) -> Unit {
               list.grow(1.0).basis(0.0).min_height(0.0).padding((6.0, 0.0, 6.0, 4.0))
@@ -432,7 +432,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                     let max_top = if total_h > vh { total_h - vh } else { 0.0 }
                     let raw_top = scroller.drawn_now()
                     let top = if raw_top < 0.0 { 0.0 } else if raw_top > max_top { max_top } else { raw_top }
-                    let (a, b) = kozo_core::window_of(count, tree_row_h, top, vh, extra=1)
+                    let (a, b) = kozo_core::window_of(count, tree_row_h, top, vh)
                     (a, b, count)
                   }
                   inner.width_share(1.0).height(fn() {
@@ -440,7 +440,8 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                     Some(app.tree_count.v.to_double() * tree_row_h)
                   })
                   let slot_bucket = fn() -> Int {
-                    let needed = (view_h() / tree_row_h).ceil().to_int() + 4
+                    // A fractional scroll can put a partial row at both edges.
+                    let needed = (view_h() / tree_row_h).ceil().to_int() + 1 + 2 * kozo_core::tree_overscan
                     if needed <= 24 { 24 } else if needed <= 32 { 32 } else if needed <= 48 { 48 } else { ((needed + 15) / 16) * 16 }
                   }
                   let band_y = signals::signal(0.0)

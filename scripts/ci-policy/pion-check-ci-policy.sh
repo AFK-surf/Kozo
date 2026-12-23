@@ -1,5 +1,5 @@
 #!/bin/sh
-# Vendored verbatim from AFK-surf/pion scripts/check-ci-policy.sh @ b0c205c598fa901bdd4bb8ac755176a84ffd5df8 (MIT).
+# Vendored verbatim from AFK-surf/pion scripts/check-ci-policy.sh @ 3ce68b25c38f0c548c39889f92d0801c31f6e098 (MIT).
 # Static CI policy linter for Pion ecosystem GitHub Actions workflows.
 # Zero external dependencies (POSIX sh + Python 3 standard library; no PyYAML).
 #
@@ -7,7 +7,9 @@
 #   sh scripts/check-ci-policy.sh [--default-branch <name>] [--allow-legacy-shard <workflow>:<job>=<max_total>]... [--allow-notarize-timeout <workflow>:<job>]...
 #                                 [--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save]
 #                                 [--isolate-write-jobs <workflow>:<job>=<sha256>]... [repo_root]
+#                                 [--no-check-path-deps] [--check-native-glue] [--native-allowlist <file>]
 #   sh scripts/check-ci-policy.sh --print-write-job-pin <workflow>:<job> [repo_root]
+#   sh scripts/check-ci-policy.sh --print-native-allowlist [repo_root]
 #   sh scripts/check-ci-policy.sh --self-test
 #
 # Defaults are the Pion profile (`timeout-minutes <= 3`, JOB_START_EPOCH + `CI duration > 60s` timing).
@@ -25,6 +27,21 @@
 # parsed, plus the workflow's top-level `env` and `defaults.run`) must match. Duplicate mapping
 # keys fail. A regression check before merging, not an enforcement boundary: a candidate tree can
 # change both the workflow and this script; reviewers own changes to them and to the pins.
+# [path-dep-escape] (default on, --no-check-path-deps turns it off): every `path` of a pion.toml
+# `[dependencies]` / `[dev-dependencies]` / `[workspace.dependencies]` / `[target.*.dependencies]` entry
+# (inline table, dotted key or `[dependencies.<name>]` sub-table) and every `[workspace]` `members` /
+# `default-members` / `exclude` entry stays inside the repository root (the git top-level holding repo_root,
+# else repo_root), both lexically and after symlinks (on disk and committed in HEAD, so a sparse checkout
+# cannot hide one), compared by path components; absolute paths fail, workspace globs are expanded, and a
+# symlinked pion.toml must stay inside. Manifests are read with tomllib (Python 3.11+) or a built-in TOML reader.
+# [native-std-bypass] (opt-in --check-native-glue, for application repositories, not pion/invar/pion-native):
+# .c/.cc/.cpp/.cxx/.h/.hh/.hpp/.hxx/.m/.mm/.swift sources, any case (outside vendor/third_party/build/Pods/...
+# and hidden directories; symlinks followed only inside the repository; comments, string literals and
+# #error/#warning lines ignored, Swift interpolations scanned as code) may not call native APIs that std/* or pion-native cover
+# (http-client, tls-stack, local-ipc, sqlite, keyring, proc-spawn; `--help` lists the symbols). Existing debt
+# goes in --native-allowlist <file> as `<rel_posix_path>:<rule>=<max_count>` lines; it only shrinks: a count
+# above its cap or an unlisted hit fails, and a cap above the actual count fails [native-std-bypass-ratchet].
+# --print-native-allowlist prints the current baseline in that format.
 set -eu
 
 exec python3 - "$@" <<'PYEOF'
@@ -1186,7 +1203,7 @@ def check_matrix_one_job_per_runner(loc: str, job: dict, combos: list) -> list:
     return []
 
 
-# The one step a notarization allowance exempts from the step time limit: its whole `run:`, one line (YAML
+# A step a notarization allowance exempts from the step time limit: its whole `run:`, one line (YAML
 # `>-` folding is the parser's, not ours), is a single `xcrun notarytool submit ... --wait`, every argument a plain word or a quoted
 # `"$VAR"` / `"${VAR}"` (set in `env:`); no `;`, `&&`, `||`, pipe, substitution, redirection or second line.
 # What a static check can guarantee is which step gets the long time limit, not what a script does in it.
@@ -1218,11 +1235,11 @@ NOTARY_DENIED_ENV_RE = re.compile(
 
 
 def notary_step_problems(st: dict, job: dict, wf_doc: dict, job_cond: str) -> list:
-    """Why the job's one notarization step does not hold the release time limit to notarizing alone.
+    """Why one of the job's notarization steps does not hold the release time limit to notarizing alone.
 
-    What this guarantees: in a job with a notarization allowance, every step but the notarization step has
-    the usual step time limit, and the notarization step runs only under the condition that gives the job
-    its longer limit and executes that one submit command as written. What it does not: what the job's
+    What this guarantees: in a job with a notarization allowance, every step but the notarization steps has
+    the usual step time limit, and each notarization step runs only under the condition that gives the job
+    its longer limit and executes its one submit command as written. What it does not: what the job's
     other steps do to the machine (change `PATH`, select an Xcode, install tools) is not checked; putting
     something else in place of `xcrun` is forgery, which no static check of YAML can exhaust (review owns
     it); and the other steps' limits are each within the cap, not together within the usual job limit."""
@@ -2001,25 +2018,27 @@ def check_workflow_file(
                         f"tag/workflow_dispatch predicates combined with `||`, followed by "
                         f"`&& <N> || <M>` with M <= {max_timeout}"
                     )
-                # Exactly one tag/dispatch-gated step is the notarization step (a single `xcrun notarytool
-                # submit ... --wait`); every other step of the job keeps its own `timeout-minutes <= max`.
+                # The notarization steps are the tag/dispatch-gated steps that are each a single `xcrun notarytool
+                # submit ... --wait` (an app, then the DMG built from the stapled app, is two); every other step
+                # of the job keeps its own `timeout-minutes <= max`.
                 notary_steps = [
                     idx for idx, st in enumerate(steps, 1)
                     if isinstance(st, dict) and is_release_gated_if(st.get("if")) and is_notary_submit_run(st.get("run"))
                 ]
-                if len(notary_steps) != 1:
+                if not notary_steps:
                     errors.append(
-                        f"{loc}: [timeout] `--allow-notarize-timeout {loc}` needs exactly one tag/workflow_dispatch-gated "
+                        f"{loc}: [timeout] `--allow-notarize-timeout {loc}` needs a tag/workflow_dispatch-gated "
                         f"step whose whole `run:` is `xcrun notarytool submit <file> ... --wait` (arguments plain words "
                         f"or \"$VAR\" from `env:`; no `;`, `&&`, `|`, `$(...)`, redirection or second command); found "
-                        f"{len(notary_steps)}. Sign, package and staple in steps of their own (docs/ci-template.md)"
+                        f"none. Sign, package and staple in steps of their own (docs/ci-template.md)"
                     )
                 elif is_valid_timeout_expr(tm, max_timeout):
                     inner = strip_balanced_parens(TIMEOUT_EXPR_RE.match(tm).group(1))
                     lhs = strip_balanced_parens(TIMEOUT_FALLBACK_END_RE.match(inner).group(1))
                     job_cond = strip_balanced_parens(TIMEOUT_COND_AND_N_RE.match(lhs).group(1))
-                    for why in notary_step_problems(steps[notary_steps[0] - 1], job, doc, job_cond):
-                        errors.append(f"{loc}: [timeout] the notarization step of `--allow-notarize-timeout {loc}`: {why}")
+                    for idx in notary_steps:
+                        for why in notary_step_problems(steps[idx - 1], job, doc, job_cond):
+                            errors.append(f"{loc}: [timeout] notarization step {idx} of `--allow-notarize-timeout {loc}`: {why}")
                 middle_steps = steps[1:-1] if len(steps) >= 3 else []
                 if not any(
                     isinstance(st, dict) and isinstance(st.get("run"), str) and st.get("run").strip()
@@ -2031,13 +2050,13 @@ def check_workflow_file(
                         f"build/test `run:` step with explicit `timeout-minutes <= {max_timeout}`"
                     )
                 for st_idx, st in enumerate(steps, 1):
-                    if st_idx in notary_steps[:1] or not isinstance(st, dict):
+                    if st_idx in notary_steps or not isinstance(st, dict):
                         continue
                     if not is_step_timeout_le_max(st, max_timeout):
                         st_name = st.get("name") or st.get("uses") or f"step {st_idx}"
                         errors.append(
                             f"{loc}: [timeout] step `{st_name}` of a notarization-allowed job MUST "
-                            f"explicitly set integer `timeout-minutes <= {max_timeout}` (only the notarization "
+                            f"explicitly set integer `timeout-minutes <= {max_timeout}` (only a notarization "
                             f"step may wait longer)"
                         )
         else:
@@ -2291,6 +2310,1400 @@ def check_repo(
     for wf_name in sorted(set(write_job_pins or {}) - seen):
         all_errors.append(f"{wf_name}: [write-isolation] --isolate-write-jobs names a workflow that does not exist in {wf_dir}")
     return all_errors
+
+
+# ---------------------------------------------------------------------------
+# [path-dep-escape]: `pion.toml` path dependencies and workspace members stay inside the repository
+# ---------------------------------------------------------------------------
+
+try:
+    import tomllib
+except ImportError:  # Python < 3.11: the TOML 1.0 reader below
+    tomllib = None
+
+PATH_DEP_SKIP_DIRS = frozenset({"target", "out", "node_modules", "vendor", "build", "_build"})
+DEP_TABLE_NAMES = ("dependencies", "dev-dependencies", "build-dependencies")
+WINDOWS_ABS_RE = re.compile(r"^(?:[A-Za-z]:|[\\/]{2})")
+GLOB_CHARS_RE = re.compile(r"[*?\[]")
+GIT_LOCATION_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE")
+SYMLINK_HOPS_MAX = 40
+
+
+class TomlLiteError(Exception):
+    pass
+
+
+class TomlScalar:
+    """A non-string TOML scalar (bool, number, date/time) kept as its source text."""
+
+    __slots__ = ("raw",)
+
+    def __init__(self, raw):
+        self.raw = raw
+
+
+TOML_BARE_KEY_RE = re.compile(r"[A-Za-z0-9_-]+")
+TOML_SCALAR_RE = re.compile(
+    r"(?:true|false|[+-]?(?:inf|nan)"
+    r"|0x[0-9A-Fa-f](?:_?[0-9A-Fa-f])*|0o[0-7](?:_?[0-7])*|0b[01](?:_?[01])*"
+    r"|\d{4}-\d{2}-\d{2}(?:[Tt ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:[Zz]|[+-]\d{2}:\d{2})?)?"
+    r"|\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"|[+-]?(?:0|[1-9](?:_?\d)*)(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?)"
+)
+TOML_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", "e": "\x1b", '"': '"', "\\": "\\"}
+
+
+class TomlReader:
+    """Character-level TOML reader (Python < 3.11 fallback for tomllib; zero dependencies).
+
+    TOML 1.0 plus what TOML 1.1 (tomllib from Python 3.15) relaxes: multi-line inline tables with trailing
+    commas, \\xHH and \\e escapes, times without seconds.
+
+    Builds the same nested dict as tomllib for the keys, tables, arrays of tables, strings, arrays and inline
+    tables a manifest can hold; other scalars become TomlScalar. Fails closed: anything left on a line after a
+    header or key/value (other than a comment), a duplicate key, a redefined table or a bad escape is an error.
+    """
+
+    def __init__(self, text: str):
+        self.s = text
+        self.i = 0
+        self.root = {}
+        self.defined = set()  # ids of tables created by a header or filled by a dotted key / inline table
+        self.frozen = set()  # ids of inline tables and static arrays: never extended
+        self.headers = set()
+
+    def err(self, msg):
+        line = self.s.count("\n", 0, self.i) + 1
+        raise TomlLiteError(f"line {line}: {msg}")
+
+    def peek(self, k=0):
+        j = self.i + k
+        return self.s[j] if j < len(self.s) else ""
+
+    def skip_ws(self):
+        while self.peek() in (" ", "\t"):
+            self.i += 1
+
+    def skip_ws_nl_comments(self):
+        while True:
+            ch = self.peek()
+            if ch in (" ", "\t", "\n"):
+                self.i += 1
+            elif ch == "\r" and self.peek(1) == "\n":
+                self.i += 2
+            elif ch == "#":
+                self.comment()
+            else:
+                return
+
+    def comment(self):
+        while self.i < len(self.s) and self.s[self.i] not in "\r\n":
+            ch = self.s[self.i]
+            if (ord(ch) < 0x20 and ch != "\t") or ch == "\x7f":
+                self.err("control character in comment")
+            self.i += 1
+
+    def end_of_line(self):
+        self.skip_ws()
+        if self.peek() == "#":
+            self.comment()
+        if self.peek() == "\r" and self.peek(1) == "\n":
+            self.i += 2
+        elif self.peek() == "\n":
+            self.i += 1
+        elif self.i < len(self.s):
+            self.err(f"unexpected {self.s[self.i:self.i + 20]!r} after a value")
+
+    def parse(self):
+        while True:
+            self.skip_ws_nl_comments()
+            if self.i >= len(self.s):
+                return self.root
+            if self.peek() == "[":
+                self.header()
+            else:
+                self.keyval(self.root)
+            self.end_of_line()
+
+    def key(self):
+        parts = []
+        while True:
+            self.skip_ws()
+            ch = self.peek()
+            if ch == '"':
+                parts.append(self.basic_string())
+            elif ch == "'":
+                parts.append(self.literal_string())
+            else:
+                m = TOML_BARE_KEY_RE.match(self.s, self.i)
+                if not m:
+                    self.err(f"bad key near {self.s[self.i:self.i + 20]!r}")
+                parts.append(m.group(0))
+                self.i = m.end()
+            self.skip_ws()
+            if self.peek() != ".":
+                return parts
+            self.i += 1
+
+    def descend(self, table, parts, create_defined):
+        for p in parts:
+            nxt = table.get(p)
+            if nxt is None:
+                nxt = {}
+                table[p] = nxt
+                if create_defined:
+                    self.defined.add(id(nxt))
+            elif isinstance(nxt, list) and id(nxt) not in self.frozen and nxt and isinstance(nxt[-1], dict):
+                nxt = nxt[-1]
+            elif not isinstance(nxt, dict) or id(nxt) in self.frozen:
+                self.err(f"key {p!r} is already defined as a value")
+            table = nxt
+        return table
+
+    def header(self):
+        array = self.peek(1) == "["
+        self.i += 2 if array else 1
+        parts = self.key()
+        if self.s[self.i:self.i + (2 if array else 1)] != ("]]" if array else "]"):
+            self.err("unterminated table header")
+        self.i += 2 if array else 1
+        parent = self.descend(self.root, parts[:-1], False)
+        last = parts[-1]
+        if array:
+            arr = parent.get(last)
+            if arr is None:
+                arr = []
+                parent[last] = arr
+            elif not isinstance(arr, list) or id(arr) in self.frozen:
+                self.err(f"[[{'.'.join(parts)}]] redefines a non-array")
+            tbl = {}
+            arr.append(tbl)
+        else:
+            tbl = parent.get(last)
+            if tbl is None:
+                tbl = {}
+                parent[last] = tbl
+            elif not isinstance(tbl, dict) or id(tbl) in self.frozen or id(tbl) in self.headers or id(tbl) in self.defined:
+                self.err(f"table [{'.'.join(parts)}] is defined twice")
+        self.headers.add(id(tbl))
+        self.current = tbl
+
+    def keyval(self, table):
+        if table is self.root:
+            table = getattr(self, "current", self.root)
+        parts = self.key()
+        if self.peek() != "=":
+            self.err("expected '=' after a key")
+        self.i += 1
+        self.skip_ws()
+        val = self.value()
+        parent = self.descend(table, parts[:-1], True)
+        if parts[-1] in parent:
+            self.err(f"duplicate key {'.'.join(parts)!r}")
+        parent[parts[-1]] = val
+
+    def value(self):
+        ch = self.peek()
+        if ch == '"':
+            return self.basic_string()
+        if ch == "'":
+            return self.literal_string()
+        if ch == "[":
+            return self.array()
+        if ch == "{":
+            return self.inline_table()
+        m = TOML_SCALAR_RE.match(self.s, self.i)
+        if not m or not m.group(0):
+            self.err(f"bad value near {self.s[self.i:self.i + 20]!r}")
+        self.i = m.end()
+        return TomlScalar(m.group(0))
+
+    def array(self):
+        self.i += 1
+        items = []
+        while True:
+            self.skip_ws_nl_comments()
+            if self.peek() == "]":
+                self.i += 1
+                self.frozen.add(id(items))
+                return items
+            items.append(self.value())
+            self.skip_ws_nl_comments()
+            if self.peek() == ",":
+                self.i += 1
+            elif self.peek() != "]":
+                self.err("expected ',' or ']' in an array")
+
+    def inline_table(self):
+        # TOML 1.1 (tomllib from Python 3.15): newlines, comments and a trailing comma are allowed inside.
+        self.i += 1
+        tbl = {}
+        while True:
+            self.skip_ws_nl_comments()
+            if self.peek() == "}":
+                self.i += 1
+                self.freeze(tbl)
+                return tbl
+            parts = self.key()
+            if self.peek() != "=":
+                self.err("expected '=' in an inline table")
+            self.i += 1
+            self.skip_ws()
+            val = self.value()
+            parent = self.descend(tbl, parts[:-1], True)
+            if parts[-1] in parent:
+                self.err(f"duplicate key {'.'.join(parts)!r} in an inline table")
+            parent[parts[-1]] = val
+            self.skip_ws_nl_comments()
+            if self.peek() == ",":
+                self.i += 1
+            elif self.peek() != "}":
+                self.err("expected ',' or '}' in an inline table")
+
+    def freeze(self, node):
+        self.frozen.add(id(node))
+        for v in node.values():
+            if isinstance(v, dict):
+                self.freeze(v)
+
+    def literal_string(self):
+        if self.s.startswith("'''", self.i):
+            return self.multiline("'''", False)
+        self.i += 1
+        end = self.i
+        while end < len(self.s) and self.s[end] != "'":
+            if self.s[end] in "\r\n" or (ord(self.s[end]) < 0x20 and self.s[end] != "\t"):
+                self.err("unterminated literal string")
+            end += 1
+        if end >= len(self.s):
+            self.err("unterminated literal string")
+        out = self.s[self.i:end]
+        self.i = end + 1
+        return out
+
+    def basic_string(self):
+        if self.s.startswith('"""', self.i):
+            return self.multiline('"""', True)
+        self.i += 1
+        out = []
+        while True:
+            ch = self.peek()
+            if ch == "" or ch in "\r\n":
+                self.err("unterminated string")
+            if ch == '"':
+                self.i += 1
+                return "".join(out)
+            if ch == "\\":
+                out.append(self.escape())
+                continue
+            if ord(ch) < 0x20 and ch != "\t" or ch == "\x7f":
+                self.err("control character in string")
+            out.append(ch)
+            self.i += 1
+
+    def escape(self):
+        nxt = self.peek(1)
+        if nxt in TOML_ESCAPES:
+            self.i += 2
+            return TOML_ESCAPES[nxt]
+        if nxt in ("x", "u", "U"):  # \xHH is TOML 1.1
+            width = {"x": 2, "u": 4, "U": 8}[nxt]
+            hexs = self.s[self.i + 2:self.i + 2 + width]
+            if len(hexs) != width or not all(c in "0123456789abcdefABCDEF" for c in hexs):
+                self.err("bad unicode escape")
+            cp = int(hexs, 16)
+            if cp > 0x10FFFF or 0xD800 <= cp <= 0xDFFF:
+                self.err("escape is not a unicode scalar value")
+            self.i += 2 + width
+            return chr(cp)
+        self.err(f"bad escape \\{nxt}")
+
+    def multiline(self, delim, basic):
+        self.i += 3
+        if self.s.startswith("\r\n", self.i):
+            self.i += 2
+        elif self.peek() == "\n":
+            self.i += 1
+        out = []
+        while True:
+            if self.i >= len(self.s):
+                self.err("unterminated multi-line string")
+            if self.s.startswith(delim, self.i):
+                extra = 0
+                while extra < 2 and self.peek(3 + extra) == delim[0]:
+                    extra += 1
+                out.append(delim[0] * extra)
+                self.i += 3 + extra
+                return "".join(out)
+            ch = self.s[self.i]
+            if basic and ch == "\\":
+                j = self.i + 1
+                while j < len(self.s) and self.s[j] in " \t":
+                    j += 1
+                if j < len(self.s) and self.s[j] in "\r\n":  # line-ending backslash: trim whitespace
+                    while j < len(self.s) and self.s[j] in " \t\r\n":
+                        j += 1
+                    self.i = j
+                    continue
+                out.append(self.escape())
+                continue
+            if ch == "\r" and self.peek(1) == "\n":
+                out.append("\n")
+                self.i += 2
+                continue
+            if (ord(ch) < 0x20 and ch not in "\t\n") or ch == "\x7f":
+                self.err("control character in string")
+            out.append(ch)
+            self.i += 1
+
+
+def parse_toml(text: str, force_fallback: bool = False):
+    if tomllib is not None and not force_fallback:
+        try:
+            return tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise TomlLiteError(str(e))
+    return TomlReader(text).parse()
+
+
+def manifest_path_refs(doc):
+    """Yield (what, raw_path) for every dependency `path` and `[workspace]` member path of a parsed pion.toml.
+
+    Walks the parsed tree, so a `[dependencies.foo]` header, a dotted key and an inline table are the same:
+    `dependencies` / `dev-dependencies` / `build-dependencies` at the top, under `workspace`, and under every
+    `target.<cfg>`; `workspace.members` / `default-members` / `exclude`. A `path` that is not a string is
+    yielded as-is (and rejected).
+    """
+    def dep_tables(owner):
+        for name in DEP_TABLE_NAMES:
+            tbl = owner.get(name) if isinstance(owner, dict) else None
+            if isinstance(tbl, dict):
+                yield name, tbl
+
+    owners = [("", doc)]
+    ws = doc.get("workspace")
+    if isinstance(ws, dict):
+        owners.append(("workspace.", ws))
+        for key in ("members", "default-members", "exclude"):
+            vals = ws.get(key)
+            for item in vals if isinstance(vals, list) else ([] if vals is None else [vals]):
+                yield f"[workspace].{key} entry", item
+    targets = doc.get("target")
+    if isinstance(targets, dict):
+        for cfg, tbl in targets.items():
+            owners.append((f"target.{cfg}.", tbl))
+    for prefix, owner in owners:
+        for table_name, tbl in dep_tables(owner):
+            for dep, spec in tbl.items():
+                if isinstance(spec, dict) and "path" in spec:
+                    yield f"{prefix}{table_name} '{dep}'", spec["path"]
+
+
+def is_within(root: str, path: str, pm=os.path) -> bool:
+    try:
+        return pm.commonpath([root, path]) == root
+    except ValueError:  # different drives
+        return False
+
+
+def git_env():
+    """The environment for git without variables that point it at another repository."""
+    return {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_ENV}
+
+
+def git_toplevel(path: str):
+    try:
+        out = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=10, check=False, env=git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    top = out.stdout.strip()
+    return top if out.returncode == 0 and top else None
+
+
+def path_dep_boundary(repo_root: str) -> str:
+    """The real repository root: the git top-level holding repo_root, else repo_root itself."""
+    root_real = os.path.realpath(repo_root)
+    top = git_toplevel(root_real)
+    if top and is_within(os.path.realpath(top), root_real):
+        return os.path.realpath(top)
+    return root_real
+
+
+class RepoTree:
+    """What a path means inside the repository: the disk, plus the committed tree of HEAD.
+
+    A sparse checkout leaves committed symlinks and directories off the disk; the committed symlink table
+    (mode 120000 entries of `git ls-tree -r HEAD`) lets path resolution follow them anyway.
+    """
+
+    def __init__(self, bound: str, use_git: bool = True, pm=os.path):
+        self.pm = pm  # the path module (ntpath in the self-test of Windows drive paths)
+        self.bound = bound
+        self.links = {}
+        self.paths = set()
+        if use_git:
+            self._load_git()
+
+    def _load_git(self):
+        env = git_env()
+        try:
+            out = subprocess.run(
+                ["git", "-C", self.bound, "ls-tree", "-r", "-z", "--full-tree", "HEAD"],
+                capture_output=True, timeout=60, check=False, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        if out.returncode != 0:
+            return
+        link_oids = {}
+        for rec in out.stdout.split(b"\0"):
+            if not rec:
+                continue
+            meta, _, name = rec.partition(b"\t")
+            fields = meta.split()
+            rel = name.decode("utf-8", "surrogateescape")
+            self.paths.add(rel)
+            parts = rel.split("/")
+            for k in range(1, len(parts)):
+                self.paths.add("/".join(parts[:k]))
+            if len(fields) == 3 and fields[0] == b"120000":
+                link_oids[rel] = fields[2].decode()
+        if not link_oids:
+            return
+        try:
+            out = subprocess.run(
+                ["git", "-C", self.bound, "cat-file", "--batch"],
+                input="".join(f"{oid}\n" for oid in link_oids.values()).encode(),
+                capture_output=True, timeout=60, check=False, env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return
+        data, pos = out.stdout, 0
+        for rel, oid in link_oids.items():
+            nl = data.find(b"\n", pos)
+            if nl < 0:
+                break
+            hdr = data[pos:nl].split()
+            if len(hdr) != 3 or hdr[1] != b"blob":
+                pos = nl + 1
+                continue
+            size = int(hdr[2])
+            self.links[rel] = data[nl + 1:nl + 1 + size].decode("utf-8", "surrogateescape")
+            pos = nl + 1 + size + 1
+
+    def rel(self, path: str):
+        pm = self.pm
+        if not is_within(self.bound, path, pm):
+            return None
+        r = pm.relpath(path, self.bound)
+        return "" if r == "." else r.replace(pm.sep, "/")
+
+    def link_target(self, path: str):
+        if os.path.islink(path):
+            return os.readlink(path)
+        if not os.path.lexists(path):
+            r = self.rel(path)
+            if r is not None and r in self.links:
+                return self.links[r]
+        return None
+
+    @staticmethod
+    def split_parts(path: str):
+        return [p for p in path.replace("\\", "/").split("/") if p]
+
+    def resolve(self, path: str) -> str:
+        """realpath over the disk and the committed symlinks (raises ValueError on a symlink loop).
+
+        Drive-aware: `C:\\x` keeps its drive; a symlink target with a drive or a leading separator restarts
+        from that root.
+        """
+        pm = self.pm
+        drive, rest = pm.splitdrive(path)
+        cur = drive + pm.sep
+        pending = self.split_parts(rest)
+        hops = 0
+        while pending:
+            comp = pending.pop(0)
+            if comp == ".":
+                continue
+            if comp == "..":
+                cur = pm.dirname(cur)
+                continue
+            nxt = pm.join(cur, comp)
+            target = self.link_target(nxt)
+            if target is None:
+                cur = nxt
+                continue
+            hops += 1
+            if hops > SYMLINK_HOPS_MAX:
+                raise ValueError("too many levels of symbolic links")
+            tdrive, trest = pm.splitdrive(target)
+            if tdrive or target.startswith(("/", "\\")):
+                drive = tdrive or drive
+                cur = drive + pm.sep
+            pending = self.split_parts(trest) + pending
+        return cur
+
+    def glob(self, pattern_abs: str):
+        """Paths matching a workspace glob: on disk, in the committed tree, and through committed symlinks.
+
+        The literal leading components are resolved first (so a committed symlink there is followed even
+        when a sparse checkout left it off the disk); a committed symlink matching a leading part of the
+        pattern is returned with the rest of the pattern appended, for the caller to resolve.
+        """
+        import fnmatch
+        import glob as globmod
+        pm = self.pm
+        found = set(globmod.glob(pattern_abs))
+        drive, rest = pm.splitdrive(pm.normpath(pattern_abs))
+        comps = self.split_parts(rest)
+        k = next((n for n, c in enumerate(comps) if GLOB_CHARS_RE.search(c)), len(comps))
+        try:
+            pre = self.resolve(pm.join(drive + pm.sep, *comps[:k]))
+        except ValueError:
+            return [pattern_abs]
+        pre_rel = self.rel(pre)
+        if pre_rel is None:
+            return [pre]
+        pat_parts = (pre_rel.split("/") if pre_rel else []) + comps[k:]
+
+        def matches(parts):
+            return all(fnmatch.fnmatchcase(c, p) for c, p in zip(parts, pat_parts))
+
+        for cand in self.paths:
+            parts = cand.split("/")
+            if len(parts) == len(pat_parts) and matches(parts):
+                found.add(pm.join(self.bound, *parts))
+        for link in self.links:
+            parts = link.split("/")
+            if len(parts) <= len(pat_parts) and matches(parts):
+                found.add(pm.join(self.bound, *parts, *pat_parts[len(parts):]))
+        return sorted(found)
+
+
+def walk_repo_files(repo_root: str, skip_dirs, want):
+    """Sorted repository walk that never follows symlinks and skips hidden and build/vendor directories."""
+    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d not in skip_dirs and not os.path.islink(os.path.join(dirpath, d))
+        )
+        for name in sorted(filenames):
+            if want(name):
+                yield os.path.join(dirpath, name)
+
+
+def check_path_deps(repo_root: str, boundary=None, use_git: bool = True, force_fallback: bool = False) -> list:
+    """[path-dep-escape]: every path a pion.toml depends on stays inside the repository root.
+
+    Paths are resolved over the disk and the committed symlinks of HEAD; both the lexical path and the
+    resolved one must be inside the real root, compared by path components (`/repo` never contains
+    `/repo-evil`). Absolute paths fail; workspace globs are expanded on disk and in the committed tree; a
+    symlinked pion.toml must point inside the repository.
+    """
+    root_real = os.path.realpath(repo_root)
+    bound = boundary or path_dep_boundary(repo_root)
+    tree = RepoTree(bound, use_git)
+    hint = "depend on a published package version (pinned by pion.lock) or move the package into this repository"
+    errors = []
+
+    def inside(path):
+        try:
+            return is_within(bound, os.path.normpath(path)) and is_within(bound, tree.resolve(path))
+        except ValueError:
+            return False
+
+    manifests = list(walk_repo_files(root_real, PATH_DEP_SKIP_DIRS, lambda n: n == "pion.toml"))
+    on_disk = set(manifests)
+    for rel, target in sorted(tree.links.items()):
+        full = os.path.join(bound, *rel.split("/"))
+        parts = rel.split("/")
+        if (parts[-1] == "pion.toml" and full not in on_disk and is_within(root_real, full)
+                and not any(p.startswith(".") or p in PATH_DEP_SKIP_DIRS for p in parts[:-1])):
+            manifests.append(full)
+    for manifest in manifests:
+        loc = os.path.relpath(manifest, root_real).replace(os.sep, "/")
+        if tree.link_target(manifest) is not None:
+            if not inside(manifest):
+                errors.append(f"{loc}: [path-dep-escape] pion.toml is a symlink that leaves the repository root")
+                continue
+        try:
+            with open(manifest, encoding="utf-8") as f:
+                refs = list(manifest_path_refs(parse_toml(f.read(), force_fallback)))
+        except (OSError, UnicodeDecodeError, TomlLiteError, RecursionError) as e:
+            errors.append(f"{loc}: [path-dep-escape] cannot read or parse manifest ({e}); fix it so its path dependencies can be checked")
+            continue
+        mdir = os.path.dirname(manifest)
+        for what, raw in refs:
+            if not isinstance(raw, str):
+                errors.append(f"{loc}: [path-dep-escape] {what} path is not a string")
+                continue
+            if "\0" in raw:
+                errors.append(f"{loc}: [path-dep-escape] {what} path {raw!r} contains a NUL character")
+                continue
+            if os.path.isabs(raw) or WINDOWS_ABS_RE.match(raw) or raw.startswith(("/", "\\")):
+                errors.append(f"{loc}: [path-dep-escape] {what} uses absolute path '{raw}' (not portable, bypasses pion.lock); {hint}")
+                continue
+            joined = os.path.join(mdir, raw.replace("\\", "/"))
+            bad = not inside(joined)
+            if not bad and what.startswith("[workspace]") and GLOB_CHARS_RE.search(raw):
+                pre_raw = GLOB_CHARS_RE.split(raw.replace("\\", "/"), 1)[0]
+                prefix = pre_raw.rsplit("/", 1)[0] if "/" in pre_raw else ""
+                bad = not inside(os.path.join(mdir, prefix)) or not all(inside(m) for m in tree.glob(joined))
+            if bad:
+                errors.append(f"{loc}: [path-dep-escape] {what} path '{raw}' resolves outside the repository root; {hint}")
+    return errors
+
+
+# ---------------------------------------------------------------------------
+# [native-std-bypass]: application repositories must not hand-write native code that std/* already covers
+# ---------------------------------------------------------------------------
+
+NATIVE_EXTS = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".m", ".mm", ".swift"})
+NATIVE_SKIP_DIRS = frozenset({
+    "vendor", "third_party", "target", "out", "build", "node_modules", "Pods", "DerivedData",
+})
+NATIVE_RULES = (
+    ("http-client", "std/fetch or std/http",
+     ("WinHttpOpen", "WinHttpConnect", "NSURLSession", "curl_easy_init")),
+    ("tls-stack", "std/tls",
+     ("SSL_CTX_new", "SSL_new", "AcquireCredentialsHandle", "AcquireCredentialsHandleA", "AcquireCredentialsHandleW",
+      "nw_protocol_tls_create_options", "SecTrustCreateWithCertificates")),
+    ("local-ipc", "std/dial local_*",
+     ("CreateNamedPipeA", "CreateNamedPipeW", "WaitNamedPipeA", "WaitNamedPipeW")),
+    ("sqlite", "pion-native/sqlite", ("sqlite3_open", "sqlite3_open_v2", "sqlite3_open16")),
+    ("keyring", "pion-native/keyring",
+     ("SecItemAdd", "SecItemCopyMatching", "CryptProtectData", "CryptUnprotectData")),
+    ("proc-spawn", "std/proc", ("CreateProcessA", "CreateProcessW", "posix_spawn", "posix_spawnp")),
+)
+NATIVE_RULE_IDS = tuple(r[0] for r in NATIVE_RULES)
+NATIVE_RULE_REPLACEMENT = {r[0]: r[1] for r in NATIVE_RULES}
+NATIVE_SYMBOL_RULE = {sym: r[0] for r in NATIVE_RULES for sym in r[2]}
+NATIVE_SYMBOL_RE = re.compile(r"\b(" + "|".join(sorted(NATIVE_SYMBOL_RULE, key=len, reverse=True)) + r")\b")
+NATIVE_RAW_STRING_RE = re.compile(r'R"([^()\\\s"]{0,16})\(')
+NATIVE_C_SPECIAL_RE = re.compile(r"[/\"'R#]")
+NATIVE_C_DIAG_RE = re.compile(r"#[ \t]*(?:error|warning)\b")
+NATIVE_SWIFT_SPECIAL_RE = re.compile(r'[/"#()]')
+NATIVE_SWIFT_STRING_RE = re.compile(r'(#*)("""|")')
+NATIVE_ALLOW_LINE_RE = re.compile(r"^(.+):([a-z][a-z-]*)=([1-9]\d*)$")
+
+
+def is_native_source(name: str) -> bool:
+    return os.path.splitext(name)[1].lower() in NATIVE_EXTS
+
+
+def blank_text(text: str) -> str:
+    return "".join(c if c == "\n" else " " for c in text)
+
+
+def c_line_end(src: str, i: int) -> int:
+    """End of a logical C line from i: a newline ends it unless a backslash (then optional CR) precedes it."""
+    n = len(src)
+    while True:
+        j = src.find("\n", i)
+        if j < 0:
+            return n
+        k = j - 1
+        if k >= 0 and src[k] == "\r":
+            k -= 1
+        if k >= 0 and src[k] == "\\":
+            i = j + 1
+            continue
+        return j
+
+
+def strip_c_source(src: str) -> str:
+    """Blank C/C++/ObjC comments, string and char literals, and #error/#warning lines (keeping newlines).
+
+    `//` comments continue over backslash-newline; '...' is a char literal unless it is a C++14 digit
+    separator; C++ raw strings R"d(...)d" (also u8R/uR/UR/LR); `#error` / `#warning` directives with their
+    continuation lines.
+    """
+    out = []
+    i, n = 0, len(src)
+    while i < n:
+        ch = src[i]
+        if src.startswith("//", i):
+            j = c_line_end(src, i)
+            out.append(blank_text(src[i:j]))
+            i = j
+            continue
+        if src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            out.append(blank_text(src[i:j]))
+            i = j
+            continue
+        if ch == "#":
+            ls = src.rfind("\n", 0, i) + 1
+            if not src[ls:i].strip() and NATIVE_C_DIAG_RE.match(src, i):
+                j = c_line_end(src, i)
+                out.append(blank_text(src[i:j]))
+                i = j
+                continue
+        tok = ""
+        if ch in "R'":
+            k = i
+            while k > 0 and (src[k - 1].isalnum() or src[k - 1] in "_'"):
+                k -= 1
+            tok = src[k:i]
+        if src.startswith('R"', i) and tok in ("", "u8", "u", "U", "L"):
+            m = NATIVE_RAW_STRING_RE.match(src, i)
+            if m:
+                end = src.find(")" + m.group(1) + '"', m.end())
+                j = n if end < 0 else end + len(m.group(1)) + 2
+                out.append(blank_text(src[i:j]))
+                i = j
+                continue
+        if ch == "'" and not tok[:1].isdigit():  # not a C++14 digit separator
+            j = i + 1
+            while j < n and src[j] not in "'\n":
+                j += 2 if src[j] == "\\" else 1
+            j = min(n, j + 1)
+            out.append(blank_text(src[i:j]))
+            i = j
+            continue
+        if ch == '"':
+            j = i + 1
+            while j < n and src[j] not in '"\n':
+                j += 2 if src[j] == "\\" else 1
+            j = min(n, j + 1)
+            out.append(blank_text(src[i:j]))
+            i = j
+            continue
+        nxt = NATIVE_C_SPECIAL_RE.search(src, i + 1)
+        j = nxt.start() if nxt else n
+        out.append(src[i:j])
+        i = j
+    return "".join(out)
+
+
+def strip_swift_code(src: str, i: int, out: list, interpolation: bool) -> int:
+    """Lex Swift code from i, blanking comments and string text into out; returns the index it stopped at.
+
+    Inside a string interpolation `\\(...)` (interpolation=True) it stops after the `)` that closes it, so
+    the code of an interpolation, its own strings and comments included, is lexed by this same function.
+    """
+    n = len(src)
+    depth = 0
+    while i < n:
+        ch = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j < 0 else j
+            out.append(blank_text(src[i:j]))
+            i = j
+            continue
+        if src.startswith("/*", i):
+            nest, j = 1, i + 2
+            while j < n and nest:
+                if src.startswith("/*", j):
+                    nest, j = nest + 1, j + 2
+                elif src.startswith("*/", j):
+                    nest, j = nest - 1, j + 2
+                else:
+                    j += 1
+            out.append(blank_text(src[i:j]))
+            i = j
+            continue
+        if ch in "#\"":
+            m = NATIVE_SWIFT_STRING_RE.match(src, i)
+            if m and (ch == '"' or m.group(1)):
+                i = strip_swift_string(src, m, out)
+                continue
+        if interpolation:
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    out.append(" ")
+                    return i + 1
+                depth -= 1
+        nxt = NATIVE_SWIFT_SPECIAL_RE.search(src, i + 1)
+        j = nxt.start() if nxt else n
+        out.append(src[i:j])
+        i = j
+    return i
+
+
+def strip_swift_string(src: str, m, out: list) -> int:
+    """Blank a Swift string literal starting at match m; interpolations are lexed as code."""
+    n = len(src)
+    hashes, quote = m.group(1), m.group(2)
+    close = quote + hashes
+    esc = "\\" + hashes
+    out.append(blank_text(src[m.start():m.end()]))
+    j = seg = m.end()
+    while j < n:
+        if src.startswith(close, j):
+            out.append(blank_text(src[seg:j + len(close)]))
+            return j + len(close)
+        if src.startswith(esc + "(", j):
+            out.append(blank_text(src[seg:j + len(esc) + 1]))
+            j = seg = strip_swift_code(src, j + len(esc) + 1, out, True)
+            continue
+        if src.startswith(esc, j):
+            j += len(esc) + 1
+            continue
+        if quote == '"' and src[j] == "\n":
+            break
+        j += 1
+    out.append(blank_text(src[seg:j]))
+    return j
+
+
+def strip_native_source(src: str, swift: bool) -> str:
+    """Blank comments and string/char literals (keeping newlines) so symbol names there are not counted.
+
+    C family: see strip_c_source. Swift: `//`, nested `/* */`, "..." and \"\"\"...\"\"\" and raw #"..."#
+    strings, whose `\\(...)` interpolations are lexed recursively as code.
+    """
+    if not swift:
+        return strip_c_source(src)
+    out = []
+    strip_swift_code(src, 0, out, False)
+    return "".join(out)
+
+
+def walk_native_sources(root: str, errors: list):
+    """Yield (path, rel_posix_path) of native sources; symlinks are followed only while they stay in the root.
+
+    A symlinked source or directory that leaves the root is reported into errors; directory cycles stop.
+    """
+    stack = [(root, "", frozenset({os.path.realpath(root)}))]
+    while stack:
+        path, rel, seen = stack.pop()
+        try:
+            entries = sorted(os.listdir(path), reverse=True)
+        except OSError:
+            continue
+        for name in entries:
+            full = os.path.join(path, name)
+            child_rel = f"{rel}/{name}" if rel else name
+            is_link = os.path.islink(full)
+            real = os.path.realpath(full) if is_link else None
+            if os.path.isdir(full):
+                if name.startswith(".") or name in NATIVE_SKIP_DIRS:
+                    continue
+                if is_link:
+                    if not is_within(os.path.realpath(root), real):
+                        errors.append(f"{child_rel}: [native-std-bypass] symlinked directory leaves the repository root; native sources must live in the repository")
+                        continue
+                    if real in seen:
+                        continue
+                real_dir = real or os.path.realpath(full)
+                stack.append((full, child_rel, seen | {real_dir}))
+            elif is_native_source(name):
+                if is_link and not is_within(os.path.realpath(root), real):
+                    errors.append(f"{child_rel}: [native-std-bypass] symlinked source leaves the repository root; native sources must live in the repository")
+                    continue
+                if os.path.isfile(full):
+                    yield full, child_rel
+
+
+def scan_native_glue(repo_root: str, errors=None):
+    """{(rel_posix_path, rule): [(line, symbol), ...]} for application-side native code."""
+    root = os.path.abspath(repo_root)
+    hits = {}
+    sink = [] if errors is None else errors
+    for path, rel in walk_native_sources(root, sink):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                code = strip_native_source(f.read(), path.lower().endswith(".swift"))
+        except OSError:
+            continue
+        line, pos = 1, 0
+        for m in NATIVE_SYMBOL_RE.finditer(code):
+            line += code.count("\n", pos, m.start())
+            pos = m.start()
+            hits.setdefault((rel, NATIVE_SYMBOL_RULE[m.group(1)]), []).append((line, m.group(1)))
+    return hits
+
+
+def parse_native_allowlist(text: str, origin: str):
+    """Parse `<rel_posix_path>:<rule>=<max_count>` lines; returns (dict, errors). Fails closed."""
+    caps, errors = {}, []
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = NATIVE_ALLOW_LINE_RE.match(line)
+        if not m:
+            errors.append(f"{origin}:{ln}: [native-std-bypass] invalid allowlist line {line!r} (expected <rel_posix_path>:<rule>=<max_count>)")
+            continue
+        rel, rule, cap = m.group(1), m.group(2), int(m.group(3))
+        if rule not in NATIVE_RULE_IDS:
+            errors.append(f"{origin}:{ln}: [native-std-bypass] unknown rule '{rule}' (known: {', '.join(NATIVE_RULE_IDS)})")
+            continue
+        if (rel != rel.strip() or rel.startswith("/") or "\\" in rel or "\0" in rel
+                or any(p in ("", ".", "..") for p in rel.split("/"))):
+            errors.append(f"{origin}:{ln}: [native-std-bypass] allowlist path '{rel}' must be a normalized repository-relative POSIX path")
+            continue
+        if (rel, rule) in caps:
+            errors.append(f"{origin}:{ln}: [native-std-bypass] duplicate allowlist entry {rel}:{rule}")
+            continue
+        caps[(rel, rule)] = cap
+    return caps, errors
+
+
+def format_native_allowlist(hits) -> str:
+    return "".join(f"{rel}:{rule}={len(v)}\n" for (rel, rule), v in sorted(hits.items()))
+
+
+def check_native_glue(repo_root: str, caps) -> list:
+    errors = []
+    hits = scan_native_glue(repo_root, errors)
+    for (rel, rule), found in sorted(hits.items()):
+        actual = len(found)
+        cap = caps.get((rel, rule))
+        syms = ", ".join(f"{s}@{ln}" for ln, s in found)
+        use = NATIVE_RULE_REPLACEMENT[rule]
+        if cap is None:
+            errors.append(
+                f"{rel}: [native-std-bypass] {rule}: {actual} native call(s) ({syms}) duplicate a Pion primitive; "
+                f"use {use} instead"
+            )
+        elif actual > cap:
+            errors.append(
+                f"{rel}: [native-std-bypass] {rule}: {actual} native call(s) ({syms}) exceed the allowlist cap {cap}; "
+                f"the allowlist only shrinks: use {use} for new code"
+            )
+    for (rel, rule), cap in sorted(caps.items()):
+        actual = len(hits.get((rel, rule), ()))
+        if actual < cap:
+            fix = f"lower it to {rel}:{rule}={actual}" if actual else "delete that line"
+            errors.append(
+                f"{rel}: [native-std-bypass-ratchet] {rule}: allowlist cap {cap} but only {actual} remain; {fix}"
+            )
+    return errors
+
+
+def toml_shape(node):
+    """A parsed TOML tree with non-string scalars erased, to compare TomlReader with tomllib."""
+    if isinstance(node, dict):
+        return {k: toml_shape(v) for k, v in node.items()}
+    if isinstance(node, list):
+        return [toml_shape(v) for v in node]
+    return node if isinstance(node, str) else "<scalar>"
+
+
+def run_redline_self_test(tmp: str):
+    """[path-dep-escape] and [native-std-bypass] cases; returns (case_count, failure_message_or_None)."""
+    count = 0
+
+    def write(path, body):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+
+    def quiet_main(argv):
+        devnull = open(os.devnull, "w")
+        saved_out, saved_err = sys.stdout, sys.stderr
+        buf = []
+
+        class Tee:
+            def write(self, s):
+                buf.append(s)
+
+            def flush(self):
+                pass
+
+        sys.stdout, sys.stderr = Tee(), devnull
+        try:
+            rc = main(argv)
+        finally:
+            sys.stdout, sys.stderr = saved_out, saved_err
+            devnull.close()
+        return rc, "".join(buf)
+
+    wf = (
+        "name: ci\non:\n  workflow_dispatch:\njobs:\n  a:\n    runs-on: ubuntu-latest\n    timeout-minutes: 3\n"
+        "    steps:\n      - run: echo \"JOB_START_EPOCH=$(date +%s)\" >> \"$GITHUB_ENV\"\n      - run: echo ok\n"
+        "      - if: always()\n        run: echo \"::warning title=CI duration > 60s::a\"\n"
+    )
+
+    # --- R3 [path-dep-escape] ---
+    pkg = '[package]\nname = "x"\nversion = "0.1.0"\n'
+    dep_cases = [
+        # (name, {rel_path: body}, want_error_count)
+        ("sibling-ok", {"packages/app/pion.toml": pkg + '[dependencies]\ncore = { path = "../core" }\njson = { path = "../../std/json" }\n'}, 0),
+        ("escape", {"app/pion.toml": pkg + '[dependencies]\ninvar = { path = "../../invar" }\n'}, 1),
+        ("prefix-confusion", {"pion.toml": pkg + '[dependencies]\nevil = { path = "../repo-evil/lib" }\n'}, 1),
+        ("absolute", {"pion.toml": pkg + '[dependencies]\na = { path = "/opt/lib" }\nb = { path = "C:\\\\libs\\\\b" }\n'}, 2),
+        ("workspace-member", {"pion.toml": '[workspace]\nmembers = [\n  "packages/a",\n  "../outside", # trailing comment\n]\ndefault-members = ["packages/a"]\nexclude = ["../x"]\n'}, 2),
+        ("dep-subtable", {"pion.toml": pkg + '[dependencies.foo]\nversion = "1"\npath = "../outside"\n'}, 1),
+        ("dotted-key", {"pion.toml": pkg + '[dependencies]\nfoo.path = "../outside"\n'}, 1),
+        ("dev-and-target", {"pion.toml": pkg + "[dev-dependencies]\nt = { path = '../t' }\n[target.'cfg(unix)'.dependencies]\nu = { path = \"../u\" }\n[workspace.dependencies]\nw = { path = \"../w\" }\n"}, 3),
+        ("multiline-inline", {"a/pion.toml": pkg + '[dependencies]\nfoo = { package = "foo",\n  path = "../../outside" }\n'}, 1),
+        ("comment-and-other-tables", {"pion.toml": pkg + '# path = "../outside"\n[link]\nc_sources = ["../outside/x.c"]\n[dependencies]\n# foo = { path = "../outside" }\nfoo = "1.0" # path = "../outside"\nbar = { version = "1", features = ["path = ../x"] }\n'}, 0),
+        ("skipped-dirs", {"target/pion.toml": pkg + '[dependencies]\nx = { path = "../../../x" }\n', ".hidden/pion.toml": pkg + '[dependencies]\nx = { path = "../../../x" }\n', "node_modules/m/pion.toml": pkg + '[dependencies]\nx = { path = "../../../../x" }\n'}, 0),
+        ("multiline-string", {"pion.toml": '[package]\nname = "x"\ndescription = """\nIt\'s [not] a = table\n# path = "../no"\n"""\nnotes = \'\'\'\n{ path = "../no" }\n\'\'\'\n[dependencies]\nok = { path = "sub", optional = true }\nbad = { path = "../outside" }\n'}, 1),
+        ("unparsable", {"pion.toml": pkg + '[dependencies]\nfoo = { path = "../x"\n'}, 1),
+        # Round-1 adversarial TOML: the reader must not lose sync on quotes, escapes or comments.
+        ("triple-quote-in-string", {"pion.toml": pkg + 'note = "\'\'\'"\n[dependencies]\nbad = { path = "../outside" }\n'}, 1),
+        ("multiline-path", {"pion.toml": pkg + '[dependencies]\nbad = { path = """\n../outside""" }\n'}, 1),
+        ("unicode-escape-path", {"pion.toml": pkg + '[dependencies]\nbad = { path = "\\u002e\\u002e/outside" }\nbad2 = { path = "\\U0000002e\\U0000002e/o" }\n'}, 2),
+        ("line-ending-backslash", {"pion.toml": pkg + '[dependencies]\nbad = { path = """..\\\n    /outside""" }\n'}, 1),
+        ("hash-in-string", {"pion.toml": '[package]\nname = "x"\ndescription = "color #fff [x] \\" # y"\n[dependencies]\nok = { path = "sub" } # path = "../no"\n'}, 0),
+        ("workspace-dotted-and-inline", {"a/pion.toml": 'workspace.members = ["../../x"]\n', "b/pion.toml": 'workspace = { members = ["ok", "../../y"], exclude = ["../../z"] }\n'}, 3),
+        ("target-subtable", {"pion.toml": pkg + "[target.'cfg(unix)'.dependencies.foo]\npath = \"../x\"\n[target.win.dev-dependencies]\nbar.path = \"../y\"\n"}, 2),
+        ("root-dotted-deps", {"pion.toml": 'dependencies.foo.path = "../x"\ndev-dependencies = { bar = { path = "../y" } }\n[package]\nname = "x"\n'}, 2),
+        ("nul-and-non-string", {"pion.toml": pkg + '[dependencies]\na = { path = "ok\\u0000/../../x" }\nb = { path = 5 }\n'}, 2, "NUL"),
+        ("array-of-tables", {"pion.toml": pkg + '[[bin]]\nname = "a"\n[[bin]]\nname = "b"\n[dependencies]\nok = { path = "sub" }\n'}, 0),
+        ("trailing-garbage", {"pion.toml": pkg + '[dependencies]\nfoo = "a" "b"\n'}, 1, "cannot read or parse"),
+        ("header-trailing", {"pion.toml": pkg + '[dependencies] foo = { path = "sub" }\n'}, 1, "cannot read or parse"),
+        ("duplicate-key", {"pion.toml": pkg + '[dependencies]\nfoo = { path = "../x" }\nfoo = "1"\n'}, 1),
+        ("table-twice", {"pion.toml": pkg + '[dependencies]\n[dependencies]\nfoo = { path = "../x" }\n'}, 1),
+    ]
+    toml11_trees = {  # fixtures whose syntax only TOML 1.1 allows (multi-line inline table)
+        "multiline-inline": {"package": {"name": "x", "version": "0.1.0"},
+                             "dependencies": {"foo": {"package": "foo", "path": "../../outside"}}},
+    }
+    for name, files, want, *must in dep_cases:
+        repo = os.path.join(tmp, "deps", name, "repo")
+        for rel, body in files.items():
+            write(os.path.join(repo, rel), body)
+        for fallback in (False, True):
+            errs = check_path_deps(repo, boundary=os.path.realpath(repo), use_git=False, force_fallback=fallback)
+            if (len(errs) != want or not all("[path-dep-escape]" in e for e in errs)
+                    or (must and not any(must[0] in e for e in errs))):
+                return count, f"path-dep case {name} ({'fallback' if fallback else 'default'} TOML reader): want {want} errors, got {errs}"
+            count += 1
+        # The fallback reader and tomllib agree on every fixture (same tree, or both reject it).
+        if tomllib is not None:
+            for body in files.values():
+                try:
+                    want_doc = toml_shape(tomllib.loads(body))
+                except tomllib.TOMLDecodeError:
+                    want_doc = "error"
+                try:
+                    got_doc = toml_shape(TomlReader(body).parse())
+                except TomlLiteError:
+                    got_doc = "error"
+                if want_doc == "error" and name in toml11_trees:
+                    # TOML 1.1 syntax: tomllib before Python 3.15 implements TOML 1.0 and rejects it; the
+                    # reader accepts it (as tomllib 3.15+ does) and must still find the escaping path.
+                    want_doc = toml11_trees[name]
+                if want_doc != got_doc:
+                    return count, f"TOML reader differs from tomllib on {name}: {got_doc} vs {want_doc}"
+                count += 1
+    # A symlink inside the repository pointing outside it: lexically inside, really outside.
+    sym_repo = os.path.join(tmp, "deps", "symlink", "repo")
+    write(os.path.join(tmp, "deps", "symlink", "outside", "lib", "pion.toml"), pkg)
+    write(os.path.join(sym_repo, "app", "pion.toml"), pkg + '[dependencies]\nlib = { path = "../link/lib" }\n')
+    try:
+        os.symlink(os.path.join(tmp, "deps", "symlink", "outside"), os.path.join(sym_repo, "link"))
+    except OSError:
+        pass
+    else:
+        errs = check_path_deps(sym_repo, boundary=os.path.realpath(sym_repo))
+        if len(errs) != 1 or "outside the repository root" not in errs[0]:
+            return count, f"path-dep symlink escape: want 1 error, got {errs}"
+        count += 1
+    # Symlinked pion.toml: outside fails, inside is read through the link.
+    lnk_repo = os.path.join(tmp, "deps", "manifest-link", "repo")
+    write(os.path.join(tmp, "deps", "manifest-link", "outside", "pion.toml"), pkg)
+    write(os.path.join(lnk_repo, "real", "pion.toml"), pkg + '[dependencies]\nbad = { path = "../../outside" }\n')
+    os.makedirs(os.path.join(lnk_repo, "a"), exist_ok=True)
+    os.makedirs(os.path.join(lnk_repo, "b"), exist_ok=True)
+    os.symlink(os.path.join("..", "..", "outside", "pion.toml"), os.path.join(lnk_repo, "a", "pion.toml"))
+    os.symlink(os.path.join("..", "real", "pion.toml"), os.path.join(lnk_repo, "b", "pion.toml"))
+    errs = check_path_deps(lnk_repo, boundary=os.path.realpath(lnk_repo))
+    if sorted(e.split(":")[0] for e in errs) != ["a/pion.toml", "b/pion.toml", "real/pion.toml"] \
+            or "symlink that leaves" not in errs[0]:
+        return count, f"path-dep symlinked manifests: got {errs}"
+    count += 1
+    # Workspace globs expand on disk: packages/* must not reach a symlink that leaves the repository.
+    glob_repo = os.path.join(tmp, "deps", "glob", "repo")
+    write(os.path.join(tmp, "deps", "glob", "outside", "pion.toml"), pkg)
+    write(os.path.join(glob_repo, "pion.toml"), '[workspace]\nmembers = ["packages/*"]\n')
+    write(os.path.join(glob_repo, "packages", "ok", "pion.toml"), pkg)
+    if check_path_deps(glob_repo, boundary=os.path.realpath(glob_repo)):
+        return count, "path-dep: an in-repository workspace glob must pass"
+    count += 1
+    os.symlink(os.path.join("..", "..", "outside"), os.path.join(glob_repo, "packages", "evil"))
+    errs = check_path_deps(glob_repo, boundary=os.path.realpath(glob_repo))
+    if len(errs) != 1 or "packages/*" not in errs[0]:
+        return count, f"path-dep: a workspace glob reaching a symlink outside must fail, got {errs}"
+    count += 1
+    # A literal prefix of a glob is whole components only: `lib?` does not reach the symlink `lib`.
+    write(os.path.join(glob_repo, "pion.toml"), '[workspace]\nmembers = ["lib?", "packages/o*"]\n')
+    os.symlink(os.path.join("..", "outside"), os.path.join(glob_repo, "lib"))
+    errs = check_path_deps(glob_repo, boundary=os.path.realpath(glob_repo))
+    if errs:
+        return count, f"path-dep: a glob prefix must be whole components, got {errs}"
+    count += 1
+    # Windows drive paths resolve with their drive (ntpath, on every host), including symlink targets with
+    # a drive or a leading separator; a symlink loop is an error.
+    import ntpath
+    wt = RepoTree("C:\\repo", use_git=False, pm=ntpath)
+    wt.links = {"link": "..\\outside", "abs": "D:\\x", "rooted": "\\other", "sub/l2": "../core", "loop": "loop2", "loop2": "loop"}
+    for path, want_res, want_rel in (
+        ("C:\\repo\\app\\..\\core", "C:\\repo\\core", "core"),
+        ("C:\\repo\\link\\lib", "C:\\outside\\lib", None),
+        ("C:\\repo\\abs\\y", "D:\\x\\y", None),
+        ("C:\\repo\\rooted\\z", "C:\\other\\z", None),
+        ("C:\\repo\\sub\\l2\\m", "C:\\repo\\core\\m", "core/m"),
+        ("C:\\repo\\a/b\\..\\c", "C:\\repo\\a\\c", "a/c"),
+    ):
+        got = wt.resolve(path)
+        if got != want_res or wt.rel(got) != want_rel:
+            return count, f"RepoTree.resolve({path!r}) with ntpath: got {got!r} (rel {wt.rel(got)!r}), want {want_res!r} ({want_rel!r})"
+        count += 1
+    try:
+        wt.resolve("C:\\repo\\loop\\x")
+    except ValueError:
+        count += 1
+    else:
+        return count, "RepoTree.resolve must reject a symlink loop"
+    # Sparse checkouts: committed symlinks that are not on disk are still followed (from the HEAD tree),
+    # with GIT_DIR / GIT_WORK_TREE of another repository in the environment ignored.
+    git_ok = git_toplevel(tmp) is None and bool(__import__("shutil").which("git"))
+    if git_ok:
+        sp_root = os.path.join(tmp, "deps", "sparse")
+        sp_repo = os.path.join(sp_root, "repo")
+        write(os.path.join(sp_root, "outside", "lib", "pion.toml"), pkg)
+        write(os.path.join(sp_repo, "app", "pion.toml"), pkg + '[dependencies]\nlib = { path = "../link/lib" }\n')
+        write(os.path.join(sp_repo, "ws", "pion.toml"), '[workspace]\nmembers = ["../packages/*"]\n')
+        write(os.path.join(sp_repo, "packages", "ok", "pion.toml"), pkg)
+        os.symlink(os.path.join("..", "outside"), os.path.join(sp_repo, "link"))
+        os.symlink(os.path.join("..", "..", "outside"), os.path.join(sp_repo, "packages", "evil"))
+        # Globs through committed symlinks: a literal prefix that is a link, and a link matching a wildcard.
+        os.symlink("packages", os.path.join(sp_repo, "link_in_repo"))
+        os.symlink(os.path.join("..", "outside"), os.path.join(sp_repo, "ab"))
+        write(os.path.join(sp_root, "outside", "sub", "pion.toml"), pkg)
+        write(os.path.join(sp_repo, "ws2", "pion.toml"), '[workspace]\nmembers = ["../link_in_repo/*"]\n')
+        write(os.path.join(sp_repo, "ws3", "pion.toml"), '[workspace]\nmembers = ["../a*/sub"]\n')
+        write(os.path.join(sp_repo, "ws4", "pion.toml"), '[workspace]\nmembers = ["../a*/b/c"]\n')
+        write(os.path.join(sp_repo, "ws5", "pion.toml"), '[workspace]\nmembers = ["../packages/o?"]\n')
+        genv = dict(git_env(), GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.com",
+                    GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.com")
+        for cmd in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "fixture"]):
+            subprocess.run(["git", "-C", sp_repo] + cmd, capture_output=True, check=False, env=genv)
+        os.unlink(os.path.join(sp_repo, "link"))
+        os.unlink(os.path.join(sp_repo, "packages", "evil"))
+        os.unlink(os.path.join(sp_repo, "link_in_repo"))
+        os.unlink(os.path.join(sp_repo, "ab"))
+        saved_env = {k: os.environ.get(k) for k in ("GIT_DIR", "GIT_WORK_TREE")}
+        os.environ["GIT_DIR"] = os.path.join(tmp, "no-such-git-dir")
+        os.environ["GIT_WORK_TREE"] = tmp
+        try:
+            errs = check_path_deps(sp_repo)
+            blind = check_path_deps(sp_repo, use_git=False)
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        want_sparse = ["app/pion.toml", "ws/pion.toml", "ws2/pion.toml", "ws3/pion.toml", "ws4/pion.toml"]
+        if sorted(e.split(":")[0] for e in errs) != want_sparse or blind:
+            return count, f"path-dep sparse checkout: want app + ws errors from the HEAD tree (and none without it), got {errs} / {blind}"
+        count += 1
+    # CLI: on by default (repository root is the git top-level, which a nested check sees too),
+    # --no-check-path-deps turns it off.
+    cli_repo = os.path.join(tmp, "deps", "cli")
+    write(os.path.join(cli_repo, ".github", "workflows", "ci.yml"), wf)
+    write(os.path.join(cli_repo, "app", "pion.toml"), pkg + '[dependencies]\nx = { path = "../../elsewhere" }\n')
+    write(os.path.join(cli_repo, "pkgs", "a", "pion.toml"), pkg + '[dependencies]\nb = { path = "../../app" }\n')
+    subprocess.run(["git", "init", "-q", cli_repo], capture_output=True, check=False)
+    for argv, want in (
+        (["--default-branch", "main", cli_repo], 1),
+        (["--default-branch", "main", "--no-check-path-deps", cli_repo], 0),
+    ):
+        rc, _ = quiet_main(argv)
+        if rc != want:
+            return count, f"path-dep main({argv}) returned {rc}, want {want}"
+        count += 1
+    if git_toplevel(cli_repo):
+        nested = check_path_deps(os.path.join(cli_repo, "pkgs"))
+        if nested:
+            return count, f"path-dep: a dependency inside the git top-level must pass from a nested repo_root, got {nested}"
+        count += 1
+
+    # --- R2 [native-std-bypass] ---
+    nrepo = os.path.join(tmp, "native")
+    write(os.path.join(nrepo, ".github", "workflows", "ci.yml"), wf)
+    write(os.path.join(nrepo, "src", "net.c"), (
+        '#include <curl/curl.h>\n'
+        '// curl_easy_init() in a comment\n'
+        '/* WinHttpOpen\n   SSL_new */\n'
+        'static const char *m = "curl_easy_init failed: \\"SSL_CTX_new\\"";\n'
+        "static char q = '\"'; int big = 1'000; void *h = curl_easy_init();\n"
+        'void f(void) { CURL *c = curl_easy_init(); SSL_CTX *x = SSL_CTX_new(m); SSL *s = SSL_new(x); }\n'
+        'const char *r = R"x(sqlite3_open(")x";\n'
+    ))
+    write(os.path.join(nrepo, "src", "win.cpp"), (
+        "HANDLE p = CreateNamedPipeW(L\"\\\\\\\\.\\\\pipe\\\\x\", 0, 0, 0, 0, 0, 0, 0);\n"
+        "CreateProcessW(0, 0, 0, 0, 0, 0, 0, 0, 0, 0); AcquireCredentialsHandleW(0); AcquireCredentialsHandle(0);\n"
+        "CryptProtectData(0); int AcquireCredentialsHandleX = 0;\n"
+    ))
+    write(os.path.join(nrepo, "mac", "Store.swift"), (
+        '/* outer /* nested SecItemAdd */ still comment sqlite3_open */\n'
+        'let s = "posix_spawn \\(SecItemCopyMatching(q))"\n'
+        'let r = #"NSURLSession "quoted" posix_spawnp"#\n'
+        'let t = """\n  sqlite3_open_v2\n  """\n'
+        'let u = URLSession.shared; sqlite3_open_v2(p, &db, 0, nil); posix_spawnp(&pid, "x", nil, nil, nil, nil)\n'
+    ))
+    write(os.path.join(nrepo, "mac", "Bridge.m"), 'NSURLSession *s = [NSURLSession sharedSession]; nw_protocol_tls_create_options();\n')
+    write(os.path.join(nrepo, "vendor", "curl.c"), "curl_easy_init();\n")
+    write(os.path.join(nrepo, "third_party", "x.c"), "SSL_new();\n")
+    write(os.path.join(nrepo, "Pods", "y.m"), "SecItemAdd();\n")
+    write(os.path.join(nrepo, "src", "notes.txt"), "curl_easy_init();\n")
+    want_hits = {
+        ("mac/Bridge.m", "http-client"): 2,
+        ("mac/Bridge.m", "tls-stack"): 1,
+        ("mac/Store.swift", "keyring"): 1,
+        ("mac/Store.swift", "proc-spawn"): 1,
+        ("mac/Store.swift", "sqlite"): 1,
+        ("src/net.c", "http-client"): 2,
+        ("src/net.c", "tls-stack"): 2,
+        ("src/win.cpp", "keyring"): 1,
+        ("src/win.cpp", "local-ipc"): 1,
+        ("src/win.cpp", "proc-spawn"): 1,
+        ("src/win.cpp", "tls-stack"): 2,
+    }
+    got_hits = {k: len(v) for k, v in scan_native_glue(nrepo).items()}
+    if got_hits != want_hits:
+        return count, f"native scan: want {want_hits}, got {got_hits}"
+    count += 1
+    if {r for _, r in want_hits} != set(NATIVE_RULE_IDS):
+        return count, "native scan fixture must cover all six rules"
+    no_allow = check_native_glue(nrepo, {})
+    if len(no_allow) != len(want_hits) or not all("[native-std-bypass]" in e and " use " in e for e in no_allow):
+        return count, f"native: every unlisted hit must fail with its replacement, got {no_allow}"
+    count += 1
+    baseline = format_native_allowlist(scan_native_glue(nrepo))
+    caps, perr = parse_native_allowlist(baseline, "baseline")
+    if perr or check_native_glue(nrepo, caps):
+        return count, f"native: --print-native-allowlist output must round-trip clean, got {perr} / {check_native_glue(nrepo, caps)}"
+    count += 1
+    over = dict(caps)
+    over[("src/net.c", "tls-stack")] = 1
+    errs = check_native_glue(nrepo, over)
+    if len(errs) != 1 or "exceed the allowlist cap 1" not in errs[0]:
+        return count, f"native: a count above its cap must fail, got {errs}"
+    count += 1
+    loose = dict(caps)
+    loose[("src/net.c", "tls-stack")] = 3
+    loose[("src/gone.c", "sqlite")] = 2
+    errs = check_native_glue(nrepo, loose)
+    if len(errs) != 2 or not all("[native-std-bypass-ratchet]" in e for e in errs) \
+            or "src/net.c:tls-stack=2" not in errs[1] or "delete that line" not in errs[0]:
+        return count, f"native: a cap above the actual count (or a deleted file) must fail the ratchet, got {errs}"
+    count += 1
+    for bad, sub in (
+        ("src/net.c:tls-stack=2\nsrc/net.c:tls-stack=2\n", "duplicate"),
+        ("src/net.c:tls-stack\n", "invalid allowlist line"),
+        ("src/net.c:tls-stack=0\n", "invalid allowlist line"),
+        ("src/net.c:no-such-rule=1\n", "unknown rule"),
+        ("../net.c:tls-stack=1\n", "normalized repository-relative"),
+        ("/abs/net.c:tls-stack=1\n", "normalized repository-relative"),
+    ):
+        _, perr = parse_native_allowlist("# comment\n\n" + bad, "allow.txt")
+        if len(perr) != 1 or sub not in perr[0]:
+            return count, f"native allowlist {bad!r}: want one error containing {sub!r}, got {perr}"
+        count += 1
+    # CLI: opt-in, allowlist file, fail closed on a broken allowlist, --print-native-allowlist round trip.
+    allow = os.path.join(tmp, "native-allow.txt")
+    rc, printed = quiet_main(["--print-native-allowlist", nrepo])
+    if rc != 0 or printed != baseline:
+        return count, f"native: --print-native-allowlist printed {printed!r} (rc {rc}), want {baseline!r}"
+    count += 1
+    write(allow, "# existing debt\n" + printed)
+    bad_allow = os.path.join(tmp, "native-allow-bad.txt")
+    write(bad_allow, printed + printed.splitlines()[0] + "\n")
+    empty = os.path.join(tmp, "native-empty")
+    write(os.path.join(empty, ".github", "workflows", "ci.yml"), wf)
+    write(os.path.join(empty, "a.c"), "int main(void) { return 0; }\n")
+    for argv, want in (
+        (["--default-branch", "main", nrepo], 0),
+        (["--default-branch", "main", "--check-native-glue", nrepo], 1),
+        (["--default-branch", "main", "--check-native-glue", "--native-allowlist", allow, nrepo], 0),
+        (["--default-branch", "main", "--native-allowlist", allow, nrepo], 0),
+        (["--default-branch", "main", "--check-native-glue", "--native-allowlist", bad_allow, nrepo], 1),
+        (["--default-branch", "main", "--check-native-glue", "--native-allowlist", os.path.join(tmp, "nope.txt"), nrepo], 1),
+        (["--default-branch", "main", "--check-native-glue", "--native-allowlist", allow, empty], 1),
+        (["--default-branch", "main", "--check-native-glue", empty], 0),
+        (["--default-branch", "main", "--native-allowlist"], 2),
+    ):
+        rc, _ = quiet_main(argv)
+        if rc != want:
+            return count, f"native main({argv}) returned {rc}, want {want}"
+        count += 1
+    rc, printed = quiet_main(["--print-native-allowlist", empty])
+    if rc != 0 or printed != "":
+        return count, f"native: --print-native-allowlist with no hits must print nothing, got {printed!r}"
+    count += 1
+    # Round-1 adversarial native cases.
+    arepo = os.path.join(tmp, "native-adv")
+    write(os.path.join(arepo, "src", "Net.C"), "void f(void) { curl_easy_init(); }\n")
+    write(os.path.join(arepo, "src", "x.hxx"), "SSL_new();\n")
+    write(os.path.join(arepo, "mac", "Store.SWIFT"), (
+        'let a = "\\(f("))"))"; let s = NSURLSession.shared\n'
+        'let b = "\\(f("NSURLSession"))" + "\\(g(/* ) SecItemAdd */ 1))"\n'
+        'let c = #"\\#(h("posix_spawn"))"# ; let d = "\\(k((1)))"; sqlite3_open(p)\n'
+    ))
+    write(os.path.join(arepo, "src", "cont.c"), (
+        "// note \\\n curl_easy_init() continues the comment\n"
+        "// crlf \\\r\n SSL_new() too\r\n"
+        "#error don't call 'curl_easy_init' here\n"
+        "  #  warning use std/tls, \\\n not SSL_CTX_new\n"
+        "#define X 1 /* */\n"
+        "int y = CreateProcessW(0);\n"
+    ))
+    write(os.path.join(arepo, "mac", "My App", "Bridge.m"), "[NSURLSession sharedSession];\n")
+    write(os.path.join(arepo, "shared", "real.c"), "posix_spawnp(0);\n")
+    write(os.path.join(tmp, "native-adv-outside", "evil.c"), "curl_easy_init();\n")
+    os.symlink(os.path.join("..", "shared", "real.c"), os.path.join(arepo, "src", "alias.c"))
+    os.symlink(os.path.join("..", "shared"), os.path.join(arepo, "src", "shared_dir"))
+    os.symlink("..", os.path.join(arepo, "shared", "loop"))
+    want_adv = {
+        ("mac/My App/Bridge.m", "http-client"): [1],
+        ("mac/Store.SWIFT", "http-client"): [1],
+        ("mac/Store.SWIFT", "sqlite"): [3],
+        ("shared/real.c", "proc-spawn"): [1],
+        ("src/Net.C", "http-client"): [1],
+        ("src/alias.c", "proc-spawn"): [1],
+        ("src/cont.c", "proc-spawn"): [9],
+        ("src/shared_dir/real.c", "proc-spawn"): [1],
+        ("src/x.hxx", "tls-stack"): [1],
+    }
+    walk_errs = []
+    got_adv = {k: [ln for ln, _ in v] for k, v in scan_native_glue(arepo, walk_errs).items()}
+    if got_adv != want_adv or walk_errs:
+        return count, f"native adversarial scan: want {want_adv}, got {got_adv} / {walk_errs}"
+    count += 1
+    os.symlink(os.path.join(tmp, "native-adv-outside", "evil.c"), os.path.join(arepo, "src", "evil.c"))
+    os.symlink(os.path.join(tmp, "native-adv-outside"), os.path.join(arepo, "ext"))
+    walk_errs = []
+    scan_native_glue(arepo, walk_errs)
+    if sorted(e.split(":")[0] for e in walk_errs) != ["ext", "src/evil.c"]:
+        return count, f"native: symlinks leaving the repository must fail, got {walk_errs}"
+    count += 1
+    if not any("ext: [native-std-bypass]" in e for e in check_native_glue(arepo, {})):
+        return count, "native: check_native_glue must report a symlink leaving the repository"
+    count += 1
+    os.unlink(os.path.join(arepo, "src", "evil.c"))
+    os.unlink(os.path.join(arepo, "ext"))
+    adv_baseline = format_native_allowlist(scan_native_glue(arepo))
+    adv_caps, perr = parse_native_allowlist(adv_baseline, "adv")
+    if perr or check_native_glue(arepo, adv_caps) or "mac/My App/Bridge.m:http-client=1\n" not in adv_baseline:
+        return count, f"native: an allowlist path with spaces must round-trip, got {adv_baseline!r} / {perr}"
+    count += 1
+    _, perr = parse_native_allowlist("mac/My App/Bridge.m :http-client=1\n", "adv")
+    if len(perr) != 1:
+        return count, f"native: a path with trailing spaces must be rejected, got {perr}"
+    count += 1
+    rc, _ = quiet_main(["--print-native-allowlist", os.path.join(tmp, "no-such-dir")])
+    if rc != 2:
+        return count, f"native: --print-native-allowlist of a missing directory returned {rc}, want 2"
+    count += 1
+    return count, None
 
 
 def run_self_test():
@@ -2753,7 +4166,7 @@ jobs:
         if errs:
             print(f"SELF-TEST FAIL (good-notary.yml with allowlist): {errs}", file=sys.stderr)
             return 1
-        # The notarization step: a single `xcrun notarytool submit ... --wait`, on one line or continued.
+        # The notarization step: a single `xcrun notarytool submit ... --wait`, on one line or YAML-folded.
         notary_positive = [
             ("good-notary-folded.yml",
              "run: >-\n          xcrun notarytool submit dist/app.zip\n          --keychain-profile ci\n          --wait"),
@@ -2764,6 +4177,16 @@ jobs:
             # added to $GITHUB_PATH (both ordinary in a macOS release job)
             ("good-notary-xcode-and-path.yml",
              "run: xcrun notarytool submit dist/app.zip --wait"),
+            # the app, stapled, then the DMG built from it: two submits, each a step of its own
+            ("good-notary-app-then-dmg.yml",
+             "run: xcrun notarytool submit dist/app.zip --wait\n"
+             "      - name: Staple the app and build the DMG\n"
+             "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+             "        timeout-minutes: 3\n"
+             "        run: xcrun stapler staple dist/App.app && ./make-dmg.sh\n"
+             "      - name: Notarize the DMG\n"
+             "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+             "        run: xcrun notarytool submit dist/App.dmg --wait"),
         ]
         notary_positive_bodies = {
             "good-notary-xcode-and-path.yml": lambda b: b.replace(
@@ -2878,6 +4301,31 @@ jobs:
                 ),
             ),
             (
+                # a second submit whose step breaks a rule the first one keeps
+                "notary-second-submit-continue-on-error",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "      - name: Check 60s duration target\n",
+                    "      - name: Notarize the DMG\n"
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+                    "        continue-on-error: true\n"
+                    "        run: xcrun notarytool submit dist/App.dmg --wait\n      - name: Check 60s duration target\n",
+                ),
+            ),
+            (
+                # the staple between two submits is not a submit: it keeps its own limit
+                "notary-untimed-staple-between-submits",
+                GOOD_NOTARY_AND_REUSABLE.replace(
+                    "      - name: Check 60s duration target\n",
+                    "      - name: Staple\n"
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+                    "        run: xcrun stapler staple dist/App.app\n"
+                    "      - name: Notarize the DMG\n"
+                    "        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')\n"
+                    "        run: xcrun notarytool submit dist/App.dmg --wait\n      - name: Check 60s duration target\n",
+                ),
+            ),
+            (
+                # a second submit on a narrower condition than the job's long limit
                 "notary-two-steps",
                 GOOD_NOTARY_AND_REUSABLE.replace(
                     "      - name: Check 60s duration target\n",
@@ -4058,12 +5506,17 @@ jobs:
                 print(f"SELF-TEST FAIL (cache-parity main({argv}) returned {got}, want {want})", file=sys.stderr)
                 return 1
 
+    with tempfile.TemporaryDirectory(prefix="pion-ci-policy-redlines-") as tmp:
+        redline_cases, redline_fail = run_redline_self_test(tmp)
+    if redline_fail:
+        print(f"SELF-TEST FAIL ({redline_fail})", file=sys.stderr)
+        return 1
     print(
         f"PASS: check-ci-policy.sh --self-test "
         f"({len(positives) + 2 + len(org_positives) + len(iso_positives)} positive + "
         f"{len(NEGATIVE_CASES) + len(NOTARY_NEGATIVES) + 1 + len(anchor_fail_cases) + len(org_negatives) + len(iso_negatives) + 1} negative "
         f"+ {len(cli_results) + len(parity_cli_results)} CLI + {len(parity_cases)} cache-parity repository "
-        f"+ branch, legacy-cap & yaml-anchor cases)"
+        f"+ {redline_cases} path-dep-escape & native-std-bypass + branch, legacy-cap & yaml-anchor cases)"
     )
     return 0
 
@@ -4086,6 +5539,10 @@ def main(argv):
     forbid_pr_cache_save = False
     write_job_pins = None
     print_pin = None
+    check_path_deps_on = True
+    check_native = False
+    native_allowlist = None
+    print_native = False
     repo_root = "."
     saw_root = False
     i = 0
@@ -4110,6 +5567,26 @@ def main(argv):
             continue
         if arg == "--no-require-timing":
             require_timing = False
+            i += 1
+            continue
+        if arg == "--no-check-path-deps":
+            check_path_deps_on = False
+            i += 1
+            continue
+        if arg == "--check-native-glue":
+            check_native = True
+            i += 1
+            continue
+        if arg == "--native-allowlist":
+            if i + 1 >= len(argv) or not argv[i + 1].strip():
+                print("error: --native-allowlist requires <file>", file=sys.stderr)
+                return 2
+            native_allowlist = argv[i + 1]
+            check_native = True
+            i += 2
+            continue
+        if arg == "--print-native-allowlist":
+            print_native = True
             i += 1
             continue
         if arg == "--forbid-pr-cache-save":
@@ -4170,9 +5647,25 @@ def main(argv):
                 "[--allow-legacy-shard <workflow>:<job>=<max_total>]... "
                 "[--allow-notarize-timeout <workflow>:<job>]... "
                 "[--max-timeout <N>] [--no-require-timing] [--forbid-pr-cache-save] "
-                "[--isolate-write-jobs <workflow>:<job>=<sha256>]... [repo_root]\n"
+                "[--isolate-write-jobs <workflow>:<job>=<sha256>]... [--no-check-path-deps] "
+                "[--check-native-glue] [--native-allowlist <file>] [repo_root]\n"
                 "       sh scripts/check-ci-policy.sh --print-write-job-pin <workflow>:<job> [repo_root]\n"
+                "       sh scripts/check-ci-policy.sh --print-native-allowlist [repo_root]\n"
                 "       sh scripts/check-ci-policy.sh --self-test"
+            )
+            print(
+                "\n[path-dep-escape] (default on; --no-check-path-deps turns it off): every pion.toml dependency path\n"
+                "  and [workspace] member stays inside the repository root (git top-level of repo_root, else repo_root),\n"
+                "  lexically and after symlinks (disk and HEAD tree); absolute paths are rejected, workspace globs\n"
+                "  are expanded, and a symlinked pion.toml must point inside the repository.\n"
+                "[native-std-bypass] (opt-in --check-native-glue, for application repositories): C/C++/ObjC/Swift\n"
+                "  sources may not call native APIs that std/* or pion-native already cover:\n"
+                + "".join(f"    {rid} (use {use}): {', '.join(syms)}\n" for rid, use, syms in NATIVE_RULES)
+                + "  Comments, string literals and #error/#warning lines are ignored; symlinks that leave the\n"
+                "  repository fail. --native-allowlist <file> holds existing debt as\n"
+                "  <rel_posix_path>:<rule>=<max_count> lines (# comments); a count above its cap or a file/rule not\n"
+                "  listed fails, and a cap above the actual count fails too ([native-std-bypass-ratchet]): lower it.\n"
+                "  --print-native-allowlist prints the current baseline in that format."
             )
             return 0
         if arg.startswith("-"):
@@ -4185,6 +5678,12 @@ def main(argv):
         saw_root = True
         i += 1
 
+    if print_native:
+        if not os.path.isdir(repo_root):
+            print(f"error: {repo_root}: not a directory", file=sys.stderr)
+            return 2
+        sys.stdout.write(format_native_allowlist(scan_native_glue(repo_root)))
+        return 0
     if print_pin:
         wf, job = print_pin.split(":", 1)
         path = os.path.join(repo_root, ".github", "workflows", wf)
@@ -4209,6 +5708,21 @@ def main(argv):
         forbid_pr_cache_save=forbid_pr_cache_save,
         write_job_pins=write_job_pins,
     )
+    if check_path_deps_on:
+        errors.extend(check_path_deps(repo_root))
+    if check_native:
+        caps = {}
+        if native_allowlist is not None:
+            try:
+                with open(native_allowlist, encoding="utf-8") as f:
+                    caps, allow_errors = parse_native_allowlist(f.read(), native_allowlist)
+            except (OSError, UnicodeDecodeError) as e:
+                allow_errors = [f"{native_allowlist}: [native-std-bypass] cannot read allowlist ({e})"]
+            if allow_errors:
+                errors.extend(allow_errors)
+                caps = None
+        if caps is not None:
+            errors.extend(check_native_glue(repo_root, caps))
     if errors:
         print(f"FAIL: CI policy violations found ({len(errors)}):", file=sys.stderr)
         for e in errors:

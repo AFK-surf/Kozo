@@ -974,10 +974,12 @@ pub fn compose_doc_path(folder : String, stem : String) -> String {
   if folder == "" { file } else { folder + "/" + file }
 }
 
+///| Keep four rows ready on either side as the drawer scrolls.
+pub let tree_overscan : Int = 4
+
 ///| What a list shows of `count` rows of `row_h` points in a window `view_h` tall scrolled to `top`, with `extra` rows
-///| above and below: `(first, past_last)`. The drawer's list itself is Invar's (`View::list_reused`, windowed the same
-///| way); this is the arithmetic, tested on its own.
-pub fn window_of(count : Int, row_h : Double, top : Double, view_h : Double, extra~ : Int = 4) -> (Int, Int) {
+///| above and below: `(first, past_last)`.
+pub fn window_of(count : Int, row_h : Double, top : Double, view_h : Double, extra~ : Int = tree_overscan) -> (Int, Int) {
   if count <= 0 || row_h <= 0.0 {
     return (0, 0)
   }

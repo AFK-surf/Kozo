@@ -335,18 +335,19 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
     leave=sheet_gone_ms,
     at_once=true,
   )
-  build_edit_bar(root, app)
+  build_edit_bar(root, host, app)
 }
 
 ///| Single-layer Liquid Glass floating editing bar for touch selection and caret (`ui::field_menu_now()`).
 ///| Renders zero nodes and zero glass while no editing menu is open.
-fn build_edit_bar(root : view::View, app : App) -> Unit {
+fn build_edit_bar(root : view::View, host : view::View, app : App) -> Unit {
   ignore(ui::field_menu_bar(root))
   let paste_seq : signals::Ref[Int] = signals::ref_new(0)
   // Invalidate any in-flight paste on teardown without removing its poll hook early, so `r.got()` still drains
   // Invar's external clipboard task and releases host buffers before removing itself.
   root.on_leaving(fn() { paste_seq.v = paste_seq.v + 1 })
-  root.show(fn() { ui::field_menu_now() is Some(_) }, fn(slot : view::View) -> Unit {
+  // Layer above the whole window, but leave with the signed-in editor.
+  host.show(fn() { ui::field_menu_now() is Some(_) }, fn(slot : view::View) -> Unit {
     slot.over(true, edges=(Some(0.0), Some(0.0), None, None)).over_all(true)
     ignore(ui::keeps_field_menu(slot))
     slot.pick(
@@ -389,7 +390,7 @@ fn build_edit_bar(root : view::View, app : App) -> Unit {
       },
       at_once=true,
     )
-  }, at_once=true)
+  }, at_once=true, lives_with=root)
 }
 
 fn edit_bar_items(app : App, paste_seq : signals::Ref[Int], can : Int) -> Array[lg::EditBarItem] {
@@ -1496,8 +1497,9 @@ fn share_shown(app : App) -> Bool {
 }
 
 fn share_content(c : view::View, app : App) -> Unit {
-  c.gap(12.0)
+  let section_gap = 12.0
   c.box(fn(row : view::View) -> Unit {
+    row.margin((0.0, 0.0, 0.0, section_gap))
     // The switch on the title's line, in the popover's corner.
     row.row(true).align_items(view::Along::Start).gap(12.0)
     // (words in from the popover's 12pt track by lg's text inset, clear of its corner; the 28pt switch 2 in, concentric
@@ -1518,20 +1520,32 @@ fn share_content(c : view::View, app : App) -> Unit {
       <lg::Toggle in={sw} on_by=>{app.share_on()} on_change={fn(on : Bool) -> Unit { app.set_shared(on) }} label="Public link" />
     })
   })
-  c.show(fn() { share_shown(app) }, fn(links : view::View) -> Unit {
-    links.gap(8.0)
-    link_row(links, app, "Page", fn() {
-      match app.active().share.get() {
-        Some(s) => s.page_url(app.origin)
-        None => ""
-      }
-    })
-    link_row(links, app, "Markdown", fn() {
-      match app.active().share.get() {
-        Some(s) => s.markdown_link(app.origin)
-        None => ""
-      }
-    })
+  // Remove copy actions immediately on revoke. Animate only the space they occupy,
+  // including the gap, so the export row and popover edge travel together.
+  let row_gap = 8.0
+  let links_h = 2.0 * link_row_h + row_gap + section_gap
+  let shown = fn() { share_shown(app) }
+  c.box(fn(clip : view::View) -> Unit {
+    let height = motion::NodeWay::new(if signals::untracked(shown) { links_h } else { 0.0 })
+    clip.reacts(shown, fn(on : Bool) {
+      height.go(clip, if on { links_h } else { 0.0 }, motion::move_damped)
+    }, at_start=false)
+    clip.clips(true).height(fn() { Some(height.shown(clip)) })
+    clip.show(shown, fn(links : view::View) -> Unit {
+      links.shrink(0.0).gap(row_gap)
+      link_row(links, app, "Page", fn() {
+        match app.active().share.get() {
+          Some(s) => s.page_url(app.origin)
+          None => ""
+        }
+      })
+      link_row(links, app, "Markdown", fn() {
+        match app.active().share.get() {
+          Some(s) => s.markdown_link(app.origin)
+          None => ""
+        }
+      })
+    }, at_once=true)
   })
   c.box(fn(row : view::View) -> Unit {
     row.row(true).gap(8.0)
