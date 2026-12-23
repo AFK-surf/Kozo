@@ -130,6 +130,8 @@ assets() {
     --target-device iphone --target-device ipad --app-icon AppIcon --include-all-app-icons \
     --output-partial-info-plist "$WORK/assets.plist" --output-format human-readable-text --notices --warnings --errors \
     "$WORK/Assets.xcassets" > "$WORK/actool.log" 2>&1 || { cat "$WORK/actool.log" >&2; return 1; }
+  python3 "$ROOT/scripts/order-ios-appearances.py" "$WORK/car/Assets.car"
+  xcrun assetutil -Z "$WORK/car/Assets.car"
 }
 
 # --- the program and the bridge --------------------------------------------------------------------------------------
@@ -182,7 +184,9 @@ if [ "$SDK" = iphonesimulator ]; then
 PLIST
   SIM_ENTITLEMENTS=(-Wl,-sectcreate,__TEXT,__entitlements,"$WORK/sim.entitlements")
 fi
-"$CC" -isysroot "$SDK_PATH" -target "$TRIPLE" -o "$WORK/Kozo" \
+# Use one shared objc_msgSend stub. With the fast per-selector stubs, Apple's
+# linker can swap two GOT slots for objc_msgSend even on identical inputs.
+"$CC" -isysroot "$SDK_PATH" -target "$TRIPLE" -o "$WORK/Kozo" -Wl,-objc_stubs_small \
   "$WORK"/obj/*.o "$WORK/libkozo.a" "${LINK_IOS[@]}" -Wl,-dead_strip ${SIM_ENTITLEMENTS[@]+"${SIM_ENTITLEMENTS[@]}"}
 xcrun strip -x -o "$APP/Kozo" "$WORK/Kozo"
 cp "$WORK"/fonts/*.ttf "$WORK"/fonts/OFL-*.txt "$APP/fonts/"
@@ -237,7 +241,7 @@ SYMS="$(nm "$WORK/Kozo")"
 for sym in _invar_main _KozoBridgeInstall _invar_host_app_calls_utf8 _mb_host_run; do
   grep -q " T $sym\$" <<< "$SYMS" || { echo "build-ios-app: Kozo lacks $sym" >&2; exit 1; }
 done
-if [ "$SDK" = iphonesimulator ]; then codesign --verify --strict "$APP"; fi
+if [ "$SDK" = iphonesimulator ]; then codesign --verify --deep --strict "$APP"; fi
 printf '  otool -L: %s system libraries and frameworks, nothing else\n' "$(wc -l <<< "$LIBS" | tr -d ' ')"
 printf '  Kozo (Mach-O, %s): %s KB; Kozo.app: %s KB; signature: %s; %ss\n' "$ARCHS" "$(( $(stat -f %z "$APP/Kozo") / 1024 ))" \
   "$(du -sk "$APP" | cut -f1)" "$SIGNED" "$SECONDS"
