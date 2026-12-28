@@ -371,9 +371,25 @@ async function walk(w) {
     }
     check(heard.includes('event: doc.changed'), 'EU never heard of the AS write');
     // The listener leaves: noticed at the stream's next write, then the reader ends within a read.
+    // Cancel propagates asynchronously through wrangler's proxy to the EU object, so keep flushing
+    // while waiting in case the first write landed before the EOF reached the SSE handler.
     await eu.body.cancel();
-    await c.json('PUT', `${wsb}/doc`, { path: 'flush.md', content: 'flush\n' }, 200, { headers: EU });
-    await until('the reader to end', async () => await readers() === 0);
+    let flushRev, flushN = 0;
+    const flushEu = async () => {
+      const content = flushN++ === 0 ? 'flush\n' : `flush ${flushN}\n`;
+      const body = { path: 'flush.md', content, ...(flushRev ? { base_rev: flushRev } : {}) };
+      flushRev = (await c.json('PUT', `${wsb}/doc`, body, 200, { headers: EU })).doc.rev;
+    };
+    await flushEu();
+    let lastFlush = Date.now();
+    await until('the reader to end', async () => {
+      if (await readers() === 0) return true;
+      if (Date.now() - lastFlush >= 1000) {
+        await flushEu();
+        lastFlush = Date.now();
+      }
+      return false;
+    });
     ok('Redis: a write on the AS object reaches a listener of the EU object; its reader ends with its listener');
     // Search, from the index the objects keep (built in the background at first use).
     let found;
