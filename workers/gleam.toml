@@ -9,7 +9,7 @@ licences = ["MIT"]
 [dependencies]
 kozo = { path = "../server" }
 # Shared packages stay at the server's locked versions (scripts/build-workers.sh checks).
-gleam_stdlib = "== 1.3.0"
+gleam_stdlib = "== 1.3.2"
 gleam_erlang = ">= 1.3.0 and < 2.0.0"
 gleam_http = ">= 4.5.0 and < 5.0.0"
 gleam_json = ">= 3.1.0 and < 4.0.0"
