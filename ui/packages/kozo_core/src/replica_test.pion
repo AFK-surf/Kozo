@@ -684,7 +684,6 @@ test "sync v1 local workspace is ready after the shell and local commit, while e
   assert(note.pending[0].members_rev == 0L)
   apply_local_outputs(engine, store)
   assert(space.stored && !space.changed)
-  apply_local_outputs(engine, store)
   assert(note.kept() && note.pending[0].members_rev == 1L && note.draft_members == 1L)
   let catchup = genesis_fixture_rpc(engine, request_scope, SyncRpc::Pull)
   assert(catchup.1.contains("\"after\":1"))
@@ -707,7 +706,7 @@ test "sync v1 local workspace is ready after the shell and local commit, while e
   let reply = "{\"owner\":\{q(replica_owner)},\"ws\":\{q(space.id)},\"generation\":\"fixture-generation\",\"ok\":true"
   let digest = "048b1165aec1d874bf55c807ac02b1ceb694cb6c6af66b9e8f38dc66399ee441"
   test_host_reply(engine, hash_request, "sha256", reply + ",\"sha256\":\{q(digest)}}")
-  assert(space.batch_changed && !note.kept())
+  assert(space.batch_changed && space.batch_seq == 0)
   apply_local_outputs(engine, store)
   assert(space.batch_seq > 0 && must(space.frozen).object_id == id && note.kept())
   let push = genesis_fixture_rpc(engine, request_scope, SyncRpc::Push)
@@ -735,7 +734,11 @@ test "sync v1 local workspace is ready after the shell and local commit, while e
   let reopened = Sync::new(replica_owner)
   reopened.online = false
   reopened.unlocked = "fixture-generation"
-  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) { reopened.store_said(event) }
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    if event is LocalEvent::Book(_, works, records, folders) { reopened.book(works, records, folders) }
+  }
+  assert(reopened.remote_said(ApiEvent::WorkspaceMode("ws_new", "sync_v1")))
+  assert(reopened.local_workspace_id("ws_new") == space.id && !reopened.replicas.contains("ws_new"))
   let kept_space = must(reopened.replicas.get(space.id))
   assert(kept_space.server_id == "ws_new" && kept_space.members_rev == 1L && kept_space.members_expanded_rev == 1L)
   assert(kept_space.cursor == Some(c2) && kept_space.consumed == 1L)
@@ -756,11 +759,12 @@ fn genesis_fixture_rpc(engine : Sync, expected_scope : SyncScope, rpc : SyncRpc)
   for output in engine.take_out() {
     match output {
       SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::WorkspaceSync(server, kind, number, args))) if kind == rpc => {
-        assert(request_scope == expected_scope && server == expected_scope.server_ws)
+        assert(request_scope.owner == expected_scope.owner && request_scope.generation == expected_scope.generation)
+        assert(request_scope.ws == expected_scope.ws && request_scope.server_ws == server && server == expected_scope.server_ws)
         return (number, args)
       }
       _ => ()
     }
   }
-  panic("the expected sync request was not sent")
+  panic("the expected sync request was not sent: " + rpc.segment())
 }

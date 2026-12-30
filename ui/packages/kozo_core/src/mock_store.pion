@@ -102,7 +102,8 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
           Some(r) =>
           if k.starts_with(owner + "/") {
             let d = r.doc
-            docs.push(if d.dirty { d } else { StoredDoc::{ key: d.key, seq: d.seq, dirty: false, updated: d.updated, head: d.head, body: "" } })
+            let space = reserved_record(owner, d.key) is Some((_, "space"))
+            docs.push(if space || d.dirty { d } else { StoredDoc::{ key: d.key, seq: d.seq, dirty: false, updated: d.updated, head: d.head, body: "" } })
           }
           None => ()
         }
