@@ -124,9 +124,11 @@ class Users {
       if (!made.outcome) return;
       const accept = async (who) => {
         ++ws.changes;
-        ws.asked.set(who, this.now);
+        const asked = this.now, earlier = ws.asked.get(who);
+        ws.asked.set(who, asked);
         const r = await this.call(who, 'POST', '/invites/accept', { secret: made.json.secret }, { expect: [200, 404], ...at });
         ++ws.changes;
+        if (r.outcome === false && ws.asked.get(who) === asked) ws.asked.set(who, earlier);
         // Refused, someone is what they were: a member still, perhaps, whose removal nobody saw the end of.
         const was = ws.members.get(who);
         ws.members.set(who, r.outcome || (r.outcome === false ? was : was || undefined));
@@ -159,8 +161,8 @@ class Users {
       if (r.outcome === undefined) return;
       ws.members.set(account, false);
       const seen = await this.call(account, 'GET', `/workspaces/${ws.id}`, undefined, { expect: [200, 404] });
-      // Unless they are asked in again before a slow answer comes.
-      this.problemIf(seen.status === 200 && !(ws.asked.get(account) >= r.to), `a member that left at ${r.to} sees ${ws.id} at ${seen.from}`);
+      // Unless they are asked in again before a slow answer comes, be it that of the removal.
+      this.problemIf(seen.status === 200 && !(ws.asked.get(account) >= r.from), `a member that left at ${r.to} sees ${ws.id} at ${seen.from}`);
     });
   }
 
