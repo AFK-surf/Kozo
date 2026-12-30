@@ -1447,7 +1447,8 @@ fn documents() -> List(Op) {
           |> result.map_error(from_problem),
         )
         use idx <- arg(the_index_for(ctx, "The index"))
-        let ws = service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Nil })
+        let ws =
+          service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
         case reconcile.run(idx, ws) {
           Ok(done) ->
             Ok(
@@ -1758,8 +1759,11 @@ fn documents() -> List(Op) {
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
         use _ <- arg(workspace_docs(ctx, ws_id))
-        let all = share.of_workspace(share_store.shares(ctx.store), ws_id)
-        Ok(json.object([#("shares", json.array(all, share_json(ctx, _)))]))
+        case share.of_workspace(share_store.shares(ctx.store), ws_id) {
+          Ok(all) ->
+            Ok(json.object([#("shares", json.array(all, share_json(ctx, _)))]))
+          Error(e) -> Error(share_failure(e))
+        }
       },
     ),
     Op(

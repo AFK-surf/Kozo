@@ -136,7 +136,7 @@ pub fn index_now(services: context.Services, ws_id: String) -> Nil {
         ws_id,
         context.workspace_storage(services.storage, ws_id),
         fn(_) { Nil },
-        fn(_) { Nil },
+        fn(_) { Ok(Nil) },
       ),
     )
   Nil

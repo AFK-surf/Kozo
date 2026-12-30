@@ -25,10 +25,11 @@ pub type Workspace {
     storage: Storage,
     /// Receives every event; must not block.
     notify: fn(Event) -> Nil,
-    /// Called with every `#(from, to)` after documents moved (one, or all
-    /// of a folder's at once), so that whatever points at a path (public
-    /// shares) can follow them.
-    moved: fn(List(#(String, String))) -> Nil,
+    /// Called with every `#(from, to)` once moved documents (one, or all of
+    /// a folder's at once) are at `to` and before any goes from `from`, so
+    /// that whatever points at a path (public shares) can follow them.  With
+    /// its error the move fails, and `from` stays.
+    moved: fn(List(#(String, String))) -> Result(Nil, String),
     now_ms: fn() -> Int,
     /// Told of every change to the documents and folders, after the storage
     /// took it (`kozo/index`); `no_index` when there is no index.
@@ -72,7 +73,7 @@ pub fn workspace(
   key: String,
   storage: Storage,
   notify: fn(Event) -> Nil,
-  moved: fn(List(#(String, String))) -> Nil,
+  moved: fn(List(#(String, String))) -> Result(Nil, String),
 ) -> Workspace {
   Workspace(
     key:,
@@ -628,8 +629,32 @@ pub fn announce(ws: Workspace, reason: String, actor: String) -> Nil {
   ws.notify(event.WorkspaceChanged(reason, actor, ws.now_ms()))
 }
 
-fn taken(ws: Workspace) -> fn(String) -> Bool {
-  fn(candidate) { result.is_ok(ws.storage.stat(candidate)) }
+/// Whether something is at `at`.  A storage that cannot say so is an error:
+/// a name taken for a free one would be written over.
+fn exists(ws: Workspace, at: String) -> Result(Bool, DocError) {
+  case ws.storage.stat(at) {
+    Ok(_) -> Ok(True)
+    Error(port.NotFound) -> Ok(False)
+    Error(e) -> Error(Storage(e))
+  }
+}
+
+/// `path.unique` among what the storage holds.
+fn free_path(
+  ws: Workspace,
+  folder: String,
+  slug: String,
+) -> Result(String, DocError) {
+  path.unique(exists(ws, _), folder, slug)
+}
+
+/// Let what points at documents that moved follow them.
+fn follow(
+  ws: Workspace,
+  moves: List(#(String, String)),
+) -> Result(Nil, DocError) {
+  ws.moved(moves)
+  |> result.map_error(fn(why) { Storage(port.IoError(why)) })
 }
 
 /// Where new documents go: a folder that exists is used as it is named, a new
@@ -638,7 +663,11 @@ fn target_folder(ws: Workspace, folder: String) -> Result(String, DocError) {
   use plain <- result.try(
     path.check_folder(folder) |> result.map_error(Invalid),
   )
-  case plain == "" || result.is_ok(ws.storage.stat(plain)) {
+  use is_there <- result.try(case plain {
+    "" -> Ok(True)
+    _ -> exists(ws, plain)
+  })
+  case is_there {
     True -> Ok(plain)
     False -> path.clean_folder(plain) |> result.map_error(Invalid)
   }
@@ -697,7 +726,7 @@ pub fn create(
   let content =
     markdown.patch_frontmatter(markdown.parse(body), patch)
     |> markdown.serialize
-  let at = path.unique(taken(ws), folder, path.slugify(title))
+  use at <- result.try(free_path(ws, folder, path.slugify(title)))
   use doc <- result.map(store(ws, at, content))
   changed(ws, doc, actor)
   announce(ws, "doc.created", actor)
@@ -715,7 +744,7 @@ pub fn add_file(
 ) -> Result(Doc, DocError) {
   use <- exclusive(ws)
   use folder <- result.try(target_folder(ws, folder))
-  let at = path.unique(taken(ws), folder, name_slug(name))
+  use at <- result.try(free_path(ws, folder, name_slug(name)))
   use doc <- result.map(store(ws, at, content))
   changed(ws, doc, actor)
   doc
@@ -877,7 +906,6 @@ fn choose_rename_dest_with(
 fn finish_rename(ws: Workspace, from: String, doc: Doc, actor: String) -> Doc {
   ws.index.drop([from])
   ws.index.put(doc)
-  ws.moved([#(from, doc.path)])
   ws.notify(event.DocMoved(from, doc.path, doc.rev, actor, ws.now_ms()))
   changed(ws, doc, actor)
   announce(ws, "doc.moved", actor)
@@ -934,6 +962,9 @@ fn replace_or_rename(
                             bytes,
                             stat.mtime_ms,
                           ))
+                          use _ <- result.try(
+                            follow(ws, [#(current.path, dest)]),
+                          )
                           // Never delete `dest` on a source-delete error: deterministic
                           // `<slug>-<8hex>.md` makes retries idempotent on the same path.
                           case ws.storage.delete(current.path) {
@@ -1050,7 +1081,7 @@ pub type Moved {
 /// Move `from` to `to`, byte for byte.  `to` is a folder when it ends in `/`
 /// (or is empty, the root): the file keeps its name.  Otherwise its last
 /// segment is the new name, slugified.  A taken name gets `-2`, `-3`, ...
-/// Then `ws.moved(from, to)` lets shares follow.
+/// Shares follow it before `from` goes (`ws.moved`).
 pub fn move(
   ws: Workspace,
   from from: String,
@@ -1068,22 +1099,25 @@ pub fn move(
   }
   use folder <- result.try(target_folder(ws, folder))
   use bytes <- result.try(io(ws.storage.read_all(from)))
-  let free = taken(ws)
-  let dest =
-    path.unique(
-      fn(candidate) { candidate != from && free(candidate) },
-      folder,
-      name,
-    )
+  use dest <- result.try(path.unique(
+    fn(candidate) {
+      case candidate == from {
+        True -> Ok(False)
+        False -> exists(ws, candidate)
+      }
+    },
+    folder,
+    name,
+  ))
   case dest == from {
     True -> Ok(Moved(from, from))
     False -> {
       use _ <- result.try(make_folder(ws, folder))
       use _ <- result.try(io(ws.storage.write_atomic(dest, bytes)))
+      use _ <- result.try(follow(ws, [#(from, dest)]))
       use _ <- result.map(io(ws.storage.delete(from)))
       ws.index.drop([from])
       reindex(ws, dest)
-      ws.moved([#(from, dest)])
       ws.notify(event.DocMoved(from, dest, rev_of(bytes), actor, ws.now_ms()))
       announce(ws, "doc.moved", actor)
       Moved(from, dest)
@@ -1093,17 +1127,19 @@ pub fn move(
 
 // --- folders -----------------------------------------------------------------
 
-fn is_folder(ws: Workspace, at: String) -> Bool {
+fn is_folder(ws: Workspace, at: String) -> Result(Bool, DocError) {
   case ws.storage.stat(at) {
-    Ok(stat) -> stat.is_dir
-    Error(_) -> False
+    Ok(stat) -> Ok(stat.is_dir)
+    Error(port.NotFound) -> Ok(False)
+    Error(e) -> Error(Storage(e))
   }
 }
 
 /// A folder a client names that is there.
 fn existing_folder(ws: Workspace, at: String) -> Result(String, DocError) {
   use at <- result.try(path.check_folder(at) |> result.map_error(Invalid))
-  case at, is_folder(ws, at) {
+  use there <- result.try(is_folder(ws, at))
+  case at, there {
     "", _ -> Error(Invalid("the workspace's top is not a folder to change"))
     _, True -> Ok(at)
     _, False -> Error(NotFound)
@@ -1124,21 +1160,25 @@ fn new_folder_path(ws: Workspace, raw: String) -> Result(String, DocError) {
     _, False -> {
       // Matched against the parent's listing, not `stat`: on a file system
       // that ignores case, `Notes` would otherwise name `notes`.
-      let at =
-        list.fold(parts, "", fn(base, part) {
+      use at <- result.try(
+        list.try_fold(parts, "", fn(base, part) {
           let named = path.join(base, part)
-          let there = case ws.storage.list(base) {
+          use there <- result.map(case ws.storage.list(base) {
             Ok(entries) ->
-              list.any(entries, fn(e) {
-                e.is_dir && path.child(base, e.path) == named
-              })
-            Error(_) -> False
-          }
+              Ok(
+                list.any(entries, fn(e) {
+                  e.is_dir && path.child(base, e.path) == named
+                }),
+              )
+            Error(port.NotFound) -> Ok(False)
+            Error(e) -> Error(Storage(e))
+          })
           case there {
             True -> named
             False -> path.join(base, path.slugify(part))
           }
-        })
+        }),
+      )
       case string.split(at, "/") {
         [first, ..] if first == path.assets ->
           Error(Invalid(
@@ -1316,7 +1356,7 @@ pub fn move_folder(
                 False -> Error(Nil)
               }
             })
-          ws.moved(moved)
+          use _ <- result.try(follow(ws, moved))
           use _ <- result.try(
             list.try_each(files, fn(f) {
               case ws.storage.delete(f) {
@@ -1447,7 +1487,7 @@ pub fn delete(
 fn trash_file(ws: Workspace, at: String) -> Result(Trashed, DocError) {
   use bytes <- result.try(io(ws.storage.read_all(at)))
   let base = utc_stamp(ws.now_ms()) <> "-" <> path.stem(at)
-  let name = free_trash_name(ws, base, 1)
+  use name <- result.try(free_trash_name(ws, base, 1))
   use _ <- result.try(io(ws.storage.mkdir_p(path.trash)))
   use _ <- result.try(io(ws.storage.write_atomic(trash_path(name), bytes)))
   use _ <- result.try(
@@ -1458,14 +1498,19 @@ fn trash_file(ws: Workspace, at: String) -> Result(Trashed, DocError) {
   Trashed(name, Some(at), bit_array.byte_size(bytes), ws.now_ms())
 }
 
-fn free_trash_name(ws: Workspace, base: String, n: Int) -> String {
+fn free_trash_name(
+  ws: Workspace,
+  base: String,
+  n: Int,
+) -> Result(String, DocError) {
   let name = case n {
     1 -> base
     _ -> base <> "-" <> int.to_string(n)
   }
-  case ws.storage.stat(trash_path(name)) {
-    Ok(_) -> free_trash_name(ws, base, n + 1)
-    Error(_) -> name
+  use is_taken <- result.try(exists(ws, trash_path(name)))
+  case is_taken {
+    True -> free_trash_name(ws, base, n + 1)
+    False -> Ok(name)
   }
 }
 
@@ -1482,7 +1527,10 @@ pub fn trash_list(ws: Workspace) -> Result(List(Trashed), DocError) {
           False -> Error(Nil)
           True -> {
             let name = string.drop_end(file, 3)
-            Ok(Trashed(name, origin(ws, name), entry.size, entry.mtime_ms))
+            // Where it was only helps to tell the entries apart: one that
+            // cannot be read does not hide the others.
+            let was = origin(ws, name) |> result.unwrap(None)
+            Ok(Trashed(name, was, entry.size, entry.mtime_ms))
           }
         }
       })
@@ -1491,17 +1539,21 @@ pub fn trash_list(ws: Workspace) -> Result(List(Trashed), DocError) {
   }
 }
 
-fn origin(ws: Workspace, name: String) -> Option(String) {
-  ws.storage.read_all(origin_path(name))
-  |> result.replace_error(Nil)
-  |> result.try(bit_array.to_string)
-  |> result.try(fn(found) {
-    case path.is_doc(found) {
-      True -> Ok(found)
-      False -> Error(Nil)
-    }
-  })
-  |> option.from_result
+/// Where a trashed file was; `None` when that was not kept.
+fn origin(ws: Workspace, name: String) -> Result(Option(String), DocError) {
+  case ws.storage.read_all(origin_path(name)) {
+    Error(port.NotFound) -> Ok(None)
+    Error(e) -> Error(Storage(e))
+    Ok(bytes) ->
+      case bit_array.to_string(bytes) {
+        Ok(found) ->
+          case path.is_doc(found) {
+            True -> Ok(Some(found))
+            False -> Ok(None)
+          }
+        Error(_) -> Ok(None)
+      }
+  }
 }
 
 /// Put a trashed file back where it was (at the root when that is unknown),
@@ -1514,7 +1566,8 @@ pub fn trash_restore(
   use <- exclusive(ws)
   use _ <- result.try(check_trash_name(name))
   use bytes <- result.try(io(ws.storage.read_all(trash_path(name))))
-  let #(folder, slug) = case origin(ws, name) {
+  use was <- result.try(origin(ws, name))
+  let #(folder, slug) = case was {
     Some(was) -> #(path.split(was).0, path.stem(was))
     // `<timestamp>-<slug>`: the timestamp has no dash.
     None -> #("", case string.split_once(name, "-") {
@@ -1522,7 +1575,7 @@ pub fn trash_restore(
       _ -> name
     })
   }
-  let at = path.unique(taken(ws), folder, slug)
+  use at <- result.try(free_path(ws, folder, slug))
   use _ <- result.try(make_folder(ws, folder))
   use _ <- result.try(io(ws.storage.write_atomic(at, bytes)))
   use _ <- result.try(drop_trashed(ws, name))

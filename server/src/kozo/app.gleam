@@ -13,6 +13,8 @@ import gleam/string
 import kozo/auth/context.{type Services}
 import kozo/auth/httpc_fetch
 import kozo/auth/password
+import kozo/auth/problem
+import kozo/auth/signing
 import kozo/config.{type Config}
 import kozo/doc/service
 import kozo/events/relay
@@ -61,13 +63,21 @@ pub fn start_redis(
       let idx =
         index.Index(client:, reconcile_ms: cfg.redis_reconcile_seconds * 1000)
       reconcile.start_periodic(idx, fn(ws_id) {
-        use _ <- result.map(access.read(c, ws_id) |> result.replace_error(Nil))
-        service.workspace(
-          ws_id,
-          context.workspace_storage(storage, ws_id),
-          fn(_) { Nil },
-          fn(_) { Nil },
-        )
+        case access.read(c, ws_id) {
+          Ok(_) ->
+            Ok(
+              Some(
+                service.workspace(
+                  ws_id,
+                  context.workspace_storage(storage, ws_id),
+                  fn(_) { Nil },
+                  fn(_) { Ok(Nil) },
+                ),
+              ),
+            )
+          Error(problem.Missing(_)) -> Ok(None)
+          Error(_) -> Error(Nil)
+        }
       })
       Some(services.Redis(
         index: idx,
@@ -115,6 +125,12 @@ pub fn start(
     otp_ssh.start_supervisor() |> result.map_error(string.inspect),
   )
   use storage <- result.try(open_storage(cfg))
+  use _ <- result.try(
+    signing.settle(control.new(storage))
+    |> result.map_error(fn(e) {
+      "cannot load the signing key: " <> string.inspect(e)
+    }),
+  )
   use services <- result.try(services(storage, cfg))
   use started <- result.map(
     supervisor.new(supervisor.OneForOne)

@@ -10,7 +10,7 @@
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context.{type AuthContext, type Services}
@@ -125,17 +125,25 @@ pub fn list_mine(
   ctx: AuthContext,
 ) -> Result(List(#(Workspace, Role)), Problem) {
   use user <- result.try(context.require_user(ctx))
-  use user <- result.map(
-    users.get(ctx.store, user.id)
-    |> result.replace_error(problem.Unauthenticated("no such user")),
+  use user <- result.try(users.current(ctx.store, user.id))
+  use found <- result.map(
+    list.try_map(user.workspace_ids, fn(ws_id) {
+      access.read(ctx.store, ws_id) |> there
+    }),
   )
-  list.filter_map(user.workspace_ids, fn(ws_id) {
-    use ws <- result.try(
-      access.read(ctx.store, ws_id) |> result.replace_error(Nil),
-    )
+  list.filter_map(option.values(found), fn(ws) {
     use m <- result.map(access.membership(ws, user.id))
     #(ws, m.role)
   })
+}
+
+/// `None` for what is not there; a storage that cannot say so stays an error.
+fn there(found: Result(a, Problem)) -> Result(Option(a), Problem) {
+  case found {
+    Ok(it) -> Ok(Some(it))
+    Error(Missing(_)) -> Ok(None)
+    Error(e) -> Error(e)
+  }
 }
 
 pub fn get(
@@ -222,10 +230,12 @@ pub fn members(
   ctx: AuthContext,
   ws_id: String,
 ) -> Result(List(#(Membership, User)), Problem) {
-  use #(ws, _) <- result.map(get_with_membership(ctx, ws_id, model.Member))
-  list.filter_map(ws.members, fn(m) {
-    users.get(ctx.store, m.user_id) |> result.map(fn(u) { #(m, u) })
+  use #(ws, _) <- result.try(get_with_membership(ctx, ws_id, model.Member))
+  list.try_map(ws.members, fn(m) {
+    use user <- result.map(users.get(ctx.store, m.user_id) |> there)
+    option.map(user, fn(u) { #(m, u) })
   })
+  |> result.map(option.values)
 }
 
 fn get_with_membership(ctx: AuthContext, ws_id: String, min: Role) {
@@ -427,7 +437,8 @@ pub fn accept_invite(
         True -> index_add(ctx.store, user.id, ws_id)
         False -> Error(gone)
       }
-    Error(_) -> Error(gone)
+    Error(Missing(_)) -> Error(gone)
+    Error(e) -> Error(e)
   })
   use #(ws, role, joined) <- result.map(
     control.update(

@@ -76,7 +76,10 @@ fn world() -> World {
       key: "folders-" <> int.to_string(unique()),
       storage: counted(storage, lists, reads),
       notify: process.send(events, _),
-      moved: list.each(_, process.send(moves, _)),
+      moved: fn(all) {
+        list.each(all, process.send(moves, _))
+        Ok(Nil)
+      },
       now_ms: fn() { 1_796_627_045_123 },
       index: service.no_index,
     )

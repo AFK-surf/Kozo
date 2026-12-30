@@ -368,20 +368,22 @@ fn reconcile(
   use #(refused, vanished) <- result.try(
     list.sized_chunk(stale, 50)
     |> list.try_fold(#(0, set.new()), fn(acc, part) {
-      let read_back =
-        list.map(part, fn(entry) {
+      use read_back <- result.try(
+        list.try_map(part, fn(entry) {
           let #(e, seen) = entry
-          #(e, seen, read(ws, e))
-        })
+          use doc <- result.map(read(ws, e))
+          #(e, seen, doc)
+        }),
+      )
       let groups =
         list.map(read_back, fn(r) {
           case r {
-            #(e, seen, Ok(doc)) -> #(
+            #(e, seen, Some(doc)) -> #(
               e.path,
               index.reindex_commands(id, doc, seen),
             )
             // Gone since the listing: dropped, never indexed empty.
-            #(e, seen, Error(_)) -> #(
+            #(e, seen, None) -> #(
               e.path,
               index.drop_if_commands(id, e.path, seen),
             )
@@ -390,7 +392,7 @@ fn reconcile(
       let gone =
         list.fold(read_back, acc.1, fn(gone, r) {
           case r {
-            #(e, _, Error(_)) -> set.insert(gone, e.path)
+            #(e, _, None) -> set.insert(gone, e.path)
             _ -> gone
           }
         })
@@ -509,24 +511,32 @@ fn finish(
   }
 }
 
-/// The document as it is in the storage: `Error` when it is gone.  One that
-/// is not text (or too large) is still listed, by its name.
-fn read(ws: Workspace, entry: service.Entry) -> Result(service.Doc, Nil) {
+/// The document as it is in the storage: `None` when it is gone.  One that
+/// is not text (or too large) is still listed, by its name.  A storage that
+/// fails ends the pass: kept by its name alone, the document would look
+/// indexed (same size and time) to every later pass.
+fn read(
+  ws: Workspace,
+  entry: service.Entry,
+) -> Result(Option(service.Doc), ReconcileError) {
   case service.get(ws, entry.path) {
-    Ok(doc) -> Ok(doc)
-    Error(service.NotFound) -> Error(Nil)
+    Ok(doc) -> Ok(Some(doc))
+    Error(service.NotFound) -> Ok(None)
+    Error(service.Storage(e)) -> Error(Failed("storage: " <> string.inspect(e)))
     Error(_) ->
       Ok(
-        service.Doc(
-          path: entry.path,
-          content: "",
-          rev: "",
-          size: entry.size,
-          mtime_ms: entry.mtime_ms,
-          title: path.stem(entry.path),
-          font: None,
-          tags: [],
-          assets: [],
+        Some(
+          service.Doc(
+            path: entry.path,
+            content: "",
+            rev: "",
+            size: entry.size,
+            mtime_ms: entry.mtime_ms,
+            title: path.stem(entry.path),
+            font: None,
+            tags: [],
+            assets: [],
+          ),
         ),
       )
   }
@@ -545,10 +555,11 @@ fn members(index: Index, key: String) -> Result(List(String), ReconcileError) {
 
 /// Reconcile every indexed workspace every `index.reconcile_ms` (0: never),
 /// in a process of its own.  `workspace` gives a workspace's documents, or
-/// `Error` for one that no longer exists: its keys are removed.
+/// `None` for one that no longer exists (its keys are removed), or `Error`
+/// when the storage cannot say.
 pub fn start_periodic(
   index: Index,
-  workspace: fn(String) -> Result(Workspace, Nil),
+  workspace: fn(String) -> Result(Option(Workspace), Nil),
 ) -> Nil {
   case index.reconcile_ms > 0 {
     False -> Nil
@@ -559,7 +570,10 @@ pub fn start_periodic(
   }
 }
 
-fn periodic(index: Index, workspace: fn(String) -> Result(Workspace, Nil)) {
+fn periodic(
+  index: Index,
+  workspace: fn(String) -> Result(Option(Workspace), Nil),
+) {
   process.sleep(index.reconcile_ms)
   sweep(index, workspace)
   periodic(index, workspace)
@@ -568,7 +582,7 @@ fn periodic(index: Index, workspace: fn(String) -> Result(Workspace, Nil)) {
 /// One pass of the periodic reconciliation.
 pub fn sweep(
   index: Index,
-  workspace: fn(String) -> Result(Workspace, Nil),
+  workspace: fn(String) -> Result(Option(Workspace), Nil),
 ) -> Nil {
   case redis.command(index.client, ["SMEMBERS", index.workspaces_key]) {
     Ok(redis.Array(ids)) ->
@@ -576,14 +590,15 @@ pub fn sweep(
         case redis.text(reply) {
           Some(id) ->
             case workspace(id) {
-              Ok(ws) -> {
+              Ok(Some(ws)) -> {
                 let _ = run_periodic(index, ws)
                 Nil
               }
-              Error(_) -> {
+              Ok(None) -> {
                 let _ = index.purge(index, id)
                 Nil
               }
+              Error(_) -> Nil
             }
           None -> Nil
         }

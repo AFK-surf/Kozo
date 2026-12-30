@@ -14,6 +14,7 @@
 import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/json
 import gleam/option.{None, Some}
 import gleam/result
@@ -26,6 +27,24 @@ pub const key_path = ".kozo/signing_key.json"
 
 pub opaque type Keyring {
   Keyring(kid: String, key: BitArray)
+}
+
+/// How long after its first write a new key may still be replaced by that of
+/// another replica: from finding no key to having written one.
+const settle_ms = 2000
+
+/// Before the first load, where replicas may start together on a new storage:
+/// each finds no key and writes its own, and the last one stays.  Waiting for
+/// that one, all of them use the same.
+pub fn settle(c: Control) -> Result(Nil, StorageError) {
+  use found <- result.try(read_file(c))
+  case found {
+    Some(_) -> Ok(Nil)
+    None -> {
+      use _ <- result.map(load_or_create(c))
+      process.sleep(settle_ms)
+    }
+  }
 }
 
 pub fn load_or_create(c: Control) -> Result(Keyring, StorageError) {

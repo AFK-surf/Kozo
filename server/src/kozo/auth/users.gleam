@@ -12,11 +12,22 @@ import kozo/store/control.{type Control, Keep, Put}
 import kozo/store/id
 import kozo/store/model.{type Identity, type User, Identity, IdentityLink, User}
 
-pub fn get(c: Control, user_id: String) -> Result(User, Nil) {
-  use path <- result.try(model.user_path(user_id))
+pub fn get(c: Control, user_id: String) -> Result(User, Problem) {
+  let gone = problem.Missing("no such user")
+  use path <- result.try(model.user_path(user_id) |> result.replace_error(gone))
   case control.read(c, path, model.user_decoder()) {
     Ok(Some(u)) -> Ok(u)
-    _ -> Error(Nil)
+    Ok(None) -> Error(gone)
+    Error(e) -> Error(problem.storage_problem(e))
+  }
+}
+
+/// The user who makes a request, as stored now.
+pub fn current(c: Control, user_id: String) -> Result(User, Problem) {
+  use error <- result.map_error(get(c, user_id))
+  case error {
+    problem.Missing(message) -> problem.Unauthenticated(message)
+    other -> other
   }
 }
 
