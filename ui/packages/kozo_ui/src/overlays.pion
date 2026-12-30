@@ -1922,6 +1922,7 @@ fn build_sheet_for(slot : view::View, app : App, kind : SheetKind) -> Unit {
     SheetKind::WorkspaceAssets => build_workspace_assets(slot, app)
     SheetKind::NeedsAttention => build_needs_attention(slot, app)
     SheetKind::History => build_history(slot, app)
+    SheetKind::DocumentProperties => build_document_properties(slot, app)
     SheetKind::ClaimDrafts => build_claim_drafts(slot, app)
     SheetKind::RestoreBackup => build_restore_backup(slot, app)
     SheetKind::NewWorkspace => build_new_workspace_sheet(slot, app)
@@ -2258,11 +2259,21 @@ fn build_history(root : view::View, app : App) -> Unit {
   root.pick(fn() { sheet_height(root) }, fn(slot : view::View, most : Double) {
     slot.over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0))).points(false)
     <lg::Sheet in={slot} open_by=>{app.sheet.get() == SheetKind::History} on_close=>{app.set_sheet(SheetKind::NoSheet)}
-      title="Version history" width={480.0} max_height={most}>
-      <PublishedHistoryBody app={app} />
-      <SyncAttentionBody app={app} history />
+      title="Version history" width={480.0} max_height={most} detents>
+      <HistoryScroll app={app} />
     </lg::Sheet>
   }, at_once=true)
+}
+
+fn HistoryScroll(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(scroll : view::View) {
+    scroll.fill().clips(true)
+    ignore(scroll.scrolls(view::Scroll::list(), fn(content : view::View) {
+      content.gap(10.0)
+      ignore(PublishedHistoryBody(content, app~))
+      ignore(SyncAttentionBody(content, app~, history=true))
+    }))
+  })
 }
 
 fn PublishedHistoryBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
@@ -2299,11 +2310,11 @@ fn PublishedHistoryBody(parent : view::View, app~ : App, loc~ : String = "") -> 
         let version = current.untracked()
         let version_id = version.id
         let label = if version.local { "Saved on this device" } else { "Version " + version.content_rev.to_string() }
-        let author = version.author_id.unwrap_or("Unknown author")
-        let device = version.device_label.unwrap_or("Unknown device")
+        let author = history_author(app, version.author_id)
+        let details = match version.device_label { Some(device) => author + " · " + device; None => author }
         let timestamp = match version.updated_at { Some(at) => contact_time(at); None => "Unknown time" }
         row.gap(6.0).says(fn() { Some(view::said(view::Role::Group, label~)) })
-        item_row(row, label, author + " · " + device, note=timestamp, action="Compare version",
+        item_row(row, label, details, note=timestamp, action="Compare version",
           on_action=fn() { if still_here() { app.select_history(version_id) } })
         row.show(fn() {
           match selected() { Some(c) => c.version_id == version_id; None => false }
@@ -2343,6 +2354,16 @@ fn PublishedHistoryBody(parent : view::View, app~ : App, loc~ : String = "") -> 
         on_press=>{ if still_here() { app.request_history(more=true) } } />
     }, at_once=true)
   })
+}
+
+fn history_author(app : App, author : Option[String]) -> String {
+  if author is Some(id) {
+    if app.user.untracked() is Some(user) && user.id == id { return "You" }
+    for member in app.members.untracked() {
+      if member.user_id == id && member.name != "" { return member.name }
+    }
+  }
+  "Unknown author"
 }
 
 fn history_text(body : String) -> String {
@@ -2466,7 +2487,9 @@ fn SyncAttentionBody(parent : view::View, app~ : App, history~ : Bool = false, l
       let open = signals::signal(false)
       row.gap(8.0).says(fn() {
         let current = item.get()
-        let name = if current.path == "" { current.reason } else { kozo_core::base_of(current.path) }
+        let name = if current.path == "" { current.reason }
+        else if current.ws == "" { current.path }
+        else { kozo_core::base_of(current.path) }
         Some(view::said(view::Role::Group, label=name))
       })
       row.show(fn() { item.get().path != "" }, fn(title : view::View) {
@@ -3062,6 +3085,40 @@ fn MoveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
         look=view::WordsLook::of(12.0, line=17.0, wrap=true),
       )
       .ink(fn() { lg::alpha(lg::colors_in(prev).content, 0.58) })
+    })
+  })
+}
+
+fn build_document_properties(root : view::View, app : App) -> Unit {
+  <lg::Sheet
+    in={root}
+    open_by=>{app.sheet.get() == SheetKind::DocumentProperties}
+    on_close=>{app.set_sheet(SheetKind::NoSheet)}
+    title="Document properties"
+    width={440.0}
+    footer={fn(f : view::View) -> Unit {
+      f.row(true).gap(8.0)
+      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.set_sheet(SheetKind::NoSheet) } />
+      <lg::Button in={f} height={footer_h(f)} flat prominent label="Save" on_press=>{ app.save_document_properties() } />
+    }}
+  >
+    <DocumentPropertiesBody app={app} />
+  </lg::Sheet>
+}
+
+fn DocumentPropertiesBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
+  parent.box(loc=loc, fn(body : view::View) {
+    body.gap(12.0)
+    <lg::TextField in={body} field={app.properties_title} label="Title" placeholder="Use the document’s heading or first line" flat />
+    <lg::TextField in={body} field={app.properties_tags} label="Tags" placeholder="Separate tags with commas" flat />
+    body.box(fn(note : view::View) {
+      note.min_height(lg::button_h)
+      caption(note, fn() {
+        let error = app.properties_error.get()
+        if error != "" { error } else if !app.local_workspace() {
+          "Changing the title can also change the file name."
+        } else { "" }
+      }, weight=450)
     })
   })
 }

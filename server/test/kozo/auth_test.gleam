@@ -849,7 +849,7 @@ pub fn token_issuance_replay_returns_only_the_original_metadata_test() {
   let assert Ok(revoked) = tokens.status(ctx, "request1")
   assert revoked.revoked
   let assert Error(problem.Unauthenticated(_)) =
-    tokens.authenticate_current(ctx, issued.secret)
+    tokens.authenticate(ctx, issued.secret)
 }
 
 pub fn a_logged_out_family_fails_revalidation_on_existing_context_test() {

@@ -83,7 +83,8 @@ fn history_fixture_host(engine : Sync, operation : String) -> (Int, json::Json) 
 }
 
 fn history_fixture_reply(engine : Sync, id : Int, op : String, extra : String) -> Unit {
-  let payload = "{\"store\":\{id},\"ok\":true,\"owner\":\{q(history_owner)},\"ws\":\{q(history_ws)},\"generation\":\"unlock_history\"\{extra}}"
+  let transport_id = id + 500
+  let payload = "{\"store\":\{transport_id},\"ok\":true,\"owner\":\{q(history_owner)},\"ws\":\{q(history_ws)},\"generation\":\"unlock_history\"\{extra}}"
   engine.store_said(LocalEvent::HostReply(id, op, history_fixture_json(payload)))
 }
 

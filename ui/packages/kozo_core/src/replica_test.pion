@@ -551,3 +551,216 @@ test "sync v1 supersedes a stale Trash purge without creating a document recover
   assert(victim.stuck == "" && victim.pending.length() == 1 && victim.pending[0].kind == "restore")
   assert(victim.pending[0].generation == 2 && victim.local_body == "saved\n")
 }
+
+test "sync v1 compares a missing workspace with explicit access and reuses the original batch on regrant" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.selected = true
+  r.stored = true
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  r.cursor = Some(c1)
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  let batch = SyncBatch::{
+    number: 1L, base: c1, operations: digest_operations("op_a1", write_digest_command("d7", 1, 1L, "local\r\n", 1L, 0L)),
+    intent: 1L, consumed: 0L, kind: "doc.write", receipt: None, outcome: "", op_id: "op_a1", digest, object_id: "d7",
+    text: "local\r\n", args: "", result_token: "", reason: "", cancel: false,
+  }
+  r.frozen = Some(batch)
+  r.batch_id = 1L
+  r.queried = true
+  let allowed = "{\"workspace\":{\"id\":\"ws_demo\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}}"
+  engine.confirm_workspace_access([])
+  assert(r.reason == "workspace_missing_from_list")
+  engine.workspace_access_reply(r, 200, allowed)
+  assert(r.reason == "" && r.cursor == Some(c1))
+  engine.confirm_workspace_access([])
+  engine.workspace_access_reply(r, 404, "{}")
+  assert(r.reason == "workspace_access_lost" && r.frozen is Some(_))
+  engine.confirm_workspace_access([Workspace::{ id: "ws_demo", name: "Recovered permission", role: "member", created_at: 0L }])
+  engine.workspace_access_reply(r, 200, allowed)
+  assert(r.reason == "" && r.server_id == "ws_demo" && r.cursor == Some(c1) && !r.queried)
+  assert(must(r.frozen).encode() == batch.encode())
+  r.changed = false
+  r.stored = true
+  let mut status = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Status, _, args))) => {
+        assert(args.contains(digest) && args.contains(c1.encode()))
+        status = true
+      }
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Push, _, _))) => panic("the original result was still unknown")
+      _ => ()
+    }
+  }
+  assert(status)
+}
+
+test "the authorized roster keeps its newest known revision when an earlier reply arrives last" {
+  let engine = Sync::new(replica_owner)
+  engine.unlocked = "fixture-generation"
+  let r = new_replica("local_roster", "ws_roster", "Roster")
+  engine.replicas.set(r.id, r)
+  let cmd = ApiCmd::ListMembers(r.server_id)
+  engine.send_account(r, cmd, cmd.route(), 0L, false)
+  let earlier = engine.numbers
+  engine.send_account(r, cmd, cmd.route(), 0L, false)
+  let later = engine.numbers
+  engine.now = 1000L
+  engine.account_reply(later, 200, "{\"members_rev\":5,\"members\":[{\"user_id\":\"usr_new\",\"name\":\"Current\",\"role\":\"admin\"}]}")
+  ignore(engine.take_out())
+  engine.now = 1001L
+  engine.account_reply(earlier, 200, "{\"members_rev\":4,\"members\":[{\"user_id\":\"usr_old\",\"name\":\"Former\",\"role\":\"member\"}]}")
+  let summary = must(r.account_summaries.get(cmd.name()))
+  assert(summary.at == 1000L && summary.payload.contains("usr_new") && !summary.payload.contains("usr_old"))
+  for event in engine.take_out() {
+    match event {
+      SyncOut::Event(ApiEvent::Members(ws, members)) => {
+        assert(ws == r.id && members.length() == 1 && members[0].user_id == "usr_new")
+        return
+      }
+      _ => ()
+    }
+  }
+  panic("the current authorized roster was not emitted")
+}
+
+test "sync v1 local workspace is ready after the shell and local commit, while edited words still await sync" {
+  let engine = Sync::new(replica_owner)
+  let store = MockStore::new()
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.uuids = ["operation_fixture", "document_fixture", "device_fixture", "workspace_fixture"]
+  engine.create_offline_workspace("Offline work")
+  let space = must(engine.replicas.get("local_workspace_fixture"))
+  assert(space.server_id == "" && space.cursor is None)
+  assert(engine.storage_status(space.id).preparing)
+  apply_local_outputs(engine, store)
+  assert(!engine.storage_status(space.id).ready)
+  assert(!engine.storage_status(space.id).preparing)
+  engine.set_shell_ready(true)
+  let note = engine.make(space.id, "", "Draft", "Original\r\n")
+  apply_local_outputs(engine, store)
+  let status = engine.storage_status(space.id)
+  assert(status.ready && !status.preparing && !status.unkept && status.pending == 1)
+  assert(note.local_body == "Original\r\n" && note.kept())
+  let id = note.object_id
+  assert(id == "document_fixture" && note.pending[0].members_rev == 0L)
+
+  engine.online = true
+  let mut creating = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::CreateSyncWorkspace("Offline work", creation_id))) => {
+        assert(request_scope.owner == replica_owner && request_scope.ws == space.id && request_scope.server_ws == "")
+        assert(request_scope.generation == "fixture-generation" && creation_id == space.id)
+        creating = true
+      }
+      _ => ()
+    }
+  }
+  assert(creating)
+  let workspace = "{\"workspace\":{\"id\":\"ws_new\",\"name\":\"Offline work\",\"role\":\"owner\",\"sync_mode\":\"sync_v1\"}}"
+  for event in decode_answer(ApiCmd::CreateSyncWorkspace("Offline work", space.id), 201, workspace) {
+    assert(engine.remote_said(event))
+  }
+  assert(space.server_id == "ws_new" && engine.local_workspace_id("ws_new") == space.id)
+  assert(!engine.storage_status(space.id).ready && engine.storage_status(space.id).preparing)
+  apply_local_outputs(engine, store)
+  assert(space.stored)
+
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  let request_scope = SyncScope::{ owner: replica_owner, ws: space.id, generation: "fixture-generation", server_ws: "ws_new" }
+  let before_snapshot = genesis_fixture_rpc(engine, request_scope, SyncRpc::Snapshot)
+  let snapshot = "{\"status\":\"ok\",\"snapshot\":\{c1.encode()},\"members_rev\":1,\"members_expanded_rev\":1,\"workspace_revision\":1," +
+  "\"inventory\":{\"documents\":0,\"folders\":0,\"assets\":0,\"bytes\":0},\"entries\":[]}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Snapshot, before_snapshot.0, 200, snapshot)))
+  assert(space.owner_genesis_verified && space.cursor == Some(c1) && space.changed)
+  assert(note.pending[0].members_rev == 0L)
+  apply_local_outputs(engine, store)
+  assert(space.stored && !space.changed)
+  apply_local_outputs(engine, store)
+  assert(note.kept() && note.pending[0].members_rev == 1L && note.draft_members == 1L)
+  let catchup = genesis_fixture_rpc(engine, request_scope, SyncRpc::Pull)
+  assert(catchup.1.contains("\"after\":1"))
+  let empty_pull = "{\"status\":\"ok\",\"through\":\{c1.encode()},\"cursor\":\{c1.encode()},\"commits\":[]}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Pull, catchup.0, 200, empty_pull)))
+
+  let operations = "[[\"operation_fixture\",[],[\"doc.create\",\"document_fixture\",[\"\",0],\"draft.md\",[\"inline\",\"Original\\r\\n\"],[1,0]]]]"
+  let mut hash_request = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(request, "sha256", args))) => {
+        assert(args.contains("\"text\":" + q(operations)))
+        hash_request = request
+      }
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Push, _, _))) => panic("push before the batch was hashed and kept")
+      _ => ()
+    }
+  }
+  assert(hash_request > 0)
+  let reply = "{\"owner\":\{q(replica_owner)},\"ws\":\{q(space.id)},\"generation\":\"fixture-generation\",\"ok\":true"
+  let digest = "048b1165aec1d874bf55c807ac02b1ceb694cb6c6af66b9e8f38dc66399ee441"
+  test_host_reply(engine, hash_request, "sha256", reply + ",\"sha256\":\{q(digest)}}")
+  assert(space.batch_changed && !note.kept())
+  apply_local_outputs(engine, store)
+  assert(space.batch_seq > 0 && must(space.frozen).object_id == id && note.kept())
+  let push = genesis_fixture_rpc(engine, request_scope, SyncRpc::Push)
+  assert(push.1.contains("\"operations\":" + operations) && push.1.contains(c1.encode()) && push.1.contains(digest))
+
+  let c2 = SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "c2" }
+  let receipt = "{\"status\":\"committed\",\"receipt\":{\"replica_id\":\"device_fixture\",\"batch_id\":1,\"digest\":\{q(digest)},\"cursor\":\{c2.encode()}}}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Push, push.0, 200, receipt)))
+  assert(space.cursor == Some(c1) && space.consumed == 0L && must(space.frozen).receipt == Some(c2))
+  apply_local_outputs(engine, store)
+  let after_push = genesis_fixture_rpc(engine, request_scope, SyncRpc::Pull)
+  let row = "{\"kind\":\"doc\",\"object_id\":\{q(id)},\"generation\":1,\"path\":\"draft.md\",\"parent_id\":null," +
+  "\"location_rev\":2,\"content_rev\":2,\"share_rev\":0,\"share_expanded_rev\":0," +
+  "\"body\":{\"sha256\":\"319efd27df6095a2899023fffeaea06b96f99ceb6fd16023e7c46a3842adbf89\",\"size\":10,\"text\":\{q("Original\r\n")}}}"
+  let publication = "{\"status\":\"ok\",\"through\":\{c2.encode()},\"cursor\":\{c2.encode()},\"commits\":[{\"cursor\":\{c2.encode()}," +
+  "\"parent_commit_id\":\"c1\",\"workspace_revision\":2,\"members_rev\":1,\"members_expanded_rev\":1," +
+  "\"inventory\":{\"documents\":1,\"folders\":0,\"assets\":0,\"bytes\":10},\"changes\":[\{row}]}]}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Pull, after_push.0, 200, publication)))
+  assert(space.cursor == Some(c1))
+  test_host_reply(engine, space.flight, "sha256", reply + "}")
+  apply_local_outputs(engine, store)
+  assert(space.cursor == Some(c2) && space.consumed == 1L && space.frozen is None && space.stored)
+  assert(note.object_id == id && note.pending.length() == 0 && !note.dirty && note.kept())
+
+  let reopened = Sync::new(replica_owner)
+  reopened.online = false
+  reopened.unlocked = "fixture-generation"
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) { reopened.store_said(event) }
+  let kept_space = must(reopened.replicas.get(space.id))
+  assert(kept_space.server_id == "ws_new" && kept_space.members_rev == 1L && kept_space.members_expanded_rev == 1L)
+  assert(kept_space.cursor == Some(c2) && kept_space.consumed == 1L)
+  let kept_note = must(reopened.find_object(space.id, id))
+  assert(kept_note.generation == 1 && kept_note.path == "draft.md" && kept_note.kept())
+  assert(reopened.workspace_command(ApiCmd::OpenDoc(space.id, "draft.md", 9)))
+  apply_local_outputs(reopened, store)
+  for event in reopened.take_out() {
+    if event is SyncOut::Event(ApiEvent::SyncDocOpened(entry, 9)) {
+      assert(entry.object_id == id && entry.local_body == "Original\r\n")
+      return
+    }
+  }
+  panic("the published document did not reopen from its original local object")
+}
+
+fn genesis_fixture_rpc(engine : Sync, expected_scope : SyncScope, rpc : SyncRpc) -> (Int, String) {
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::WorkspaceSync(server, kind, number, args))) if kind == rpc => {
+        assert(request_scope == expected_scope && server == expected_scope.server_ws)
+        return (number, args)
+      }
+      _ => ()
+    }
+  }
+  panic("the expected sync request was not sent")
+}

@@ -134,7 +134,7 @@ pub fn download(req: In, storage: Storage, name: String) -> transport.Reply {
     Error(_) ->
       case asset.ext_of(storage, name) {
         Ok(ext) -> serve(req, storage, name, ext)
-        Error(_) -> asset.not_found()
+        Error(e) -> asset.failure(e)
       }
   }
   send(reply)

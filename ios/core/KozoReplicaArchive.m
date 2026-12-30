@@ -29,9 +29,10 @@ static void require_zip(int code) {
   if (code != ZIP_OK) fail(code == ZIP_ERRNO && errno == ENOSPC ? @"quota" : @"invalid_archive");
 }
 
-static void write_value(id value, NSString *path) {
+static void write_archive_value(id value, NSString *path, BOOL durable) {
   NSData *data = [KozoJsonString(value) dataUsingEncoding:NSUTF8StringEncoding];
   if (!data || ![data writeToFile:path options:NSDataWritingAtomic error:NULL]) fail(@"storage");
+  if (!durable) return;
   int file = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
   if (file < 0) fail(@"storage");
   int synced = fsync(file);
@@ -42,6 +43,26 @@ static void write_value(id value, NSString *path) {
   synced = fsync(dir);
   close(dir);
   if (synced != 0) fail(@"storage");
+}
+
+static void write_value(id value, NSString *path) {
+  write_archive_value(value, path, YES);
+}
+
+static void reap_previous_exports(NSString *parent) {
+  static NSMutableSet<NSString *> *cleaned;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ cleaned = [NSMutableSet new]; });
+  @synchronized(cleaned) {
+    if ([cleaned containsObject:parent]) return;
+    [cleaned addObject:parent];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *name in [fm contentsOfDirectoryAtPath:parent error:NULL]) {
+      if ([name rangeOfString:@"^export-[0-9a-f-]{36}$" options:NSRegularExpressionSearch].location != NSNotFound) {
+        [fm removeItemAtPath:[parent stringByAppendingPathComponent:name] error:NULL];
+      }
+    }
+  }
 }
 
 static id read_value(NSString *path) {
@@ -188,8 +209,11 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
   NSString *name = [manifest stringByReplacingOccurrencesOfString:@":" withString:@"-"];
   NSString *parent = [[self original:q hash:@"" ext:@""].stringByDeletingLastPathComponent stringByAppendingPathComponent:@"archives"];
   NSString *folder = [parent stringByAppendingPathComponent:name];
-  if (create && ![NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]) {
-    fail(@"storage");
+  if (create) {
+    if ([type isEqualToString:@"export"]) reap_previous_exports(parent);
+    if (![NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL]) {
+      fail(@"storage");
+    }
   }
   return folder;
 }
@@ -255,7 +279,7 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
       if (![read_value(path) isEqual:page]) fail(@"archive_part_conflict");
     } else {
       [self require:q];
-      write_value(page, path);
+      write_archive_value(page, path, importing);
     }
     [self require:q];
     return @{@"next_part" : @(part + 1)};

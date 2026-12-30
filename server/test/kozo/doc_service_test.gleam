@@ -35,7 +35,10 @@ fn world() -> World {
       key: "test-" <> int.to_string(unique()),
       storage:,
       notify: process.send(events, _),
-      moved: list.each(_, process.send(moves, _)),
+      moved: fn(all) {
+        list.each(all, process.send(moves, _))
+        Ok(Nil)
+      },
       now_ms: fn() { now },
       index: service.no_index,
     )
@@ -768,7 +771,8 @@ pub fn write_auto_rename_stat_error_and_delete_failure_modes_test() {
     )
   assert file(w2, "notes/old.md") == "# Old\n\nBody.\n"
   assert file(w2, dest2) == "# Beta\n\nUpdated.\n"
-  assert drain(w2.moves) == []
+  // The document is at `dest2`, so what points at it is told already.
+  assert drain(w2.moves) == [#("notes/old.md", dest2)]
   // Retry on healthy storage lands on the EXACT same dest2 with zero duplicate files.
   let assert Ok(retried) =
     service.write_with(
@@ -844,7 +848,8 @@ pub fn write_auto_rename_stat_error_and_delete_failure_modes_test() {
       actor: "u",
     )
   assert file(w4, dest4) == "# Beta\n\nUpdated.\n"
-  assert drain(w4.moves) == []
+  // The shares went with it before the delete.
+  assert drain(w4.moves) == [#("notes/old.md", dest4)]
 }
 
 pub fn write_auto_rename_multi_replica_same_title_race_test() {
@@ -858,7 +863,10 @@ pub fn write_auto_rename_multi_replica_same_title_race_test() {
       key: "replica-a-" <> int.to_string(unique()),
       storage:,
       notify: fn(_) { Nil },
-      moved: list.each(_, process.send(moves_a, _)),
+      moved: fn(all) {
+        list.each(all, process.send(moves_a, _))
+        Ok(Nil)
+      },
       now_ms: fn() { now },
       index: service.no_index,
     )
@@ -867,7 +875,10 @@ pub fn write_auto_rename_multi_replica_same_title_race_test() {
       key: "replica-b-" <> int.to_string(unique()),
       storage:,
       notify: fn(_) { Nil },
-      moved: list.each(_, process.send(moves_b, _)),
+      moved: fn(all) {
+        list.each(all, process.send(moves_b, _))
+        Ok(Nil)
+      },
       now_ms: fn() { now },
       index: service.no_index,
     )

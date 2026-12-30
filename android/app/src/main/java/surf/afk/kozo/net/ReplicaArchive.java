@@ -32,6 +32,7 @@ public final class ReplicaArchive {
 
     record Export(File file, String name, String mime) {}
     private final ReplicaFiles files;
+    private final Set<File> cleanedExports = new HashSet<>();
 
     ReplicaArchive(ReplicaFiles files) {
         this.files = files;
@@ -254,7 +255,7 @@ public final class ReplicaArchive {
             if (!read(partFile).equals(page)) throw new IOException("archive_part_conflict");
         } else {
             files.require(scope);
-            replace(partFile, page);
+            replace(partFile, page, importing);
         }
         files.require(scope);
         return ReplicaFiles.success(q, "next_part", part + 1);
@@ -407,6 +408,24 @@ public final class ReplicaArchive {
 
     private File create(ReplicaFiles.Scope scope, String manifest) throws IOException {
         File dir = folder(scope, manifest, manifest.substring(0, manifest.indexOf(':')));
+        if (manifest.startsWith("export:")) {
+            // Other exports in this process may be saving. Only the first export in this scope reaps old work.
+            File parent = dir.getParentFile();
+            synchronized (cleanedExports) {
+                if (cleanedExports.add(parent)) {
+                    File[] stale = parent.listFiles(f -> f.isDirectory() && f.getName().matches("export-[0-9a-f-]{36}"));
+                    if (stale != null) {
+                        for (File entry : stale) {
+                            try {
+                                removeStage(entry);
+                            } catch (IOException ignored) {
+                                // The old export is not needed to create a new one.
+                            }
+                        }
+                    }
+                }
+            }
+        }
         ReplicaFiles.mkdir(dir);
         return dir;
     }
@@ -419,15 +438,19 @@ public final class ReplicaArchive {
     }
 
     private static void replace(File file, String value) throws IOException {
+        replace(file, value, true);
+    }
+
+    private static void replace(File file, String value, boolean durable) throws IOException {
         File dir = file.getParentFile();
         File temp = File.createTempFile(".archive-", ".part", dir);
         try {
             try (FileOutputStream out = new FileOutputStream(temp)) {
                 out.write(value.getBytes(StandardCharsets.UTF_8));
-                out.getFD().sync();
+                if (durable) out.getFD().sync();
             }
             Files.move(temp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            ReplicaFiles.forceDirectory(dir);
+            if (durable) ReplicaFiles.forceDirectory(dir);
         } finally {
             Files.deleteIfExists(temp.toPath());
         }

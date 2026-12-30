@@ -289,8 +289,7 @@ pub fn admin_only_token_can_replay_the_original_workspace_mutation_test() {
     workspace.create_sync(web, "Original", "create-renamed-space")
   let assert Ok(issued) =
     tokens.create(web, "Administration", [model.ScopeAdmin], None)
-  let assert Ok(#(user, token)) =
-    tokens.authenticate_current(web, issued.secret)
+  let assert Ok(#(user, token)) = tokens.authenticate(web, issued.secret)
   let admin =
     context.AuthContext(
       ..web,

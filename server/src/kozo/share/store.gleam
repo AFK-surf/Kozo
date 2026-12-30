@@ -9,7 +9,9 @@ import gleam/string
 import kozo/auth/context
 import kozo/auth/problem.{type Problem, Missing}
 import kozo/doc/service
-import kozo/share/share.{type Resolved, type Shares, Resolved, Shares}
+import kozo/share/share.{
+  type Resolved, type ShareError, type Shares, NotFound, Resolved, Shares, Store,
+}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Share, Share}
 import kozo/store/share_locator
@@ -57,80 +59,115 @@ fn active_legacy(
 fn update_list(
   c: Control,
   workspace_id: String,
-  change: fn(List(Share)) -> #(List(Share), a),
-) -> Result(a, String) {
+  change: fn(List(Share)) -> Result(#(List(Share), a), ShareError),
+) -> Result(a, ShareError) {
   control.update(
     c,
     model.workspace_shares_path(workspace_id),
     model.shares_decoder(),
     model.shares_to_json,
-    string.inspect,
+    fn(error) { Store(string.inspect(error)) },
     fn(current) {
       let prior = option.unwrap(current, [])
-      let #(after, answer) = change(prior)
+      use #(after, answer) <- result.map(change(prior))
       case after == prior {
-        True -> Ok(#(control.Keep, answer))
-        False -> Ok(#(control.Put(after), answer))
+        True -> #(control.Keep, answer)
+        False -> #(control.Put(after), answer)
       }
     },
   )
 }
 
-fn add(c: Control, new: Share) -> Result(Share, String) {
-  use known <- result.try(
-    legacy_list(c, new.workspace_id) |> result.map_error(string.inspect),
+fn share_error(error: Problem) -> ShareError {
+  case error {
+    Missing(_) -> NotFound
+    _ -> Store(string.inspect(error))
+  }
+}
+
+fn living(c: Control, records: List(Share)) -> Result(List(Share), ShareError) {
+  list.try_fold(records, [], fn(found, record) {
+    case locator(c, record.token) {
+      Error(Missing(_)) -> Ok(found)
+      Error(error) -> Error(share_error(error))
+      Ok(located) if located.workspace_id == record.workspace_id ->
+        Ok([record, ..found])
+      Ok(_) -> Ok(found)
+    }
+  })
+  |> result.map(list.reverse)
+}
+
+fn add(c: Control, new: Share) -> Result(Share, ShareError) {
+  use listed <- result.try(
+    legacy_list(c, new.workspace_id) |> result.map_error(share_error),
   )
-  case list.find(known, fn(s) { s.path == new.path }) {
-    Ok(existing) -> Ok(existing)
-    Error(_) -> {
+  let same_path = fn(share: Share) { share.path == new.path }
+  use existing <- result.try(living(c, list.filter(listed, same_path)))
+  case existing {
+    [existing, ..] -> Ok(existing)
+    [] -> {
       use _ <- result.try(
-        share_locator.reserve_ordinary(c, new)
-        |> result.map_error(string.inspect),
+        share_locator.reserve_ordinary(c, new) |> result.map_error(share_error),
       )
-      update_list(c, new.workspace_id, fn(all) {
-        case list.find(all, fn(s) { s.path == new.path }) {
-          Ok(existing) -> #(all, existing)
-          Error(_) -> #([new, ..all], new)
-        }
-      })
+      use all <- update_list(c, new.workspace_id)
+      let #(same, others) = list.partition(all, same_path)
+      use live <- result.map(living(c, same))
+      case live {
+        [existing, ..] -> #(all, existing)
+        [] -> #([new, ..others], new)
+      }
     }
   }
 }
 
 pub fn shares(c: Control) -> Shares {
   Shares(
-    put: add(c, _),
+    add: add(c, _),
     get: fn(token) {
-      use record <- result.try(locator(c, token) |> result.replace_error(Nil))
-      active_legacy(c, record.workspace_id, token) |> result.replace_error(Nil)
+      use record <- result.try(
+        locator(c, token) |> result.map_error(share_error),
+      )
+      active_legacy(c, record.workspace_id, token)
+      |> result.map_error(share_error)
     },
-    delete: fn(token) {
-      case locator(c, token) {
-        Error(Missing(_)) -> Ok(Nil)
-        Error(error) -> Error(string.inspect(error))
-        Ok(record) ->
-          update_list(c, record.workspace_id, fn(all) {
-            #(list.filter(all, fn(s) { s.token != token }), Nil)
-          })
+    remove: fn(workspace_id, token) {
+      use all <- update_list(c, workspace_id)
+      let listed = list.any(all, fn(s) { s.token == token })
+      use belongs <- result.try(case locator(c, token) {
+        Error(Missing(_)) -> Ok(listed)
+        Error(error) -> Error(share_error(error))
+        Ok(record) -> Ok(record.workspace_id == workspace_id)
+      })
+      case belongs {
+        False -> Error(NotFound)
+        True -> {
+          use _ <- result.map(
+            share_locator.retire_ordinary(c, workspace_id, token)
+            |> result.map_error(share_error),
+          )
+          #(list.filter(all, fn(s) { s.token != token }), Nil)
+        }
       }
     },
     of_workspace: fn(workspace_id) {
-      legacy_list(c, workspace_id)
-      |> result.unwrap([])
-      |> list.sort(fn(a, b) { string.compare(a.path, b.path) })
+      use listed <- result.try(
+        legacy_list(c, workspace_id) |> result.map_error(share_error),
+      )
+      use all <- result.map(living(c, listed))
+      list.sort(all, fn(a, b) { string.compare(a.path, b.path) })
     },
-    move: fn(workspace_id, moves) {
+    follow: fn(workspace_id, moves) {
       let targets = dict.from_list(moves)
-      update_list(c, workspace_id, fn(all) {
-        let after =
-          list.map(all, fn(s) {
-            case dict.get(targets, s.path) {
-              Ok(dest) -> Share(..s, path: dest)
-              Error(_) -> s
-            }
-          })
-        #(after, Nil)
-      })
+      use all <- update_list(c, workspace_id)
+      let #(going, staying) =
+        list.partition(all, fn(s) { dict.has_key(targets, s.path) })
+      use live <- result.map(living(c, going))
+      let moved =
+        list.map(live, fn(s) {
+          Share(..s, path: dict.get(targets, s.path) |> result.unwrap(s.path))
+        })
+      #(list.append(moved, staying), Nil)
     },
   )
 }
@@ -153,7 +190,7 @@ pub fn resolve_public(
       let storage = context.workspace_storage(root, record.workspace_id)
       #(
         service.workspace(record.workspace_id, storage, fn(_) { Nil }, fn(_) {
-          Nil
+          Ok(Nil)
         }),
         share.path,
         None,

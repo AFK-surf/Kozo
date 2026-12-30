@@ -12,10 +12,18 @@ import kozo/store/control.{type Control, Keep, Put}
 import kozo/store/id
 import kozo/store/model.{type Identity, type User, Identity, IdentityLink, User}
 
-pub fn get(c: Control, user_id: String) -> Result(User, Nil) {
-  read(c, user_id)
-  |> result.try(option.to_result(_, problem.Missing("no such user")))
-  |> result.replace_error(Nil)
+pub fn get(c: Control, user_id: String) -> Result(User, Problem) {
+  use found <- result.try(read(c, user_id))
+  option.to_result(found, problem.Missing("no such user"))
+}
+
+/// The user who makes a request, as stored now.
+pub fn current(c: Control, user_id: String) -> Result(User, Problem) {
+  use error <- result.map_error(get(c, user_id))
+  case error {
+    problem.Missing(message) -> problem.Unauthenticated(message)
+    other -> other
+  }
 }
 
 /// A missing account and an unavailable account lookup have different

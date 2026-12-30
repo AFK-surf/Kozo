@@ -1,3 +1,5 @@
+import "json"
+
 fn audience_fixture() -> (Sync, WorkspaceReplica, MockStore) {
   let owner = owner_of("https://kozo.example", "usr_fixture")
   let store = MockStore::new()
@@ -96,6 +98,17 @@ test "audience one review covers only its shown drafts, refreshes staged proof a
   assert(roster.current[0].name == "Lin" && roster.current[0].role == "admin")
   audience_fixture_roster(r, 4L, current)
   assert(device.audience_roster(r.id, shared) == roster)
+  let snapshot = must(r.account_summaries.get("workspace.members.list"))
+  let restarted = match json::parse(snapshot.encode()) {
+    Ok(encoded) => must(account_snapshot_of(encoded))
+    Err(_) => panic("the authorized roster was not durable JSON")
+  }
+  r.account_summaries.set(restarted.kind, restarted)
+  assert(device.audience_roster(r.id, shared) == roster)
+  let old_server = must(account_snapshot(ApiCmd::ListMembers(r.id), 200, "{\"members\":[]}", 0L))
+  let preserved = account_members_snapshot(old_server, Some(restarted))
+  assert(preserved.payload == restarted.payload)
+  assert(account_members_snapshot(old_server, None).payload == old_server.payload)
 
   // Changes after display invalidate the entire reviewed group.
   second.pending[0].text = "Edited again\n\n![](" + staged.src() + ")"

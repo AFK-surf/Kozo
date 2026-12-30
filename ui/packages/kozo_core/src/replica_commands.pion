@@ -402,11 +402,17 @@ pub fn Sync::storage_status(self : Sync, ws : String) -> SyncStorageStatus {
     }
   }
   match self.replicas.get(ws) {
-    Some(r) => SyncStorageStatus::{
-      ready: self.shell_ready && ((r.cursor is Some(_) && r.kept_availability.complete()) || (r.server_id == "" && r.name != "")) &&
-      r.stored && self.keeps && !self.sync_store_failed && r.reason == "", preparing: r.cursor is None && !r.paused,
-      unkept: unkept || !r.stored, pending, last_synced_at: r.synced_at, reason: r.reason,
-      total: r.available_inventory, downloaded: r.kept_availability.downloaded, available_bytes: self.available_bytes, paused: r.paused,
+    Some(r) => {
+      let local_space = r.server_id == "" && r.name != ""
+      let complete = local_space || (r.cursor is Some(_) && r.kept_availability.complete())
+      let ready = self.shell_ready && complete && r.stored && self.keeps && !self.sync_store_failed && r.reason == ""
+      SyncStorageStatus::{
+        ready,
+        preparing: !ready && !r.paused && r.reason == "" &&
+        (if local_space { !r.stored } else { r.selected && !complete }),
+        unkept: unkept || !r.stored, pending, last_synced_at: r.synced_at, reason: r.reason,
+        total: r.available_inventory, downloaded: r.kept_availability.downloaded, available_bytes: self.available_bytes, paused: r.paused,
+      }
     }
     None => SyncStorageStatus::{
       ready: false, preparing: false, unkept, pending, last_synced_at: 0L, reason: "",
@@ -554,7 +560,8 @@ fn Sync::confirm_sync_intent(self : Sync, r : WorkspaceReplica, e : Entry, inten
 }
 
 fn WorkspaceReplica::held_for_confirmation(self : WorkspaceReplica) -> Bool {
-  self.paused || self.reason != "" || (self.id != account_space_id && (self.cursor is None || self.pull || self.reading is Some(_)))
+  self.paused || self.reason != "" || !self.stored || self.changed ||
+  (self.id != account_space_id && (self.cursor is None || self.pull || self.reading is Some(_)))
 }
 
 fn WorkspaceReplica::private_archive_only(self : WorkspaceReplica) -> Bool {

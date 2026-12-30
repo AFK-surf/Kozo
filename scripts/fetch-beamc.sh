@@ -3,6 +3,7 @@
 # Never builds beamc from source.
 #
 #   scripts/fetch-beamc.sh            # -> ${BEAMC_CACHE_DIR:-~/.cache/kozo/beamc-v2026.12.25}/bin/beamc
+#   scripts/fetch-beamc.sh --simulation  # the release that server/sim needs, for nothing else
 #
 # Both archives are checked against the release's SHA256SUMS.txt, whose own hash is pinned
 # here, before anything is unpacked. An existing complete install is reused.
@@ -10,6 +11,12 @@ set -euo pipefail
 
 VERSION=v2026.12.25
 SUMS_SHA256=2a0556706841848e9bcb7c14a48f14cd42b32a9f33a0417e0252ed77fd2c349e
+if [ "${1:-}" = --simulation ]; then
+  # The first release with sockets, crypto and a seeded scheduler in WebAssembly.
+  SIMULATION_VERSION=v2026.12.26
+  VERSION="$SIMULATION_VERSION"
+  SUMS_SHA256=110aa4f6df116fc58460b9b6e3c76255057cfea625323c406a9b8292cb1420ee
+fi
 BASE_URL="https://github.com/AFK-surf/beamc/releases/download/$VERSION"
 DEST="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-$VERSION}"
 

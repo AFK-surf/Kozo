@@ -233,23 +233,23 @@ fn account_snapshot_of(v : json::Json) -> Option[AccountSnapshot] {
   let at = match v.get_i64("at") { Some(at) => at; None => return None }
   let payload = s(v, "payload")
   match account_summary_cmd(s(v, "kind"), "") {
-    Some(cmd) => account_snapshot(cmd, 200, payload, at)
+    Some(cmd) => account_snapshot(cmd, 200, payload, at, restored=true)
     None => None
   }
 }
 
-fn account_snapshot(cmd : ApiCmd, status : Int, body : String, at : Int64) -> Option[AccountSnapshot] {
+fn account_snapshot(cmd : ApiCmd, status : Int, body : String, at : Int64, restored~ : Bool = false) -> Option[AccountSnapshot] {
   if status < 200 || status >= 300 || at < 0L { return None }
   let v = match json::parse(body) { Ok(v) => v; Err(_) => return None }
   let kind = cmd.name()
-  let payload = account_snapshot_payload(kind, v)
+  let payload = account_snapshot_payload(kind, v, restored)
   match payload {
     Some(payload) => Some(AccountSnapshot::{ kind, at, payload })
     None => None
   }
 }
 
-fn account_snapshot_payload(kind : String, v : json::Json) -> Option[String] {
+fn account_snapshot_payload(kind : String, v : json::Json, restored : Bool) -> Option[String] {
   match kind {
     "system.health" =>
     if s(v, "status") == "ok" { Some("{\"status\":\"ok\"}") } else { None }
@@ -278,7 +278,7 @@ fn account_snapshot_payload(kind : String, v : json::Json) -> Option[String] {
     "workspace.list" => account_summary_list(
       v, "workspaces", "id", ["id", "name", "role", "sync_mode"], ["created_at"], "",
     )
-    "workspace.members.list" => account_members_payload(v)
+    "workspace.members.list" => account_members_payload(v, restored)
     "workspace.invites.list" => account_summary_list(
       v, "invites", "id", ["id", "workspace_id", "role", "created_by"], ["created_at", "expires_at"], "",
     )
@@ -292,7 +292,7 @@ fn account_snapshot_payload(kind : String, v : json::Json) -> Option[String] {
   }
 }
 
-fn account_members_payload(v : json::Json) -> Option[String] {
+fn account_members_payload(v : json::Json, restored : Bool) -> Option[String] {
   let roster = match account_summary_rows(
     v, "members", "user_id", ["user_id", "name", "email", "avatar_url", "role"], ["joined_at"], "",
   ) {
@@ -304,6 +304,7 @@ fn account_members_payload(v : json::Json) -> Option[String] {
     _ => return Some(account_object(roster))
   }
   let current = roster + ",\"members_rev\":" + version.to_string()
+  if !restored { return Some(account_object(current)) }
   match obj(v, "previous") {
     Some(previous) =>
     match account_members_reference(previous, version) {
@@ -331,8 +332,11 @@ fn account_members_snapshot(current : AccountSnapshot, previous : Option[Account
   let old = match previous { Some(old) if old.kind == current.kind => old; _ => return current }
   let former = match json::parse(old.payload) { Ok(value) => value; Err(_) => return current }
   let present = match json::parse(current.payload) { Ok(value) => value; Err(_) => return current }
-  let version = match present.get_i64("members_rev") { Some(version) => version; None => return current }
   let old_version = former.get_i64("members_rev").unwrap_or(-1L)
+  let version = match present.get_i64("members_rev") {
+    Some(version) => version
+    None => return if old_version >= 0L { old } else { current }
+  }
   if old_version > version { return old }
   let prior = if old_version == version { obj(former, "previous") } else { Some(former) }
   let reference = match prior {

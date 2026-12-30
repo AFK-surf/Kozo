@@ -75,7 +75,7 @@ fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
         fn(id) {
           case id {
             "ws_1" -> Ok(w.ws)
-            _ -> Error(Nil)
+            _ -> Error(share.NotFound)
           }
         },
         site,
@@ -130,8 +130,8 @@ pub fn a_share_is_a_token_for_a_path_test() {
     == Ok(made)
   let assert Error(share.Doc(service.NotFound)) =
     share.create(w.shares, w.ws, "ws_1", "Notes/Nope.md", "u1")
-  assert share.of_workspace(w.shares, "ws_1") == [made]
-  assert share.of_workspace(w.shares, "ws_2") == []
+  assert share.of_workspace(w.shares, "ws_1") == Ok([made])
+  assert share.of_workspace(w.shares, "ws_2") == Ok([])
   // Sharing wrote nothing into the document.
   assert w.ws.storage.read_all("Notes/Paper.md") == Ok(<<"# Paper\n":utf8>>)
 
@@ -558,14 +558,14 @@ pub fn a_prepared_share_locator_cannot_authorize_a_public_document_test() {
   let shares = store.shares(c)
   let candidate = Share(share.new_token(), "ws_1", "private.md", "usr_1", 0)
   assert share_locator.reserve_ordinary(c, candidate) == Ok(Nil)
-  assert shares.get(candidate.token) == Error(Nil)
+  assert shares.get(candidate.token) == Error(share.NotFound)
   let published = Share(..candidate, token: share.new_token())
-  assert shares.put(published) == Ok(published)
+  assert shares.add(published) == Ok(published)
   assert shares.get(published.token) == Ok(published)
-  assert shares.delete(published.token) == Ok(Nil)
-  assert store.locator(c, published.token) == Ok(published)
-  let assert Error(_) = shares.put(Share(..published, path: "replacement.md"))
-  assert shares.get(published.token) == Error(Nil)
+  assert shares.remove(published.workspace_id, published.token) == Ok(Nil)
+  let assert Error(_) = store.locator(c, published.token)
+  let assert Error(_) = shares.add(Share(..published, path: "replacement.md"))
+  assert shares.get(published.token) == Error(share.NotFound)
 }
 
 pub fn synchronized_share_reservation_binds_the_actual_token_to_its_operation_test() {
@@ -769,7 +769,7 @@ pub fn a_synchronized_share_stays_with_its_object_when_the_path_is_reused_test()
           ws.id,
           published.files(view, original_storage),
           fn(_) { Nil },
-          fn(_) { Nil },
+          fn(_) { Ok(Nil) },
         ),
       )
     })
@@ -813,7 +813,7 @@ pub fn missing_synchronized_tree_cannot_restore_an_ordinary_share_test() {
   let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
   let assert Ok(ws) = spaces.create(ctx, "Ordinary source")
   let storage = context.workspace_storage(services.storage, ws.id)
-  let docs = service.workspace(ws.id, storage, fn(_) { Nil }, fn(_) { Nil })
+  let docs = service.workspace(ws.id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
   let assert Ok(_) =
     service.write(
       docs,

@@ -366,7 +366,15 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     ApiCmd::DeleteWorkspace(ws) => [ApiEvent::WorkspaceDeleted(ws)]
     ApiCmd::UpdateMemberRole(ws, user, _) =>
     if s(v, "role") != "" { [ApiEvent::MemberRoleUpdated(ws, user, s(v, "role"))] } else { [ApiEvent::Offline(cmd)] }
-    ApiCmd::AcceptInvite(_) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::Joined(workspace_of(w)) })
+    ApiCmd::AcceptInvite(_) =>
+    match obj(v, "workspace") {
+      Some(w) =>
+      match w.get_str("sync_mode") {
+        Some(mode) if mode != "" => [ApiEvent::WorkspaceMode(s(w, "id"), mode), ApiEvent::Joined(workspace_of(w))]
+        _ => [ApiEvent::Joined(workspace_of(w))]
+      }
+      None => [ApiEvent::Offline(cmd)]
+    }
     ApiCmd::ListMembers(ws) => {
       let out : Array[Member] = []
       for m in items(v, "members") {

@@ -244,7 +244,7 @@ fn shared(req: In, services: Services, found: share.Route) -> Reply {
         ws_id,
         published.files(view, storage),
         fn(_) { Nil },
-        fn(_) { Nil },
+        fn(_) { Ok(Nil) },
       ),
     )
   }
@@ -757,7 +757,7 @@ fn identify_credential(
   case presented(req) {
     Nothing -> Ok(anonymous)
     Bearer(secret) ->
-      case tokens.authenticate_current(anonymous, secret) {
+      case tokens.authenticate(anonymous, secret) {
         Ok(#(user, token)) ->
           Ok(
             AuthContext(
@@ -767,13 +767,14 @@ fn identify_credential(
               token_scopes: token.scopes,
             ),
           )
-        Error(auth_problem.Unauthenticated(reason)) ->
+        Error(auth_problem.Unauthenticated(message)) ->
           Error(
-            Refusal(401, "unauthenticated", reason, [
+            Refusal(401, "unauthenticated", message, [
               #("www-authenticate", "Bearer"),
             ]),
           )
-        Error(p) -> Error(refusal(p))
+        // The storage could not say: the token may well be good.
+        Error(e) -> Error(refusal(e))
       }
     AccessCookie(token) ->
       case
@@ -1082,12 +1083,23 @@ fn logout(req: In, services: Services) -> Reply {
     Ok(secret) -> session.sign_out(services.control, secret)
     Error(_) -> Ok(None)
   }
-  case user {
-    Ok(Some(user_id)) ->
-      control.audit(services.control, tokens.event("auth.logout", user_id, []))
-    _ -> Nil
+  let done = fn() {
+    respond(200, json.object([#("ok", json.bool(True))])) |> clear_pair
   }
-  respond(200, json.object([#("ok", json.bool(True))])) |> clear_pair
+  case user {
+    Ok(Some(user_id)) -> {
+      control.audit(services.control, tokens.event("auth.logout", user_id, []))
+      done()
+    }
+    Ok(None) -> done()
+    // Still signed in, and told so: with its cookies the browser can ask
+    // again.
+    Error(e) -> {
+      let #(status, code, message) =
+        ops.failure_status(ops.from_problem(auth_problem.storage_problem(e)))
+      problem(status, code, message)
+    }
+  }
 }
 
 // ---------------------------------------------------------------- operations

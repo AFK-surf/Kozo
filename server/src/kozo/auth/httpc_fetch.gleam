@@ -5,22 +5,20 @@
 import gleam/http/request
 import gleam/http/response
 import gleam/httpc
+import gleam/result
 import gleam/string
 
 pub fn fetch(
   req: request.Request(String),
 ) -> Result(response.Response(String), String) {
-  httpc.configure()
-  |> httpc.timeout(15_000)
-  |> httpc.dispatch(req)
-  |> result_map_error
+  // `gleam_httpc` knows two of `httpc`'s errors and panics on the others,
+  // such as a connection that closes before the answer.
+  rescue(fn() {
+    httpc.configure() |> httpc.timeout(15_000) |> httpc.dispatch(req)
+  })
+  |> result.replace_error("the connection failed")
+  |> result.try(result.map_error(_, string.inspect))
 }
 
-fn result_map_error(
-  r: Result(response.Response(String), httpc.HttpError),
-) -> Result(response.Response(String), String) {
-  case r {
-    Ok(resp) -> Ok(resp)
-    Error(e) -> Error(string.inspect(e))
-  }
-}
+@external(erlang, "kozo_http_ffi", "rescue")
+fn rescue(work: fn() -> a) -> Result(a, String)

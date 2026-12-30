@@ -1451,7 +1451,7 @@ def scale_browser(top, work, env, workspace, workspace_name, manifest, corpus):
             phone("waitPhoto", digest=hashlib.sha256(original_png).hexdigest())
             ok(f"offline cold launch opened the first document and its original PNG in {time.monotonic() - start:.3f} s")
             start = time.monotonic()
-            phone("openTab", url=urls[0])
+            phone("openTab", url=urls[0], offline=True)
             phone("waitLine", text=f"# {titles[0]}")
             phone("openSearchResult", query="第09999篇藏在树叶后面", title=titles[1],
                   path=f"/w/{workspace}/{paths[1]}", seconds=115)

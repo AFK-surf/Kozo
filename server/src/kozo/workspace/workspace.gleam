@@ -10,7 +10,7 @@
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context.{type AuthContext, type Services}
@@ -183,11 +183,7 @@ pub fn list_mine_with_mode(
   ctx: AuthContext,
 ) -> Result(List(#(Workspace, Role, String)), Problem) {
   use user <- result.try(context.require_user(ctx))
-  use found <- result.try(users.read(ctx.store, user.id))
-  use user <- result.try(option.to_result(
-    found,
-    problem.Unauthenticated("no such user"),
-  ))
+  use user <- result.try(users.current(ctx.store, user.id))
   list.try_fold(user.workspace_ids, [], fn(found, ws_id) {
     case access.read_with_mode(ctx.store, ws_id) {
       Ok(#(ws, mode)) ->
@@ -200,6 +196,15 @@ pub fn list_mine_with_mode(
     }
   })
   |> result.map(list.reverse)
+}
+
+/// `None` for what is not there; a storage that cannot say so stays an error.
+fn there(found: Result(a, Problem)) -> Result(Option(a), Problem) {
+  case found {
+    Ok(it) -> Ok(Some(it))
+    Error(Missing(_)) -> Ok(None)
+    Error(e) -> Error(e)
+  }
 }
 
 pub fn get(
@@ -524,15 +529,15 @@ pub fn members(
   use _ <- result.try(access.check(ws, user.id, model.Member))
   use found <- result.map(
     list.try_map(ws.members, fn(member) {
-      use found <- result.try(users.read(ctx.store, member.user_id))
-      use user <- result.map(option.to_result(
-        found,
-        problem.Unavailable("workspace member profile is missing"),
-      ))
-      #(member, user)
+      use current <- result.try(there(users.get(ctx.store, member.user_id)))
+      case current, revision {
+        None, Some(_) ->
+          Error(problem.Unavailable("workspace member profile is missing"))
+        _, _ -> Ok(option.map(current, fn(user) { #(member, user) }))
+      }
     }),
   )
-  #(found, revision)
+  #(option.values(found), revision)
 }
 
 fn get_with_membership(ctx: AuthContext, ws_id: String, min: Role) {

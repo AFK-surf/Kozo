@@ -348,7 +348,7 @@ pub fn control_plane_and_documents_test() {
       key: "s3-" <> ws_record.id,
       storage: context.workspace_storage(root, ws_record.id),
       notify: fn(_) { Nil },
-      moved: fn(_) { Nil },
+      moved: fn(_) { Ok(Nil) },
       now_ms: fn() { 1_796_627_045_123 },
       index: service.no_index,
     )
@@ -422,7 +422,7 @@ pub fn folders_test() {
       key: "s3-folders-" <> int.to_string(unique_int()),
       storage: port.scoped(root, "workspaces/ws_folders"),
       notify: fn(_) { Nil },
-      moved: fn(_) { Nil },
+      moved: fn(_) { Ok(Nil) },
       now_ms: fn() { 1_796_627_045_123 },
       index: service.no_index,
     )

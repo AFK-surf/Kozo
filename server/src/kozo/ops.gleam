@@ -2307,7 +2307,7 @@ fn synced_docs(
     ws_id,
     published.files(view, originals),
     fn(_) { Nil },
-    fn(_) { Nil },
+    fn(_) { Ok(Nil) },
   )
 }
 
@@ -3649,8 +3649,13 @@ fn documents() -> List(Op) {
         use resolved <- with(access.resolve(ctx, ws_id, model.Member))
         case resolved {
           access.Ordinary(_) -> {
-            use all <- with(share_store.legacy_list(ctx.store, ws_id))
-            Ok(json.object([#("shares", json.array(all, share_json(ctx, _)))]))
+            case share.of_workspace(share_store.shares(ctx.store), ws_id) {
+              Ok(all) ->
+                Ok(
+                  json.object([#("shares", json.array(all, share_json(ctx, _)))]),
+                )
+              Error(e) -> Error(share_failure(e))
+            }
           }
           access.Synced(view) -> {
             use #(limit, cursor) <- arg(view_page_args(args))

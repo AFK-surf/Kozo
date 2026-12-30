@@ -332,16 +332,19 @@ pub fn retired_payload_cannot_alias_active_epoch_test() {
     <> "/.kozo/sync/"
     <> next.location.namespace
     <> "/"
-  let retired_bodies = prefix <> head.payload_path(old.epoch) <> "/body"
+  let retired_pages = prefix <> head.payload_path(old.epoch) <> "/pages"
+  let assert Ok([bucket, ..]) = root.list(retired_pages)
+  let assert Ok([page, ..]) = root.list(bucket.path)
+  let assert Ok(bytes) = root.read_all(page.path)
   let interrupted =
     port.Storage(..root, delete: fn(at) {
-      case at == retired_bodies {
+      case at == page.path {
         True -> Error(port.IoError("injected collection interruption"))
         False -> root.delete(at)
       }
     })
   engine.collect(interrupted, workspace, old.epoch) |> should.be_error
-  root.list(retired_bodies) |> should.equal(Ok([]))
+  root.read_all(page.path) |> should.equal(Ok(bytes))
   let assert Ok(removed) = engine.collect(root, workspace, old.epoch)
   assert removed > 0
   engine.collect(root, workspace, old.epoch) |> should.equal(Ok(0))

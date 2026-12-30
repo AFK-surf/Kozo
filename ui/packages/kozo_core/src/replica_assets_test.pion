@@ -146,6 +146,8 @@ test "sync asset cleanup queues only the selected revisions through existing int
   assert(must(cleanup_command(selected, selected.pending[0])) == "[\"purge\",[\"selected\",3],9]")
   let chosen = visible[0]
   let newer_target = must(purge_target(newer))
+  assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::Reading)
+  assert(selected.pending[0].awaiting_confirmation)
   selected.kept_n = selected.n
   let offline = engine.confirm_trash_purge(r.id, [chosen, newer_target])
   assert(offline[0] is SyncPurgeStatus::AwaitingConnection)
@@ -156,6 +158,12 @@ test "sync asset cleanup queues only the selected revisions through existing int
   assert(cleanup_command(selected, selected.pending[0]) is None)
   assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::Changed)
   selected.generation = chosen.generation
+  r.stored = false
+  r.changed = true
+  assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::AwaitingConnection)
+  assert(selected.pending[0].awaiting_confirmation)
+  r.stored = true
+  r.changed = false
   assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::Confirmed)
   let gone = must(remote_object(inventory_json("{\"kind\":\"purged\",\"object_id\":\"selected\"}")))
   engine.apply_purged_row(r, gone, c, None)

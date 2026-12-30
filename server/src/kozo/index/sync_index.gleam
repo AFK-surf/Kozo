@@ -432,7 +432,7 @@ fn read_doc(view: View, at: String) -> Result(service.Doc, String) {
       state.workspace(view).id,
       published.files(view, view.space),
       fn(_) { Nil },
-      fn(_) { Nil },
+      fn(_) { Ok(Nil) },
     )
   service.get(ws, at) |> result.map_error(string.inspect)
 }

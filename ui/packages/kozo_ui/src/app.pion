@@ -48,6 +48,7 @@ pub enum SheetKind {
   Move
   ///| Quick rename a document (filename only, same folder).
   RenameDoc
+  DocumentProperties
   ///| What can be done to the document `doc_target` (from the sidebar `…` button).
   DocActions
   ///| The token just issued: its secret, once.
@@ -98,6 +99,15 @@ pub enum AuthState {
 pub enum SignInWay {
   Ways
   Token
+}
+
+struct DocumentPropertiesTarget {
+  workspace : String
+  pane : Int
+  document_generation : Int
+  object : Option[(String, String, Int)]
+  title : String
+  tags : Array[String]
 }
 
 pub struct App {
@@ -287,6 +297,10 @@ pub struct App {
   ///| A sign-in that waits for that.
   after_out : signals::Ref[Option[() -> Unit]]
   // forms
+  properties_target : signals::Ref[Option[DocumentPropertiesTarget]]
+  pub properties_title : ui::Field
+  pub properties_tags : ui::Field
+  pub properties_error : signals::Signal[String]
   pub new_ws_name : ui::Field
   pub new_ws_offline : signals::Signal[Bool]
   pub token_name : ui::Field
@@ -457,6 +471,10 @@ pub fn App::new(
     creating_targets: Map::new(),
     leaving: signals::ref_new(false),
     after_out: signals::ref_new(None),
+    properties_target: signals::ref_new(None),
+    properties_title: ui::Field::new(),
+    properties_tags: ui::Field::new(),
+    properties_error: signals::signal(""),
     new_ws_name: ui::Field::new(),
     new_ws_offline: signals::signal(false),
     token_name: ui::Field::new(),
@@ -1273,6 +1291,12 @@ pub fn App::set_sheet(self : App, kind : SheetKind) -> Unit {
   self.trash_review.v = None
   self.active_sheet_req.v = 0
   self.picker_create_ctx.v = None
+  if self.sheet.untracked() == SheetKind::DocumentProperties && kind != SheetKind::DocumentProperties {
+    self.properties_target.v = None
+    self.properties_title.set("")
+    self.properties_tags.set("")
+    self.properties_error.set("")
+  }
   if kind == SheetKind::NoSheet {
     self.move_target.v = None
     self.sheet_object.v = None
@@ -1474,6 +1498,23 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
     SheetKind::NewWorkspace => {
       self.new_ws_name.set("")
       self.new_ws_offline.set(false)
+    }
+    SheetKind::DocumentProperties => {
+      let pane = self.active_untracked()
+      if pane.meta.untracked() is None { return }
+      let object = self.freeze_active_document()
+      if !self.active_document_matches(object) {
+        self.notice.set("The document changed. Reopen its properties to review it.")
+        return
+      }
+      let (title, tags) = document_properties(pane.doc)
+      self.properties_target.v = Some(DocumentPropertiesTarget::{
+        workspace: self.workspace.untracked(), pane: pane.index, document_generation: pane.doc_gen.v,
+        object, title, tags,
+      })
+      self.properties_title.set(title)
+      self.properties_tags.set(tags.join(", "))
+      self.properties_error.set("")
     }
     SheetKind::History => {
       match self.freeze_active_document() {
@@ -3176,6 +3217,7 @@ fn App::workspace_removed(self : App, ws : String) -> Unit {
   }
   self.workspaces.set(remaining)
   if self.workspace.untracked() == ws {
+    self.capture()
     self.set_sheet(SheetKind::NoSheet)
     self.clear_desk()
     if remaining.length() > 0 { self.switch_workspace(remaining[0].id) }
@@ -3189,6 +3231,49 @@ pub fn App::current_workspace(self : App) -> Option[kozo_core::Workspace] {
     }
   }
   None
+}
+
+fn document_properties(doc : kozo_core::EditDoc) -> (String, Array[String]) {
+  match doc.frontmatter {
+    Some(front) => (front.title.unwrap_or(""), front.tags)
+    None => ("", [])
+  }
+}
+
+pub fn App::save_document_properties(self : App) -> Unit {
+  if self.sheet.untracked() != SheetKind::DocumentProperties { return }
+  let target = match self.properties_target.v { Some(target) => target; None => return }
+  let pane = self.active_untracked()
+  if target.workspace != self.workspace.untracked() || target.pane != pane.index ||
+  target.document_generation != pane.doc_gen.v || !self.active_document_matches(target.object) {
+    self.properties_error.set("The document changed. Reopen its properties to review it.")
+    return
+  }
+
+  let title_input = self.properties_title.text()
+  let clean_title = kozo_core::trim(title_input)
+  let title = if title_input == target.title || clean_title == target.title { None } else { Some(clean_title) }
+  let tags_input = self.properties_tags.text()
+  let tags : Array[String] = []
+  for word in tags_input.split(",") {
+    let word = kozo_core::trim(word)
+    if word != "" { tags.push(word) }
+  }
+  let changed_tags = if tags_input == target.tags.join(", ") || tags == target.tags { None } else { Some(tags) }
+  let (actual_title, actual_tags) = document_properties(pane.doc)
+  if (title is Some(_) && actual_title != target.title) || (changed_tags is Some(_) && actual_tags != target.tags) {
+    self.properties_error.set("The properties changed. Reopen them before saving.")
+    return
+  }
+
+  match pane.doc.set_properties(title, changed_tags) {
+    Ok(_) => {
+      self.refresh_pane(pane)
+      self.keep()
+      self.set_sheet(SheetKind::NoSheet)
+    }
+    Err(message) => self.properties_error.set(message)
+  }
 }
 
 pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {

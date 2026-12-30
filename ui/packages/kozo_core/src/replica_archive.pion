@@ -1,5 +1,7 @@
 import "json"
 
+let archive_export_page_limit : Int = 64
+
 pub enum ArchiveScope {
   Document(String, Int)
   Recovery(String, Int)
@@ -22,6 +24,8 @@ struct WorkspaceRead {
   seen_media : Map[String, Bool]
   mut originals : Array[(String, Int64)]
   mut original_index : Int
+  mut zip_pending : Array[String]
+  mut zip_bytes : Int64
   mut index : Int
   mut part : Int
 }
@@ -36,9 +40,10 @@ fn archive_backup_format(selection : ArchiveScope) -> Bool {
 
 fn is_private_archive_draft(entry : Entry) -> Bool {
   if entry.entry_kind != "doc" { return false }
-  if entry.conflict || entry.sync_created || entry.archive_waiting != "" { return true }
-  if entry.pending.length() > 0 && entry.pending[0].kind == "import.wait" { return true }
-  if entry.body_present { entry.local_body != entry.base_body } else { entry.dirty || entry.pending_create }
+  if entry.conflict { return true }
+  if entry.published_path == "" &&
+  (entry.pending_create || entry.archive_waiting != "" || (entry.pending.length() > 0 && entry.pending[0].kind == "import.wait")) { return true }
+  if entry.body_present { entry.local_body != entry.base_body } else { entry.dirty }
 }
 
 fn archive_entry_in_scope(entry : Entry, kind : ArchiveRead) -> Bool {
@@ -79,7 +84,10 @@ fn Sync::workspace_read(self : Sync, ws : String, kind : ArchiveRead) -> Workspa
     }
   }
   let selected = if title_hits.length() > 0 { title_hits.extend(entries); title_hits } else { entries }
-  WorkspaceRead::{ ws, kind, entries: selected, seen_media: Map::new(), originals: [], original_index: 0, index: 0, part: 0 }
+  WorkspaceRead::{
+    ws, kind, entries: selected, seen_media: Map::new(), originals: [], original_index: 0,
+    zip_pending: [], zip_bytes: 0L, index: 0, part: 0,
+  }
 }
 
 pub fn Sync::request_archive_export(self : Sync, ws : String, selection : ArchiveScope) -> Unit {
@@ -96,6 +104,10 @@ fn Sync::check_archive_export(self : Sync, ws : String, selection : ArchiveScope
   }
   if replica.private_archive_only() {
     self.out.push(SyncOut::Say("Export unpublished drafts from Needs attention."))
+    return false
+  }
+  if replica.reason == "workspace_access_unconfirmed" || replica.reason == "workspace_missing_from_list" {
+    self.out.push(SyncOut::Say("Wait while workspace access is checked."))
     return false
   }
   true
@@ -143,23 +155,20 @@ fn Sync::begin_archive_export(self : Sync, ws : String, manifest : String, selec
         _ => ()
       }
     }
-    self.export_page(read, manifest, entries)
-  } else {
-    self.continue_view_read(read)
+    if self.queue_archive_entries(read, manifest, entries) { return }
   }
+  self.continue_view_read(read)
 }
 
 fn Sync::continue_view_read(self : Sync, read : WorkspaceRead) -> Unit {
-  if read.kind is ArchiveRead::Zip(_, selection) && !self.check_archive_export(read.ws, selection) { return }
-  if read.kind is ArchiveRead::Zip(manifest, selection) && archive_backup_format(selection) && read.original_index < read.originals.length() {
-    let entries : Array[String] = []
-    while read.original_index < read.originals.length() && entries.length() < 64 {
+  if read.kind is ArchiveRead::Zip(manifest, selection) {
+    if !self.check_archive_export(read.ws, selection) || self.flush_archive_entries(read, manifest, false) { return }
+    while read.original_index < read.originals.length() {
       let (hash, size) = read.originals[read.original_index]
-      entries.push("{\"path\":\{q(archive_original_path(hash))},\"asset\":{\"hash\":\{q(hash)},\"ext\":\"zip\",\"size\":\{size}}}")
       read.original_index += 1
+      let original = "{\"path\":\{q(archive_original_path(hash))},\"asset\":{\"hash\":\{q(hash)},\"ext\":\"zip\",\"size\":\{size}}}"
+      if self.queue_archive_entries(read, manifest, [original]) { return }
     }
-    self.export_page(read, manifest, entries)
-    return
   }
   while read.index < read.entries.length() {
     if read.kind is ArchiveRead::Search(search) && search.hits.length() == search_hit_page { break }
@@ -200,10 +209,11 @@ fn Sync::continue_view_read(self : Sync, read : WorkspaceRead) -> Unit {
   match read.kind {
     ArchiveRead::Search(search) => self.finish_replica_search(search)
     ArchiveRead::Zip(manifest, selection) => {
-      if selection is ArchiveScope::PrivateDrafts && read.part == 1 {
+      if selection is ArchiveScope::PrivateDrafts && read.part == 0 && read.zip_pending.length() == 1 {
         self.out.push(SyncOut::Say("No unpublished drafts or original imports are available on this device."))
         return
       }
+      if self.flush_archive_entries(read, manifest, true) { return }
       let backup = archive_backup_format(selection)
       self.host("zip_save", self.scope_args(read.ws) + ",\"manifest\":\{q(manifest)},\"parts\":\{read.part},\"backup\":\{backup}", SyncHostWait::ZipSave(read.ws))
     }
@@ -266,18 +276,14 @@ fn Sync::consume_archive_entry(self : Sync, read : WorkspaceRead, entry : Entry)
     ArchiveRead::Zip(manifest, ArchiveScope::Backup) if entry.entry_kind == "asset" => {
       let entries : Array[String] = []
       self.archive_add_original(read, entry.path, entries)
-      if entries.length() == 0 { return false }
-      self.export_page(read, manifest, entries)
-      true
+      self.queue_archive_entries(read, manifest, entries)
     }
     ArchiveRead::Zip(manifest, ArchiveScope::PrivateDrafts) => {
       if !is_private_archive_draft(entry) { return false }
       self.export_private_draft(read, manifest, entry)
-      true
     }
     ArchiveRead::Zip(manifest, selection) => {
       self.export_entry(read, manifest, selection, entry)
-      true
     }
   }
 }
@@ -420,7 +426,7 @@ fn archive_backup_record(entry : Entry) -> String {
   "\"pending\":[\{pending.join(",")}],\"assets\":[\{assets.join(",")}]}"
 }
 
-fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : String, entry : Entry) -> Unit {
+fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : String, entry : Entry) -> Bool {
   let sources : Array[String] = []
   let entries : Array[String] = []
   let seen : Map[String, Bool] = Map::new()
@@ -435,10 +441,10 @@ fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : Stri
   let record = "{\"path\":\{q(entry.path)},\"kind\":\"doc\",\"title\":\{q(entry.title)},\"trashed\":\{entry.trashed}," +
   "\"private\":true,\"base_body\":\"\",\"local_body\":\{q(entry.local_body)},\"pending\":[],\"assets\":[\{sources.join(",")}]}"
   entries.push(archive_text("kozo-backup/records/\{read.index}.json", record))
-  self.export_page(read, manifest, entries)
+  self.queue_archive_entries(read, manifest, entries)
 }
 
-fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, selection : ArchiveScope, entry : Entry) -> Unit {
+fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, selection : ArchiveScope, entry : Entry) -> Bool {
   let entries : Array[String] = []
   let backup = selection is ArchiveScope::Backup
   let recovery = selection is ArchiveScope::Recovery(_, _)
@@ -449,7 +455,7 @@ fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, sele
     let path = if recovery { base_of(entry.path) } else { entry.path }
     if archive_backup_path(path) || archive_trash_path(path) || !archive_path_valid(path) {
       self.out.push(SyncOut::Say("This path is reserved in the archive: " + path))
-      return
+      return true
     }
     if entry.entry_kind == "doc" {
       entries.push(archive_text(path, entry.local_body))
@@ -468,7 +474,7 @@ fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, sele
   for reference in references {
     self.archive_add_original(read, archive_link_file(reference), entries)
   }
-  self.export_page(read, manifest, entries)
+  self.queue_archive_entries(read, manifest, entries)
 }
 
 fn Sync::archive_add_original(self : Sync, read : WorkspaceRead, source : String, entries : Array[String]) -> Unit {
@@ -482,9 +488,41 @@ fn Sync::archive_add_original(self : Sync, read : WorkspaceRead, source : String
   }
 }
 
-fn Sync::export_page(self : Sync, read : WorkspaceRead, manifest : String, entries : Array[String]) -> Unit {
-  let args = self.scope_args(read.ws) + ",\"manifest\":\{q(manifest)},\"part\":\{read.part},\"entries\":[\{entries.join(",")}]"
+fn Sync::queue_archive_entries(self : Sync, read : WorkspaceRead, manifest : String, entries : Array[String]) -> Bool {
+  for entry in entries {
+    read.zip_pending.push(entry)
+    read.zip_bytes += archive_encoded_entry_bytes(entry)
+  }
+  self.flush_archive_entries(read, manifest, false)
+}
+
+fn archive_encoded_entry_bytes(entry : String) -> Int64 {
+  // Pion String length is the UTF-8 byte length. Reserve the row's separator.
+  entry.length().to_int64() + 1L
+}
+
+///| A single oversized entry is allowed to fill its own host request.
+fn Sync::flush_archive_entries(self : Sync, read : WorkspaceRead, manifest : String, final : Bool) -> Bool {
+  let pending = read.zip_pending
+  if pending.length() == 0 ||
+  (!final && pending.length() < archive_export_page_limit && read.zip_bytes < replica_stage_body_budget) {
+    return false
+  }
+  let page : Array[String] = []
+  let mut bytes = 0L
+  for entry in pending {
+    let size = archive_encoded_entry_bytes(entry)
+    if page.length() == archive_export_page_limit || (page.length() > 0 && bytes + size > replica_stage_body_budget) { break }
+    page.push(entry)
+    bytes += size
+  }
+  let remaining : Array[String] = []
+  for i in page.length()..<pending.length() { remaining.push(pending[i]) }
+  read.zip_pending = remaining
+  read.zip_bytes -= bytes
+  let args = self.scope_args(read.ws) + ",\"manifest\":\{q(manifest)},\"part\":\{read.part},\"entries\":[\{page.join(",")}]"
   self.host("zip_add", args, SyncHostWait::ZipAdd(read))
+  true
 }
 
 struct ArchiveTarget {

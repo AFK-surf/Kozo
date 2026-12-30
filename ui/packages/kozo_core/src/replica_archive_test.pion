@@ -54,16 +54,25 @@ fn archive_paths(selected : ArchiveScope, extra_originals~ : Bool = false, pendi
     engine.index_local(other, other.path)
   }
   if selected is ArchiveScope::PrivateDrafts {
+    must(engine.replicas.get(archive_ws)).reason = "workspace_access_lost"
     secret.local_body += "\n![retained](\{archive_image})\n"
     let edited = archive_fixture_entry(engine, "Edited.md", "edited", "doc", "A previous shared baseline.\n")
     edited.local_body = "\u{feff}# Only the new words\r\n"
     let renamed = archive_fixture_entry(engine, "Renamed.md", "renamed", "doc", "A formerly shared original.\n")
+    renamed.sync_created = true
+    renamed.published_path = "Shared-before-move.md"
     renamed.dirty = true
     let saved = renamed.stored(archive_owner)
     cold.set(saved.key, saved)
     renamed.body_present = false
     renamed.local_body = ""
     renamed.base_body = ""
+    let published = archive_fixture_entry(engine, "Published.md", "published", "doc", "Already published local creation.\n")
+    published.sync_created = true
+    published.published_path = published.path
+    let created = archive_fixture_entry(engine, "Local creation.md", "creation", "doc", "# Not yet published\n")
+    created.sync_created = true
+    created.pending_create = true
     let imported = archive_fixture_entry(engine, "New.md", "imported", "doc", "# Locally imported\n")
     imported.archive_waiting = "original_one"
   }
@@ -186,7 +195,7 @@ test "archive ZIP backup streams a pending original only once and hides it from 
 test "archive ZIP private drafts exclude unchanged shared bytes and keep only their direct source data" {
   let paths = archive_paths(ArchiveScope::PrivateDrafts, extra_originals=true, pending_zip=true)
   let names = paths.keys()
-  assert(names.length() == 6)
+  assert(names.length() == 7)
   assert(paths.contains("kozo-backup/manifest.json") && paths.contains(archive_original_path(archive_hash)) && paths.contains(archive_image))
   let drafts : Map[String, String] = Map::new()
   for name in names {
@@ -197,8 +206,109 @@ test "archive ZIP private drafts exclude unchanged shared bytes and keep only th
     }
   }
   assert(drafts.get("Edited.md") == Some("\u{feff}# Only the new words\r\n"))
+  assert(drafts.get("Local creation.md") == Some("# Not yet published\n"))
   assert(drafts.get("New.md") == Some("# Locally imported\n"))
   assert(drafts.get("private.md") == Some("Unshared draft\n\n![retained](\{archive_image})\n"))
+}
+
+test "archive ZIP exports 10000 cold documents in bounded pages with one oversized entry alone" {
+  let engine = new_archive_test_sync()
+  let source : Map[String, StoredDoc] = Map::new()
+  let seen : Map[String, Bool] = Map::new()
+  let oversized = StringBuilder::new()
+  assert(archive_encoded_entry_bytes(q("树🌳")) == 10L)
+  for i in 0..<(replica_stage_body_budget.to_int() / 7 + 400) {
+    ignore(i)
+    oversized.write_string("树🌳")
+  }
+  let large = oversized.to_string()
+  for id in 0..<10000 {
+    let path = "draft-\{id}.md"
+    let text = if id == 45 { large } else { "\u{feff}# Draft \{id}\r\n" }
+    let entry = archive_fixture_entry(engine, path, "export_\{id}", "doc", text)
+    let stored = entry.stored(archive_owner)
+    source.set(stored.key, stored)
+    entry.body_present = false
+    entry.local_body = ""
+    entry.base_body = ""
+  }
+  let mut reads = 0
+  let mut pages = 0
+  let mut long_pages = 0
+  let mut saved = false
+  engine.begin_archive_export(archive_ws, "export:scale", ArchiveScope::Library)
+  while !saved {
+    let actions = engine.take_out()
+    assert(actions.length() > 0)
+    for action in actions {
+      match action {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => {
+          let record = must(source.get(key))
+          assert(record.seq == seq)
+          engine.store_said(LocalEvent::At(key, seq, Some(record)))
+          reads += 1
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+          let payload = archive_fixture_json("{\"test\":0\{args}}")
+          let rows = items(payload, "entries")
+          assert(n(payload, "part") == pages && rows.length() > 0 && rows.length() <= archive_export_page_limit)
+          if args.to_bytes().length().to_int64() > replica_stage_body_budget + 256L {
+            assert(rows.length() == 1 && s(rows[0], "path") == "draft-45.md")
+            long_pages += 1
+          }
+          for row in rows {
+            let path = s(row, "path")
+            assert(!seen.contains(path))
+            let name = path.slice(6, path.length() - 3)
+            let expected = if name == "45" { large } else { "\u{feff}# Draft \{name}\r\n" }
+            assert(s(row, "text") == expected)
+            seen.set(path, true)
+          }
+          pages += 1
+          archive_answer(engine, id, "zip_add", ",\"next_part\":\{pages}")
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_save", args))) => {
+          assert(n(archive_fixture_json("{\"test\":0\{args}}"), "parts") == pages)
+          archive_answer(engine, id, "zip_save", "")
+          saved = true
+        }
+        SyncOut::Say(message) => panic(message)
+        _ => ()
+      }
+    }
+  }
+  assert(reads == 10000 && seen.keys().length() == 10000 && pages == 158 && long_pages == 1)
+}
+
+test "archive ZIP blocks ordinary starts and discards in-progress exports after workspace access loss" {
+  let engine = new_archive_test_sync()
+  ignore(archive_fixture_entry(engine, "Shared.md", "public_doc", "doc", "# Shared body\n"))
+  let replica = must(engine.replicas.get(archive_ws))
+  engine.request_archive_export(archive_ws, ArchiveScope::Library)
+  let wait = engine.take_out()
+  let begin = match wait[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_begin", _))) => id
+    _ => panic("the archive should start before access changes")
+  }
+  replica.reason = "workspace_access_unconfirmed"
+  archive_answer(engine, begin, "zip_begin", ",\"manifest\":\"export:late\"")
+  replica.reason = "workspace_access_lost"
+  engine.request_archive_export(archive_ws, ArchiveScope::Document("public_doc", 1))
+  let refused = engine.take_out()
+  assert(refused.length() == 2)
+  for out in refused { assert(out is SyncOut::Say(_)) }
+
+  replica.reason = ""
+  engine.begin_archive_export(archive_ws, "export:before-loss", ArchiveScope::Library)
+  let output = engine.take_out()
+  let add = match output[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", _))) => id
+    _ => panic("the archive should stage the original page")
+  }
+  replica.replacement = "replacement_ws"
+  archive_answer(engine, add, "zip_add", ",\"next_part\":1")
+  let stopped = engine.take_out()
+  assert(stopped.length() == 1 && stopped[0] is SyncOut::Say(_))
 }
 
 test "archive ZIP fixed cold search reads one exact record without retaining its body" {

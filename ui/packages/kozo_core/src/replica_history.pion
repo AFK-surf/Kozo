@@ -371,8 +371,8 @@ fn Sync::history_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, status
   true
 }
 
-fn Sync::history_verified(self : Sync, ws : String, reply : json::Json) -> Unit {
-  let r = match self.replicas.get(ws) { Some(r) if r.flight == n(reply, "store") => r; _ => return }
+fn Sync::history_verified(self : Sync, ws : String, id : Int, reply : json::Json) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) if r.flight == id => r; _ => return }
   let job = match self.history_state.queries.get(ws) { Some(job) if job.phase == HistoryPhase::Verify => job; _ => return }
   r.flight = 0
   if !self.host_scope(ws, reply) || !b(reply, "ok") {
@@ -382,8 +382,8 @@ fn Sync::history_verified(self : Sync, ws : String, reply : json::Json) -> Unit 
   self.history_fetch_next(r, job)
 }
 
-fn Sync::history_body(self : Sync, ws : String, reply : json::Json) -> Unit {
-  let r = match self.replicas.get(ws) { Some(r) if r.flight == n(reply, "store") => r; _ => return }
+fn Sync::history_body(self : Sync, ws : String, id : Int, reply : json::Json) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) if r.flight == id => r; _ => return }
   let job = match self.history_state.queries.get(ws) { Some(job) if job.phase == HistoryPhase::Fetch => job; _ => return }
   r.flight = 0
   match reply.get_str("text") {

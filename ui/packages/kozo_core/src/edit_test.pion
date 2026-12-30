@@ -573,9 +573,9 @@ test "set_field byte-range replace/insert/CRLF and has_inline_mark" {
   debug_assert(r2 == "---\ntitle: Hi\nfont: mono\n---\n\n", "insert font before ---")
   // CRLF frontmatter replace and insert
   let r3 = set_field("---\r\ntitle: Hi\r\nfont: sans\r\n---\r\n\r\n", "font", "serif")
-  debug_assert(r3 == "---\r\ntitle: Hi\r\nfont: serif\n---\r\n\r\n", "replace existing font CRLF")
+  debug_assert(r3 == "---\r\ntitle: Hi\r\nfont: serif\r\n---\r\n\r\n", "replace existing font CRLF")
   let r4 = set_field("---\r\ntitle: Hi\r\n---\r\n", "font", "mono")
-  debug_assert(r4 == "---\r\ntitle: Hi\r\nfont: mono\n---\r\n", "insert font CRLF")
+  debug_assert(r4 == "---\r\ntitle: Hi\r\nfont: mono\r\n---\r\n", "insert font CRLF")
   // EditDoc::set_font preserves id/title/tags without reparsing
   let doc = EditDoc::open("---\nid: d1\ntitle: Note\ntags: [a, b]\n---\n\nHello\n")
   doc.set_font(FontPreset::Serif)

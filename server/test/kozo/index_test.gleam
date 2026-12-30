@@ -713,7 +713,7 @@ fn race(run: fn(Race) -> Nil) -> Nil {
   let assert Ok(_) = files.write_atomic("a.md", <<"old words\n":utf8>>)
   let writer =
     service.Workspace(
-      ..service.workspace(api.ws_id, files, fn(_) { Nil }, fn(_) { Nil }),
+      ..service.workspace(api.ws_id, files, fn(_) { Nil }, fn(_) { Ok(Nil) }),
       index: index.indexer(idx, api.ws_id),
     )
   let build = fn(times, hook) {
@@ -724,7 +724,7 @@ fn race(run: fn(Race) -> Nil) -> Nil {
         api.ws_id,
         on_read(files, "a.md", fire, hook),
         fn(_) { Nil },
-        fn(_) { Nil },
+        fn(_) { Ok(Nil) },
       )
     reconcile.run(idx, ws)
   }
@@ -859,7 +859,7 @@ pub fn a_build_does_not_drop_a_document_restored_meanwhile_test() {
         wait_until(fn() { stamp() != before }, 300)
       }),
       fn(_) { Nil },
-      fn(_) { Nil },
+      fn(_) { Ok(Nil) },
     )
   let assert Ok(_) = reconcile.run(r.idx, ws)
   let #(status, answer) = r.api.rest(Get, "/search?q=kept", None)
@@ -900,7 +900,7 @@ pub fn a_build_takes_over_a_hash_its_sets_do_not_list_test() {
   let assert Ok(_) =
     reconcile.run(
       r.idx,
-      service.workspace(r.api.ws_id, r.files, fn(_) { Nil }, fn(_) { Nil }),
+      service.workspace(r.api.ws_id, r.files, fn(_) { Nil }, fn(_) { Ok(Nil) }),
     )
   let #(_, answer) = r.api.rest(Get, "/search?q=fresh", None)
   assert paths(answer, "hits") == ["orphan.md"]
@@ -973,6 +973,31 @@ pub fn flushdb_rebuild_and_orphans_test() {
   assert status == 409
   let assert Ok(_) = redis.command(idx.client, ["DEL", lock])
   Nil
+}
+
+/// The commands of two replicas interleaved: a document and a folder that are
+/// gone are left in their folder's own set, not in the workspace's.
+pub fn a_ghost_in_a_folder_alone_is_removed_test() {
+  use api <- with_redis("redisearch")
+  let assert Some(idx) = api.index
+  seed(api)
+  wait_ready(api, api.ws_id)
+  let id = api.ws_id
+  let assert Ok(_) =
+    redis.pipeline(idx.client, [
+      ["ZADD", index.docs_key(id, ""), "0", "gone.md"],
+      ["ZADD", index.docs_key(id, "notes"), "0", "notes/gone.md"],
+      ["ZADD", index.dirs_key(id, "notes"), "0", "notes/gone"],
+    ])
+  let #(_, answer) = api.rest(Get, "/docs?folder=notes&recursive=false", None)
+  assert list.contains(paths(answer, "docs"), "notes/gone.md")
+  let #(status, answer) = api.rest(Post, "/index/rebuild", None)
+  assert status == 200
+  assert string.contains(answer, "\"removed\":3")
+  let #(_, answer) = api.rest(Get, "/docs?recursive=false", None)
+  assert paths(answer, "docs") == ["quick-brown-fox.md"]
+  let #(_, answer) = api.rest(Get, "/docs?folder=notes&recursive=false", None)
+  assert !string.contains(answer, "gone")
 }
 
 pub fn assets_in_use_come_from_the_index_test() {
@@ -1073,7 +1098,8 @@ pub fn reconcile_races_with_writes_test() {
   seed(api)
   wait_ready(api, api.ws_id)
   let files = context.workspace_storage(api.root, api.ws_id)
-  let plain = service.workspace(api.ws_id, files, fn(_) { Nil }, fn(_) { Nil })
+  let plain =
+    service.workspace(api.ws_id, files, fn(_) { Nil }, fn(_) { Ok(Nil) })
   // Not indexed yet: the rebuild will read it, and it vanishes right then.
   let assert Ok(_) = files.write_atomic("vanish.md", <<"# Vanish\n":utf8>>)
   let once = process.new_subject()
@@ -1164,7 +1190,7 @@ pub fn failed_builds_cool_down_test() {
       api.ws_id,
       context.workspace_storage(api.root, api.ws_id),
       fn(_) { Nil },
-      fn(_) { Nil },
+      fn(_) { Ok(Nil) },
     )
   let slow = index.Index(..idx, reconcile_ms: 3_600_000)
   let assert Ok(None) = reconcile.run_periodic(slow, ws)
@@ -1199,7 +1225,7 @@ pub fn deleted_workspaces_leave_redis_test() {
     redis_mock.keys(mock) |> list.filter(string.contains(_, api.other_ws))
   }
   assert theirs() != []
-  reconcile.sweep(idx, fn(_) { Error(Nil) })
+  reconcile.sweep(idx, fn(_) { Ok(None) })
   assert theirs() == []
 }
 

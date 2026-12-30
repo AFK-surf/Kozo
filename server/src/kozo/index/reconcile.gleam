@@ -47,6 +47,7 @@ import kozo/doc/service.{type Workspace}
 import kozo/index/index.{type Index}
 import kozo/index/redis
 import kozo/index/sync_index
+import kozo/storage/port
 import kozo/sync/state.{type View}
 
 pub type Outcome {
@@ -393,8 +394,21 @@ fn reconcile(
   // What the index holds is read first, the storage after: whatever is
   // created in between is in the storage's listing or written by its own
   // request, never taken for a ghost.
-  use indexed_docs <- result.try(members(index, index.all_docs_key(id)))
-  use indexed_dirs <- result.try(members(index, index.all_dirs_key(id)))
+  use all_docs <- result.try(members(index, index.all_docs_key(id)))
+  use all_dirs <- result.try(members(index, index.all_dirs_key(id)))
+  // Each folder's own sets too: the commands of two replicas may interleave,
+  // leaving a path in its folder's set and not in the workspace's.
+  let every = ["", ..all_dirs]
+  use in_folders <- result.try(members_of(
+    index,
+    list.map(every, index.docs_key(id, _)),
+  ))
+  use below_folders <- result.try(members_of(
+    index,
+    list.map(every, index.dirs_key(id, _)),
+  ))
+  let indexed_docs = union(all_docs, in_folders)
+  let indexed_dirs = union(all_dirs, below_folders)
   // What each indexed document's hash says (its size, mtime and `stamp`),
   // once, before the storage is listed: what is unchanged is not read
   // again, and a ghost is removed or a document written only if nobody
@@ -442,20 +456,22 @@ fn reconcile(
   use #(refused, vanished) <- result.try(
     list.sized_chunk(stale, 50)
     |> list.try_fold(#(0, set.new()), fn(acc, part) {
-      let read_back =
-        list.map(part, fn(entry) {
+      use read_back <- result.try(
+        list.try_map(part, fn(entry) {
           let #(e, seen) = entry
-          #(e, seen, read(ws, e))
-        })
+          use doc <- result.map(read(ws, e))
+          #(e, seen, doc)
+        }),
+      )
       let groups =
         list.map(read_back, fn(r) {
           case r {
-            #(e, seen, Ok(doc)) -> #(
+            #(e, seen, Some(doc)) -> #(
               e.path,
               index.reindex_commands(id, doc, seen),
             )
             // Gone since the listing: dropped, never indexed empty.
-            #(e, seen, Error(_)) -> #(
+            #(e, seen, None) -> #(
               e.path,
               index.drop_if_commands(id, e.path, seen),
             )
@@ -464,7 +480,7 @@ fn reconcile(
       let gone =
         list.fold(read_back, acc.1, fn(gone, r) {
           case r {
-            #(e, _, Error(_)) -> set.insert(gone, e.path)
+            #(e, _, None) -> set.insert(gone, e.path)
             _ -> gone
           }
         })
@@ -583,43 +599,79 @@ fn finish(
   }
 }
 
-/// The document as it is in the storage: `Error` when it is gone.  One that
-/// is not text (or too large) is still listed, by its name.
-fn read(ws: Workspace, entry: service.Entry) -> Result(service.Doc, Nil) {
+/// The document as it is in the storage: `None` when it is gone.  One that
+/// is not text (or too large, or not for us to read) is still listed, by its
+/// name.  A storage that does not answer ends the pass: kept by its name
+/// alone, the document would look indexed (same size and time) to every
+/// later pass.
+fn read(
+  ws: Workspace,
+  entry: service.Entry,
+) -> Result(Option(service.Doc), ReconcileError) {
   case service.get(ws, entry.path) {
-    Ok(doc) -> Ok(doc)
-    Error(service.NotFound) -> Error(Nil)
+    Ok(doc) -> Ok(Some(doc))
+    Error(service.NotFound) -> Ok(None)
+    Error(service.Storage(port.ConnectionFailed(_) as e))
+    | Error(service.Storage(port.IoError(_) as e))
+    | Error(service.Storage(port.HostKeyMismatch(..) as e)) ->
+      Error(Failed("storage: " <> string.inspect(e)))
     Error(_) ->
       Ok(
-        service.Doc(
-          path: entry.path,
-          content: "",
-          rev: "",
-          size: entry.size,
-          mtime_ms: entry.mtime_ms,
-          title: path.stem(entry.path),
-          font: None,
-          tags: [],
-          assets: [],
+        Some(
+          service.Doc(
+            path: entry.path,
+            content: "",
+            rev: "",
+            size: entry.size,
+            mtime_ms: entry.mtime_ms,
+            title: path.stem(entry.path),
+            font: None,
+            tags: [],
+            assets: [],
+          ),
         ),
       )
   }
 }
 
 fn members(index: Index, key: String) -> Result(List(String), ReconcileError) {
-  case redis.command(index.client, ["ZRANGEBYLEX", key, "-", "+"]) {
-    Ok(redis.Array(items)) ->
-      Ok(
-        list.filter_map(items, fn(i) { redis.text(i) |> option.to_result(Nil) }),
-      )
-    Ok(_) -> Ok([])
-    Error(why) -> Error(Failed(why))
-  }
+  members_of(index, [key])
 }
 
-/// Reconcile every indexed workspace every `index.reconcile_ms` (0: never),
-/// in a process of its own.  `workspace` gives a workspace's documents, or
-/// `Error` for one that no longer exists: its keys are removed.
+/// The members of all the sorted sets `keys`.
+fn members_of(
+  index: Index,
+  keys: List(String),
+) -> Result(List(String), ReconcileError) {
+  list.sized_chunk(keys, chunk)
+  |> list.try_map(fn(part) {
+    redis.pipeline(
+      index.client,
+      list.map(part, fn(key) { ["ZRANGEBYLEX", key, "-", "+"] }),
+    )
+    |> result.map_error(Failed)
+    |> result.map(
+      list.flat_map(_, fn(reply) {
+        case reply {
+          redis.Array(items) ->
+            list.filter_map(items, fn(i) {
+              redis.text(i) |> option.to_result(Nil)
+            })
+          _ -> []
+        }
+      }),
+    )
+  })
+  |> result.map(list.flatten)
+}
+
+fn union(a: List(String), b: List(String)) -> List(String) {
+  set.to_list(set.union(set.from_list(a), set.from_list(b)))
+}
+
+/// Visit every indexed workspace every `index.reconcile_ms` (0: never).
+/// The caller advances a synchronized index or reconciles ordinary files,
+/// and only purges a workspace when its absence is confirmed.
 pub fn start_periodic(index: Index, run: fn(String) -> Nil) -> Nil {
   case index.reconcile_ms > 0 {
     False -> Nil
@@ -639,18 +691,19 @@ fn periodic(index: Index, run: fn(String) -> Nil) {
 /// One pass of the ordinary-file periodic reconciliation.
 pub fn sweep(
   index: Index,
-  workspace: fn(String) -> Result(Workspace, Nil),
+  workspace: fn(String) -> Result(Option(Workspace), Nil),
 ) -> Nil {
   each_workspace(index, fn(id) {
     case workspace(id) {
-      Ok(ws) -> {
+      Ok(Some(ws)) -> {
         let _ = run_periodic(index, ws)
         Nil
       }
-      Error(_) -> {
+      Ok(None) -> {
         let _ = index.purge(index, id)
         Nil
       }
+      Error(_) -> Nil
     }
   })
 }

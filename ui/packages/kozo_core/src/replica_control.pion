@@ -9,6 +9,7 @@ struct AccountCall {
   cmd : ApiCmd
   intent : Int64
   checking_token : Bool
+  checking_access : Bool
 }
 
 fn Sync::account_replica(self : Sync, ws : String) -> Option[WorkspaceReplica] {
@@ -82,10 +83,13 @@ fn Sync::read_account(self : Sync, cmd : ApiCmd, ws : String) -> Unit {
   self.send_account(r, request, request.route(), 0L, false)
 }
 
-fn Sync::send_account(self : Sync, r : WorkspaceReplica, cmd : ApiCmd, route : Route, intent : Int64, checking_token : Bool) -> Unit {
+fn Sync::send_account(
+  self : Sync, r : WorkspaceReplica, cmd : ApiCmd, route : Route, intent : Int64, checking_token : Bool,
+  checking_access~ : Bool = false,
+) -> Unit {
   let k = self.number()
   if intent > 0L { r.flight = k }
-  self.account_calls.set(k, AccountCall::{ ws: r.id, cmd, intent, checking_token })
+  self.account_calls.set(k, AccountCall::{ ws: r.id, cmd, intent, checking_token, checking_access })
   self.out.push(SyncOut::Send(ApiCmd::Scoped(self.account_scope(r), ApiCmd::AccountCall(k, cmd, route))))
 }
 
@@ -96,6 +100,48 @@ fn Sync::request_workspace_access(self : Sync) -> Unit {
   match self.account_replica("") {
     Some(r) => self.send_account(r, ApiCmd::ListWorkspaces, ApiCmd::ListWorkspaces.route(), 0L, false)
     None => ()
+  }
+}
+
+fn Sync::verify_workspace_access(self : Sync, r : WorkspaceReplica) -> Unit {
+  if !self.online || self.unlocked == "" || r.server_id == "" { return }
+  for k in self.account_calls.keys() {
+    if self.account_calls.get(k) is Some(call) && call.ws == r.id && call.checking_access { return }
+  }
+  let cmd = ApiCmd::GetWorkspace(r.server_id)
+  self.send_account(r, cmd, cmd.route(), 0L, false, checking_access=true)
+}
+
+fn Sync::workspace_access_reply(self : Sync, r : WorkspaceReplica, status : Int, body : String) -> Unit {
+  if status == 404 || status == 403 {
+    if r.reason == "workspace_missing_from_list" {
+      self.deny_workspace_access(r)
+      self.publish_verified_list()
+    }
+    return
+  }
+  if status != 200 { return }
+  let v = match json::parse(body) { Ok(v) => v; Err(_) => return }
+  let workspace = match obj(v, "workspace") { Some(value) => value; None => return }
+  let role = s(workspace, "role")
+  if s(workspace, "id") != r.server_id || s(workspace, "sync_mode") != "sync_v1" ||
+  (role != "owner" && role != "admin" && role != "member") { return }
+  r.reason = ""
+  r.pull = true
+  r.retry_at = 0L
+  r.queried = false
+  r.changed = true
+  self.publish_verified_list()
+}
+
+fn Sync::publish_verified_list(self : Sync) -> Unit {
+  match self.replicas.get(account_space_id) {
+    Some(account) if account.account_summaries.get("workspace.list") is Some(summary) =>
+    match summary.event("") {
+      Some(event) => self.emit_account_event(account, event)
+      None => ()
+    }
+    _ => ()
   }
 }
 
@@ -150,6 +196,22 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
   self.account_calls.remove(k)
   let r = match self.replicas.get(call.ws) { Some(r) => r; None => return }
   if self.unlocked == "" { return }
+  if call.checking_access {
+    if r.reason == "workspace_access_lost" || r.reason == "workspace_access_unconfirmed" || r.reason == "workspace_missing_from_list" {
+      self.workspace_access_reply(r, status, body)
+    }
+    return
+  }
+  if status == 404 && r.server_id != "" && r.reason != "workspace_access_lost" {
+    if call.intent > 0L && r.flight != k { return }
+    self.suspend_workspace_access(r, "workspace_access_unconfirmed")
+    self.request_workspace_access()
+    if call.intent == 0L { return }
+    // The HTTP response settles this account operation, while its saved
+    // input stays available until the account has checked the workspace.
+    r.flight = k
+  }
+  if r.reason == "workspace_access_lost" { return }
   if call.intent == 0L {
     if status == 403 {
       r.account_summaries.remove(call.cmd.name())
@@ -159,14 +221,23 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
     }
     match account_snapshot(call.cmd, status, body, self.now) {
       Some(summary) => {
-        let cached = if call.cmd is ApiCmd::ListMembers(_) {
-          account_members_snapshot(summary, r.account_summaries.get(summary.kind))
-        } else { summary }
-        r.account_summaries.set(cached.kind, cached)
-        r.changed = true
-        for event in decode_answer(call.cmd, status, body) {
-          if event is ApiEvent::Workspaces(workspaces) { self.confirm_workspace_access(workspaces) }
-          self.emit_account_event(r, event)
+        let previous = r.account_summaries.get(summary.kind)
+        let roster = call.cmd is ApiCmd::ListMembers(_)
+        let cached = if roster { account_members_snapshot(summary, previous) } else { summary }
+        if !(previous is Some(old) && cached.at == old.at && cached.payload == old.payload) {
+          r.account_summaries.set(cached.kind, cached)
+          r.changed = true
+        }
+        if roster {
+          match cached.event(r.id) {
+            Some(event) => self.emit_account_event(r, event)
+            None => ()
+          }
+        } else {
+          for event in decode_answer(call.cmd, status, body) {
+            if event is ApiEvent::Workspaces(workspaces) { self.confirm_workspace_access(workspaces) }
+            self.emit_account_event(r, event)
+          }
         }
       }
       None => if !r.account_summaries.contains(call.cmd.name()) {
@@ -227,7 +298,18 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
   e.dirty = e.pending.length() > 0
   for event in events {
     match event {
-      ApiEvent::WorkspaceMode(_, _) => ()
+      ApiEvent::WorkspaceMode(_, _) => ignore(self.remote_said(event))
+      ApiEvent::Joined(w) =>
+      match self.local_replica(w.id) {
+        Some(space) if space.reason == "workspace_access_lost" => {
+          self.request_workspace_access()
+          self.verify_workspace_access(space)
+        }
+        _ => {
+          let id = self.local_workspace_id(w.id)
+          r.local_events.push(ApiEvent::Joined(Workspace::{ ..w, id }))
+        }
+      }
       ApiEvent::WorkspaceUpdated(w) => {
         r.name = w.name
         r.local_events.push(ApiEvent::WorkspaceUpdated(Workspace::{ id: r.id, name: w.name, role: w.role, created_at: w.created_at }))

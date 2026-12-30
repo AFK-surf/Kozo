@@ -18,14 +18,19 @@ import kozo/media/asset.{type Reply, Bytes, Reply}
 import kozo/share/html
 import kozo/store/model.{type Share, Share}
 
-/// The record store, as the control plane provides it.
+/// The record store, as the control plane provides it.  Every change of a
+/// workspace's shares sees the one before it (within one instance).
 pub type Shares {
   Shares(
-    put: fn(Share) -> Result(Share, String),
-    get: fn(String) -> Result(Share, Nil),
-    delete: fn(String) -> Result(Nil, String),
-    of_workspace: fn(String) -> List(Share),
-    move: fn(String, List(#(String, String))) -> Result(Nil, String),
+    /// Keep a new share, unless its path has one: then that one.
+    add: fn(Share) -> Result(Share, ShareError),
+    get: fn(String) -> Result(Share, ShareError),
+    /// `#(workspace_id, token)`: `NotFound` when it is not that workspace's.
+    remove: fn(String, String) -> Result(Nil, ShareError),
+    /// The workspace's shares of each `from` now point at its `to`.
+    follow: fn(String, List(#(String, String))) -> Result(Nil, ShareError),
+    /// Every share of a workspace.
+    of_workspace: fn(String) -> Result(List(Share), ShareError),
   )
 }
 
@@ -51,18 +56,19 @@ pub fn create(
   actor: String,
 ) -> Result(Share, ShareError) {
   use doc <- result.try(service.get(ws, path) |> result.map_error(Doc))
-  let record =
-    Share(
-      token: new_token(),
-      workspace_id:,
-      path: doc.path,
-      created_by: actor,
-      created_at: ws.now_ms(),
-    )
-  shares.put(record) |> result.map_error(Store)
+  shares.add(Share(
+    token: new_token(),
+    workspace_id:,
+    path: doc.path,
+    created_by: actor,
+    created_at: ws.now_ms(),
+  ))
 }
 
-pub fn of_workspace(shares: Shares, workspace_id: String) -> List(Share) {
+pub fn of_workspace(
+  shares: Shares,
+  workspace_id: String,
+) -> Result(List(Share), ShareError) {
   shares.of_workspace(workspace_id)
 }
 
@@ -72,27 +78,21 @@ pub fn revoke(
   workspace_id: String,
   token: String,
 ) -> Result(Nil, ShareError) {
-  case shares.get(token) {
-    Ok(share) if share.workspace_id == workspace_id ->
-      shares.delete(token) |> result.map_error(Store)
-    _ -> Error(NotFound)
-  }
+  shares.remove(workspace_id, token)
 }
 
-/// The `moved` callback of a workspace: shares of each `from` now point at
-/// its `to`, so a link survives a rename (or its folder's move).  The
-/// workspace's shares are read once, however many documents moved.
+/// The `moved` callback of a workspace: a link survives a rename (or its
+/// folder's move).  The workspace's shares are read once, however many
+/// documents moved.
 pub fn follow_moves(
   shares: Shares,
   workspace_id: String,
-) -> fn(List(#(String, String))) -> Nil {
+) -> fn(List(#(String, String))) -> Result(Nil, String) {
   fn(moves) {
     case moves {
-      [] -> Nil
-      _ -> {
-        let _ = shares.move(workspace_id, moves)
-        Nil
-      }
+      [] -> Ok(Nil)
+      _ ->
+        shares.follow(workspace_id, moves) |> result.map_error(string.inspect)
     }
   }
 }
@@ -168,10 +168,11 @@ pub type Resolved {
 
 /// Answer a public request.  `open` gives the workspace of a share.  An
 /// unknown token, a revoked share, a missing document and an asset the
-/// document does not use are all the same `404`.
+/// document does not use are all the same `404`; a storage that does not
+/// answer is a `503`, as the link may well be good.
 pub fn respond(
   shares: Shares,
-  open: fn(String) -> Result(Workspace, Nil),
+  open: fn(String) -> Result(Workspace, ShareError),
   site: Site,
   route: Route,
   range range: Option(String),
@@ -179,13 +180,13 @@ pub fn respond(
 ) -> Reply {
   respond_resolved(
     fn(token) {
-      let gone = problem.Missing("no such share")
-      use share <- result.try(shares.get(token) |> result.replace_error(gone))
+      use share <- result.try(shares.get(token) |> result.map_error(as_problem))
       use ws <- result.try(
-        open(share.workspace_id) |> result.replace_error(gone),
+        open(share.workspace_id) |> result.map_error(as_problem),
       )
       use doc <- result.map(
-        service.get(ws, share.path) |> result.replace_error(gone),
+        service.get(ws, share.path)
+        |> result.map_error(fn(error) { as_problem(Doc(error)) }),
       )
       Resolved(ws, doc, None)
     },
@@ -194,6 +195,14 @@ pub fn respond(
     range:,
     if_none_match:,
   )
+}
+
+fn as_problem(error: ShareError) -> Problem {
+  case error {
+    Store(message) -> problem.Unavailable(message)
+    Doc(service.Storage(error)) -> problem.storage_problem(error)
+    _ -> problem.Missing("no such share")
+  }
 }
 
 /// Render all share formats from a single authorized document and media view.
@@ -266,15 +275,7 @@ pub fn respond_resolved(
 fn share_problem(error: Problem) -> Reply {
   case error {
     problem.Missing(_) -> not_found()
-    _ ->
-      Reply(
-        503,
-        [
-          #("cache-control", "no-store"),
-          #("content-type", "text/plain; charset=utf-8"),
-        ],
-        Bytes(<<"Share temporarily unavailable">>),
-      )
+    _ -> unavailable()
   }
 }
 
@@ -329,6 +330,18 @@ fn conditional(
       )
     }
   }
+}
+
+fn unavailable() -> Reply {
+  Reply(
+    503,
+    [
+      #("content-type", "text/plain; charset=utf-8"),
+      #("cache-control", "no-store"),
+      #("retry-after", "5"),
+    ],
+    Bytes(<<"the storage is not available, try again":utf8>>),
+  )
 }
 
 fn not_found() -> Reply {

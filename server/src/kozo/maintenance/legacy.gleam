@@ -85,7 +85,7 @@ pub fn read_known(
   let workspace_id = workspace.id
   let storage = source(root, workspace_id)
   let ws =
-    service.workspace(workspace_id, storage, fn(_) { Nil }, fn(_) { Nil })
+    service.workspace(workspace_id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
   use #(folders, entries) <- result.try(
     reconcile.legacy_entries(ws) |> result.map_error(string.inspect),
   )
@@ -207,14 +207,10 @@ fn share_links(
   )
   use candidates <- result.try(
     list.try_map(tokens, fn(token) {
-      let at = model.share_path(token)
-      use share <- result.map(
-        control.read(c, at, model.share_decoder())
-        |> result.map_error(tree.error(at, _)),
-      )
-      case share {
-        Some(record) if record.workspace_id == ws -> Some(#(token, record))
-        _ -> None
+      case share_store.locator(c, token) {
+        Ok(record) if record.workspace_id == ws -> Ok(Some(#(token, record)))
+        Ok(_) | Error(problem.Missing(_)) -> Ok(None)
+        Error(error) -> Error(string.inspect(error))
       }
     }),
   )

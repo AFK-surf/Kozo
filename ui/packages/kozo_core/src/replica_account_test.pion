@@ -167,6 +167,42 @@ fn next_account_test_request(device : Sync, store : MockStore) -> Option[(SyncSc
   None
 }
 
+test "account invitation remains private until the original owner confirms and joins through the scoped route" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let device = Sync::new(owner)
+  device.unlocked = "generation_a"
+  device.ready = true
+  device.uuids = ["112233445566778899aabbccddeeff00"]
+  let invite = "synthetic-invitation"
+  assert(device.workspace_command(ApiCmd::AcceptInvite(invite)))
+  assert(next_account_test_request(device, store) is None)
+  let pending = device.action_items("")
+  assert(pending.length() == 1 && pending[0].actions.contains(SyncAction::Confirm))
+  assert(!pending[0].reason.contains(invite))
+  device.action("", pending[0].id, SyncAction::Confirm)
+  let (request_scope, request, route) = must(next_account_test_request(device, store))
+  assert(request_scope.owner == owner && request_scope.generation == "generation_a" &&
+    request_scope.ws == "" && request_scope.server_ws == "")
+  assert(route.method == "POST" && route.path == "/api/v1/invites/accept")
+  assert(route.body == "{\"secret\":\{q(invite)}}")
+  let result = "{\"workspace\":{\"id\":\"ws_joined\",\"name\":\"Joined\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}}"
+  assert(device.remote_said(ApiEvent::AccountReply(request, 200, result)))
+  let mut joined = false
+  for _ in 0..<3 {
+    for output in device.take_out() {
+      match output {
+        SyncOut::Event(ApiEvent::Joined(workspace)) => joined = workspace.id == "ws_joined" && workspace.role == "member"
+        SyncOut::Send(ApiCmd::Local(local)) => {
+          for reply in store.handle("account-device", local) { device.store_said(reply) }
+        }
+        _ => ()
+      }
+    }
+  }
+  assert(joined && device.action_items("").length() == 0)
+}
+
 test "account token lost response recovers metadata on the original owner and operation id" {
   let owner = owner_of("https://kozo.example", "usr_fixture")
   let store = MockStore::new()

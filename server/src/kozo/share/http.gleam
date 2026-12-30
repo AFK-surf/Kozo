@@ -5,7 +5,9 @@ import kozo/auth/problem.{type Problem}
 import kozo/doc/service.{type Workspace}
 import kozo/http/transport.{type In, type Reply}
 import kozo/media/http as media_http
-import kozo/share/share.{type Resolved, type Route, type Shares, type Site}
+import kozo/share/share.{
+  type Resolved, type Route, type ShareError, type Shares, type Site,
+}
 
 /// What a request for a share route says besides its path.  The router
 /// decides the route with this.
@@ -17,7 +19,7 @@ pub fn accept(req: Request(body)) {
 pub fn handle(
   req: In,
   shares: Shares,
-  open: fn(String) -> Result(Workspace, Nil),
+  open: fn(String) -> Result(Workspace, ShareError),
   site: Site,
   route: Route,
 ) -> Reply {

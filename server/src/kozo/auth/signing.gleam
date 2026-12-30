@@ -8,6 +8,7 @@
 import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/json
 import gleam/option.{None, Some}
 import gleam/result
@@ -20,6 +21,29 @@ pub const key_path = ".kozo/signing_key.json"
 
 pub opaque type Keyring {
   Keyring(kid: String, key: BitArray)
+}
+
+/// How long after its first write a new key may still be replaced by that of
+/// another replica: from finding no key to having written one.
+const settle_ms = 2000
+
+/// On ordinary storage without conditional writes, let competing first
+/// writes settle before the server loads its key. Supported storage elects
+/// one key in load_or_create.
+pub fn settle(c: Control) -> Result(Nil, StorageError) {
+  case control.storage(c).publication {
+    port.PublicationUnsupported -> {
+      use found <- result.try(control.read(c, key_path, key_decoder()))
+      case found {
+        Some(_) -> Ok(Nil)
+        None -> {
+          use _ <- result.map(load_or_create(c))
+          process.sleep(settle_ms)
+        }
+      }
+    }
+    _ -> Ok(Nil)
+  }
 }
 
 pub fn load_or_create(c: Control) -> Result(Keyring, StorageError) {

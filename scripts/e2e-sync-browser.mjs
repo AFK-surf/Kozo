@@ -265,11 +265,18 @@ const actions = {
     if (!keepCurrent || page.url() !== url) await page.goto(url, { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: "Documents", exact: true }).waitFor();
   },
-  async openTab({ url }) {
+  async openTab({ url, offline = false }) {
     page = await context.newPage();
     tabs.push(page);
     watch(page);
     await page.goto(url, { waitUntil: "domcontentloaded" });
+    if (offline) {
+      const resume = page.getByRole("button", { name: "Continue offline", exact: true });
+      const documents = page.getByRole("button", { name: "Documents", exact: true });
+      await resume.or(documents).first().waitFor();
+      if (await resume.isVisible()) await click("Continue offline", "button");
+      await documents.waitFor();
+    }
   },
   async useTab({ index }) {
     page = tabs[index];

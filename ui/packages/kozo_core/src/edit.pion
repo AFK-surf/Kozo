@@ -215,6 +215,7 @@ pub let coalesce_ms : Double = 1000.0
 
 pub struct EditDoc {
   pub mut frontmatter : Option[Frontmatter]
+  mut has_bom : Bool
   pub mut blocks : Array[EditBlock]
   ///| The caret: always the selection's `head` (set together, by `put` and `select`).
   pub mut caret : Caret
@@ -238,6 +239,7 @@ pub struct EditDoc {
 pub fn EditDoc::open(source : String) -> EditDoc {
   let doc = EditDoc::{
     frontmatter: None,
+    has_bom: false,
     blocks: [],
     caret: Caret::{ block: 0, offset: 0 },
     selection: Selection::caret(Caret::{ block: 0, offset: 0 }),
@@ -257,6 +259,9 @@ pub fn EditDoc::open(source : String) -> EditDoc {
 ///| Replaces everything with `source` as unedited blocks (no undo step). An empty document has one empty paragraph to
 ///| type in, which is not written out until it holds words.
 pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
+  let bom = "\u{feff}"
+  self.has_bom = source.starts_with(bom)
+  let source = if self.has_bom { source.slice(bom.length(), source.length()) } else { source }
   let blocks : Array[EditBlock] = []
   self.frontmatter = parse_into(
     source,
@@ -303,6 +308,7 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
 ///| preserving both `EditDoc` object identities.
 pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
   let fm = self.frontmatter
+  let has_bom = self.has_bom
   let bl = self.blocks
   let ca = self.caret
   let se = self.selection
@@ -314,6 +320,7 @@ pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
   let lv = self.load_version
   let sv = self.saved_version
   self.frontmatter = other.frontmatter
+  self.has_bom = other.has_bom
   self.blocks = other.blocks
   self.caret = other.caret
   self.selection = other.selection
@@ -326,6 +333,7 @@ pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
   self.last_edited_block = -1
   self.saved_version = other.saved_version
   other.frontmatter = fm
+  other.has_bom = has_bom
   other.blocks = bl
   other.caret = ca
   other.selection = se
@@ -343,6 +351,7 @@ pub fn EditDoc::swap_with(self : EditDoc, other : EditDoc) -> Unit {
 ///| caret and selection) and resets `other` to an empty document without sharing any mutable arrays.
 pub fn EditDoc::take_from(self : EditDoc, other : EditDoc) -> Unit {
   self.frontmatter = other.frontmatter
+  self.has_bom = other.has_bom
   self.blocks = other.blocks
   self.caret = other.caret
   self.selection = other.selection
@@ -378,6 +387,7 @@ pub fn EditDoc::mark_saved(self : EditDoc) -> Unit {
 ///| The document as Markdown: unedited blocks byte for byte, edited ones written again (`markdown_of`).
 pub fn EditDoc::to_markdown(self : EditDoc) -> String {
   let sb = StringBuilder::new()
+  if self.has_bom { sb.write_string("\u{feff}") }
   match self.frontmatter {
     Some(f) => sb.write_string(f.raw)
     None => ()
@@ -2141,53 +2151,129 @@ pub fn EditDoc::font(self : EditDoc) -> Option[FontPreset] {
 
 ///| Sets the document's font in its frontmatter (made if there is none), keeping every other line of it as it was.
 pub fn EditDoc::set_font(self : EditDoc, font : FontPreset) -> Unit {
-  self.frontmatter = match self.frontmatter {
-    Some(f) =>
-    Some(Frontmatter::{ id: f.id, title: f.title, font: Some(font), tags: f.tags, raw: set_field(f.raw, "font", font.name()) })
-    None =>
-    Some(Frontmatter::{ id: None, title: None, font: Some(font), tags: [], raw: "---\nfont: \{font.name()}\n---\n\n" })
-  }
-  self.version += 1
+  self.patch_properties(None, Some(font), None)
 }
 
-///| `raw` (a frontmatter block) with `key: value`: the line for `key` replaced, or added before the closing `---`.
+///| Changes the supplied document properties. An empty tag array clears the tags.
+pub fn EditDoc::set_properties(self : EditDoc, title : Option[String], tags : Option[Array[String]]) -> Result[Unit, String] {
+  if title is Some(value) && property_has_line_break(value) {
+    return Err("A title must be on one line.")
+  }
+  if tags is Some(values) {
+    for tag in values {
+      if trim_property(tag) == "" || tag.contains(",") || tag.contains("[") || tag.contains("]") ||
+      tag.contains("{") || tag.contains("}") || tag.contains("\"") || property_has_line_break(tag) {
+        return Err("Tags cannot be empty or contain commas, brackets, braces, double quotes, or line breaks.")
+      }
+    }
+  }
+  self.patch_properties(title, None, tags)
+  Ok(())
+}
+
+fn EditDoc::patch_properties(self : EditDoc, title : Option[String], font : Option[FontPreset], tags : Option[Array[String]]) -> Unit {
+  if title is None && font is None && tags is None { return }
+  let before = match self.frontmatter {
+    Some(f) => f.raw
+    None => {
+      let body = self.block_sources()
+      let mut nl = "\n"
+      for block in body {
+        if block.contains("\r\n") { nl = "\r\n"; break }
+      }
+      "---" + nl + "---" + nl + (if body.length() > 0 { nl } else { "" })
+    }
+  }
+  let mut raw = before
+  if title is Some(value) { raw = set_field(raw, "title", property_scalar(value)) }
+  if font is Some(value) { raw = set_field(raw, "font", value.name()) }
+  if tags is Some(values) {
+    let scalars : Array[String] = []
+    for tag in values { scalars.push(property_scalar(tag)) }
+    raw = set_field(raw, "tags", "[" + scalars.join(", ") + "]")
+  }
+  if raw != before {
+    let (updated, _) = take_frontmatter(split_lines(raw))
+    self.frontmatter = updated
+    self.version += 1
+  }
+}
+
+fn property_has_line_break(value : String) -> Bool {
+  value.contains("\r") || value.contains("\n") || value.contains("\u{0085}") ||
+  value.contains("\u{2028}") || value.contains("\u{2029}")
+}
+
+fn property_space(cp : Int) -> Bool {
+  is_space(cp) || cp == 0x85 || cp == 0xA0 || cp == 0x1680 ||
+  (cp >= 0x2000 && cp <= 0x200A) || cp == 0x2028 || cp == 0x2029 ||
+  cp == 0x202F || cp == 0x205F || cp == 0x3000
+}
+
+fn trim_property(value : String) -> String {
+  let mut start = 0
+  let mut end = value.length()
+  while start < end && property_space(code_point_at(value, start)) {
+    start = code_point_end(value, start)
+  }
+  while start < end {
+    let at = code_point_start(value, end)
+    if !property_space(code_point_at(value, at)) { break }
+    end = at
+  }
+  raw_slice(value, start, end)
+}
+
+// The server and client strip outer quotes without interpreting escapes.
+fn property_scalar(input : String) -> String {
+  let value = trim_property(input)
+  let quoted = "\"" + value + "\""
+  if value == "" { return quoted }
+  let first = value.code_unit_at(0)
+  if (first < 128 && "[]{}\"'#&*!|>%@`-?:,".contains(value.slice(0, 1))) ||
+  value.contains(": ") || value.contains(" #") || value.ends_with(":") ||
+  ["true", "false", "null", "yes", "no", "~"].contains(ascii_lower(value)) {
+    return quoted
+  }
+  for i in 0..<value.length() {
+    if value.code_unit_at(i) >= 128 || !"0123456789.+-_:eExXoO".contains(value.slice(i, i + 1)) {
+      return value
+    }
+  }
+  quoted
+}
+
+///| Replaces the chosen frontmatter field and its continuation, or inserts it before the closing delimiter.
 pub fn set_field(raw : String, key : String, value : String) -> String {
-  let n = raw.length()
-  let klen = key.length()
-  let mut i = 0
-  while i < n && raw.code_unit_at(i) != 10 {
-    i += 1
-  }
-  if i < n {
-    i += 1
-  }
-  while i < n {
-    let line_start = i
-    while i < n && raw.code_unit_at(i) != 10 {
-      i += 1
+  let lines = split_lines(raw)
+  let replacement = "\{key}: \{value}"
+  for i in 1..<lines.length() {
+    let start = lines.starts[i]
+    if line_is_dashes(lines, i) {
+      let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" }
+      return raw.slice(0, start) + replacement + nl + raw.slice(start, raw.length())
     }
-    let line_end = i
-    let text_end = if line_end > line_start && raw.code_unit_at(line_end - 1) == 13 { line_end - 1 } else { line_end }
-    if text_end - line_start == 3 &&
-    raw.code_unit_at(line_start) == 45 &&
-    raw.code_unit_at(line_start + 1) == 45 &&
-    raw.code_unit_at(line_start + 2) == 45 {
-      return raw.slice(0, line_start) + "\{key}: \{value}\n" + raw.slice(line_start, n)
-    }
-    if text_end - line_start > klen && raw.code_unit_at(line_start + klen) == 58 {
-      let mut matches = true
-      for j in 0..<klen {
-        if raw.code_unit_at(line_start + j) != key.code_unit_at(j) {
-          matches = false
+    if split_once(line_text(lines, i), ":") is Some((name, previous)) && name == key {
+      let ending = raw.slice(lines.text_ends[i], lines.ends[i])
+      let flow_tags = key == "tags" && trim(previous).starts_with("[") && !previous.contains("]")
+      let comments = StringBuilder::new()
+      let mut next = i + 1
+      while next < lines.length() {
+        let line = line_text(lines, next)
+        let words = trim(line)
+        if flow_tags && (words == "]" || words.starts_with("] #")) {
+          next += 1
           break
         }
+        if words == "" || words.starts_with("#") {
+          comments.write_string(raw_of(lines, next, next + 1))
+        } else if !line.starts_with(" ") && !line.starts_with("\t") && !line.starts_with("- ") && line != "-" {
+          break
+        }
+        next += 1
       }
-      if matches {
-        return raw.slice(0, line_start) + "\{key}: \{value}" + raw.slice(line_end, n)
-      }
-    }
-    if i < n {
-      i += 1
+      let after = if next < lines.length() { lines.starts[next] } else { raw.length() }
+      return raw.slice(0, start) + replacement + ending + comments.to_string() + raw.slice(after, raw.length())
     }
   }
   raw

@@ -14,6 +14,7 @@ import kozo/auth/context.{type Services}
 import kozo/auth/httpc_fetch
 import kozo/auth/password
 import kozo/auth/problem
+import kozo/auth/signing
 import kozo/config.{type Config}
 import kozo/doc/service
 import kozo/events/relay
@@ -85,7 +86,7 @@ pub fn start_redis(
                     ws_id,
                     context.workspace_storage(storage, ws_id),
                     fn(_) { Nil },
-                    fn(_) { Nil },
+                    fn(_) { Ok(Nil) },
                   )
                 let _ = reconcile.run_periodic(idx, ws)
                 Nil
@@ -146,6 +147,12 @@ pub fn start(
     otp_ssh.start_supervisor() |> result.map_error(string.inspect),
   )
   use storage <- result.try(open_storage(cfg))
+  use _ <- result.try(
+    signing.settle(control.new(storage))
+    |> result.map_error(fn(e) {
+      "cannot load the signing key: " <> string.inspect(e)
+    }),
+  )
   use services <- result.try(services(storage, cfg))
   use started <- result.map(
     supervisor.new(supervisor.OneForOne)
