@@ -13,9 +13,17 @@ import "view"
 fn video_poster(f : view::View, app : App, b : signals::Signal[kozo_core::EditBlock]) -> Unit {
   let playing = signals::signal(false)
   let media = player::Media::new()
+  ignore(f.on_leaving(fn() { media.close() }))
+  let src = fn() { media_src(b.get().block) }
+  let is_audio = fn() { audio_media(src()) }
   f.ground(fn() { paper_of(app.theme.get()).poster })
   f.pick(
-    fn() { playing.get() },
+    fn() {
+      // Resolve the device handle while the poster is visible, before the
+      // playback gesture needs it.
+      ignore(media_url(app, src()))
+      playing.get()
+    },
     fn(v : view::View, on : Bool) -> Unit {
       if on {
         // The player's view covers the frame, its corners the frame's: a native view takes the size of its node, and
@@ -28,28 +36,38 @@ fn video_poster(f : view::View, app : App, b : signals::Signal[kozo_core::EditBl
           }
           None => ()
         }
+        if is_audio() {
+          v.box(fn(controls : view::View) {
+            controls.over(true).align_items(view::Along::Middle).justify(view::Lies::Middle)
+            <lg::Button in={controls}
+              label_by=>{if media.status().playing { "Pause audio" } else { "Play audio" }}
+              on_press=>{ media.play_pause() }
+            />
+          })
+        }
       } else {
         v.over(true).lies_along(view::Lies::Middle).lines_up(Some(view::Along::Middle))
         v.box(fn(button : view::View) -> Unit {
           button
-          .width(64.0)
-          .height(64.0)
-          .radius(32.0)
+          .width(lg::button_h * 2.0)
+          .height(lg::button_h * 2.0)
+          .radius(lg::button_h)
           .ground(0xF4F1EAEBL)
           .lies_along(view::Lies::Middle)
           .lines_up(Some(view::Along::Middle))
-          .says(Some(view::said(view::Role::Button, label="Play video")))
+          .says(fn() { Some(view::said(view::Role::Button, label=if is_audio() { "Play audio" } else { "Play video" })) })
           .on_press(fn() {
-            let src = match b.get().block {
-              kozo_core::Block::Video(_, s) => s
-              _ => ""
+            let source = src()
+            let url = media_url(app, source)
+            if url == "" {
+              app.notice.set("This file is not available on this device yet.")
+              return
             }
-            let url = media_url(app, src)
             media.open(
               player::MediaTrack::{
-                name: src,
-                mime: video_mime(src),
-                audio: false,
+                name: source,
+                mime: kozo_core::playable_mime(source),
+                audio: is_audio(),
                 // The host reads the bytes itself (`direct`), or asks the app's reader for them (`media_read`: Apple's
                 // player); a host with neither is told it cannot.
                 read: video_read(app, url),
@@ -84,13 +102,6 @@ pub fn video_read(app : App, url : String) -> (Double, Int, (Bytes, Double, Bool
   }
 }
 
-fn video_mime(src : String) -> String {
-  let lower = kozo_core::ascii_lower(src)
-  if lower.ends_with(".webm") {
-    "video/webm"
-  } else if lower.ends_with(".mov") {
-    "video/quicktime"
-  } else {
-    "video/mp4"
-  }
+fn audio_media(src : String) -> Bool {
+  kozo_core::playable_mime(src).starts_with("audio/")
 }

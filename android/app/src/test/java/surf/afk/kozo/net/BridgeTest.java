@@ -266,34 +266,6 @@ public final class BridgeTest {
 
     static final String LIN = "https%3A%2F%2Fkozo.example/usr_1", MIRA = "https%3A%2F%2Fkozo.example/usr_10";
 
-    static String doc(String key, long seq, boolean dirty, String body) {
-        return Json.object("key", key, "seq", seq, "dirty", dirty, "updated", 1L, "head", "{\"title\":\"纸\"}", "body", body);
-    }
-
-    static Object ask(LocalStore s, String op, Object... kv) {
-        Object[] all = new Object[kv.length + 4];
-        all[0] = "id"; all[1] = 7L; all[2] = "op"; all[3] = op;
-        System.arraycopy(kv, 0, all, 4, kv.length);
-        return Json.parse(s.answer(Json.object(all)));
-    }
-
-    static Object commit(LocalStore s, String puts, String dels) {
-        return ask(s, "commit", "put", new Json.Raw("[" + puts + "]"), "del", new Json.Raw("[" + dels + "]"));
-    }
-
-    static List<?> docsOf(LocalStore s, String owner) {
-        return (List<?>) ((Map<?, ?>) ask(s, "open", "owner", owner)).get("docs");
-    }
-
-    static String bodyOf(LocalStore s, String key) {
-        Object d = ((Map<?, ?>) ask(s, "get", "key", key)).get("doc");
-        return d == null ? null : Json.str(d, "body");
-    }
-
-    static java.io.File fileOf(java.io.File root, String owner, String key) {
-        return new java.io.File(new java.io.File(new java.io.File(root, LocalStore.name(owner)), "docs"), LocalStore.name(key));
-    }
-
     static void remove(java.io.File f) {
         java.io.File[] below = f.listFiles();
         if (below != null) for (java.io.File b : below) remove(b);
@@ -301,133 +273,192 @@ public final class BridgeTest {
     }
 
     static void stores() throws Exception {
-        java.io.File root = java.nio.file.Files.createTempDirectory("kozo-store").toFile();
-        String key = LIN + "/ws_1/notes%2F..%2F..%2F%E7%BA%B8.md";
-        String words = "# 纸与字\r\n\"引\"\\\t\u0001\n";
+        java.nio.file.Path root = java.nio.file.Files.createTempDirectory("kozo-store");
         try {
-            test("store: written and read again by the next start, unsent whole, the rest by their heads", () -> {
-                LocalStore s = new LocalStore(root);
-                Object r = commit(s, doc(key, 0, true, words) + "," + doc(LIN + "/ws_1/clean.md", 0, false, "c"), "");
-                check(Json.bool(r, "ok") && r.toString().contains("seqs=[1, 2]"), r.toString());
-                check(Json.bool(ask(s, "keep_folder", "key", LIN + "/ws_1/", "value", "{}"), "ok"), "folder");
-                check(Json.bool(ask(s, "keep_session", "key", "o", "value", "{\"u\":1}"), "ok"), "session");
-                LocalStore t = new LocalStore(root);
-                List<?> docs = docsOf(t, LIN);
-                check(docs.size() == 2, docs.toString());
-                for (Object d : docs) check(Json.str(d, "body").equals(Json.bool(d, "dirty") ? words : ""), d.toString());
-                check(words.equals(bodyOf(t, key)) && "c".equals(bodyOf(t, LIN + "/ws_1/clean.md")) && bodyOf(t, LIN + "/x") == null, "each whole");
-                check(Json.str(ask(t, "session", "key", "o"), "value").equals("{\"u\":1}"), "session read");
-                check(commit(t, doc(key, 1, true, words + "2"), "").toString().contains("seqs=[3]"), "counted on");
+            test("store: v1 decoder imports newest complete source without rewriting either file", () -> {
+                String key = LIN + "/ws_1/notes%2F%E7%BA%B8.md";
+                String bytes = "{\"key\":\"" + key + "\",\"seq\":7,\"dirty\":true,\"updated\":3,\"head\":\"base\"}\n" +
+                        "\"纸\\r\\n😀\"\n";
+                java.nio.file.Path docs = java.nio.file.Files.createDirectories(root.resolve(LegacyStore.name(LIN)).resolve("docs"));
+                java.nio.file.Path original = docs.resolve(LegacyStore.name(key));
+                java.nio.file.Path temporary = docs.resolve(LegacyStore.name(key) + ".tmp");
+                java.nio.file.Files.writeString(original, bytes);
+                java.nio.file.Files.writeString(temporary, bytes.replace("\"seq\":7", "\"seq\":8"));
+                LegacyStore legacy = new LegacyStore(root.toFile());
+                List<Long> seqs = new ArrayList<>();
+                legacy.readOwner(LIN, (k, seq, dirty, updated, head, body) -> {
+                    check(key.equals(k) && dirty && updated == 3 && head.equals("base") && body.equals("纸\r\n😀"), "v1 values");
+                    seqs.add(seq);
+                }, (k, v) -> {});
+                check(seqs.equals(List.of(8L)) && java.nio.file.Files.readString(original).equals(bytes)
+                        && java.nio.file.Files.exists(temporary), "newest valid, originals unchanged");
+                byte[] full = bytes.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                java.nio.file.Files.write(temporary, java.util.Arrays.copyOf(full, full.length - 3));
+                seqs.clear();
+                legacy.readOwner(LIN, (k, seq, dirty, updated, head, body) -> seqs.add(seq), (k, v) -> {});
+                check(seqs.equals(List.of(7L)) && java.nio.file.Files.exists(temporary), "truncated v1 draft is retained");
             });
 
-            test("store: nothing of one person's is another's; signing out keeps what is unsent", () -> {
-                LocalStore s = new LocalStore(root);
-                check(docsOf(s, MIRA).isEmpty() && docsOf(s, "https%3A%2F%2Fother.example/usr_1").isEmpty(), "nothing");
-                commit(s, doc(MIRA + "/ws_1/a.md", 0, false, "mira"), "");
-                ask(s, "forget", "owner", LIN);
-                List<?> left = docsOf(s, LIN);
-                check(left.size() == 1 && Json.str(left.get(0), "body").equals(words + "2"), left.toString());
-                check(docsOf(s, MIRA).size() == 1, "hers untouched");
-            });
-
-            test("store: the app ended while writing: a half file beside is let go of, the one in place is whole", () -> {
-                java.io.File f = fileOf(root, LIN, key);
-                java.io.File tmp = new java.io.File(f.getPath() + ".tmp");
-                byte[] whole = java.nio.file.Files.readAllBytes(f.toPath());
-                for (int cut : new int[] {0, 1, 40, whole.length / 2, whole.length - 1}) {
-                    java.nio.file.Files.write(tmp.toPath(), java.util.Arrays.copyOf(whole, cut));
-                    LocalStore s = new LocalStore(root);
-                    check(docsOf(s, LIN).size() == 1 && bodyOf(s, key).equals(words + "2") && !tmp.exists(), "cut at " + cut);
-                }
-            });
-
-            test("store: ended after writing, before the move: the newer words are taken", () -> {
-                LocalStore s = new LocalStore(root);
-                java.io.File f = fileOf(root, LIN, key);
-                java.io.File tmp = new java.io.File(f.getPath() + ".tmp");
-                byte[] old = java.nio.file.Files.readAllBytes(f.toPath());
-                commit(s, doc(key, 3, true, "newest"), "");
-                java.nio.file.Files.move(f.toPath(), tmp.toPath());
-                java.nio.file.Files.write(f.toPath(), old);
-                check(bodyOf(new LocalStore(root), key).equals(words + "2"), "as if ended there");
-                LocalStore t = new LocalStore(root);
-                check(docsOf(t, LIN).toString().contains("newest") && !tmp.exists(), "taken");
-                // An older one beside never replaces it.
-                java.nio.file.Files.write(tmp.toPath(), old);
-                LocalStore u = new LocalStore(root);
-                docsOf(u, LIN);
-                check(bodyOf(u, key).equals("newest") && !tmp.exists(), "not gone back");
-            });
-
-            test("store: a rename writes the new before it lets go of the old", () -> {
-                LocalStore s = new LocalStore(root) {
-                    @Override void write(java.io.File f, byte[] data) throws IOException {
-                        check(fileOf(root, LIN, key).isFile(), "the old one is still there");
-                        super.write(f, data);
-                    }
-                };
-                docsOf(s, LIN);
-                Object r = commit(s, doc(LIN + "/ws_1/b.md", 0, true, "newest"), Json.object("key", key, "to", LIN + "/ws_1/b.md", "seq", 4L));
-                check(Json.bool(r, "ok") && bodyOf(s, key) == null && bodyOf(s, LIN + "/ws_1/b.md").equals("newest"), r.toString());
-            });
-
-            test("store: no room: what the server has goes first; none at all is said, what is there stays", () -> {
-                final int[] failing = {1};
-                LocalStore s = new LocalStore(root) {
-                    @Override void write(java.io.File f, byte[] data) throws IOException {
-                        if (failing[0] > 0) {
-                            failing[0]--;
-                            throw new IOException("No space left on device");
-                        }
-                        super.write(f, data);
-                    }
-                };
-                Object stale = commit(s, doc(LIN + "/ws_1/b.md", 1, true, "older"), "");
-                check(!Json.bool(stale, "ok") && stale.toString().contains("newest"), "made on an older one: refused, with what is there");
-                long seq = Json.num(docsOf(s, LIN).get(0), "seq", 0);
-                check(Json.bool(commit(s, doc(LIN + "/ws_1/b.md", seq, true, "more"), ""), "ok"), "kept at the second try");
-                check(docsOf(s, MIRA).isEmpty() && bodyOf(s, LIN + "/ws_1/b.md").equals("more"), "a clean one made room");
-                failing[0] = 2;
-                Object r = commit(s, doc(LIN + "/ws_1/b.md", 0, true, "lost?"), "");
-                check(!Json.bool(r, "ok") && Json.str(r, "error").contains("No space"), r.toString());
-                check(bodyOf(s, LIN + "/ws_1/b.md").equals("more"), "as it was: " + bodyOf(s, LIN + "/ws_1/b.md"));
-            });
-
-            test("store: no folder to write in, a question that is none: answered, never thrown", () -> {
-                java.io.File file = new java.io.File(root, "a-file");
-                java.nio.file.Files.write(file.toPath(), new byte[] {1});
-                LocalStore s = new LocalStore(file);
-                check(!Json.bool(commit(s, doc(key, 0, true, "x"), ""), "ok") && docsOf(s, LIN).isEmpty(), "not kept");
-                check(s.answer("{").contains("\"ok\":false"), "answered");
-                LocalStore none = new LocalStore(null);
-                for (String op : new String[] {"session", "keep_session", "keep_folder", "open", "get", "forget"}) {
-                    Object r = ask(none, op, "key", key, "owner", LIN, "value", "v");
-                    check(!Json.bool(r, "ok") && Json.num(r, "store", 0) == 7, op + ": " + r);
-                }
-                check(!Json.bool(commit(none, doc(key, 0, true, "x"), ""), "ok"), "commit");
-                check(!new java.io.File(LocalStore.name(LIN)).exists() && !new java.io.File("session").exists(), "nothing written where the app runs");
-            });
-
-            test("core: the store on its own thread, in order, with no server at all; the network said", () -> {
+            test("core: the store port runs off-thread and unavailable storage answers", () -> {
                 FakePlatform p = new FakePlatform();
-                KozoCore core = new KozoCore(p, "http://127.0.0.1:1", "", "");
-                core.setStore(new LocalStore(root));
-                for (long i = 1; i <= 20; i++) {
-                    core.tell("kozo.store", Json.object("id", i, "op", "commit", "put", new Json.Raw("[" + doc(LIN + "/ws_1/fast.md", 0, true, "v" + i) + "]"), "del", new Json.Raw("[]")));
+                KozoCore core = new KozoCore(p, "", "", "");
+                try {
+                    java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger();
+                    Thread caller = Thread.currentThread();
+                    core.setStore(arg -> {
+                        check(caller != Thread.currentThread(), "store on worker");
+                        return Json.object("store", Json.num(Json.parse(arg), "id", 0), "ok", true, "count", count.incrementAndGet());
+                    });
+                    for (int i = 1; i <= 20; i++) core.tell("kozo.store", Json.object("id", i, "op", "open", "owner", LIN));
+                    check(await(core, "\"store\":20").contains("\"count\":20"), "serial store");
+                    core.setStore(null);
+                    core.tell("kozo.store", Json.object("id", 21, "op", "open", "owner", LIN));
+                    check(await(core, "\"store\":21").contains("no store"), "unavailable");
+                } finally {
+                    core.close();
                 }
-                core.tell("kozo.store", Json.object("id", 21L, "op", "get", "key", LIN + "/ws_1/fast.md"));
-                check(await(core, "\"store\":21").contains("\"body\":\"v20\""), "the last one");
-                core.host("offline");
-                check(await(core, "offline").contains("\"host\":\"offline\""), "said");
-                KozoCore bare = new KozoCore(p, "", "", "");
-                bare.tell("kozo.store", Json.object("id", 1L, "op", "open", "owner", LIN));
-                check(await(bare, "\"store\":1").contains("\"store\":1"), "answered without one");
-                core.close();
-                bare.close();
             });
         } finally {
-            remove(root);
+            remove(root.toFile());
         }
+    }
+
+    static void replicaFiles() throws Exception {
+        test("replica: streamed original, ZIP round trip, and owner generations", () -> {
+            java.io.File root = java.nio.file.Files.createTempDirectory("kozo-replica").toFile();
+            try {
+                ReplicaAccess access = new ReplicaAccess();
+                String origin = "https://kozo.example";
+                access.verified(origin, "usr_1");
+                String generation = access.unlock(origin, LIN, "");
+                check(!generation.isEmpty() && access.unlock(origin, MIRA, "").isEmpty(), "one verified account");
+                FakePlatform p = new FakePlatform();
+                KozoCore core = new KozoCore(p, "", "", "");
+                try {
+                    ReplicaFiles files = new ReplicaFiles(root, core.client(), access);
+                    files.setMediaRoot("http://127.0.0.1:1/key/media");
+                    Map<String, Object> q = new java.util.LinkedHashMap<>();
+                    q.put("owner", LIN);
+                    q.put("ws", "ws_1");
+                    q.put("generation", generation);
+                    Object pickedReply = Json.parse(files.picked(Json.encode(q), "asset", "clip.mp4", "video/mp4", generated(48L << 20)));
+                    String source = Json.str(Json.parse(Json.str(pickedReply, "value")), "source");
+                    q.put("op", "asset_stage");
+                    q.put("source", source);
+                    LocalStore archiveVersions = question -> Json.object("ok", true, "workspace_version", 0);
+                    Map<?, ?> staged = (Map<?, ?>) Json.parse(files.answer(q, archiveVersions));
+                    check(Json.bool(staged, "ok"), staged.toString());
+                    Object asset = staged.get("asset");
+                    check(Json.num(asset, "size", 0) == (48L << 20), "original streamed past heap limit");
+                    q.put("op", "asset_open");
+                    q.put("hash", Json.str(asset, "hash"));
+                    q.put("ext", "mp4");
+                    String url = Json.str(Json.parse(files.answer(q, archiveVersions)), "url");
+                    String token = url.substring(url.lastIndexOf('/') + 1);
+                    check(files.media(token) != null, "local file authorized");
+
+                    q.put("op", "zip_begin");
+                    q.put("name", "Kozo.zip");
+                    String manifest = Json.str(Json.parse(files.answer(q, archiveVersions)), "manifest");
+                    q.put("manifest", manifest);
+                    q.put("op", "zip_add");
+                    q.put("part", 0);
+                    q.put("entries", List.of(Map.of("path", "notes/A.markdown", "text", "\uFEFF# 原稿😀\r\n"),
+                                             Map.of("path", "empty", "kind", "folder"),
+                                             Map.of("path", "assets/clip.mp4", "asset", asset)));
+                    check(Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "export part");
+                    check(Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "export part retry");
+                    q.put("op", "zip_save");
+                    q.put("parts", 1);
+                    ReplicaArchive.Export export = files.export(q);
+                    KozoCore.Source archive = new KozoCore.Source() {
+                        @Override public InputStream open() throws IOException { return new java.io.FileInputStream(export.file()); }
+                        @Override public long length() { return export.file().length(); }
+                    };
+                    Object zipPick = Json.parse(files.picked(Json.encode(q), "zip", "Kozo.zip", "application/zip", archive));
+                    q.put("op", "zip_stage");
+                    q.put("source", Json.str(Json.parse(Json.str(zipPick, "value")), "source"));
+                    Object imported = Json.parse(files.answer(q, archiveVersions));
+                    check(Json.num(imported, "remaining", -1) == 4, imported.toString());
+                    q.put("manifest", Json.str(imported, "manifest"));
+                    q.put("op", "zip_page");
+                    q.put("op_id", "op_archive_01");
+                    q.put("metadata", true);
+                    Object page = Json.parse(files.answer(q, archiveVersions));
+                    Object document = ((List<?>) ((Map<?, ?>) page).get("items")).get(0);
+                    check(Json.str(document, "content").isEmpty() && Json.str(document, "target_path").equals("notes/A.md") &&
+                            Json.str(document, "object_id").equals("obj_27f7ccf942f6b4c49cb16c073030c41c9453f81e4292dac883daa6deb2c22b07"), "stable Markdown metadata");
+                    q.put("metadata", false);
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    document = ((List<?>) ((Map<?, ?>) page).get("items")).get(0);
+                    check(Json.str(document, "content").equals("\uFEFF# 原稿😀\r\n"), "BOM and CRLF preserved");
+
+                    Object originalInfo = ((Map<?, ?>) imported).get("source");
+                    String originalHash = Json.str(originalInfo, "sha256");
+                    String originalPath = "kozo-backup/originals/" + originalHash + ".zip";
+                    List<?> backup = List.of(Map.of("path", "kozo-backup/manifest.json",
+                            "text", "{\"format\":\"kozo-local-backup\",\"version\":1}"),
+                            Map.of("path", originalPath, "asset", Map.of("hash", originalHash,
+                                    "ext", "zip", "size", Json.num(originalInfo, "size", -1))));
+                    q.put("op", "zip_add");
+                    q.put("manifest", manifest);
+                    q.put("entries", backup);
+                    check(Json.str(Json.parse(files.answer(q, archiveVersions)), "error").equals("reserved_archive_path"),
+                            "ordinary export cannot reference a private ZIP");
+                    q.put("op", "zip_begin");
+                    q.put("backup", true);
+                    q.put("manifest", Json.str(Json.parse(files.answer(q, archiveVersions)), "manifest"));
+                    q.put("op", "zip_add");
+                    check(Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "backup contains the existing original");
+                    q.put("op", "zip_save");
+                    ReplicaArchive.Export savedBackup = files.export(q);
+                    KozoCore.Source backupFile = new KozoCore.Source() {
+                        @Override public InputStream open() throws IOException { return new java.io.FileInputStream(savedBackup.file()); }
+                        @Override public long length() { return savedBackup.file().length(); }
+                    };
+                    q.put("ws", "restored");
+                    q.put("op", "zip_stage");
+                    Object denied = Json.parse(files.picked(Json.encode(q), "zip", "Backup.zip", "application/zip", backupFile));
+                    q.put("source", Json.str(Json.parse(Json.str(denied, "value")), "source"));
+                    check(Json.str(Json.parse(files.answer(q, archiveVersions)), "error").equals("backup_restore_required"),
+                            "ordinary import rejects backup");
+                    q.put("restore", true);
+                    Object allowed = Json.parse(files.picked(Json.encode(q), "zip", "Backup.zip", "application/zip", backupFile));
+                    q.put("source", Json.str(Json.parse(Json.str(allowed, "value")), "source"));
+                    Object recovered = Json.parse(files.answer(q, archiveVersions));
+                    check(Json.num(recovered, "remaining", -1) == 2, "private ZIP restored as one entry");
+                    q.put("op", "zip_page");
+                    q.put("manifest", Json.str(recovered, "manifest"));
+                    q.put("after", "1");
+                    q.put("metadata", true);
+                    Object privatePage = Json.parse(files.answer(q, archiveVersions));
+                    Object row = ((List<?>) ((Map<?, ?>) privatePage).get("items")).get(0);
+                    check(Json.str(row, "kind").equals("original") && Json.str(row, "path").equals(originalPath) &&
+                            !((Map<?, ?>) row).containsKey("content"), "binary original page");
+                    java.io.File restored = files.original(new ReplicaFiles.Scope(q), originalHash, "zip");
+                    check(java.util.Arrays.equals(java.nio.file.Files.readAllBytes(export.file().toPath()),
+                            java.nio.file.Files.readAllBytes(restored.toPath())), "restored nested ZIP bytes");
+                    q.put("op", "asset_send");
+                    q.put("sha256", originalHash);
+                    q.put("ext", "zip");
+                    check(Json.str(Json.parse(files.answer(q, archiveVersions)), "error").equals("private_archive"), "restored ZIP never sent");
+                    q.put("ws", "ws_1");
+                    q.put("op", "zip_page");
+
+                    access.lock(LIN, "ws_1");
+                    check(files.media(token) == null && !Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "locked media and archive");
+                    access.changed();
+                    access.verified(origin, "usr_10");
+                    String other = access.unlock(origin, MIRA, "");
+                    check(!other.isEmpty() && !access.allows(LIN, "ws_1", generation), "old owner cannot access");
+                    check(!Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "old result revoked");
+                } finally {
+                    core.close();
+                }
+            } finally {
+                remove(root);
+            }
+        });
     }
 
     static KozoCore.Source generated(long n) {
@@ -502,6 +533,7 @@ public final class BridgeTest {
         });
 
         stores();
+        replicaFiles();
 
         try (Stub stub = new Stub()) {
             test("password sign-in: its cookies kept, kozo_refresh sent only to /auth", () -> {

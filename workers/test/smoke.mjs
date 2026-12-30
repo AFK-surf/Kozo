@@ -225,6 +225,24 @@ async function walk(w) {
   check(pw.lastSetCookies.length === 2, 'password sign-in cookies');
   ok('password sign-in: 401 then 200 with the cookie pair');
 
+  // Two continent objects, and then a fresh VM, read the same R2 publication.
+  const syncCreate = { name: 'R2 synchronized workspace', creation_id: 'workers-r2-sync-smoke' };
+  const synchronized = (await c.json('POST', '/api/v1/sync/workspaces', syncCreate, 200, {
+    headers: { 'x-kozo-test-continent': 'EU' },
+  })).workspace;
+  check(synchronized.sync_mode === 'sync_v1', `R2 sync mode: ${JSON.stringify(synchronized)}`);
+  const retried = (await c.json('POST', '/api/v1/sync/workspaces', syncCreate, 200, {
+    headers: { 'x-kozo-test-continent': 'AS' },
+  })).workspace;
+  check(retried.id === synchronized.id, 'R2 created a second workspace for the same creation ID');
+  const snapshotPath = `/api/v1/workspaces/${synchronized.id}/sync/snapshot`;
+  const before = await c.json('POST', snapshotPath, {});
+  check(before.snapshot?.commit_id, `R2 snapshot has no commit: ${JSON.stringify(before)}`);
+  await c.request('POST', '/__test/reset').then(resp => resp.arrayBuffer()).catch(() => undefined);
+  const after = await c.json('POST', snapshotPath, {});
+  check(JSON.stringify(after.snapshot) === JSON.stringify(before.snapshot), 'R2 published root did not survive VM reset');
+  ok('R2 sync: conditional workspace creation replay across objects and the same published root after VM reset');
+
   // --- documents ----------------------------------------------------------------------------
   const ws = (await c.json('POST', '/api/v1/workspaces', { name: 'Workers E2E' })).workspace.id;
   const wsb = `/api/v1/workspaces/${ws}`;

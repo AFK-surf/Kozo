@@ -1,0 +1,193 @@
+import "json"
+
+let compact_owner : String = "https%3A%2F%2Fkozo.example/usr_compact"
+
+fn compact_json(body : String) -> json::Json {
+  match json::parse(body) { Ok(v) => v; Err(_) => panic("invalid compact fixture") }
+}
+
+fn compact_record_with_body(record : StoredDoc, body : String) -> StoredDoc {
+  StoredDoc::{
+    key: record.key, seq: record.seq, dirty: record.dirty, updated: record.updated, head: record.head, body,
+  }
+}
+
+fn compact_old_record(entry : Entry, record : StoredDoc) -> StoredDoc {
+  let pending : Array[String] = []
+  for intent in entry.pending { pending.push(intent.encode()) }
+  let body = "{\"base_body\":\{q(entry.base_body)},\"local_body\":\{q(entry.local_body)},\"sent\":\{str_array(entry.sent)}," +
+  "\"pending\":[\{pending.join(",")}],\"media\":[]}"
+  compact_record_with_body(record, body)
+}
+
+fn compact_fixture_body(word : String) -> String {
+  let prefix = "\u{feff}# Large draft\r\n\r\n🦊"
+  let suffix = "🦝\r\nEnd\r\n"
+  let body = StringBuilder::new()
+  body.write_string(prefix)
+  for _ in 0..<(131054 - prefix.length() - suffix.length() - word.length()) {
+    body.write_string("x")
+  }
+  body.write_string(word)
+  body.write_string(suffix)
+  body.to_string()
+}
+
+fn compact_fixture_entry(base : String, text : String) -> Entry {
+  let entry = new_entry(1, "local_compact", "draft.md")
+  entry.object_id = "obj_compact"
+  entry.generation = 1
+  entry.content_rev = 1L
+  entry.base_body = base
+  entry.local_body = text
+  entry.dirty = base != text
+  entry
+}
+
+test "stored text compaction preserves a 131054-byte one-character edit and backup output" {
+  let engine = Sync::new(compact_owner)
+  let workspace = new_replica("local_compact", "ws_compact", "Test")
+  let baseline = compact_fixture_body("文")
+  let current = compact_fixture_body("字")
+  assert(baseline.length() == 131054 && current.length() == 131054)
+  let entry = compact_fixture_entry(baseline, current)
+  engine.queue_text(workspace, entry)
+  let record = entry.stored(compact_owner)
+  let old = compact_old_record(entry, record)
+  let decoded = must(entry_of(compact_owner, 2, record))
+  assert(decoded.local_body == current && decoded.base_body == baseline)
+  assert(decoded.pending.length() == 1 && decoded.pending[0].text == current)
+  let previous = must(entry_of(compact_owner, 3, old))
+  assert(previous.local_body == decoded.local_body && previous.base_body == decoded.base_body)
+  assert(previous.pending[0].text == current && previous.pending[0].number == decoded.pending[0].number)
+  let fields = compact_json(record.body)
+  assert(s(fields, "local_body") == current)
+  assert(obj(must(obj(fields, "base_body")), "delta") is Some(_))
+  let intent = items(fields, "pending")[0]
+  assert(s(must(obj(intent, "text")), "ref") == "local_body")
+  assert(intent_of(intent) is None)
+  let backup = compact_json(archive_backup_record(decoded))
+  assert(backup.get_str("local_body") == Some(current) && backup.get_str("base_body") == Some(baseline))
+  assert(items(backup, "pending")[0].get_str("text") == Some(current))
+  let compact_bytes = stored_json(record).length()
+  let original_bytes = stored_json(old).length()
+  debug_assert(compact_bytes < 134000 && original_bytes > 390000,
+    "StoredDoc body before=\{old.body.length()} B after=\{record.body.length()} B, wire before=\{original_bytes} B after=\{compact_bytes} B")
+}
+
+test "stored text: a frozen batch stays byte-identical while the next local input and both pending edits round-trip" {
+  let engine = Sync::new(compact_owner)
+  engine.unlocked = "fixture-generation"
+  let workspace = new_replica("local_compact", "ws_compact", "Test")
+  workspace.cursor = Some(SyncCursor::{ epoch: "epoch_fixture", seq: 1L, commit_id: "commit_fixture" })
+  engine.replicas.set(workspace.id, workspace)
+  engine.uuids.push("op_compact_fixture")
+  let baseline = compact_fixture_body("文")
+  let frozen_text = compact_fixture_body("字")
+  let newest = compact_fixture_body("近")
+  let entry = compact_fixture_entry(baseline, frozen_text)
+  engine.queue_text(workspace, entry)
+  assert(engine.freeze_entry(workspace, entry))
+  let mut hash_request = 0
+  let mut fields = json::Json::Null
+  for event in engine.take_out() {
+    match event {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "sha256", args))) => {
+        hash_request = id
+        fields = compact_json("{" + args.slice(1, args.length()) + "}")
+      }
+      _ => ()
+    }
+  }
+  assert(hash_request > 0)
+  let owner = s(fields, "owner")
+  let ws = s(fields, "ws")
+  let generation = s(fields, "generation")
+  assert(owner == compact_owner && ws == workspace.id && generation == engine.unlocked)
+  let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let response = "{\"ok\":true,\"sha256\":\{q(digest)},\"owner\":\{q(owner)},\"ws\":\{q(ws)},\"generation\":\{q(generation)}}"
+  engine.store_said(LocalEvent::HostReply(hash_request, "sha256", compact_json(response)))
+  let batch = must(workspace.frozen)
+  let before = batch.encode()
+  entry.local_body = newest
+  engine.queue_text(workspace, entry)
+  assert(entry.pending.length() == 2 && batch.encode() == before && batch.text == frozen_text)
+  let written = entry.stored(compact_owner)
+  let reread = must(entry_of(compact_owner, 2, written))
+  assert(reread.base_body == baseline && reread.local_body == newest)
+  assert(reread.pending[0].number == batch.intent && reread.pending[0].text == frozen_text)
+  assert(reread.pending[1].text == newest)
+  assert(must(batch_of(compact_json(before))).encode() == before)
+  assert(batch.encode() == before)
+  debug_assert(stored_json(written).length() < 135000, "saved record with two pending edits stays close to one original")
+}
+
+test "stored text rejects bad references and UTF-8 splices while preserving empty and ordinary records" {
+  let engine = Sync::new(compact_owner)
+  let workspace = new_replica("local_compact", "ws_compact", "Test")
+  let empty = compact_fixture_entry("", "")
+  engine.queue_text(workspace, empty)
+  let saved = empty.stored(compact_owner)
+  let js = compact_json(saved.body)
+  assert(js.get_str("local_body") == Some("") && s(must(obj(js, "base_body")), "ref") == "local_body")
+  assert(s(must(obj(items(js, "pending")[0], "text")), "ref") == "local_body")
+  let decoded = must(entry_of(compact_owner, 2, saved))
+  assert(decoded.body_present && decoded.kept_body_known && decoded.base_body == "" && decoded.pending[0].text == "")
+  let cold = must(entry_of(compact_owner, 3, compact_record_with_body(saved, "")))
+  assert(!cold.body_present && !cold.kept_body_known && cold.pending.length() == 0)
+  let ordinary = new_entry(1, "files", "ordinary.md")
+  ordinary.base_body = "🦊\r\n"
+  ordinary.local_body = ordinary.base_body
+  let classic = ordinary.stored(compact_owner)
+  assert(compact_json(classic.body).get_str("base_body") == Some(ordinary.local_body))
+  assert(must(entry_of(compact_owner, 3, classic)).local_body == ordinary.local_body)
+  let unrelated = compact_fixture_entry("old", "new")
+  assert(compact_json(unrelated.stored(compact_owner).body).get_str("base_body") == Some("old"))
+  let anchor = "🦊XYZ"
+  empty.pending.clear()
+  empty.local_body = anchor
+  engine.queue_text(workspace, empty)
+  let op = empty.pending[0].encode()
+  for invalid in ["{\"ref\":\"some_other_record\"}", "{\"ref\":\"local_body\",\"delta\":{}}",
+    "{\"delta\":{\"prefix\":1,\"suffix\":3,\"length\":5,\"text\":\"a\"}}",
+    "{\"delta\":{\"prefix\":0,\"suffix\":6,\"length\":7,\"text\":\"a\"}}",
+    "{\"delta\":{\"prefix\":4,\"suffix\":3,\"length\":6,\"text\":\"\"}}",
+    "{\"delta\":{\"prefix\":2147483647,\"suffix\":1,\"length\":0,\"text\":\"\"}}",
+    "{\"delta\":{\"prefix\":-1,\"suffix\":0,\"length\":0,\"text\":\"\"}}",
+    "{\"delta\":{\"prefix\":0,\"suffix\":0,\"length\":0}}"] {
+    let body = "{\"base_body\":\{invalid},\"local_body\":\{q(anchor)},\"pending\":[],\"media\":[]}"
+    assert(entry_of(compact_owner, 4, compact_record_with_body(saved, body)) is None)
+    let malformed = op.replace("\"text\":" + q(anchor), "\"text\":" + invalid)
+    let pending = "{\"base_body\":\"\",\"local_body\":\{q(anchor)},\"pending\":[\{malformed}],\"media\":[]}"
+    assert(entry_of(compact_owner, 5, compact_record_with_body(saved, pending)) is None)
+  }
+  let literal = compact_fixture_entry("{\"ref\":\"local_body\"}", anchor)
+  let legacy = compact_old_record(literal, literal.stored(compact_owner))
+  assert(must(entry_of(compact_owner, 6, legacy)).base_body == literal.base_body)
+}
+
+test "stored text records round-trip share expansion and read old share revisions" {
+  let entry = compact_fixture_entry("", "")
+  entry.share_rev = 7L
+  entry.share_expanded_rev = 2L
+  let saved = entry.stored(compact_owner)
+  assert(compact_json(saved.head).get_i64("share_expanded_rev") == Some(2L))
+  let decoded = must(entry_of(compact_owner, 2, saved))
+  assert(decoded.share_rev == 7L && decoded.share_expanded_rev == 2L)
+  let legacy = StoredDoc::{
+    key: saved.key, seq: saved.seq, dirty: saved.dirty, updated: saved.updated,
+    head: saved.head.replace(",\"share_expanded_rev\":2", ""),
+    body: saved.body,
+  }
+  assert(compact_json(legacy.head).get("share_expanded_rev") is None)
+  let old = must(entry_of(compact_owner, 3, legacy))
+  assert(old.share_rev == 7L && old.share_expanded_rev == 7L)
+  for invalid in ["-1", "8", "\"2\""] {
+    let unreadable = StoredDoc::{
+      key: saved.key, seq: saved.seq, dirty: saved.dirty, updated: saved.updated,
+      head: saved.head.replace("\"share_expanded_rev\":2", "\"share_expanded_rev\":" + invalid),
+      body: saved.body,
+    }
+    assert(must(entry_of(compact_owner, 4, unreadable)).share_expanded_rev == 7L)
+  }
+}

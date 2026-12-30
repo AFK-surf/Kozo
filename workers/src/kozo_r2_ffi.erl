@@ -18,7 +18,7 @@
 %% Bytes never sit whole in the guest beyond what the caller holds: bodies stream in frames
 %% of at most 64 KiB within the receiver's credit.
 -module(kozo_r2_ffi).
--export([head/1, get/3, list/4, put/2, delete/1,
+-export([head/1, get/3, get_versioned/1, list/4, put/2, put_conditional/4, delete/1,
          upload_open/0, upload_write/2, upload_commit/2, upload_abort/1]).
 
 -define(NAME, "kozo:r2/1").
@@ -45,6 +45,26 @@ head(Key) ->
 get(Key, Offset, Length) ->
     call_data(<<"get">>, [{<<"key">>, Key}, {<<"offset">>, integer_to_binary(Offset)},
                           {<<"length">>, integer_to_binary(Length)}]).
+
+%% Get the HTTP ETag from the response that supplies the record bytes.
+get_versioned(Key) ->
+    with_port(fun(Port) ->
+        Args = [{<<"key">>, Key}, {<<"versioned">>, <<"1">>}],
+        case command(Port, [<<?CALL, ?WINDOW:32>>, beamc_wasm_frame:str(<<"get">>),
+                            beamc_wasm_frame:kv(Args)]) of
+            ok ->
+                case reply(Port) of
+                    {ok, [{<<"etag">>, Etag}]} when Etag =/= <<>> ->
+                        case collect(Port, []) of
+                            {ok, Bytes} -> {ok, {Bytes, Etag}};
+                            Error -> Error
+                        end;
+                    {ok, _} -> {error, {io, <<"R2 GET omitted the object's ETag">>}};
+                    Error -> Error
+                end;
+            {error, Reason} -> port_error(Reason)
+        end
+    end).
 
 %% One page: {ok, {[{Key, Size, MtimeMs}], [Prefix], Cursor | <<>>}} | {error, Why}
 list(Prefix, Delimited, Cursor, Limit) ->
@@ -73,21 +93,38 @@ parse_list(<<3, Rest0/binary>>, O, P, _) ->
 
 %% Replace the object Key with Data: {ok, nil} | {error, Why}
 put(Key, Data) ->
+    put(Key, Data, []).
+
+put_conditional(Key, Header, Version, Data) ->
+    put(Key, Data, [{<<"condition">>, Header}, {<<"version">>, Version}]).
+
+put(Key, Data, Conditions) ->
     Size = iolist_size(Data),
     with_port(fun(Port) ->
-        ok = command(Port, [<<?CALL, 0:32>>, beamc_wasm_frame:str(<<"put">>),
-                            beamc_wasm_frame:kv([{<<"key">>, Key}, {<<"size">>, integer_to_binary(Size)}])]),
-        case send_body(Port, iolist_to_binary(Data)) of
+        Args = [{<<"key">>, Key}, {<<"size">>, integer_to_binary(Size)} | Conditions],
+        case command(Port, [<<?CALL, 0:32>>, beamc_wasm_frame:str(<<"put">>),
+                            beamc_wasm_frame:kv(Args)]) of
             ok ->
-                ok = command(Port, <<?END>>),
-                case reply(Port) of
-                    {ok, _} -> {ok, nil};
+                case send_body(Port, iolist_to_binary(Data)) of
+                    ok -> finish_put(Port);
                     Error -> Error
                 end;
-            Error ->
-                Error
+            {error, Reason} -> port_error(Reason)
         end
     end).
+
+finish_put(Port) ->
+    case command(Port, <<?END>>) of
+        ok ->
+            case reply(Port) of
+                {ok, _} -> {ok, nil};
+                Error -> Error
+            end;
+        {error, Reason} -> port_error(Reason)
+    end.
+
+port_error(Reason) ->
+    {error, {io, iolist_to_binary(io_lib:format("~p", [Reason]))}}.
 
 %% {ok, nil} | {error, Why}; a missing object is fine.
 delete(Key) ->
@@ -260,6 +297,7 @@ send_body(Port, Data) ->
 
 failure({error, {Reason, Message}}) -> failure({Reason, Message});
 failure({<<"not_found">>, _}) -> {error, not_found};
+failure({<<"precondition_failed">>, _}) -> {error, precondition_failed};
 failure({Reason, Message}) when is_binary(Reason) ->
     {error, {io, <<Reason/binary, ": ", Message/binary>>}};
 failure(Other) ->

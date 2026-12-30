@@ -36,6 +36,17 @@ fn delete(tree: Tree, path: String) -> Result(Nil, StorageError)
 @external(erlang, "kozo_mem_storage_ffi", "mkdir_p")
 fn mkdir_p(tree: Tree, path: String) -> Result(Nil, StorageError)
 
+@external(erlang, "kozo_mem_storage_ffi", "read_head")
+fn read_head(tree: Tree, path: String) -> Result(port.Versioned, StorageError)
+
+@external(erlang, "kozo_mem_storage_ffi", "publish")
+fn publish(
+  tree: Tree,
+  path: String,
+  expected: port.Expected,
+  bytes: BitArray,
+) -> Result(Nil, StorageError)
+
 type Temp
 
 @external(erlang, "kozo_mem_storage_ffi", "temp_open")
@@ -87,6 +98,9 @@ pub fn storage(tree: Tree) -> Storage {
     delete: delete(tree, _),
     mkdir_p: mkdir_p(tree, _),
     test_connection: fn() { Ok("memory") },
+    publication: port.ConditionalHead,
+    read_head: read_head(tree, _),
+    publish: fn(p, expected, bytes) { publish(tree, p, expected, bytes) },
     open_temp_write: fn(prefix) {
       use _ <- result.try(mkdir_p(tree, prefix))
       use temp <- result.map(temp_open(tree))

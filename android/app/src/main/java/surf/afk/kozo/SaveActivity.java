@@ -5,7 +5,11 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
+import surf.afk.kozo.net.KozoCore;
 import java.util.function.Consumer;
 
 /**
@@ -16,22 +20,29 @@ import java.util.function.Consumer;
 public final class SaveActivity extends Activity {
     private static final int SAVE = 1;
     private static String name, type;
-    private static byte[] data;
+    private static KozoCore.Source source;
     private static Consumer<Boolean> done;
 
     static synchronized void start(Context ctx, String n, String t, byte[] d, Consumer<Boolean> after) {
+        start(ctx, n, t, new KozoCore.Source() {
+            @Override public InputStream open() { return new ByteArrayInputStream(d); }
+            @Override public long length() { return d.length; }
+        }, after);
+    }
+
+    static synchronized void start(Context ctx, String n, String t, KozoCore.Source value, Consumer<Boolean> after) {
         // (one at a time: an export asked for while another waits for its place ends that one unsaved)
         if (done != null) done.accept(false);
         name = n;
         type = t == null || t.isEmpty() ? "application/octet-stream" : t;
-        data = d;
+        source = value;
         done = after;
         Bridge.start(new Intent(ctx, SaveActivity.class));
     }
 
     private static synchronized Object[] take() {
-        Object[] o = {data, done};
-        data = null;
+        Object[] o = {source, done};
+        source = null;
         done = null;
         return o;
     }
@@ -58,11 +69,11 @@ public final class SaveActivity extends Activity {
     @SuppressWarnings("unchecked")
     private void finishWith(boolean write, Intent got) {
         Object[] o = take();
-        byte[] bytes = (byte[]) o[0];
+        KozoCore.Source src = (KozoCore.Source) o[0];
         Consumer<Boolean> after = (Consumer<Boolean>) o[1];
         finish();
         if (after == null) return;
-        if (!write || bytes == null) {
+        if (!write || src == null) {
             after.accept(false);
             return;
         }
@@ -70,11 +81,16 @@ public final class SaveActivity extends Activity {
         android.net.Uri uri = got.getData();
         new Thread(() -> {
             boolean ok;
-            try (OutputStream out = cr.openOutputStream(uri, "wt")) {
-                if (out == null) throw new java.io.IOException("no stream");
-                out.write(bytes);
+            try {
+                try (InputStream in = src.open(); OutputStream out = cr.openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IOException("no stream");
+                    byte[] bytes = new byte[64 * 1024];
+                    for (int n; (n = in.read(bytes)) >= 0; ) {
+                        if (n > 0) out.write(bytes, 0, n);
+                    }
+                }
                 ok = true;
-            } catch (Exception e) {
+            } catch (IOException | RuntimeException e) {
                 ok = false;
             }
             after.accept(ok);

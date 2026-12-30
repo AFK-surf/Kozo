@@ -58,13 +58,20 @@ pub enum LocalCmd {
   OpenBook(String)
   ///| Key: one document, whole.
   GetDoc(String)
+  GetAt(String, Int)
+  ReadWorkspace(String, String)
   ///| A number of the program's own, the records to write (each with the `seq` it was made on), the keys to let go
   ///| of: all or none, the records written first.
   Commit(Int, Array[StoredDoc], Array[LocalDel])
+  ///| Publish a fully staged import with the same workspace CAS as a regular commit.
+  CommitArchive(Int, Array[StoredDoc], Array[LocalDel], String, Int, Int)
   ///| Key, value.
   KeepFolder(String, String)
   ///| Owner: everything of it that is on the server anyway (signed out). Unsent words stay.
   ForgetClean(String)
+  ///| A host primitive. Arguments begin with a comma when the operation has fields.
+  Host(Int, String, String)
+  Guarded(SyncScope, LocalCmd)
 }
 
 pub enum LocalEvent {
@@ -74,6 +81,12 @@ pub enum LocalEvent {
   Book(String, Bool, Array[StoredDoc], Array[(String, String)])
   ///| Key, the record.
   Doc(String, Option[StoredDoc])
+  ReadFailed(String, String)
+  WorkspaceChanged(String, String, Int)
+  WorkspaceBook(String, String, Bool, Array[StoredDoc])
+  At(String, Int, Option[StoredDoc])
+  ArchiveCommitted(Int, String, Int)
+  ReplicaCommitted(Int, String, Int, Array[Int])
   ///| The commit is on the device: the `seq` each of its records has now, in their order.
   Kept(Int, Array[Int])
   ///| It is not (no store, or no room): the words are in memory only. Why.
@@ -84,6 +97,8 @@ pub enum LocalEvent {
   Changed(StoredDoc)
   ///| Another page let go of this key; what it became; the `seq` of that.
   Gone(String, String, Int)
+  ///| The request number, host operation, and full reply.
+  HostReply(Int, String, json::Json)
 }
 
 pub fn owner_of(origin : String, user : String) -> String {
@@ -125,6 +140,35 @@ pub struct Entry {
   pub id : Int
   pub ws : String
   pub mut path : String
+  ///| Stable within a sync-v1 workspace. Empty for ordinary file workspaces.
+  pub mut object_id : String
+  pub mut generation : Int
+  mut parent_id : String
+  mut published_path : String
+  mut published_parent : String
+  mut published_trashed : Bool
+  mut location_rev : Int64
+  mut content_rev : Int64
+  mut share_rev : Int64
+  mut share_expanded_rev : Int64
+  mut tree_rev : Int64
+  mut draft_members : Int64
+  mut draft_share : Int64
+  mut entry_kind : String
+  pub mut trashed : Bool
+  mut body_present : Bool
+  mut sync_created : Bool
+  mut pending : Array[SyncIntent]
+  mut archive_waiting : String
+  mut search_terms : Option[ReplicaSearchTerms]
+  mut offline_body_bytes : Option[Int64]
+  mut media : Array[ReplicaAsset]
+  mut asset_meta : Option[ReplicaAssetMeta]
+  mut next_intent : Int64
+  mut revocation_batch : Int64
+  mut revocation_digest : String
+  mut recovery_reason : String
+  mut local_events : Array[ApiEvent]
   pub mut title : String
   pub mut base_title : String
   pub mut base_rev : String
@@ -149,6 +193,7 @@ pub struct Entry {
   pub mut kept_n : Int
   ///| The words (and revision) the device has, as last known: what another page's changes are counted from.
   pub mut kept_body : String
+  mut kept_body_known : Bool
   pub mut kept_rev : String
   ///| `kept_body` is of the record at its key: what another page writes there is made from it. Not of one just moved to
   ///| a key where another page may have its own.
@@ -181,7 +226,9 @@ pub fn shown_title(path : String, title : String) -> String {
 }
 
 pub fn Entry::key(self : Entry) -> String {
-  inner_key(self.ws, self.path)
+  if self.object_id != "" { reserved_key(self.ws, "object/" + self.object_id) }
+  else if self.sync_created { reserved_key(self.ws, "draft/" + self.path) }
+  else { inner_key(self.ws, self.path) }
 }
 
 pub fn Entry::meta(self : Entry) -> DocMeta {
@@ -203,6 +250,34 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     id,
     ws,
     path,
+    object_id: "",
+    generation: 0,
+    parent_id: "",
+    published_path: "",
+    published_parent: "",
+    published_trashed: false,
+    location_rev: 0L,
+    content_rev: 0L,
+    share_rev: 0L,
+    share_expanded_rev: 0L,
+    tree_rev: 0L,
+    draft_members: 0L,
+    draft_share: 0L,
+    entry_kind: "doc",
+    trashed: false,
+    body_present: true,
+    sync_created: false,
+    pending: [],
+    archive_waiting: "",
+    search_terms: None,
+    offline_body_bytes: None,
+    media: [],
+    asset_meta: None,
+    next_intent: 0L,
+    revocation_batch: 0L,
+    revocation_digest: "",
+    recovery_reason: "",
+    local_events: [],
     title: "",
     base_title: "",
     base_rev: "",
@@ -221,6 +296,7 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     n: 0,
     kept_n: -1,
     kept_body: "",
+    kept_body_known: false,
     kept_rev: "",
     kin: false,
     birth: 0,
@@ -236,37 +312,124 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
   }
 }
 
+///| Each compressed field can only refer to this record's complete local body.
+fn encode_stored_text(text : String, local : Option[String]) -> String {
+  let anchor = match local { Some(body) => body; None => return q(text) }
+  if anchor == text { return "{\"ref\":\"local_body\"}" }
+  let delta = "{\"delta\":" + encode_history_delta(anchor, text) + "}"
+  if delta.length() <= text.length() { return delta }
+  let full = q(text)
+  if delta.length() < full.length() { delta } else { full }
+}
+
+fn decode_stored_text(value : Option[json::Json], local : Option[String]) -> Option[String] {
+  let field = match value { Some(field) => field; None => return None }
+  match field.as_str() { Some(text) => return Some(text); None => () }
+  let anchor = match local { Some(body) => body; None => return None }
+  match field.as_obj() { Some(object) if object.len() == 1 => (); _ => return None }
+  if field.get_str("ref") == Some("local_body") { return Some(anchor) }
+  let splice = match field.get("delta") { Some(data) => data; None => return None }
+  match history_delta_of(splice) { Some(delta) => delta.apply(anchor); None => None }
+}
+
 ///| The record the host keeps for it.
 pub fn Entry::stored(self : Entry, owner : String) -> StoredDoc {
+  let waiting = if self.pending.length() > 0 && self.pending[0].kind == "import.wait" { self.pending[0].operation_id } else { "" }
   let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_title\":\{q(self.base_title)},\"base_rev\":\{q(self.base_rev)}," +
   "\"dirty\":\{self.dirty},\"pending_create\":\{self.pending_create},\"local_updated_at\":\{self.updated_at}," +
-  "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}}"
-  let body = "{\"base_body\":\{q(self.base_body)},\"local_body\":\{q(self.local_body)},\"sent\":\{str_array(self.sent)}}"
+  "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}," +
+  "\"object_id\":\{q(self.object_id)},\"generation\":\{self.generation},\"parent_id\":\{q(self.parent_id)}," +
+  "\"published_path\":\{q(self.published_path)},\"published_parent\":\{q(self.published_parent)},\"published_trashed\":\{self.published_trashed}," +
+  "\"location_rev\":\{self.location_rev},\"content_rev\":\{self.content_rev},\"share_rev\":\{self.share_rev},\"share_expanded_rev\":\{self.share_expanded_rev},\"tree_rev\":\{self.tree_rev}," +
+  "\"draft_members\":\{self.draft_members},\"draft_share\":\{self.draft_share},\"entry_kind\":\{q(self.entry_kind)},\"trashed\":\{self.trashed}," +
+  "\"offline_body_bytes\":\{availability_bytes_json(self.offline_body_bytes)},\"search_terms\":\{replica_search_head(self)},\"archive_waiting\":\{q(waiting)},\"asset_meta\":\{asset_meta_json(self.asset_meta)},\"revocation_batch\":\{self.revocation_batch},\"revocation_digest\":\{q(self.revocation_digest)},\"sync_created\":\{self.sync_created},\"next_intent\":\{self.next_intent},\"recovery_reason\":\{q(self.recovery_reason)},\"sync_block\":\{q(if self.object_id == "" { "" } else { self.stuck })}}"
+  let anchor = if self.entry_kind == "doc" && (self.object_id != "" || self.sync_created) { Some(self.local_body) } else { None }
+  let pending = StringBuilder::new()
+  for i in 0..<self.pending.length() {
+    if i > 0 { pending.write_string(",") }
+    pending.write_string(self.pending[i].encode(local=anchor))
+  }
+  let media = StringBuilder::new()
+  for i in 0..<self.media.length() {
+    if i > 0 { media.write_string(",") }
+    media.write_string(self.media[i].encode())
+  }
+  let body = "{\"base_body\":\{encode_stored_text(self.base_body, anchor)},\"local_body\":\{q(self.local_body)},\"sent\":\{str_array(self.sent)},\"pending\":[\{pending.to_string()}],\"media\":[\{media.to_string()}]}"
   StoredDoc::{ key: "\{owner}/\{self.key()}", seq: self.seq, dirty: self.dirty, updated: self.updated_at, head, body }
 }
 
 ///| The document a record of `owner` is, or `None` where it is not one (another owner's, or unreadable).
 fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
-  if !r.key.starts_with(owner + "/") || r.body == "" {
+  if !r.key.starts_with(owner + "/") {
     return None
   }
-  let (ws, path) = split_inner(r.key.slice(owner.length() + 1, r.key.length()))
+  let (ws, suffix) = split_inner(r.key.slice(owner.length() + 1, r.key.length()))
+  let reserved = reserved_record(owner, r.key)
   let h = match json::parse(r.head) {
     Ok(v) => v
     Err(_) => return None
   }
-  let b = match json::parse(r.body) {
-    Ok(v) => v
-    Err(_) => return None
-  }
-  if path == "" || b.get_str("local_body") is None || b.get_str("base_body") is None {
+  let object_id = s(h, "object_id")
+  let sync_created = h.get_bool("sync_created") == Some(true)
+  let path = if object_id == "" && !sync_created { suffix } else { s(h, "path") }
+  let record_kind = if object_id != "" { "object/" + object_id } else { "draft/" + path }
+  if reserved is Some(_) && reserved != Some((ws, record_kind)) {
     return None
   }
+  let has_body = r.body != ""
+  let b = if has_body {
+    match json::parse(r.body) { Ok(v) => v; Err(_) => return None }
+  } else {
+    json::Json::Null
+  }
+  if path == "" || (!has_body && object_id == "") { return None }
+  let kind = h.get_str("entry_kind").unwrap_or("doc")
+  let (local_body, base_body, anchor) = if has_body {
+    let local = match b.get_str("local_body") { Some(body) => body; None => return None }
+    let anchor = if reserved is Some(_) && kind == "doc" { Some(local) } else { None }
+    let base = match decode_stored_text(b.get("base_body"), anchor) { Some(body) => body; None => return None }
+    (local, base, anchor)
+  } else {
+    ("", "", None)
+  }
   let e = new_entry(id, ws, path)
+  e.object_id = object_id
+  e.generation = n(h, "generation")
+  e.parent_id = s(h, "parent_id")
+  e.published_path = h.get_str("published_path").unwrap_or(path)
+  e.published_parent = h.get_str("published_parent").unwrap_or(e.parent_id)
+  e.published_trashed = h.get_bool("published_trashed").unwrap_or(false)
+  e.location_rev = n64(h, "location_rev")
+  e.content_rev = n64(h, "content_rev")
+  e.share_rev = n64(h, "share_rev")
+  e.share_expanded_rev = expanded_revision(h, "share_expanded_rev", e.share_rev)
+  e.tree_rev = n64(h, "tree_rev")
+  e.draft_members = n64(h, "draft_members")
+  e.draft_share = n64(h, "draft_share")
+  e.entry_kind = kind
+  e.trashed = h.get_bool("trashed") == Some(true)
+  e.sync_created = sync_created
+  e.archive_waiting = s(h, "archive_waiting")
+  e.search_terms = replica_search_from_head(h)
+  e.offline_body_bytes = availability_body_bytes(h)
+  e.asset_meta = replica_asset_meta_of(obj(h, "asset_meta").unwrap_or(json::Json::Null))
+  e.next_intent = n64(h, "next_intent")
+  e.revocation_batch = n64(h, "revocation_batch")
+  e.revocation_digest = s(h, "revocation_digest")
+  e.recovery_reason = s(h, "recovery_reason")
+  e.stuck = s(h, "sync_block")
+  for pending in items(b, "pending") {
+    match intent_of(pending, local=anchor) { Some(intent) => e.pending.push(intent); None => return None }
+  }
+  e.body_present = has_body
+  e.kept_body_known = has_body
+  for a in items(b, "media") {
+    match replica_asset_of(a) { Some(asset) => e.media.push(asset); None => return None }
+  }
   e.title = s(h, "title")
   e.base_rev = s(h, "base_rev")
-  e.base_body = s(b, "base_body")
-  e.local_body = s(b, "local_body")
+  e.base_body = base_body
+  e.local_body = local_body
   e.base_title = match h.get_str("base_title") {
     Some(bt) => bt
     None => {
@@ -475,8 +638,21 @@ pub fn LocalCmd::encode(self : LocalCmd, id : Int) -> String {
     LocalCmd::KeepSession(key, value) => "{\"id\":\{id},\"op\":\"keep_session\",\"key\":\{q(key)},\"value\":\{q(value)}}"
     LocalCmd::OpenBook(owner) => "{\"id\":\{id},\"op\":\"open\",\"owner\":\{q(owner)}}"
     LocalCmd::GetDoc(key) => "{\"id\":\{id},\"op\":\"get\",\"key\":\{q(key)}}"
+    LocalCmd::GetAt(key, seq) => "{\"id\":\{id},\"op\":\"get\",\"key\":\{q(key)},\"seq\":\{seq}}"
+    LocalCmd::ReadWorkspace(owner, _) => "{\"id\":\{id},\"op\":\"open\",\"owner\":\{q(owner)}}"
     LocalCmd::KeepFolder(key, value) => "{\"id\":\{id},\"op\":\"keep_folder\",\"key\":\{q(key)},\"value\":\{q(value)}}"
     LocalCmd::ForgetClean(owner) => "{\"id\":\{id},\"op\":\"forget\",\"owner\":\{q(owner)}}"
+    LocalCmd::Guarded(owner, cmd) => {
+      let plain = cmd.encode(id)
+      let origin = if cmd is LocalCmd::OpenBook(_) || cmd is LocalCmd::ReadWorkspace(_, _) { "" } else { ",\"owner\":\{q(owner.owner)}" }
+      plain.slice(0, plain.length() - 1) + "\{origin},\"ws\":\{q(owner.ws)},\"generation\":\{q(owner.generation)}}"
+    }
+    LocalCmd::Host(_, op, args) => "{\"id\":\{id},\"op\":\{q(op)}\{args}}"
+    LocalCmd::CommitArchive(k, puts, dels, manifest, parts, version) => {
+      let plain = LocalCmd::Commit(k, puts, dels).encode(id)
+      plain.slice(0, plain.length() - 1) +
+      ",\"import\":{\"manifest\":\{q(manifest)},\"parts\":\{parts},\"workspace_version\":\{version}}}"
+    }
     LocalCmd::Commit(_, puts, dels) => {
       let sb = StringBuilder::new()
       sb.write_string("{\"id\":\{id},\"op\":\"commit\",\"put\":[")
@@ -522,6 +698,9 @@ fn stored_list(v : json::Json, key : String) -> Array[StoredDoc] {
 ///| What the host's answer to `cmd` means (`{ store: id, ok, … }`).
 pub fn decode_store(cmd : LocalCmd, v : json::Json) -> Option[LocalEvent] {
   match cmd {
+    LocalCmd::Guarded(expected, inner) =>
+    if v.get_str("owner") == Some(expected.owner) && v.get_str("generation") == Some(expected.generation) &&
+    v.get_str("ws") == Some(expected.ws) { decode_store(inner, v) } else { None }
     LocalCmd::LoadSession(key) => Some(LocalEvent::Session(key, s(v, "value")))
     LocalCmd::OpenBook(owner) => {
       let folders : Array[(String, String)] = []
@@ -530,30 +709,77 @@ pub fn decode_store(cmd : LocalCmd, v : json::Json) -> Option[LocalEvent] {
       }
       Some(LocalEvent::Book(owner, b(v, "ok"), stored_list(v, "docs"), folders))
     }
+    LocalCmd::ReadWorkspace(owner, ws) =>
+    Some(LocalEvent::WorkspaceBook(owner, ws, b(v, "ok") && v.get("docs") is Some(_), stored_list(v, "docs")))
+    LocalCmd::GetAt(key, seq) => {
+      let error = s(v, "error")
+      if !b(v, "ok") && error != "view_changed" && error != "not_found" {
+        return Some(LocalEvent::ReadFailed(key, if error == "" { "local_read_failed" } else { error }))
+      }
+      let got = match obj(v, "doc") {
+        Some(r) if b(v, "ok") && s(r, "key") == key && n(r, "seq") == seq => Some(stored_of(r))
+        _ => None
+      }
+      Some(LocalEvent::At(key, seq, got))
+    }
     LocalCmd::GetDoc(key) =>
-    Some(LocalEvent::Doc(key, match obj(v, "doc") {
-      Some(d) => Some(stored_of(d))
-      None => None
-    }))
-    LocalCmd::Commit(k, _, _) =>
+    Some(if key.contains("/%00sync%2F") && !b(v, "ok") && s(v, "error") != "not_found" {
+      LocalEvent::ReadFailed(key, s(v, "error"))
+    } else {
+      LocalEvent::Doc(key, match obj(v, "doc") {
+        Some(d) if s(d, "key") == key && n(d, "seq") > 0 => Some(stored_of(d))
+        _ => None
+      })
+    })
+    LocalCmd::CommitArchive(k, puts, dels, manifest, _, _) =>
+    Some(if b(v, "ok") {
+      match obj(v, "import") {
+        Some(result) if s(result, "manifest") == manifest && n(result, "workspace_version") > 0 =>
+        match decode_store(LocalCmd::Commit(k, puts, dels), v) {
+          Some(LocalEvent::Kept(_, seqs)) =>
+          if puts.length() > 0 { LocalEvent::ReplicaCommitted(k, manifest, n(result, "workspace_version"), seqs) }
+          else { LocalEvent::ArchiveCommitted(k, manifest, n(result, "workspace_version")) }
+          _ => LocalEvent::NotKept(k, "invalid_archive_receipt")
+        }
+        _ => LocalEvent::NotKept(k, "invalid_archive_receipt")
+      }
+    } else {
+      decode_store(LocalCmd::Commit(k, puts, dels), v).unwrap_or(LocalEvent::NotKept(k, "invalid_archive_receipt"))
+    })
+    LocalCmd::Commit(k, puts, _) =>
     Some(
       if b(v, "ok") {
-        LocalEvent::Kept(k, ints(v, "seqs"))
+        let seqs = ints(v, "seqs")
+        let mut valid = seqs.length() == puts.length()
+        for i in 0..<seqs.length() {
+          valid = valid && i < puts.length() && seqs[i] > puts[i].seq
+        }
+        if valid { LocalEvent::Kept(k, seqs) } else { LocalEvent::NotKept(k, "invalid_store_receipt") }
       } else if items(v, "clash").length() > 0 {
         LocalEvent::Clash(k, stored_list(v, "clash"))
       } else {
         LocalEvent::NotKept(k, s(v, "error"))
       },
     )
+    LocalCmd::Host(id, op, _) => Some(LocalEvent::HostReply(id, op, v))
     LocalCmd::KeepSession(_, _) | LocalCmd::KeepFolder(_, _) | LocalCmd::ForgetClean(_) => None
   }
 }
 
 ///| What another page of the browser did to the store (`{ stored: record }`, `{ unstored: key, to, seq }`).
 pub fn decode_stored(v : json::Json) -> Option[LocalEvent] {
+  match obj(v, "sync_changed") {
+    Some(change) if s(change, "owner") != "" && s(change, "ws") != "" && n(change, "seq") > 0 =>
+    return Some(LocalEvent::WorkspaceChanged(s(change, "owner"), s(change, "ws"), n(change, "seq")))
+    _ => ()
+  }
   match (obj(v, "stored"), v.get_str("unstored")) {
     (Some(d), _) => Some(LocalEvent::Changed(stored_of(d)))
     (_, Some(key)) => Some(LocalEvent::Gone(key, s(v, "to"), n(v, "seq")))
     _ => None
   }
+}
+
+pub fn LocalCmd::request_scope(self : LocalCmd) -> Option[SyncScope] {
+  match self { LocalCmd::Guarded(expected, _) => Some(expected); _ => None }
 }

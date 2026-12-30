@@ -9,6 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 NSString *KozoJsonString(id obj);
 /// The value of a JSON text, or nil where it is not one. A top-level string or number is allowed.
 id _Nullable KozoJsonParse(NSString *_Nullable text);
+/// Strict UTF-8, retaining a leading BOM.
+NSString *_Nullable KozoUTF8(NSData *_Nullable data);
 /// The UTF-8 text of `data` (bytes that are not UTF-8 read as U+FFFD, as Java's `new String(…, UTF_8)`).
 NSString *KozoText(NSData *_Nullable data);
 

@@ -6,6 +6,7 @@
 #import "KozoCore.h"
 #import "KozoKeychain.h"
 #import "KozoLocalStore.h"
+#import "KozoReplica.h"
 #import "KozoMediaProxy.h"
 #import "KozoPlatform.h"
 
@@ -84,7 +85,10 @@ void KozoBridgeInstall(void) {
                                     cookies:[KozoKeychain read:@"cookies"]];
   platform.core = core;
   [core setFontsDir:fonts_dir()];
-  [core setStore:[[KozoLocalStore alloc] initWithRoot:store_dir()]];
+  NSString *directory = store_dir();
+  [core setStore:[[KozoLocalStore alloc] initWithRoot:directory]];
+  KozoReplica *replica = directory ? [[KozoReplica alloc] initWithRoot:directory client:core.client] : nil;
+  if (replica) [core setReplica:replica];
   NSError *e = nil;
   KozoCore *c = core;
   media = [[KozoMediaProxy alloc] initWithClient:core.client
@@ -94,6 +98,8 @@ void KozoBridgeInstall(void) {
                                            error:&e];
   if (media) {
     [core setMediaRoot:media.root];
+    replica.mediaRoot = media.root;
+    if (replica) [media setReplica:replica];
     KozoMediaProxy *m = media;
     [core setMediaPath:^NSString *(NSString *url) {
       return [m serverPath:url];

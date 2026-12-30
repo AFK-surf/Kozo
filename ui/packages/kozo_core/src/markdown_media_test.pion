@@ -1,0 +1,21 @@
+test "Markdown playable media classifies the original source and preserves its bytes" {
+  let samples = [
+    ("assets/a.MP3?v=1#t=0.2", "audio/mpeg"),
+    ("https://example.test/silence.m4a#t=1", "audio/mp4"),
+    ("assets/x.mp4", "video/mp4"),
+    ("assets/x.m4v", "video/mp4"),
+    ("assets/x.MOV?part=1", "video/quicktime"),
+    ("assets/x.webm#preview?sort=1", "video/webm"),
+    ("assets/x.png?fake=.mp4", ""),
+    ("assets/no-extension#file.mp3", ""),
+  ]
+  for sample in samples {
+    let (src, mime) = sample
+    debug_assert(playable_mime(src) == mime, src)
+    let raw = "![Media](" + src + ")\r\n"
+    let doc = parse(raw)
+    let block = if mime == "" { Block::Image("Media", src) } else { Block::Video("Media", src) }
+    debug_assert(doc.blocks.length() == 1 && doc.blocks[0].block == block, src)
+    debug_assert(doc.serialize() == raw, src)
+  }
+}

@@ -80,6 +80,7 @@ fn Desk::run(self : Desk) -> Unit {
     again = out.length() > 0
     for o in out {
       match o {
+        SyncOut::StateChanged => ()
         SyncOut::Send(cmd) => {
           match cmd {
             ApiCmd::WriteDoc(_, p, _, _, _, _) => self.writes.push(p)
@@ -102,7 +103,7 @@ fn Desk::run(self : Desk) -> Unit {
         SyncOut::Say(x) => self.said.push(x)
         SyncOut::Renamed(_, from, to) => self.renamed.push((from, to))
         SyncOut::Instead(_, x) => self.shown.push(x)
-        SyncOut::Text(_) | SyncOut::Listed(_, _) => ()
+        SyncOut::Text(_) | SyncOut::Listed(_, _) | SyncOut::Event(_) => ()
       }
     }
   }

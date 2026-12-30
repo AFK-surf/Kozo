@@ -55,7 +55,7 @@ fn operation(op: Op) -> Json {
       #(
         "requestBody",
         json.object([
-          #("required", json.bool(True)),
+          #("required", json.bool(list.any(body, fn(p) { p.required }))),
           #("content", json_content(ops.params_schema(body))),
         ]),
       ),
@@ -116,6 +116,13 @@ fn error_schema() -> Json {
   json.object([
     #("type", json.string("object")),
     #("required", json.array(["code", "message"], json.string)),
-    #("properties", json.object([#("code", str), #("message", str)])),
+    #(
+      "properties",
+      json.object([
+        #("code", str),
+        #("message", str),
+        #("details", json.object([#("type", json.string("object"))])),
+      ]),
+    ),
   ])
 }

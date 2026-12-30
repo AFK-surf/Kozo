@@ -362,19 +362,12 @@ fn media_src(
   }
 }
 
-const video_extensions = [".mp4", ".m4v", ".mov", ".webm"]
-
-fn is_video(dest: String) -> Bool {
-  let lower = string.lowercase(dest)
-  list.any(video_extensions, string.ends_with(lower, _))
-}
-
 /// An inline image or video; what cannot be loaded shows its alt text.
 fn media(alt: String, dest: String, mode: Mode) -> String {
   case mode {
     Text -> alt
     Html(asset_base) ->
-      case media_src(dest, asset_base), is_video(dest) {
+      case media_src(dest, asset_base), markdown.is_playable_media(dest) {
         Ok(#(src, _)), True -> video_tag(src, alt)
         Ok(#(src, _)), False ->
           "<img src=\""

@@ -1,6 +1,6 @@
 -module(kozo_mem_storage_ffi).
 -export([new/0, list/2, stat/2, read_range/4, read_all/2, write/3, delete/2, mkdir_p/2,
-         writes/1, touch/2, temp_open/1, temp_write/3, temp_commit/3, temp_abort/2, temps/1, largest_chunk/1]).
+         read_head/2, publish/4, writes/1, touch/2, temp_open/1, temp_write/3, temp_commit/3, temp_abort/2, temps/1, largest_chunk/1]).
 
 %% An in-memory directory tree in a public ETS table:
 %%   {Path, file, Bytes, MtimeMs} | {Path, dir, <<>>, MtimeMs} | {'$clock', Ms} | {'$writes', N}
@@ -87,6 +87,41 @@ write(T, Path, Bytes) ->
         {ok, false, _} -> {error, not_found};
         {ok, _, true} -> {error, {io_error, <<"is a directory">>}}
     end.
+
+read_head(T, Path) ->
+    case {check_child(Path), ets:lookup(T, Path)} of
+        {{error, _} = Error, _} -> Error;
+        {ok, [{_, file, Bytes, Mtime}]} -> {ok, {versioned, Bytes, {version, integer_to_binary(Mtime)}}};
+        {ok, [{_, dir, _, _}]} -> {error, {io_error, <<"is a directory">>}};
+        {ok, []} -> {error, not_found}
+    end.
+
+publish(T, Path, Expected, Bytes) ->
+    case {check_child(Path), is_dir(T, parent(Path)), ets:lookup(T, Path)} of
+        {{error, _} = Error, _, _} -> Error;
+        {ok, false, _} -> {error, not_found};
+        {ok, true, [{_, dir, _, _}]} -> {error, {io_error, <<"is a directory">>}};
+        {ok, true, []} when Expected =:= absent ->
+            published(T, ets:insert_new(T, {Path, file, Bytes, tick(T)}));
+        {ok, true, [{_, file, _, Mtime}]} ->
+            Version = integer_to_binary(Mtime),
+            case Expected of
+                {matching, {version, Version}} ->
+                    Replacement = {Path, file, Bytes, tick(T)},
+                    Spec = [{{Path, file, '_', Mtime}, [], [{const, Replacement}]}],
+                    published(T, ets:select_replace(T, Spec) =:= 1);
+                _ -> {error, precondition_failed}
+            end;
+        {ok, true, []} -> {error, precondition_failed}
+    end.
+
+published(T, true) ->
+    ets:update_counter(T, '$writes', 1),
+    {ok, nil};
+published(_, false) -> {error, precondition_failed}.
+
+check_child(<<>>) -> {error, {invalid_path, <<>>}};
+check_child(Path) -> check(Path).
 
 delete(T, Path) ->
     case {check(Path), ets:lookup(T, Path)} of

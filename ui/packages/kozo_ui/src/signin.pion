@@ -69,11 +69,7 @@ pub fn build_sign_in(root : view::View, app : App) -> Unit {
         build_ways(col, app)
       }
       col.box(fn(gap : view::View) -> Unit { gap.height(16.0) })
-      col.box(fn(w : view::View) -> Unit {
-        w
-        .words("Kozo keeps your name and picture, nothing else.", look=view::WordsLook::of(12.5, line=18.0))
-        .ink(fn() { paper_of(app.theme.get()).faint })
-      })
+      quiet_link(col, app, "Continue offline", fn() { app.enter_guest() })
     })
   })
   // At the foot of the page, the promise, in the faintest ink.

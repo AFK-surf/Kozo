@@ -22,7 +22,6 @@ import java.util.function.Consumer;
 import dev.invar.KozoHost;
 import dev.invar.NativeViews;
 import surf.afk.kozo.net.KozoCore;
-import surf.afk.kozo.net.LocalStore;
 import surf.afk.kozo.net.MediaProxy;
 
 /**
@@ -58,10 +57,13 @@ public final class Bridge {
         String cookies = Secrets.read(app, prefs.getString("cookies", ""));
         core = new KozoCore(new Platform(), origin, token, cookies);
         core.setFontsDir(fonts(app));
-        core.setStore(new LocalStore(new File(app.getFilesDir(), "kozo-offline")));
+        File copy = new File(app.getFilesDir(), "kozo-offline");
+        core.setStore(new SqliteLocalStore(copy));
+        core.setReplicaRoot(copy);
         followNetwork(app, core);
         try {
             media = new MediaProxy(core.client(), core::workspace);
+            media.setLocal(core);
             core.setMediaRoot(media.root());
         } catch (IOException e) {
             Log.w(TAG, "media reader: " + e);
@@ -258,6 +260,10 @@ public final class Bridge {
 
         @Override public void save(String name, String type, byte[] data, Consumer<Boolean> done) {
             SaveActivity.start(app, name, type, data, done);
+        }
+
+        @Override public void saveFile(String name, String type, KozoCore.Source source, Consumer<Boolean> done) {
+            SaveActivity.start(app, name, type, source, done);
         }
 
         @Override public void openLogin(String url) {

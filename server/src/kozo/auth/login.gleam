@@ -19,11 +19,11 @@ pub fn sign_in(
   p: ExternalProfile,
 ) -> Result(#(User, session.Pair), Problem) {
   let c = services.control
-  use #(user, is_new) <- result.try(users.sign_in(c, p))
-  use _ <- result.try(case is_new {
-    True -> workspace.create_personal(services, user) |> result.replace(Nil)
-    False -> Ok(Nil)
-  })
+  use #(user, is_new) <- result.try(
+    users.sign_in(c, p, fn(user) {
+      workspace.create_personal(services, user) |> result.replace(Nil)
+    }),
+  )
   use pair <- result.map(
     session.start(
       c,

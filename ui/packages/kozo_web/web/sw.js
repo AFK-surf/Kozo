@@ -1,111 +1,308 @@
-// Kozo's own files, kept so the page opens with no server in reach (what it shows then is the device's store,
-// kozo.js). Only the app: never an answer of the API, a sign-in, a share, or anything of another origin.
-//
-// With a server in reach the server's files are used, always: a new build is the next load's. They are kept as one set,
-// taken together once a page that loaded them says which they are (`{ keep: [url] }`), and swapped in whole, so a page
-// opened offline never runs half of one build and half of another.
-const SETS = 'kozo-app-';
+// The app and its fonts are published as one verified set. API responses and
+// authorized local byte streams are never added to the app cache.
+importScripts('./local_disk.js');
+
+const SETS = 'kozo-shell-';
+const LEGACY_SETS = 'kozo-app-';
 const CURRENT = 'kozo-current';
-const FONTS = 'kozo-fonts';
-const PATIENCE_MS = 5000;
+const WARMUP = 5000;
+const origin = self.location.origin;
+const urlOf = (p) => new URL(p, self.location.href).href;
+const manifestURL = urlOf('./offline-shell.json');
+const pointer = 'offline-shell';
+const routeKey = (id) => 'page:' + id;
+const shellKey = (name, path) => name + ':' + path;
+const rootURL = urlOf('./');
+const localMedia = '/_kozo_local_media';
+const neverCache = /^\/(api|auth|s|mcp|healthz|_kozo_local_media)(\/|$)/;
+const D = KozoDisk;
+const { asked, transact } = D;
 
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 
-const scope = new URL('./', self.location.href).pathname;
-const ours = (url) => url.origin === self.location.origin && url.pathname.startsWith(scope);
-const of = (url) => url.pathname.slice(scope.length);
-// What the server answers with words of its own rather than the app's files.
-const theirs = (path) => /^(api|auth|s|mcp|healthz)(\/|$)/.test(path);
-
 const current = async () => {
-  const r = await (await caches.open(CURRENT)).match('set');
-  return r ? caches.open(await r.text()) : null;
+  const published = await transact(['meta'], 'readonly', async (meta) => (await asked(meta.get(pointer)))?.value).catch(() => undefined);
+  if (published?.startsWith(SETS)) return published;
+  // These caches are kept readable while installations upgrade to IndexedDB.
+  const cache = await caches.open(CURRENT);
+  const name = await (await cache.match('set'))?.text();
+  return name?.startsWith(LEGACY_SETS) ? name : undefined;
 };
-const kept = async (url) => {
-  const set = await current();
-  return set ? set.match(url) : undefined;
+const route = async (id) => {
+  if (!id) return;
+  return transact(['shell'], 'readonly', async (shell) => (await asked(shell.get(routeKey(id))))?.name).catch(() => undefined);
 };
-const page = () => kept(new URL('./', self.location.href).href);
-
-// Pages opened from what is kept: the rest of their files come from there too.
-const offline = new Set();
-
-const late = (ms) => new Promise((_, failed) => setTimeout(() => failed(new Error('late')), ms));
-const opened = async (e) => {
+const isAppPage = (path) => path === '/' || path.startsWith('/w/');
+const fromSet = async (name, url) => {
+  if (name?.startsWith(SETS)) {
+    const { pathname, search } = new URL(url);
+    if (search) return;
+    const data = await transact(['shell'], 'readonly', (shell) => asked(shell.get(shellKey(name, pathname))));
+    if (data) return new Response(data.bytes, { headers: data.type ? { 'Content-Type': data.type } : {} });
+  } else if (name?.startsWith(LEGACY_SETS)) {
+    return (await caches.open(name)).match(url);
+  }
+};
+const fromKept = async (event) => {
+  const name = await current();
+  const response = await fromSet(name, rootURL);
+  const id = event.resultingClientId || event.clientId;
+  if (response && id) await transact(['shell'], 'readwrite', (shell) => asked(shell.put({ key: routeKey(id), name })), 'relaxed');
+  return response;
+};
+const opened = async (event) => {
+  const stop = new AbortController();
+  const timeout = setTimeout(() => stop.abort(), WARMUP);
   try {
-    const r = await Promise.race([fetch(e.request), late(PATIENCE_MS)]);
-    // (a proxy with no server behind it)
-    if (![502, 503, 504].includes(r.status)) return r;
-    return (await fromKept(e)) || r;
-  } catch (err) {
-    const r = await fromKept(e);
-    if (r) return r;
-    throw err;
+    const response = await fetch(event.request, { signal: stop.signal });
+    if ([502, 503, 504].includes(response.status)) return (await fromKept(event)) || response;
+    const id = event.resultingClientId || event.clientId;
+    if (id) {
+      await transact(['shell'], 'readwrite', (shell) => asked(shell.delete(routeKey(id))), 'relaxed').catch(() => {});
+    }
+    return response;
+  } catch (error) {
+    const response = await fromKept(event);
+    if (response) return response;
+    throw error;
+  } finally {
+    clearTimeout(timeout);
   }
 };
-const fromKept = async (e) => {
-  const r = await page();
-  if (r) offline.add(e.resultingClientId || e.clientId);
-  return r;
-};
-const file = async (e, url) => {
-  if (offline.has(e.clientId)) {
-    const r = await kept(url.href);
-    if (r) return r;
+const file = async (event) => {
+  const pinned = await route(event.clientId);
+  if (pinned) {
+    const response = await fromSet(pinned, event.request.url);
+    if (response) return response;
+    if (/^kozo-app-\d{13}$/.test(pinned) && new URL(event.request.url).pathname.startsWith('/fonts/')) {
+      const oldFont = await (await caches.open('kozo-fonts')).match(event.request.url);
+      if (oldFont) return oldFont;
+    }
+    return new Response(null, { status: 404 });
   }
-  try {
-    return await fetch(e.request);
-  } catch (err) {
-    const r = await kept(url.href);
-    if (r) return r;
-    throw err;
-  }
-};
-// A font as kept, at once; and asked about behind it, once while this worker runs (`no-cache`: past the browser's own
-// copy, which is kept for a year), so one a new build changed under its name is there for the next page.
-const checked = new Set();
-const fontNow = async (url) => {
-  const r = await fetch(url, { cache: 'no-cache', credentials: 'same-origin' });
-  if (r.status === 200) await (await caches.open(FONTS)).put(url, r.clone());
-  return r;
-};
-const font = async (e) => {
-  const url = e.request.url;
-  const had = await (await caches.open(FONTS)).match(url);
-  if (!had) {
-    checked.add(url);
-    return fontNow(url);
-  }
-  if (!checked.has(url)) {
-    checked.add(url);
-    e.waitUntil(fontNow(url).catch(() => { checked.delete(url); }));
-  }
-  return had;
+  // An online entry point may have loaded a different build already.
+  return fetch(event.request);
 };
 
-self.addEventListener('fetch', (e) => {
-  const url = new URL(e.request.url);
-  if (e.request.method !== 'GET' || !ours(url) || theirs(of(url))) return;
-  if (e.request.mode === 'navigate') e.respondWith(opened(e));
-  else if (/^fonts\/.*\.woff2$/.test(of(url))) e.respondWith(font(e));
-  else e.respondWith(file(e, url));
+const digest = async (body) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))]
+  .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+const staticURL = (p) => typeof p === 'string' && /^\/[\w./-]*$/.test(p) && !p.startsWith('//') &&
+  !p.split('/').some((part) => part === '.' || part === '..') && !neverCache.test(p) && p !== '/offline-shell.json';
+const readManifest = async (response, build) => {
+  if (response.status !== 200) throw new Error('shell_unavailable');
+  const manifest = await response.json();
+  const { files } = manifest;
+  if (manifest.build !== build || !Array.isArray(files) ||
+      !files.every(({ path, sha256 }) => staticURL(path) && /^[a-f0-9]{64}$/.test(sha256))) throw new Error('shell_manifest');
+  const paths = new Set(files.map(({ path }) => path));
+  if (paths.size !== files.length || !paths.has('/') || !paths.has('/kozo.js') || !paths.has('/host.js') ||
+      !paths.has('/fonts/kozo-fonts.css') || ![...paths].some((p) => p.endsWith('.wasm')) ||
+      ![...paths].some((p) => p.startsWith('/fonts/') && p.endsWith('.woff2'))) throw new Error('shell_manifest');
+  return files;
+};
+const removeSet = (name) => transact(['shell'], 'readwrite', (shell) => asked(shell.delete(D.below(name + ':'))));
+const prepare = async (build) => {
+  if (!/^[a-f0-9]{64}$/.test(build || '')) return false;
+  const name = SETS + build;
+  const previous = await current();
+  if (previous === name) return true;
+  const init = { cache: 'reload', credentials: 'same-origin', redirect: 'error' };
+  const files = await readManifest(await fetch(manifestURL, init), build);
+  try {
+    // Verify and durably write one file at a time. The pointer is the only
+    // publication and is written after every static file has committed.
+    for (const { path, sha256 } of files) {
+      const response = await fetch(urlOf(path), init);
+      if (response.status !== 200) throw new Error('shell_unavailable');
+      const bytes = await response.arrayBuffer();
+      if (await digest(bytes) !== sha256) throw new Error('shell_integrity');
+      const type = response.headers.get('Content-Type');
+      await transact(['shell'], 'readwrite', (shell) => asked(shell.put({ key: shellKey(name, path), bytes, type })));
+    }
+    await transact(['meta'], 'readwrite', (meta) => asked(meta.put({ key: pointer, value: name })));
+  } catch (error) {
+    await removeSet(name).catch(() => {});
+    throw error;
+  }
+  // A loaded offline page keeps the build selected for its navigation.
+  const windows = new Set((await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).map((c) => routeKey(c.id)));
+  await transact(['shell'], 'readwrite', async (shell) => {
+    const routes = await asked(shell.getAll(D.below('page:')));
+    const keep = new Set([name]);
+    for (const row of routes) {
+      if (windows.has(row.key)) keep.add(row.name);
+      else shell.delete(row.key);
+    }
+    const staged = await asked(shell.getAllKeys(D.below(SETS)));
+    for (const key of staged) if (!keep.has(key.slice(0, key.indexOf(':')))) shell.delete(key);
+  }).catch(() => { /* a complete set remains published */ });
+  return true;
+};
+let preparation = Promise.resolve();
+let leaseCleanup;
+const removeClosedLeases = () => {
+  if (!leaseCleanup) leaseCleanup = self.clients.matchAll({ type: 'window' }).then((open) => {
+    const clients = new Set(open.map((client) => client.id));
+    return transact(['access'], 'readwrite', (access) => D.revokeMedia(access, (lease) => !clients.has(lease.client)));
+  }).catch(() => {});
+  return leaseCleanup;
+};
+
+const leaseKey = (token) => 'lease:' + token;
+const active = new Set();
+const revoke = ({ owner, ws }) => {
+  for (const stream of active) {
+    if (stream.owner !== owner || ws && stream.ws !== ws) continue;
+    stream.end(new Error('locked'));
+  }
+};
+const assetLease = async (source, request) => {
+  if (!source || source.type !== 'window' || new URL(source.url).origin !== origin) throw new Error('locked');
+  const token = crypto.randomUUID().replaceAll('-', '');
+  const lease = {
+    owner: request.owner, ws: request.ws, page: request.page, generation: request.generation,
+    client: source.id, key: leaseKey(token),
+    asset: request.asset,
+  };
+  const granted = await transact(['access', 'objects'], 'readwrite', async (access, objects) => {
+    await D.authorize(access, lease);
+    const row = await asked(objects.get(lease.asset));
+    if (!row || D.objectKey(lease.owner, lease.ws, row.hash, row.ext) !== lease.asset) throw new Error('missing_asset');
+    const once = D.mediaKey(lease);
+    const old = await asked(access.get(once));
+    if (old) return old.token;
+    access.put(lease);
+    access.put({ key: once, token });
+    return token;
+  });
+  return { url: localMedia + '/' + granted };
+};
+const getLease = async (token, client) => {
+  const data = await transact(['access', 'objects'], 'readonly', async (access, objects) => {
+    const lease = await asked(access.get(leaseKey(token)));
+    if (!lease || lease.client !== client) throw new Error('locked');
+    await D.authorize(access, lease);
+    const row = await asked(objects.get(lease.asset));
+    if (!row) throw new Error('missing_asset');
+    return { lease, row };
+  });
+  if (!await self.clients.get(data.lease.client)) throw new Error('locked');
+  return data;
+};
+
+const bounds = (range, size) => {
+  if (!range) return [0, size];
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(range);
+  if (!match || !size || (!match[1] && !match[2])) return null;
+  // Suffix and upper bounds may exceed MAX_SAFE_INTEGER. Clamp before
+  // converting them into actual offsets in the stored file.
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(size, Number(match[2]) + 1) : size;
+  return start < end ? [start, end] : null;
+};
+const streamOf = (lease, row, start, end) => {
+  let at = start;
+  let closed = false;
+  let stream;
+  return new ReadableStream({
+    start(controller) {
+      stream = { owner: lease.owner, ws: lease.ws, end(error) {
+        if (closed) return;
+        closed = true;
+        active.delete(stream);
+        if (error) controller.error(error);
+        else controller.close();
+      } };
+      active.add(stream);
+    },
+    async pull(controller) {
+      try {
+        if (at === end) return stream.end();
+        if (!await self.clients.get(lease.client)) return stream.end(new Error('locked'));
+        const index = Math.floor(at / D.blockSize);
+        const bytes = await transact(['chunks', 'access'], 'readonly', async (chunks, access) => {
+          await D.authorize(access, lease);
+          return (await asked(chunks.get(D.blockKey(row.blob, index))))?.bytes;
+        });
+        const offset = at % D.blockSize;
+        const limit = Math.min(bytes?.size || 0, offset + end - at);
+        if (limit <= offset) return stream.end(new Error('missing_chunk'));
+        const data = new Uint8Array(await bytes.slice(offset, limit).arrayBuffer());
+        if (closed) return;
+        at += data.length;
+        controller.enqueue(data);
+        if (at === end) stream.end();
+      } catch (error) {
+        stream.end(error);
+      }
+    },
+    cancel() { closed = true; active.delete(stream); },
+  }, { highWaterMark: 0 });
+};
+const privateHeaders = {
+  'Cache-Control': 'no-store',
+  'Referrer-Policy': 'no-referrer',
+  'X-Content-Type-Options': 'nosniff',
+};
+const localResponse = async (event, token) => {
+  const request = event.request;
+  if (!['GET', 'HEAD'].includes(request.method)) return new Response(null, { status: 405, headers: privateHeaders });
+  if (!/^[a-f0-9]{32}$/.test(token) || !['', 'image', 'audio', 'video'].includes(request.destination)) {
+    return new Response(null, { status: 404, headers: privateHeaders });
+  }
+  let data;
+  try { data = await getLease(token, event.clientId); } catch (_) {
+    return new Response(null, { status: 404, headers: privateHeaders });
+  }
+  const { lease, row } = data;
+  const range = request.headers.get('Range');
+  const cut = bounds(range, row.size);
+  const headers = { ...privateHeaders, 'Accept-Ranges': 'bytes', 'Content-Type': row.mime || 'application/octet-stream',
+    'Content-Security-Policy': "sandbox; default-src 'none'" };
+  if (!cut) {
+    headers['Content-Range'] = 'bytes */' + row.size;
+    return new Response(null, { status: 416, headers });
+  }
+  const [start, end] = cut;
+  headers['Content-Length'] = String(end - start);
+  if (range) headers['Content-Range'] = 'bytes ' + start + '-' + (end - 1) + '/' + row.size;
+  const body = request.method === 'HEAD' || !row.size ? null : streamOf(lease, row, start, end);
+  return new Response(body, { status: range ? 206 : 200, headers });
+};
+
+self.addEventListener('fetch', (event) => {
+  const url = new URL(event.request.url);
+  if (url.origin !== origin) return;
+  if (url.pathname === localMedia || url.pathname.startsWith(localMedia + '/')) {
+    event.respondWith(localResponse(event, url.pathname.slice(localMedia.length + 1)));
+    return;
+  }
+  if (event.request.method !== 'GET' || neverCache.test(url.pathname)) return;
+  if (event.request.mode === 'navigate') {
+    if (isAppPage(url.pathname)) event.respondWith(opened(event));
+  } else {
+    event.respondWith(file(event));
+  }
 });
 
-const keep = async (files) => {
-  const urls = [new URL('./', self.location.href).href];
-  for (const f of files) {
-    const url = new URL(f, self.location.href);
-    if (ours(url) && !theirs(of(url)) && of(url) !== '' && !/\.woff2$/.test(of(url).replace(/^inter\.woff2$/, '')) && !urls.includes(url.href)) urls.push(url.href);
+self.addEventListener('message', (event) => {
+  const { data, source, ports } = event;
+  if (!data) return;
+  if (data.revoke) { revoke(data.revoke); return; }
+  const port = ports?.[0];
+  if (!port) return;
+  let work;
+  if (data.build) {
+    work = preparation.then(() => prepare(data.build)).then((ready) => {
+      if (ready) source?.postMessage({ shell_ready: data.build });
+      return { ready };
+    });
+    preparation = work.catch(() => {});
+  } else if (data.open) {
+    work = removeClosedLeases().then(() => assetLease(source, data.open));
+  } else {
+    return;
   }
-  const got = await Promise.all(urls.map((u) => fetch(u, { cache: 'no-cache', credentials: 'same-origin' })));
-  if (!got.every((r) => r.status === 200)) return;
-  const name = SETS + Date.now();
-  const set = await caches.open(name);
-  await Promise.all(got.map((r, i) => set.put(urls[i], r)));
-  await (await caches.open(CURRENT)).put('set', new Response(name));
-  for (const old of await caches.keys()) if ((old.startsWith(SETS) && old !== name) || old === 'kozo-fonts-v1') await caches.delete(old);
-};
-self.addEventListener('message', (e) => {
-  if (e.data && Array.isArray(e.data.keep)) e.waitUntil(keep(e.data.keep).catch(() => {}));
+  event.waitUntil(work.then((r) => port.postMessage(r), (error) => port.postMessage({ error: error.message })));
 });

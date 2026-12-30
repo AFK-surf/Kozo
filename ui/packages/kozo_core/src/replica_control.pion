@@ -1,0 +1,260 @@
+///| Account calls use the replica's local transaction and flight. The
+///| credential and the successful reply are never stored as operation input.
+import "json"
+
+let account_control_id : String = "account:control"
+
+struct AccountCall {
+  ws : String
+  cmd : ApiCmd
+  intent : Int64
+  checking_token : Bool
+}
+
+fn Sync::account_replica(self : Sync, ws : String) -> Option[WorkspaceReplica] {
+  if ws != "" { return self.replicas.get(ws) }
+  match self.replicas.get(account_space_id) {
+    Some(r) => Some(r)
+    None => {
+      let r = new_replica(account_space_id, "", "")
+      r.token = "account"
+      self.replicas.set(r.id, r)
+      Some(r)
+    }
+  }
+}
+
+fn Sync::queue_workspace_intent(self : Sync, ws : String, kind : String, args : String, confirm : Bool) -> Unit {
+  let r = match self.account_replica(ws) { Some(r) => r; None => return }
+  if r.local_only && kind == "workspace.update" {
+    match account_pending_cmd(kind, ws, args) {
+      Some(ApiCmd::RenameWorkspace(_, name)) if trim(name) != "" => {
+        r.name = trim(name)
+        r.changed = true
+        r.local_events.push(ApiEvent::WorkspaceUpdated(Workspace::{ id: r.id, name: r.name, role: "owner", created_at: self.now }))
+      }
+      _ => ()
+    }
+    return
+  }
+  let e = match self.account_control_entry(r) { Some(e) => e; None => return }
+  let awaiting_binding = kind == "workspace.update" && r.server_id == "" && r.id.starts_with("local_")
+  let input = if awaiting_binding { account_body_field(args, "after_creation", q(r.id)) } else { args }
+  self.queue_intent(r, e, kind, input, confirm=confirm)
+  self.touch(e)
+}
+
+fn Sync::account_control_entry(self : Sync, r : WorkspaceReplica) -> Option[Entry] {
+  match self.find_object(r.id, account_control_id) {
+    Some(e) if e.body_present => Some(e)
+    Some(e) => {
+      self.local_command(r.id, LocalCmd::GetDoc(self.owner + "/" + e.key()))
+      self.out.push(SyncOut::Say("The device is loading pending access changes. Try again shortly."))
+      None
+    }
+    None => {
+      Some(self.internal_entry(r.id, account_control_id, "workspace_control", "workspace_control"))
+    }
+  }
+}
+
+fn Sync::account_scope(self : Sync, r : WorkspaceReplica) -> SyncScope {
+  let ws = if r.id == account_space_id { "" } else { r.id }
+  SyncScope::{ owner: self.owner, ws, generation: self.unlocked, server_ws: r.server_id }
+}
+
+fn Sync::read_account(self : Sync, cmd : ApiCmd, ws : String) -> Unit {
+  let r = match self.account_replica(ws) { Some(r) => r; None => return }
+  let cached = r.account_summaries.get(cmd.name())
+  match cached {
+    Some(summary) =>
+    match summary.event(ws) {
+      Some(event) => self.emit_account_event(r, event)
+      None => ()
+    }
+    None => ()
+  }
+  if !self.online || (ws != "" && r.server_id == "") {
+    if cached is None { self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), "The last authorized view is unavailable on this device."))) }
+    return
+  }
+  let request = match account_summary_cmd(cmd.name(), r.server_id) { Some(value) => value; None => return }
+  self.send_account(r, request, request.route(), 0L, false)
+}
+
+fn Sync::send_account(self : Sync, r : WorkspaceReplica, cmd : ApiCmd, route : Route, intent : Int64, checking_token : Bool) -> Unit {
+  let k = self.number()
+  if intent > 0L { r.flight = k }
+  self.account_calls.set(k, AccountCall::{ ws: r.id, cmd, intent, checking_token })
+  self.out.push(SyncOut::Send(ApiCmd::Scoped(self.account_scope(r), ApiCmd::AccountCall(k, cmd, route))))
+}
+
+fn Sync::request_workspace_access(self : Sync) -> Unit {
+  for key in self.account_calls.keys() {
+    if self.account_calls.get(key) is Some(call) && call.cmd is ApiCmd::ListWorkspaces { return }
+  }
+  match self.account_replica("") {
+    Some(r) => self.send_account(r, ApiCmd::ListWorkspaces, ApiCmd::ListWorkspaces.route(), 0L, false)
+    None => ()
+  }
+}
+
+fn Sync::drive_account(self : Sync, r : WorkspaceReplica) -> Bool {
+  let e = match self.find_object(r.id, account_control_id) {
+    Some(e) if e.body_present && e.kept() && e.pending.length() > 0 && e.stuck == "" => e
+    _ => return false
+  }
+  let intent = e.pending[0]
+  if intent.awaiting_confirmation { return false }
+  let cmd = match account_pending_cmd(intent.kind, r.server_id, intent.args) {
+    Some(cmd) => cmd
+    None => return false
+  }
+  if !intent.issued {
+    if intent.cursor is None && intent.kind == "workspace.update" && r.server_id != "" {
+      match json::parse(intent.args) {
+        Ok(args) if s(args, "after_creation") == r.id && r.id.starts_with("local_") => {
+          intent.cursor = r.cursor
+          intent.revision = r.revision
+        }
+        _ => ()
+      }
+    }
+    let id = self.next_uuid()
+    if id == "" { return false }
+    intent.operation_id = id
+    intent.issued = true
+    self.account_first.set(id, true)
+    self.touch(e)
+    return true
+  }
+  let guard_json = match intent.cursor {
+    Some(cursor) => account_write_guard(intent.operation_id, intent.revision, cursor)
+    None => ""
+  }
+  if r.id != account_space_id && intent.kind != "index.rebuild" && guard_json == "" {
+    e.stuck = "This request has no verified workspace revision. Review the workspace and submit it again."
+    self.touch(e)
+    return false
+  }
+  let token_status = intent.kind == "token.create" && !self.account_first.contains(intent.operation_id)
+  self.account_first.remove(intent.operation_id)
+  let route = if token_status { account_token_status_route(intent.operation_id) }
+  else { account_request_route(cmd, intent.operation_id, guard_json) }
+  self.send_account(r, cmd, route, intent.number, token_status)
+  true
+}
+
+fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Unit {
+  let call = match self.account_calls.get(k) { Some(call) => call; None => return }
+  self.account_calls.remove(k)
+  let r = match self.replicas.get(call.ws) { Some(r) => r; None => return }
+  if self.unlocked == "" { return }
+  if call.intent == 0L {
+    if status == 403 {
+      r.account_summaries.remove(call.cmd.name())
+      r.changed = true
+      self.out.push(SyncOut::Event(ApiEvent::Failed(call.cmd.name(), "The account can no longer read this view.")))
+      return
+    }
+    match account_snapshot(call.cmd, status, body, self.now) {
+      Some(summary) => {
+        let cached = if call.cmd is ApiCmd::ListMembers(_) {
+          account_members_snapshot(summary, r.account_summaries.get(summary.kind))
+        } else { summary }
+        r.account_summaries.set(cached.kind, cached)
+        r.changed = true
+        for event in decode_answer(call.cmd, status, body) {
+          if event is ApiEvent::Workspaces(workspaces) { self.confirm_workspace_access(workspaces) }
+          self.emit_account_event(r, event)
+        }
+      }
+      None => if !r.account_summaries.contains(call.cmd.name()) {
+        self.out.push(SyncOut::Event(ApiEvent::Failed(call.cmd.name(), "The current authorized view could not be loaded.")))
+      }
+    }
+    return
+  }
+  if r.flight != k { return }
+  r.flight = 0
+  let e = match self.find_object(r.id, account_control_id) {
+    Some(e) if e.pending.length() > 0 && e.pending[0].number == call.intent => e
+    _ => return
+  }
+  let intent = e.pending[0]
+  if call.checking_token {
+    match account_token_status(status, body) {
+      AccountTokenStatus::Issued(token, revoked) => {
+        arr_remove(e.pending, 0)
+        e.dirty = e.pending.length() > 0
+        self.touch(e)
+        let state = if revoked { "was issued and has been revoked." } else { "was issued. Its secret cannot be recovered. Revoke it and create another if needed." }
+        self.out.push(SyncOut::Say("Token " + token.id + " " + state))
+        r.changed = true
+      }
+      AccountTokenStatus::RetryOriginal => {
+        self.account_first.set(intent.operation_id, true)
+        r.retry_at = 0L
+      }
+      AccountTokenStatus::Uncertain => r.retry_at = self.now + pause_ms
+    }
+    return
+  }
+  if status == 0 || status == 408 || status == 429 || status >= 500 || (status == 409 && intent.kind == "token.create") {
+    r.retry_at = self.now + pause_ms
+    return
+  }
+  let mut applied = status >= 200 && status < 300
+  let events = decode_answer(call.cmd, status, body)
+  for event in events {
+    match event {
+      ApiEvent::Offline(_) | ApiEvent::Failed(_, _) => applied = false
+      _ => ()
+    }
+  }
+  if !applied {
+    let parsed = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
+    let message = s(parsed, "message")
+    e.stuck = if message == "" { "The pending request could not be confirmed (HTTP {status})." } else { message }
+    // A definitive rejection may be dismissed without replaying it.
+    if status >= 400 && status < 500 && s(parsed, "code") != "outcome_unknown" && s(parsed, "code") != "account_changed" {
+      intent.issued = false
+    }
+    self.touch(e)
+    return
+  }
+  arr_remove(e.pending, 0)
+  e.dirty = e.pending.length() > 0
+  for event in events {
+    match event {
+      ApiEvent::WorkspaceMode(_, _) => ()
+      ApiEvent::WorkspaceUpdated(w) => {
+        r.name = w.name
+        r.local_events.push(ApiEvent::WorkspaceUpdated(Workspace::{ id: r.id, name: w.name, role: w.role, created_at: w.created_at }))
+      }
+      ApiEvent::WorkspaceDeleted(_) => {
+        r.reason = "workspace_removed"
+        r.local_events.push(ApiEvent::WorkspaceDeleted(r.id))
+      }
+      ApiEvent::MemberRoleUpdated(_, user, role) => r.local_events.push(ApiEvent::MemberRoleUpdated(r.id, user, role))
+      ApiEvent::MemberRemoved(_, user) => r.local_events.push(ApiEvent::MemberRemoved(r.id, user))
+      ApiEvent::InviteRevoked(_, invite) => r.local_events.push(ApiEvent::InviteRevoked(r.id, invite))
+      ApiEvent::IndexRebuilt(_, docs, folders) => r.local_events.push(ApiEvent::IndexRebuilt(r.id, docs, folders))
+      _ => r.local_events.push(event)
+    }
+  }
+  if r.id != account_space_id { r.pull = true }
+  r.changed = true
+  self.touch(e)
+}
+
+fn Sync::emit_account_event(self : Sync, r : WorkspaceReplica, event : ApiEvent) -> Unit {
+  match event {
+    ApiEvent::Workspaces(_) | ApiEvent::WorkspaceMode(_, _) => ignore(self.remote_said(event))
+    ApiEvent::WorkspaceUpdated(w) =>
+    self.out.push(SyncOut::Event(ApiEvent::WorkspaceUpdated(Workspace::{ id: r.id, name: w.name, role: w.role, created_at: w.created_at })))
+    ApiEvent::Members(_, rows) => self.out.push(SyncOut::Event(ApiEvent::Members(r.id, rows)))
+    ApiEvent::Invites(_, rows) => self.out.push(SyncOut::Event(ApiEvent::Invites(r.id, rows)))
+    _ => self.out.push(SyncOut::Event(event))
+  }
+}

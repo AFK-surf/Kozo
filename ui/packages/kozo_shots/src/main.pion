@@ -376,6 +376,10 @@ fn shots() -> Array[Shot] {
   // No server in reach: written all the same, what is on the device marked by what is not; then a conflict, kept twice.
   let drawer = fn(app : kozo_ui::App) -> Unit { app.drawer.set(true) }
   let hover = "wait 900\nmove 720 20\nwait 900"
+  out.push(shot("offline-input", 1440.0, 900.0, light, serif, seed=seed_stories,
+    story=[opens(essay), network_goes],
+    script="wait 350\ntapxy 490 191\nkey end\ntype  飞机上写的。\nwait 1350",
+  ))
   out.push(shot("offline-editing", 1440.0, 900.0, light, serif, seed=seed_stories, story=offline_story, script=hover))
   out.push(shot("offline-drawer", 1440.0, 900.0, light, serif, seed=seed_stories, story=offline_story, later=drawer, script=hover))
   out.push(shot("offline-drawer-dark", 1440.0, 900.0, dark, sans, seed=seed_stories, story=offline_story, later=drawer, script=hover))
@@ -499,31 +503,35 @@ fn shots() -> Array[Shot] {
   out
 }
 
+fn shot_view(media : String, s : Shot) -> (view::View) -> Unit {
+  fn(root : view::View) -> Unit {
+    let (app, server) = if s.password {
+      kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, providers=password_ways)
+    } else {
+      kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin)
+    }
+    (s.seed)(server)
+    app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+    kozo_ui::build_app(root, app)
+    // After the document has opened (its frontmatter names a font of its own).
+    ignore(ui::after(root, 60.0, fn() {
+      app.theme.set(s.theme)
+      app.font.set(s.font)
+      (s.set)(app)
+    }))
+    for i in 0..<s.story.length() {
+      ignore(ui::after(root, 80.0 + 30.0 * i.to_double(), fn() {
+        s.story[i](app, server)
+        app.font.set(s.font)
+      }))
+    }
+    ignore(ui::after(root, 300.0, fn() { (s.later)(app) }))
+  }
+}
+
 fn take(dir : String, media : String, s : Shot) -> Bool {
   let ok = film::picture(
-    fn(root : view::View) -> Unit {
-      let (app, server) = if s.password {
-        kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, providers=password_ways)
-      } else {
-        kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin)
-      }
-      (s.seed)(server)
-      app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
-      kozo_ui::build_app(root, app)
-      // After the document has opened (its frontmatter names a font of its own).
-      ignore(ui::after(root, 60.0, fn() {
-        app.theme.set(s.theme)
-        app.font.set(s.font)
-        (s.set)(app)
-      }))
-      for i in 0..<s.story.length() {
-        ignore(ui::after(root, 80.0 + 30.0 * i.to_double(), fn() {
-          s.story[i](app, server)
-          app.font.set(s.font)
-        }))
-      }
-      ignore(ui::after(root, 300.0, fn() { (s.later)(app) }))
-    },
+    shot_view(media, s),
     path="\{dir}/\{s.name}.png",
     w=s.w,
     h=s.h,
@@ -539,6 +547,24 @@ fn take(dir : String, media : String, s : Shot) -> Bool {
   ok
 }
 
+fn record(dir : String, media : String, s : Shot) -> Bool {
+  let ok = film::film(
+    shot_view(media, s),
+    script=s.script,
+    out="\{dir}/\{s.name}.mp4",
+    w=s.w,
+    h=s.h,
+    scale=s.scale,
+    platform=s.platform,
+    dark=s.theme == kozo_core::PaperTheme::Dark,
+    fps=60,
+    transitions_only=false,
+    theme=lg::ui_theme,
+  )
+  film::say("\{s.name} \{if ok { "ok" } else { "FAILED" }}")
+  ok
+}
+
 fn main() -> Int {
   host::install()
   let dir = ui::env("KOZO_SHOTS_OUT")
@@ -548,10 +574,12 @@ fn main() -> Int {
   }
   let media = if ui::env("KOZO_SHOTS_MEDIA") != "" { ui::env("KOZO_SHOTS_MEDIA") } else { ui::env("PWD") + "/ui/packages/kozo_shots/fixtures" }
   let only = ui::env("KOZO_SHOTS_ONLY")
+  let video = ui::env("KOZO_SHOTS_VIDEO") == "1"
   let mut failed = 0
   for s in shots() {
     if only == "" || s.name.contains(only) {
-      if !take(dir, media, s) {
+      let ok = if video { record(dir, media, s) } else { take(dir, media, s) }
+      if !ok {
         failed += 1
       }
     }

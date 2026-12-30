@@ -33,23 +33,45 @@ print(f"wasm {r['raw_bytes']} B ({r['brotli_bytes']} B brotli), {r['imports_tota
 PY
 rm -f "$OUT.build.json"
 
-cp "$ROOT/ui/packages/kozo_web/web/kozo.js" "$ROOT/ui/packages/kozo_web/web/sw.js" "$ROOT/ui/packages/kozo_web/web/favicon.svg" "$OUT/"
+web="$ROOT/ui/packages/kozo_web/web"
+cp "$web/kozo.js" "$web/sw.js" "$web/local_disk.js" "$web/local_files.js" "$web/favicon.svg" "$OUT/"
+mkdir -p "$OUT/vendor"
+cp "$web/vendor/"* "$OUT/vendor/"
 rm -rf "$OUT/fonts"
 cp -R "$FONTS_DIR/fonts" "$OUT/fonts"
 # kozo.js runs right after host.js, before the program starts.
-python3 -I - "$OUT/index.html" <<'PY'
-import re, sys
-p = sys.argv[1]
-html = open(p, encoding="utf-8").read()
+python3 -I - "$OUT" <<'PY'
+import hashlib
+import json
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+index = root / "index.html"
+html = index.read_text(encoding="utf-8")
 if '<head>' not in html:
     sys.exit("build-web: index.html has no <head> tag")
 # Remove any placeholder data-URI favicon emitted by the host HTML template so only /favicon.svg remains.
 html = re.sub(r'<link\s+[^>]*rel=["\']icon["\'][^>]*href=["\']data:,["\'][^>]*/?>', '', html, flags=re.IGNORECASE)
-html = html.replace('<head>', '<head><base href="/"><link rel="icon" type="image/svg+xml" href="/favicon.svg">', 1)
+charset = '' if re.search(r'<meta\s+charset=["\']?utf-8', html, re.IGNORECASE) else '<meta charset="utf-8">'
+html = html.replace('<head>', '<head>' + charset + '<base href="/"><link rel="icon" type="image/svg+xml" href="/favicon.svg">', 1)
 tag = '<script defer src="./host.js"></script>'
 if tag not in html:
     sys.exit("build-web: index.html has no host.js tag")
-html = html.replace(tag, tag + '<script defer src="./kozo.js"></script>', 1)
-open(p, "w", encoding="utf-8").write(html)
+helpers = ["vendor/sha256.js", "vendor/zip-core.min.js", "local_disk.js", "local_files.js", "kozo.js"]
+html = html.replace(tag, tag + "".join(f'<script defer src="./{src}"></script>' for src in helpers), 1)
+files = []
+for asset in sorted(root.rglob("*")):
+    if asset.is_file() and asset.suffix in {".js", ".mjs", ".css", ".wasm", ".woff2", ".svg", ".png", ".ico"}:
+        files.append({"path": "/" + asset.relative_to(root).as_posix(),
+                      "sha256": hashlib.sha256(asset.read_bytes()).hexdigest()})
+# Hash every static dependency and the page template before inserting the
+# build ID. The manifest then lists the final page hash as well.
+build = hashlib.sha256(json.dumps(files).encode() + html.encode()).hexdigest()
+html = html.replace("<head>", f'<head><meta name="kozo-build" content="{build}"><meta name="referrer" content="no-referrer">', 1)
+index.write_text(html, encoding="utf-8")
+files.append({"path": "/", "sha256": hashlib.sha256(html.encode()).hexdigest()})
+(root / "offline-shell.json").write_text(json.dumps({"build": build, "files": files}), encoding="utf-8")
 PY
 echo "web $OUT"

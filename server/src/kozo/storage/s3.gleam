@@ -40,6 +40,7 @@ pub type Config {
     region: String,
     /// `https://endpoint/bucket/key` rather than `https://bucket.endpoint/key`.
     path_style: Bool,
+    publication: port.Publication,
     credentials: Credentials,
     /// Streamed writes up to this size are one `PUT`; larger ones are sent
     /// in parts of about this size (S3 needs at least 5 MiB but for the last).
@@ -66,10 +67,11 @@ pub type Settings {
     session_token: Option(String),
     path_style: Option(String),
     part_size: Option(String),
+    publication: Option(String),
   )
 }
 
-pub const no_settings = Settings(None, None, None, None, None, None, None)
+pub const no_settings = Settings(None, None, None, None, None, None, None, None)
 
 /// The configuration of `s3://bucket/prefix` with these settings.  With a
 /// custom endpoint (R2, MinIO) the region defaults to `auto` and requests
@@ -121,12 +123,19 @@ pub fn config(
           )
       }
   })
+  use publication <- result.try(case s.publication, s.endpoint {
+    Some("head"), _ | None, None -> Ok(port.ConditionalHead)
+    Some("append"), _ -> Ok(port.AppendOnly)
+    None, Some(_) -> Ok(port.PublicationUnsupported)
+    Some(_), _ -> Error("KOZO_S3_PUBLICATION must be head or append")
+  })
   Ok(Config(
     bucket:,
     prefix:,
     endpoint:,
     region:,
     path_style:,
+    publication:,
     credentials: s3_sigv4.Credentials(
       access_key_id:,
       secret_access_key:,
@@ -202,6 +211,15 @@ pub fn storage(cfg: Config) -> Storage {
     },
     mkdir_p: fn(p) { path.check(p) |> result.replace(Nil) },
     test_connection: fn() { test_connection(cfg) },
+    publication: cfg.publication,
+    read_head: fn(p) {
+      use p <- result.try(writable(p))
+      read_head(cfg, p)
+    },
+    publish: fn(p, expected, data) {
+      use p <- result.try(writable(p))
+      publish(cfg, p, expected, data)
+    },
     open_temp_write: fn(dir) {
       use _ <- result.map(path.check(dir))
       open_temp_write(cfg)
@@ -375,6 +393,62 @@ fn read_all(cfg: Config, p: String) -> Result(BitArray, StorageError) {
   case resp.status {
     200 -> Ok(resp.body)
     _ -> Error(failure(resp))
+  }
+}
+
+fn read_head(cfg: Config, p: String) -> Result(port.Versioned, StorageError) {
+  use _ <- result.try(check_publication(cfg))
+  use resp <- result.try(send(cfg, "GET", Some(key(cfg, p)), [], [], <<>>))
+  case resp.status {
+    200 ->
+      case header(resp, "etag") {
+        Ok(etag) if etag != "" ->
+          Ok(port.Versioned(resp.body, port.version(etag)))
+        _ -> Error(port.IoError("S3 GET omitted the object ETag"))
+      }
+    _ -> Error(failure(resp))
+  }
+}
+
+fn publish(
+  cfg: Config,
+  p: String,
+  expected: port.Expected,
+  data: BitArray,
+) -> Result(Nil, StorageError) {
+  use _ <- result.try(check_publication(cfg))
+  let condition = case expected {
+    port.Absent -> #("if-none-match", "*")
+    port.Matching(version) -> #("if-match", port.version_token(version))
+  }
+  // One wire attempt: the FFI also disables HTTP retries for this PUT.
+  // Resolve uncertain delivery only through durable state.
+  case
+    send(
+      Config(..cfg, retries: 0),
+      "PUT",
+      Some(key(cfg, p)),
+      [],
+      [condition],
+      data,
+    )
+  {
+    Error(e) -> Error(port.OutcomeUnknown(string.inspect(e)))
+    Ok(resp) ->
+      case resp.status {
+        409 | 412 -> Error(port.PreconditionFailed)
+        408 | 429 -> Error(port.OutcomeUnknown(string.inspect(failure(resp))))
+        status if status >= 500 ->
+          Error(port.OutcomeUnknown(string.inspect(failure(resp))))
+        _ -> ok(resp)
+      }
+  }
+}
+
+fn check_publication(cfg: Config) -> Result(Nil, StorageError) {
+  case cfg.publication {
+    port.PublicationUnsupported -> Error(port.UnsupportedPublication)
+    port.ConditionalHead | port.AppendOnly -> Ok(Nil)
   }
 }
 

@@ -62,14 +62,18 @@ pub fn build_app(root : view::View, app : App) -> Unit {
       app.window_w.set(w)
     }
   })
-  root.on_key(fn(k : view::Key) -> Bool { app.auth.get() == AuthState::SignedIn && app_key(app, k) })
-  // While there is no server in reach, or words wait for their moment, it is tried again now and then.
-  root.reacts(fn() { app.restless.get() }, fn(on : Bool) -> Unit { if on { try_later(root, app) } })
+  root.on_key(fn(k : view::Key) -> Bool { (app.auth.get() == AuthState::SignedIn || app.guest.get()) && app_key(app, k) })
+  // One timer covers the ordinary probe and the next synchronize or retry deadline.
+  let probe_at = signals::ref_new(0L)
+  let cancel_wake = signals::ref_new(fn() { () })
+  root.reacts(fn() { (app.restless.get(), app.sync_wake_at.get()) }, fn(_) {
+    try_later(root, app, probe_at, cancel_wake)
+  })
   // Off the screen (another tab, the app behind another, the page going): what is typed is kept and sent at once, in the
   // very event that says so, as no frame may follow.
-  root.reacts(fn() { ui::app_visible() }, fn(shown : Bool) -> Unit { if shown { app.probe() } else { app.flush() } }, at_start=false)
+  root.reacts(fn() { ui::app_visible() }, fn(shown : Bool) -> Unit { if shown { app.foreground() } else { app.flush() } }, at_start=false)
   // Signed in: the writing app. Signed out: the sign-in page. Not yet known: the bare paper (no flash of either).
-  root.pick(fn() { app.auth.get() }, fn(v : view::View, auth : AuthState) -> Unit {
+  root.pick(fn() { if app.guest.get() { AuthState::SignedIn } else { app.auth.get() } }, fn(v : view::View, auth : AuthState) -> Unit {
     v.fill()
     match auth {
       AuthState::SignedIn => build_writing(v, root, app)
@@ -79,16 +83,32 @@ pub fn build_app(root : view::View, app : App) -> Unit {
   }, at_once=true)
 }
 
-fn try_later(root : view::View, app : App) -> Unit {
-  let wait = if app.offline.untracked() { app.probe_ms.v } else { probe_first_ms }
-  ignore(ui::after(root, wait, fn() {
-    if app.restless.untracked() {
-      app.tick()
-      if app.restless.untracked() {
-        try_later(root, app)
-      }
+fn try_later(
+  root : view::View,
+  app : App,
+  probe_at : signals::Ref[Int64],
+  cancel_wake : signals::Ref[() -> Unit],
+) -> Unit {
+  (cancel_wake.v)()
+  let now = ui::wall_ms().to_int64()
+  if !app.restless.untracked() {
+    probe_at.v = 0L
+  } else if probe_at.v == 0L {
+    let wait = if app.offline.untracked() { app.probe_ms.v } else { probe_first_ms }
+    probe_at.v = now + wait.to_int64()
+  }
+  let sync_at = app.sync_wake_at.untracked()
+  let wake = if sync_at == 0L || (probe_at.v > 0L && probe_at.v < sync_at) { probe_at.v } else { sync_at }
+  if wake == 0L {
+    return
+  }
+  cancel_wake.v = ui::after(root, (wake - now).to_double(), fn() {
+    if probe_at.v != 0L && probe_at.v <= wake {
+      probe_at.v = 0L
     }
-  }))
+    app.tick()
+    try_later(root, app, probe_at, cancel_wake)
+  })
 }
 
 fn schedule_flush(
@@ -610,8 +630,28 @@ fn build_notice_overlays(root : view::View, app : App, said : signals::Signal[St
   // At the foot, above the corner where the save state is. A sheet comes up from there: while one is, what it is about (a
   // name that is taken) is said at the top, and what can wait waits.
   let sheet = fn() -> Bool { app.sheet.get() != SheetKind::NoSheet }
+  let public_pending = fn() -> Bool {
+    let pane = app.active()
+    let pending = match pane.save.get() {
+      SaveState::OfflineLocal | SaveState::OfflineOnly => true
+      _ => false
+    }
+    app.local_workspace() && app.offline.get() && pane.share.get() is Some(_) && pending &&
+    (match pane.entry.v { Some(e) => e.dirty; None => false })
+  }
   notice_at(root, app, said, (Some(16.0), None, Some(16.0), Some(44.0)), fn() { !sheet() })
   notice_at(root, app, said, (Some(16.0), Some(14.0), Some(16.0), None), fn() { sheet() && !app.lasting.v })
+  root.show(fn() { !sheet() && app.notice.get() == "" && public_pending() }, fn(slot : view::View) -> Unit {
+    slot.over(true, edges=(Some(16.0), None, Some(16.0), Some(44.0)))
+    slot.align_items(view::Along::Middle).points(false)
+    slot.box(fn(line : view::View) {
+      line.says(Some(view::said(view::Role::Status, label="Reconnecting can update the public link.")))
+      line.words("Reconnecting can update the public link.", look=lg::words_at(12.0))
+      line.ink(fn() { paper_of(app.theme.get()).soft })
+      line.padding((12.0, 6.0, 12.0, 6.0)).radius(lg::r_block)
+      line.ground(fn() { paper_of(app.theme.get()).canvas })
+    })
+  }, at_once=true)
 }
 
 fn notice_at(
@@ -1098,9 +1138,25 @@ fn sync_capsule_for(
   compact~ : Bool,
   retry_view~ : Option[signals::Ref[Option[view::View]]],
 ) -> Unit {
-  let status_h = 26.0
+  let status_h = lg::button_h
   let dot_size = 6.0
-  let pad_x = if compact { 9.0 } else { 10.0 }
+  let gap = 6.0
+  let font_size = 12.0
+  let font_weight = 450
+  let compact_width = save_text_width(true, font_size, font_weight)
+  let full_width = save_text_width(false, font_size, font_weight)
+  let narrow = fn() -> Bool {
+    if compact {
+      return true
+    }
+    match fixed_pane {
+      Some(p) => pane_width(app, p.index, parent.window_w()) < 420.0
+      None => false
+    }
+  }
+  let pad_x = fn() { if narrow() { 9.0 } else { 10.0 } }
+  let text_width = fn() { if narrow() { compact_width } else { full_width } }
+  let capsule_width = fn() { 2.0 * pad_x() + dot_size + gap + text_width() }
   let get_pane = fn() -> Pane {
     match fixed_pane {
       Some(p) => p
@@ -1111,14 +1167,24 @@ fn sync_capsule_for(
     Some(p) => if p.index == 0 { " (left)" } else { " (right)" }
     None => ""
   }
+  let has_document = fn() -> Bool {
+    let pane = get_pane()
+    pane.meta.get() is Some(_) || pane.words.get() > 0
+  }
   let can_tap = fn() -> Bool {
     let s = get_pane().save.get()
+    if s == SaveState::OfflineLocal && !has_document() { return false }
     if compact { s == SaveState::Failed || s == SaveState::FailedOnly } else { can_retry_sync(s) }
   }
-  let text_of = fn() -> String {
+  let label = fn(short : Bool) -> String {
     let s = get_pane().save.get()
-    if compact { save_label_compact(s) } else { save_label(s) }
+    if !has_document() {
+      if s == SaveState::OfflineLocal { return "Offline" }
+      if s == SaveState::Saved { return "Online" }
+    }
+    if short { save_label_compact(s) } else { save_label(s) }
   }
+  let text_of = fn() -> String { label(narrow()) }
   let build_inner = fn(pill : view::View) -> Unit {
     pill.box(fn(dot : view::View) -> Unit {
       dot
@@ -1135,7 +1201,9 @@ fn sync_capsule_for(
     pill.box(fn(w : view::View) -> Unit {
       w
       .points(false)
-      .words(text_of, look=view::WordsLook::of(12.0, weight=450, wrap=false))
+      .width(fn() { Some(text_width()) })
+      .words(text_of, look=view::WordsLook::of(font_size, weight=font_weight, wrap=false))
+      .allow_ellipsis(true)
       .ink(fn() {
         let s = get_pane().save.get()
         lg::alpha(sync_text_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
@@ -1148,21 +1216,8 @@ fn sync_capsule_for(
     .row(true)
     .align_items(view::Along::Middle)
     .justify(view::Lies::End)
-    .min_width(fn() {
-      if compact {
-        Some(0.0)
-      } else {
-        match fixed_pane {
-          Some(p) => {
-            let w = canvas_width(app, slot.window_w())
-            let r = app.split_ratio.get()
-            let pw = if p.index == 0 { w * r } else { w * (1.0 - r) }
-            Some(if pw < 420.0 { 0.0 } else { 116.0 })
-          }
-          None => Some(116.0)
-        }
-      }
-    })
+    .width(fn() { Some(capsule_width()) })
+    .shrink(0.0)
     if retryable {
       ignore(headless::button(
         slot,
@@ -1189,10 +1244,10 @@ fn sync_capsule_for(
           }
           r
           .row(true)
-          .gap(6.0)
+          .gap(gap)
           .align_items(view::Along::Middle)
           .height(lg::button_h)
-          .padding((pad_x, 0.0, pad_x, 0.0))
+          .padding(fn() { (pad_x(), 0.0, pad_x(), 0.0) })
           .radius(lg::button_h / 2.0)
           .cursor(Some(view::Cursor::Hand))
           .ground(fn() {
@@ -1214,21 +1269,36 @@ fn sync_capsule_for(
         .points(false)
         .presses(false)
         .says(fn() {
-          let lbl = save_label(get_pane().save.get())
+          let lbl = label(false)
           let full = if pane_tag == "" { lbl } else { "\{lbl}\{pane_tag}" }
           Some(view::said(view::Role::Status, label=full))
         })
         .row(true)
-        .gap(6.0)
+        .gap(gap)
         .align_items(view::Along::Middle)
         .height(status_h)
-        .padding((pad_x, 0.0, pad_x, 0.0))
+        .padding(fn() { (pad_x(), 0.0, pad_x(), 0.0) })
         .radius(status_h / 2.0)
         .ground(fn() { paper_of(app.theme.get()).canvas })
         build_inner(pill)
       }))
     }
   }, at_once=true)
+}
+
+fn save_text_width(compact : Bool, size : Double, weight : Int) -> Double {
+  let mut width = 0.0
+  for state in [
+    SaveState::Saved, SaveState::Unsaved, SaveState::Local, SaveState::Saving, SaveState::Failed,
+    SaveState::FailedOnly, SaveState::OfflineLocal, SaveState::OfflineOnly, SaveState::Conflict,
+  ] {
+    let words = if compact { save_label_compact(state) } else { save_label(state) }
+    let needed = ui::measure_text_width(words, size, weight~)
+    if needed > width {
+      width = needed
+    }
+  }
+  width.ceil()
 }
 
 fn sync_status_alpha(s : SaveState) -> Double {
@@ -1418,7 +1488,7 @@ fn share_button(group : view::View, root : view::View, app : App) -> Unit {
     group,
     root,
     fn() { app.sharing.get() },
-    fn(on : Bool) { app.sharing.set(on) },
+    fn(on : Bool) { app.set_sharing(on) },
     fn() { "Share" },
     fn(c : view::View) -> Unit { share_content(c, app) },
     icon=fn(v : view::View, ink : () -> Int64) { ignore(icons::icon_node(v, "share", size=16.0, ink~)) },
@@ -1439,35 +1509,54 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
     group,
     root,
     fn() { app.doc_menu.get() },
-    fn(on : Bool) { app.doc_menu.set(on) },
+    fn(on : Bool) { app.set_document_menu(on) },
     fn() { "Document" },
     fn(c : view::View) -> Unit {
       ignore(lg::liquid_list_node(
         c,
         fn() {
           let open = app.active().meta.get() is Some(_)
-          [
+          let rows : Array[lg::LiquidListRow] = [
             lg::LiquidListRow::new(title="Move to folder…", icon=icon("folder"), disabled=!open, on_press=fn() {
-              app.doc_menu.set(false)
-              app.open_sheet(SheetKind::Move)
+              app.document_menu_action(fn() { app.open_sheet(SheetKind::Move) })
             }),
             lg::LiquidListRow::new(title="Rename…", icon=icon("pen"), disabled=!open, on_press=fn() {
-              app.doc_menu.set(false)
-              app.open_sheet(SheetKind::RenameDoc)
+              app.document_menu_action(fn() { app.open_sheet(SheetKind::RenameDoc) })
             }),
             lg::LiquidListRow::new(title="Export as Markdown", icon=icon("download"), value=".md", disabled=!open, on_press=fn() {
-              app.doc_menu.set(false)
-              export(app, kozo_core::ExportFormat::Markdown)
+              app.document_menu_action(fn() { export(app, kozo_core::ExportFormat::Markdown) })
             }),
             lg::LiquidListRow::new(title="Export as ZIP", icon=icon("archive"), value=".zip", disabled=!open, on_press=fn() {
-              app.doc_menu.set(false)
-              export(app, kozo_core::ExportFormat::Zip)
+              app.document_menu_action(fn() { export(app, kozo_core::ExportFormat::Zip) })
             }),
             lg::LiquidListRow::new(title="Move to trash", icon=icon("trash"), destructive=true, disabled=!open, on_press=fn() {
-              app.doc_menu.set(false)
-              app.trash_doc()
+              app.document_menu_action(fn() { app.trash_doc() })
             }),
           ]
+          if open && app.local_workspace() {
+            rows.push(lg::LiquidListRow::new(title="Version history", icon=icon("clock"), on_press=fn() {
+              app.document_menu_action(fn() { app.open_sheet(SheetKind::History) })
+            }))
+          }
+          match app.active().save.get() {
+            SaveState::OfflineOnly | SaveState::FailedOnly => {
+              if app.local_workspace() {
+                rows.push(lg::LiquidListRow::new(title="Save unsaved Markdown as…", icon=icon("download"), on_press=fn() {
+                  app.document_menu_action(fn() { app.save_unsaved() })
+                }))
+              }
+              rows.push(lg::LiquidListRow::new(title="Copy unsaved Markdown", icon=icon("copy"), on_press=fn() {
+                app.document_menu_action(fn() {
+                  let words = app.active_untracked().doc.to_markdown()
+                  ui::clipboard_set_then(words, fn(ok : Bool) {
+                    app.notice.set(if ok { "Copied Markdown." } else { "Could not copy the Markdown." })
+                  })
+                })
+              }))
+            }
+            _ => ()
+          }
+          rows
         },
         header=fn() {
           match app.active().meta.get() {
@@ -1511,7 +1600,15 @@ fn share_content(c : view::View, app : App) -> Unit {
       })
       words.box(fn(w : view::View) -> Unit {
         w
-        .words(fn() { if app.share_on() { "Anyone with the link can read it." } else { "Only workspace members can read it." } }, look=lg::words_at(12.0))
+        .words(fn() {
+          match app.active().share_want.get() {
+            Some(false) if app.local_workspace() => "Revocation pending. The existing link may still work."
+            Some(true) if app.local_workspace() => "Awaiting confirmation before the link becomes public."
+            _ if app.local_workspace() && !app.shares_verified.get() && app.active().share.get() is None =>
+            if app.offline.get() { "Public link status is unavailable offline." } else { "Checking public link status…" }
+            _ => if app.share_on() { "Anyone with the link can read it." } else { "Only workspace members can read it." }
+          }
+        }, look=lg::words_at(12.0))
         .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.62) })
       })
     })
@@ -1555,6 +1652,10 @@ fn share_content(c : view::View, app : App) -> Unit {
 }
 
 fn export(app : App, f : kozo_core::ExportFormat) -> Unit {
+  if app.sharing.untracked() && !app.active_document_matches(app.share_target.v) {
+    app.notice.set("This document changed. Reopen Share to review it.")
+    return
+  }
   match app.active_untracked().meta.get() {
     Some(m) => app.send(kozo_core::ApiCmd::Export(app.workspace.get(), m.path, f))
     None => ()
@@ -1588,8 +1689,13 @@ fn link_row(c : view::View, app : App, name : String, url : () -> String) -> Uni
       .ink(fn() { lg::colors_in(w).content })
     })
     <lg::Button in={row} flat ghost height={lg::button_h} pad_x={(lg::button_h - 14.0) / 2.0} label="Copy \{name} link" on_press=>{
-      ui::clipboard_set(url())
-      app.notice.set("Link copied.")
+      if app.sharing.untracked() && app.active_document_matches(app.share_target.v) && share_shown(app) {
+        let link = url()
+        if link != "" {
+          ui::clipboard_set(link)
+          app.notice.set("Link copied.")
+        }
+      }
     }>
     <lg::Icon kind={.Copy} size={14.0} />
     </lg::Button>

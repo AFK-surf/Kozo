@@ -1,0 +1,553 @@
+import "json"
+
+let replica_owner : String = "https%3A%2F%2Fkozo.example/usr_demo"
+
+fn test_host_reply(engine : Sync, id : Int, op : String, reply : String) -> Unit {
+  match json::parse(reply) {
+    Ok(v) => engine.store_said(LocalEvent::HostReply(id, op, v))
+    Err(_) => panic("fixture reply is not JSON")
+  }
+}
+
+fn apply_local_outputs(engine : Sync, store : MockStore) -> Unit {
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(cmd)) =>
+      match cmd {
+        LocalCmd::Host(_, _, _) => ()
+        _ => { for ev in store.handle("same-window", cmd) { engine.store_said(ev) } }
+      }
+      _ => ()
+    }
+  }
+}
+
+test "sync v1 digest uses the same compact UTF-8 operations as the server" {
+  let command = write_digest_command("d7", 1, 9L, "周六\n", 2L, 7L)
+  assert(digest_operations("op_a1", command) == "[[\"op_a1\",[],[\"doc.write\",[\"d7\",1],9,[\"inline\",\"周六\\n\"],[2,7]]]]")
+}
+
+test "sync v1 declines incomplete or nonmonotone local receipts" {
+  let record = StoredDoc::{ key: replica_owner + "/" + reserved_key("ws_demo", "space"), seq: 3, dirty: true, updated: 0L, head: "{}", body: "{}" }
+  let command = LocalCmd::Commit(42, [record], [])
+  for answer in ["{\"ok\":true,\"seqs\":[]}", "{\"ok\":true,\"seqs\":[0]}", "{\"ok\":true,\"seqs\":[3]}"] {
+    match json::parse(answer) {
+      Ok(v) => assert(decode_store(command, v) is Some(LocalEvent::NotKept(42, _)))
+      _ => panic("fixture reply is not JSON")
+    }
+  }
+}
+
+test "sync v1 cold move reads the existing Markdown before any put and retains it through restart" {
+  let store = MockStore::new()
+  let entry = new_entry(1, "ws_demo", "A.md")
+  entry.object_id = "d7"
+  entry.generation = 1
+  entry.title = "A"
+  entry.local_body = "# 一页\r\n\r\n未知内容\n"
+  entry.base_body = entry.local_body
+  ignore(store.handle("seed", LocalCmd::Commit(1, [entry.stored(replica_owner)], [])))
+  let engine = Sync::new(replica_owner)
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => engine.book(works, records, folders); _ => () }
+  }
+  let start = must(engine.find_object("ws_demo", "d7"))
+  assert(!start.body_present)
+  assert(engine.has("ws_demo", "A.md"))
+  assert(engine.workspace_command(ApiCmd::MoveDoc("ws_demo", "A.md", "B.md", 42)))
+  apply_local_outputs(engine, store)
+  apply_local_outputs(engine, store)
+  let restored = Sync::new(replica_owner)
+  restored.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => restored.book(works, records, folders); _ => () }
+  }
+  let result = must(restored.find_object("ws_demo", "d7"))
+  assert(result.path == "B.md")
+  assert(result.local_body == entry.local_body)
+  assert(result.pending.length() == 1)
+  assert(result.pending[0].kind == "move")
+}
+
+test "sync v1 workspace creation uses the dedicated route and leaves path writes disabled" {
+  let route = ApiCmd::CreateSyncWorkspace("Drafts", "local_1").route()
+  assert(route.path == "/api/v1/sync/workspaces")
+  assert(route.body == "{\"name\":\"Drafts\",\"creation_id\":\"local_1\"}")
+  let engine = Sync::new(replica_owner)
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  engine.configure_workspace("ws_demo", "ws_demo", "files")
+  assert(engine.is_sync("ws_demo"))
+  assert(engine.workspace_command(ApiCmd::WriteDoc("ws_demo", "A.md", "私稿", "", 17, false)))
+  for out in engine.take_out() {
+    assert(!(out is SyncOut::Send(ApiCmd::WriteDoc(_, _, _, _, _, _))))
+  }
+}
+
+test "sync v1 uses each commit's identity when the write reply is lost and the old path is reused" {
+  let engine = Sync::new(replica_owner)
+  let store = MockStore::new()
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  let c40 = SyncCursor::{ epoch: "e1", seq: 40L, commit_id: "c40" }
+  r.cursor = Some(c40)
+  r.members_rev = 2L
+  let document = new_entry(1, r.id, "A.md")
+  document.object_id = "d7"
+  document.generation = 1
+  document.base_body = "Friday\n"
+  document.local_body = "Saturday\nLocal paragraph\n"
+  document.content_rev = 40L
+  document.share_rev = 7L
+  engine.docs.set(document.key(), document)
+  engine.index_local(document, document.path)
+
+  document.local_body = "Saturday\n"
+  engine.queue_text(r, document)
+  let original = document.pending[0].number
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  r.frozen = Some(SyncBatch::{
+    number: 1L, base: c40, operations: "[]", digest, object_id: "d7", text: document.local_body,
+    intent: original, consumed: 0L, receipt: None, outcome: "", kind: "doc.write", op_id: "op_a1", args: "", result_token: "", reason: "", cancel: false,
+  })
+  r.batch_id = 1L
+  document.local_body = "Saturday\nLocal paragraph\n"
+  engine.queue_text(r, document)
+  engine.touch(document)
+  let ref40 = c40.encode()
+  let ref43 = "{\"epoch\":\"e1\",\"seq\":43,\"commit_id\":\"c43\"}"
+  let ref44 = "{\"epoch\":\"e1\",\"seq\":44,\"commit_id\":\"c44\"}"
+
+  engine.replica_answer(r, SyncRpc::Status, 200, "{\"status\":\"committed\",\"receipt\":{" +
+    "\"replica_id\":\"device_a\",\"batch_id\":1,\"digest\":\{q(digest)},\"cursor\":\{ref43}}}")
+  assert(r.cursor == Some(c40))
+  assert(r.consumed == 0L)
+
+  // The server's two empty commits bridge the old position and the receipt.
+  for seq in [41, 42] {
+    let cursor = SyncCursor::{ epoch: "e1", seq: seq.to_int64(), commit_id: "c\{seq}" }
+    let parent = if seq == 41 { "c40" } else { "c41" }
+    let body = "{\"status\":\"ok\",\"through\":\{ref44},\"cursor\":\{cursor.encode()},\"commits\":[{" +
+    "\"cursor\":\{cursor.encode()},\"parent_commit_id\":\{q(parent)},\"changes\":[]}],\"next_page_token\":\"after-\{seq}\"}"
+    engine.replica_answer(r, SyncRpc::Pull, 200, body)
+    let read = r.pending_commits[0]
+    arr_remove(r.pending_commits, 0)
+    engine.apply_remote(r, read)
+    assert(r.consumed == 0L)
+  }
+  let own = must(r.frozen)
+  let c43 = must(own.receipt)
+  let first = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"parent_id\":\"archive\"," +
+    "\"path\":\"Archive/A.md\",\"generation\":1,\"content_rev\":43,\"location_rev\":41,\"share_rev\":7}")))
+  first.text = Some("Saturday\n")
+  let reused = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d9\",\"path\":\"A.md\"," +
+    "\"generation\":1,\"content_rev\":42,\"location_rev\":42}")))
+  reused.text = Some("Friday\n")
+  engine.apply_remote(r, ReplicaRead::{ cursor: c43, members_rev: 2L, members_expanded_rev: 2L, revision: 0L, inventory: None, rows: [first, reused], at: 2, receipt: Some(own), final_page: true })
+  assert(must(engine.find("ws_demo", "A.md")).object_id == "d9")
+  assert(must(engine.find("ws_demo", "Archive/A.md")).object_id == "d7")
+  assert(document.local_body == "Saturday\nLocal paragraph\n")
+  assert(r.consumed == 1L)
+  assert(document.pending.length() == 1)
+  assert(document.pending[0].content_rev == 43L)
+
+  let later = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"parent_id\":\"archive\"," +
+    "\"path\":\"Archive/A.md\",\"generation\":1,\"content_rev\":44,\"location_rev\":41,\"share_rev\":7}")))
+  later.text = Some("New heading\nSaturday\n")
+  let c44 = must(cursor_of(must_json(ref44)))
+  engine.apply_remote(r, ReplicaRead::{ cursor: c44, members_rev: 2L, members_expanded_rev: 2L, revision: 0L, inventory: None, rows: [later], at: 1, receipt: None, final_page: true })
+  assert(document.local_body == "New heading\nSaturday\nLocal paragraph\n")
+  assert(must(engine.find("ws_demo", "A.md")).local_body == "Friday\n")
+  assert(r.cursor == Some(c44))
+  assert(ref40.contains("c40"))
+  apply_local_outputs(engine, store)
+}
+
+fn must_json(text : String) -> json::Json {
+  match json::parse(text) { Ok(v) => v; Err(_) => panic("fixture is not JSON") }
+}
+
+test "sync v1 retries the entire workspace transaction after a failed local save" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "fixture-replica"
+  r.cursor = Some(SyncCursor::{ epoch: "e1", seq: 44L, commit_id: "c44" })
+  r.consumed = 1L
+  let entry = new_entry(1, "ws_demo", "A.md")
+  entry.object_id = "d7"
+  entry.generation = 1
+  entry.local_body = "Local text\r\n"
+  engine.docs.set(entry.key(), entry)
+  engine.touch(entry)
+  engine.dels.push(LocalDel::{ key: replica_owner + "/" + reserved_key("ws_demo", "batch/1"), to: "", seq: 0 })
+  let first = workspace_commit_out(engine.take_out())
+  engine.store_said(LocalEvent::NotKept(first.0, "quota"))
+  for output in engine.take_out() { assert(output is SyncOut::StateChanged) }
+  assert(!entry.kept())
+  engine.offer()
+  let second = workspace_commit_out(engine.take_out())
+  assert(first.1 == second.1)
+  assert(second.1.length() == 2)
+  assert(first.2.length() == 1 && second.2.length() == 1)
+  assert(first.2[0].key == second.2[0].key)
+  assert(first.2[0].seq == second.2[0].seq)
+  engine.store_said(LocalEvent::Kept(second.0, [100]))
+  assert(!entry.kept())
+  for output in engine.take_out() { assert(output is SyncOut::StateChanged) }
+}
+
+fn workspace_commit_out(events : Array[SyncOut]) -> (Int, Array[StoredDoc], Array[LocalDel]) {
+  for ev in events {
+    match ev {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(n, p, d)))) => return (n, p, d)
+      _ => ()
+    }
+  }
+  panic("no workspace transaction")
+}
+
+test "sync v1 recovers uncommitted text and originals without applying them to a restored generation" {
+  let engine = Sync::new(replica_owner)
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.members_rev = 4L
+  let old = new_entry(1, "ws_demo", "A.md")
+  old.object_id = "d7"
+  old.generation = 1
+  old.base_body = "Original\n"
+  old.local_body = "Private edit\r\n"
+  old.draft_members = 4L
+  old.media.push(ReplicaAsset::{
+    hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ext: "png", size: 9L,
+    upload_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sealed: false, published: false,
+  })
+  engine.docs.set(old.key(), old)
+  engine.queue_text(r, old)
+  let reappeared = new_entry(2, "ws_demo", "A.md")
+  reappeared.object_id = "d7"
+  reappeared.generation = 2
+  reappeared.local_body = "Restored on another device\n"
+  reappeared.seq = 8
+  engine.adopt_replica_entry(old, reappeared)
+  assert(old.local_body == reappeared.local_body)
+  assert(old.pending.length() == 0)
+  let recoveries = engine.action_items(r.id)
+  assert(recoveries.length() == 1)
+  assert(recoveries[0].local_body == "Private edit\r\n")
+  let recovered = must(engine.find_object(r.id, recoveries[0].id))
+  assert(recovered.pending.length() == 1 && recovered.media.length() == 1)
+}
+
+test "sync v1 isolates an ordered edit move edit and its original when a remote edit conflicts" {
+  let store = MockStore::new()
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "fixture-replica"
+  r.selected = true
+  r.cursor = Some(SyncCursor::{ epoch: "e1", seq: 40L, commit_id: "c40" })
+  r.members_rev = 2L
+  let e = engine.entry(r.id, "A.md")
+  e.object_id = "d7"
+  e.generation = 1
+  e.content_rev = 40L
+  e.base_body = "Before\r\n"
+  e.published_path = "A.md"
+  e.local_body = "Local A\r\n"
+  engine.docs.set(e.key(), e)
+  engine.index_local(e, e.path)
+  engine.queue_text(r, e)
+  assert(engine.workspace_command(ApiCmd::MoveDoc(r.id, "A.md", "B.md", 1)))
+  e.local_body = "Local B\r\n"
+  engine.queue_text(r, e)
+  e.media.push(ReplicaAsset::{
+    hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ext: "png", size: 9L,
+    upload_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sealed: false, published: false,
+  })
+  engine.touch(e)
+  apply_local_outputs(engine, store)
+  assert(e.pending.length() == 3)
+  let remote = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"path\":\"A.md\"," +
+    "\"generation\":1,\"content_rev\":41,\"location_rev\":31}")))
+  remote.text = Some("Remote\r\n")
+  let c41 = SyncCursor::{ epoch: "e1", seq: 41L, commit_id: "c41" }
+  engine.apply_remote(r, ReplicaRead::{ cursor: c41, members_rev: 2L, members_expanded_rev: 2L, revision: 0L, inventory: None, rows: [remote], at: 1, receipt: None, final_page: true })
+  assert(e.pending.length() == 0 && e.media.length() == 0 && !e.dirty)
+  assert(e.path == "A.md" && e.local_body == "Remote\r\n")
+  apply_local_outputs(engine, store)
+  let reopened = Sync::new(replica_owner)
+  reopened.unlocked = "new-generation"
+  reopened.online = false
+  for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    match ev { LocalEvent::Book(_, ok, rows, folders) => reopened.book(ok, rows, folders); _ => () }
+  }
+  let recovery_id = "recovery:d7:c41"
+  let recovery_key = replica_owner + "/" + reserved_key(r.id, "object/" + recovery_id)
+  for ev in store.handle("same-window", LocalCmd::GetDoc(recovery_key)) { reopened.store_said(ev) }
+  let recovery = must(reopened.find_object(r.id, recovery_id))
+  assert(recovery.conflict && recovery.local_body == "Local B\r\n" && recovery.base_body == "Before\r\n")
+  assert(recovery.pending.length() == 3 && recovery.pending[0].text == "Local A\r\n")
+  assert(recovery.pending[1].kind == "move" && recovery.pending[2].text == "Local B\r\n")
+  assert(recovery.media.length() == 1)
+  assert(must(reopened.find_object(r.id, "d7")).pending.length() == 0)
+}
+
+test "sync v1 verifies inline UTF-8 as one scoped page and releases the kept cold body" {
+  let engine = Sync::new(replica_owner)
+  let store = MockStore::new()
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "fixture-replica"
+  r.changed = false
+  r.stored = true
+  let c = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let page = "{\"status\":\"ok\",\"snapshot\":" + c.encode() +
+  ",\"members_rev\":0,\"workspace_revision\":1,\"inventory\":{\"documents\":1,\"folders\":0,\"assets\":0,\"bytes\":3},\"entries\":[{\"kind\":\"doc\",\"path\":\"a.md\"," +
+  "\"object_id\":\"d7\",\"generation\":1,\"content_rev\":1,\"body\":{\"text\":\"abc\",\"size\":3,\"sha256\":" + q(digest) + "}}]}"
+  engine.replica_answer(r, SyncRpc::Snapshot, 200, page)
+  let request = r.flight
+  assert(request > 0 && r.cursor is None && engine.find_object(r.id, "d7") is None)
+  let mut checked = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "sha256", args))) if id == request => {
+        assert(args.contains("\"items\":[{\"text\":\"abc\""))
+        assert(args.contains(digest))
+        checked += 1
+      }
+      _ => ()
+    }
+  }
+  assert(checked == 1)
+  let reply = "{\"owner\":" + q(replica_owner) + ",\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\""
+  test_host_reply(engine, request, "sha256", reply + ",\"ok\":false}")
+  assert(r.cursor is None && r.reason == "inline_body_verification_failed" && engine.find_object(r.id, "d7") is None)
+  r.reason = ""
+  engine.replica_answer(r, SyncRpc::Snapshot, 200, page)
+  test_host_reply(engine, r.flight, "sha256", reply + ",\"ok\":true}")
+  apply_local_outputs(engine, store)
+  let e = must(engine.find_object(r.id, "d7"))
+  assert(e.kept() && !e.body_present && r.kept_availability.complete())
+  assert(engine.workspace_command(ApiCmd::OpenDoc(r.id, "a.md", 77)))
+  apply_local_outputs(engine, store)
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Event(ApiEvent::SyncDocOpened(opened, 77)) => {
+        assert(opened.local_body == "abc")
+        return
+      }
+      _ => ()
+    }
+  }
+  panic("verified document was not opened from the local store")
+}
+
+test "sync v1 streams fragmented commits, keeping exact local bytes until the atomic archive receipt" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  r.seq = 10
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  let c2 = SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "c2" }
+  let c3 = SyncCursor::{ epoch: "e1", seq: 3L, commit_id: "c3" }
+  r.cursor = Some(c1)
+  let local = engine.entry(r.id, "local.md")
+  local.object_id = "d7"
+  local.generation = 1
+  local.local_body = "local\r\n"
+  local.base_body = "base\r\n"
+  local.dirty = true
+  local.open = true
+  local.seq = 9
+  local.kept_n = local.n
+  local.kept_body = local.local_body
+  local.kept_body_known = true
+  engine.docs.set(local.key(), local)
+  engine.queue_text(r, local)
+  let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let first = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"large-doc\",\"path\":\"fresh.md\",\"generation\":1," +
+    "\"content_rev\":2,\"body\":{\"size\":3,\"sha256\":" + q(digest) + "}}")))
+  first.text = Some("abc")
+  let first_page = ReplicaRead::{ cursor: c2, members_rev: 0L, members_expanded_rev: 0L, revision: 1L, inventory: None, rows: [first], at: 0, receipt: None, final_page: false }
+  r.reading = Some(first_page)
+  engine.fetch_next(r)
+  let reply_scope = "{\"owner\":" + q(replica_owner) + ",\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\",\"ok\":true"
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_begin", args))) => {
+        assert(args.contains("\"records\":true"))
+        test_host_reply(engine, id, "zip_begin", reply_scope + ",\"manifest\":\"zip:fixture\",\"workspace_version\":11}")
+      }
+      _ => ()
+    }
+  }
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+        assert(args.contains("fresh.md") && args.contains("abc"))
+        test_host_reply(engine, id, "zip_add", reply_scope + ",\"next_part\":1}")
+      }
+      _ => ()
+    }
+  }
+  assert(first.text is None && r.reading is None && r.cursor == Some(c1))
+  assert(engine.find_object(r.id, "large-doc") is None)
+  let last = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"path\":\"local.md\",\"generation\":1,\"content_rev\":2}")))
+  last.text = Some("remote\r\n")
+  r.reading = Some(ReplicaRead::{ ..first_page, rows: [last], at: 0, final_page: true })
+  r.pending_commits = [ReplicaRead::{ ..first_page, cursor: c3, rows: [], at: 0, final_page: true }]
+  engine.fetch_next(r)
+  let k = engine.stage_commit
+  assert(k > 0 && r.cursor == Some(c1) && local.local_body == "local\r\n")
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(n, puts, _, "zip:fixture", 1, 11)))) => {
+        assert(n == k)
+        let mut recovered = false
+        for row in puts {
+          if row.key.contains("recovery") && row.body.contains("local\\r\\n") { recovered = true }
+          assert(!row.key.contains("large-doc"))
+        }
+        assert(recovered)
+      }
+      _ => ()
+    }
+  }
+  engine.store_said(LocalEvent::NotKept(k, "view_changed"))
+  assert(r.cursor == Some(c1) && r.stage is None && local.local_body == "local\r\n" && local.pending.length() == 1)
+  assert(engine.local_views.contains(r.id))
+}
+
+test "sync v1 wakes at the empty pull deadline without an SSE event" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.now = 1000L
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  r.selected = true
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  r.cursor = Some(c1)
+  let response = "{\"status\":\"ok\",\"through\":\{c1.encode()},\"cursor\":\{c1.encode()},\"commits\":[]}"
+  engine.replica_answer(r, SyncRpc::Pull, 200, response)
+  assert(!r.pull && engine.next_wake_at() == 61000L)
+  engine.now = 60999L
+  let early = engine.take_out()
+  for output in early {
+    assert(!(output is SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Pull, _, _)))))
+  }
+  engine.now = 61000L
+  let mut probes = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Pull, _, data))) => {
+        assert(data.contains("\"after\":1") && data.contains("\"commit_id\":\"c1\""))
+        probes += 1
+      }
+      _ => ()
+    }
+  }
+  assert(probes == 1)
+}
+
+test "sync v1 checks the original batch bytes before resuming a stored operation" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  r.seq = 3
+  let cursor = SyncCursor::{ epoch: "e1", seq: 40L, commit_id: "c40" }
+  r.cursor = Some(cursor)
+  r.batch_id = 1L
+  let operations = digest_operations("op_a1", write_digest_command("d7", 1, 9L, "周六\n", 2L, 7L))
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  let batch = SyncBatch::{
+    number: 1L, base: cursor, operations, digest, object_id: "d7", text: "周六\n", intent: 1L, consumed: 0L,
+    receipt: None, outcome: "", kind: "doc.write", op_id: "op_a1", args: "", result_token: "", reason: "", cancel: false,
+  }
+  let key = replica_owner + "/" + reserved_key(r.id, "batch/1")
+  assert(batch_of(must_json(batch.encode())) is Some(_))
+  assert(batch_of(must_json(batch.encode().replace("\"cancel\":false", "\"cancel\":null"))) is None)
+  assert(engine.replica_record(StoredDoc::{ key, seq: 4, dirty: true, updated: 0L, head: "{}", body: batch.encode() }))
+  let mut checked = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "sha256", args))) => {
+        assert(r.frozen is None && args.contains(q(operations)))
+        test_host_reply(engine, id, "sha256", "{\"ok\":true,\"owner\":" + q(replica_owner) +
+          ",\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\",\"sha256\":" + q(digest) + "}")
+        checked = true
+      }
+      _ => ()
+    }
+  }
+  assert(checked && must(r.frozen).base == cursor && must(r.frozen).operations == operations && !r.queried)
+}
+
+test "sync v1 supersedes a stale Trash purge without creating a document recovery or blocking Restore" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.stored = true
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  r.cursor = Some(c1)
+  let victim = engine.entry(r.id, "draft.md")
+  victim.object_id = "d7"
+  victim.generation = 1
+  victim.tree_rev = 1L
+  victim.local_body = "saved\n"
+  victim.base_body = "saved\n"
+  victim.published_path = "draft.md"
+  victim.trashed = true
+  victim.published_trashed = true
+  engine.docs.set(victim.key(), victim)
+  let target = must(purge_target(victim))
+  engine.queue_intent(r, victim, "purge", "", confirm=true)
+  let c2 = SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "c2" }
+  let replacement = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"path\":\"draft.md\"," +
+    "\"generation\":2,\"content_rev\":2,\"tree_rev\":2,\"deleted\":true}")))
+  replacement.text = Some("saved\n")
+  engine.apply_remote(r, ReplicaRead::{ cursor: c2, members_rev: 0L, members_expanded_rev: 0L, revision: 0L, inventory: None,
+    rows: [replacement], at: 1, receipt: None, final_page: true })
+  assert(engine.trash_purge_status(r.id, target) is SyncPurgeStatus::Changed)
+  assert(engine.find_object(r.id, "recovery:d7:c2") is None)
+  victim.stuck = "A previous request was rejected."
+  engine.restore_local(r, victim.object_id)
+  assert(victim.stuck == "" && victim.pending.length() == 1 && victim.pending[0].kind == "restore")
+  assert(victim.pending[0].generation == 2 && victim.local_body == "saved\n")
+}

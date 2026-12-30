@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# OTP's crypto and asn1rt_nif NIF libraries, built from the pinned OTP source as one static
+# OTP's crypto and asn1rt_nif libraries and Kozo's directory lock, built as one static
 # archive for the single-file executable (beamc finds their `<name>_nif_init` in it when it is
 # given with --link-extra: no registration code) and OTP's standard_error made to start in order.
 #
 #   scripts/build-static-nifs.sh OUT_DIR
-#     OUT_DIR/libkozo_nifs.a             crypto + asn1rt_nif, -DSTATIC_ERLANG_NIF
+#     OUT_DIR/libkozo_nifs.a             crypto + asn1rt_nif + directory lock, -DSTATIC_ERLANG_NIF
 #     OUT_DIR/beams/standard_error.beam
+#   scripts/build-static-nifs.sh --localfs [OUT_DIR]
+#     Build only Kozo's shared directory lock for stock OTP and print the load_nif path
+#     (without .so). Default OUT_DIR: server/build/localfs.
 #
 # Environment: CC (default cc) with KOZO_NIF_CFLAGS (a cross target's --target/--sysroot),
 # AR (default ar), KOZO_OPENSSL_INCLUDE (OpenSSL or LibreSSL headers, if not on the default
@@ -14,12 +17,34 @@ set -euo pipefail
 # Also macOS /bin/bash 3.2: an empty array is expanded as ${a[@]+"${a[@]}"} under set -u.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-OUT="${1:?usage: build-static-nifs.sh OUT_DIR}"
-SRC="$("$ROOT/scripts/fetch-otp-src.sh")"
+MODE="${1:?usage: build-static-nifs.sh OUT_DIR | --localfs [OUT_DIR]}"
 CC="${CC:-cc}"
-AR="${AR:-ar}"
 read -r -a target_flags <<< "${KOZO_NIF_CFLAGS:-}"
 ERTS_INCLUDE="$(erl -noshell -eval 'io:put_chars(filename:join(code:root_dir(), "usr/include")), halt().')"
+
+compile_localfs() {
+  "$CC" ${target_flags[@]+"${target_flags[@]}"} "$@" "$ROOT/server/native/kozo_localfs_nif.c"
+}
+
+if [[ "$MODE" == --localfs ]]; then
+  out_dir="${2:-$ROOT/server/build/localfs}"
+  mkdir -p "$out_dir"
+  library="$(cd "$out_dir" && pwd)/kozo_localfs_nif"
+  tmp="$(mktemp "$library.XXXXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+  shared=(-shared)
+  if [[ "$(uname -s)" == Darwin ]]; then
+    shared=(-dynamiclib -undefined dynamic_lookup)
+  fi
+  compile_localfs -O2 -fPIC -D_GNU_SOURCE -I"$ERTS_INCLUDE" "${shared[@]}" -o "$tmp"
+  mv -f "$tmp" "$library.so"
+  printf '%s\n' "$library"
+  exit 0
+fi
+
+OUT="$MODE"
+SRC="$("$ROOT/scripts/fetch-otp-src.sh")"
+AR="${AR:-ar}"
 
 rm -rf "$OUT"
 mkdir -p "$OUT/obj" "$OUT/beams"
@@ -35,13 +60,15 @@ crypto=(crypto dh digest dss ec ecdh eddsa engine evp fips hash hmac info mac ma
   srp hash_equals pbkdf2_hmac aead aes algorithms api_ng atoms bn cipher cmac common
   crypto_callback)
 pids=()
-objects=("$OUT/obj/asn1_erl_nif.o")
+objects=("$OUT/obj/asn1_erl_nif.o" "$OUT/obj/kozo_localfs_nif.o")
 for name in "${crypto[@]}"; do
   objects+=("$OUT/obj/crypto_$name.o")
   "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/crypto_$name.o" "$SRC/lib/crypto/c_src/$name.c" &
   pids+=("$!")
 done
 "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/asn1_erl_nif.o" "$SRC/lib/asn1/c_src/asn1_erl_nif.c" &
+pids+=("$!")
+compile_localfs "${cflags[@]}" -c -o "$OUT/obj/kozo_localfs_nif.o" &
 pids+=("$!")
 for pid in "${pids[@]}"; do
   wait "$pid"

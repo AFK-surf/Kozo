@@ -34,6 +34,10 @@ pub fn kinds_come_from_the_first_bytes_test() {
     ),
     #(<<20:size(32), "ftypmp42":utf8, 0:size(32), "mp42":utf8>>, Ok(sniff.Mp4)),
     #(<<20:size(32), "ftypqt  ":utf8, 0:size(32), "qt  ":utf8>>, Ok(sniff.Mov)),
+    #(
+      <<24:size(32), "ftypM4A ":utf8, 0:size(32), "M4A mp42":utf8>>,
+      Ok(sniff.M4a),
+    ),
     // AVIF by a compatible brand.
     #(
       <<24:size(32), "ftypmif1":utf8, 0:size(32), "mif1avif":utf8>>,
@@ -50,7 +54,6 @@ pub fn kinds_come_from_the_first_bytes_test() {
     #(<<"<script>alert(1)</script><svg/>":utf8>>, Error(Nil)),
     #(<<"GIF89":utf8>>, Error(Nil)),
     #(<<24:size(32), "ftypheic":utf8, 0:size(32), "mif1heic":utf8>>, Error(Nil)),
-    #(<<24:size(32), "ftypM4A ":utf8, 0:size(32), "M4A mp42":utf8>>, Error(Nil)),
     #(
       <<0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x82, 0x88, "matroska":utf8>>,
       Error(Nil),

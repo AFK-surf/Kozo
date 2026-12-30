@@ -1,7 +1,7 @@
 %% The checks behind `kozo smoke`.  Each one asserts by matching, so any
 %% deviation crashes the check's process and is reported with its stack.
 -module(kozo_smoke).
--export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0, zlib/0]).
+-export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0, zlib/0, local_publication/0]).
 
 %% ssh key callbacks: keys stay in memory, as the instance SSH key does.
 -behaviour(ssh_server_key_api).
@@ -109,6 +109,21 @@ ssh_sftp(Root) ->
     ok = ssh:close(Conn),
     ok = ssh:stop_daemon(Daemon),
     {ok, <<"ed25519 auth, host pinning, write/pread/rename/list/delete over ssh:daemon">>}.
+
+local_publication() ->
+    Root = scratch_dir(),
+    try
+        {ok, Dir} = kozo_localfs_ffi:open_root(unicode:characters_to_binary(Root)),
+        {ok, nil} = kozo_localfs_ffi:publish(Dir, <<"head">>, absent, <<"first">>),
+        {ok, {versioned, <<"first">>, Version}} = kozo_localfs_ffi:read_head(Dir, <<"head">>),
+        {ok, nil} = kozo_localfs_ffi:publish(Dir, <<"head">>, {matching, Version}, <<"second">>),
+        {error, precondition_failed} =
+            kozo_localfs_ffi:publish(Dir, <<"head">>, {matching, Version}, <<"stale">>),
+        {ok, {versioned, <<"second">>, _}} = kozo_localfs_ffi:read_head(Dir, <<"head">>),
+        {ok, <<"static directory lock, synced rename, stale versions rejected">>}
+    after
+        file:del_dir_r(Root)
+    end.
 
 ssl() ->
     {ok, _} = application:ensure_all_started(ssl),

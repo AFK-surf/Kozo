@@ -1,0 +1,449 @@
+import gleam/bit_array
+import gleam/http
+import gleam/int
+import gleam/list
+import gleam/option.{None, Some}
+import kozo/auth/context
+import kozo/auth/problem
+import kozo/auth/tokens
+import kozo/http/router
+import kozo/http/transport
+import kozo/media/asset
+import kozo/media/importer
+import kozo/media/stage
+import kozo/media/zip
+import kozo/media_fixtures as fx
+import kozo/mem_storage
+import kozo/sim
+import kozo/storage/local_fs
+import kozo/storage/port
+import kozo/store/model as account
+import kozo/support
+import kozo/sync/engine
+import kozo/sync/model
+import kozo/sync/state
+import kozo/workspace/workspace
+
+@external(erlang, "kozo_test_ffi", "tmp_dir")
+fn tmp_dir() -> String
+
+pub fn attachment_and_body_appear_on_the_same_durable_head_test() {
+  let directory = tmp_dir()
+  let assert Ok(root) = local_fs.open(directory)
+  let workspace_id = "ws_media"
+  let author = "usr_author"
+  let workspace =
+    account.Workspace(
+      workspace_id,
+      "Media",
+      author,
+      1,
+      [account.Membership(author, account.Owner, 1)],
+      [],
+    )
+  let actor = model.Actor(author, account.all_scopes, fn() { Ok(Nil) })
+  let assert Ok(initial) = engine.initialize(root, workspace)
+  let members_rev = state.members_rev(initial)
+  let authorize = fn(audience: stage.Audience) {
+    case state.current(root, workspace_id, actor, account.Member) {
+      Ok(view) ->
+        state.check_audience(view, audience.members_rev, audience.target)
+      Error(error) -> Error(error)
+    }
+  }
+  let png = fx.decode(fx.png_37x21)
+  let hash = stage.digest(png)
+  let size = bit_array.byte_size(png)
+  let upload = "0123456789abcdef0123456789abcdef"
+  let assert Ok(scope) = stage.make(root, workspace_id, author)
+  let assert Ok(_) =
+    stage.start(
+      scope,
+      upload,
+      stage.Plan(stage.Asset, hash, size, stage.Audience(members_rev, None)),
+      size,
+      authorize,
+    )
+  let reader = fn(_) { Ok(transport.Chunk(png, transport.no_body())) }
+  let assert Ok(_) = stage.put_part(scope, upload, 0, reader, authorize)
+  let assert Ok(_) = stage.seal(scope, upload, authorize)
+  let assert Error(problem.Missing(_)) = state.asset(initial, hash, "png")
+  let document_id = "doc_media"
+  let path = asset.path_of(hash, "png")
+  let body = <<"# Tested\r\n\r\n![Image](":utf8, path:utf8, ")\r\n":utf8>>
+  let visible = model.Audience(members_rev, 0)
+  let commands = [
+    model.Operation(
+      "op_asset",
+      [],
+      model.PublishAsset(upload, hash, "png", None, visible),
+    ),
+    model.Operation(
+      "op_doc",
+      [model.Earlier("op_asset")],
+      model.CreateDocument(
+        document_id,
+        model.Target("", 0),
+        "Media.md",
+        model.Inline(body),
+        visible,
+      ),
+    ),
+  ]
+  let batch =
+    model.Batch(
+      model.Replica("device", 1),
+      engine.digest(commands),
+      state.cursor(initial),
+      0,
+      commands,
+    )
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..) as receipt) =
+    engine.push(root, workspace_id, actor, batch)
+  let assert Ok(reopened) = local_fs.open(directory)
+  assert engine.push(reopened, workspace_id, actor, batch) == Ok(receipt)
+  let assert Ok(published) =
+    state.current(reopened, workspace_id, actor, account.Member)
+  assert state.cursor(published) == receipt.cursor
+  assert state.body(published, document_id) == Ok(body)
+  let assert Ok(found) = state.asset(published, hash, "png")
+  assert #(found.width, found.height) == #(Some(37), Some(21))
+  let storage = port.scoped(reopened, "workspaces/" <> workspace_id)
+  assert storage.read_all(found.payload_path) == Ok(png)
+}
+
+pub fn removing_assets_checks_references_added_in_the_current_batch_test() {
+  let #(_, root) = mem_storage.new()
+  let workspace_id = "ws_refs"
+  let author = "usr_author"
+  let workspace =
+    account.Workspace(
+      workspace_id,
+      "References",
+      author,
+      1,
+      [account.Membership(author, account.Owner, 1)],
+      [],
+    )
+  let actor = model.Actor(author, account.all_scopes, fn() { Ok(Nil) })
+  let assert Ok(initial) = engine.initialize(root, workspace)
+  let visible = model.Audience(state.members_rev(initial), 0)
+  let bytes = fx.decode(fx.png_37x21)
+  let hash = stage.digest(bytes)
+  let size = bit_array.byte_size(bytes)
+  let upload = "fedcba9876543210fedcba9876543210"
+  let allow = fn(_) { Ok(Nil) }
+  let assert Ok(scope) = stage.make(root, workspace_id, author)
+  let plan =
+    stage.Plan(
+      stage.Asset,
+      hash,
+      size,
+      stage.Audience(visible.members_rev, None),
+    )
+  let assert Ok(_) = stage.start(scope, upload, plan, size, allow)
+  let assert Ok(_) =
+    stage.put_part(
+      scope,
+      upload,
+      0,
+      fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) },
+      allow,
+    )
+  let assert Ok(_) = stage.seal(scope, upload, allow)
+  let markdown = <<
+    "![Asset](":utf8,
+    asset.path_of(hash, "png"):utf8,
+    ")\n":utf8,
+  >>
+  let document_id = "doc_refs"
+  let commands = [
+    model.Operation(
+      "asset",
+      [],
+      model.PublishAsset(upload, hash, "png", None, visible),
+    ),
+    model.Operation(
+      "note",
+      [],
+      model.CreateDocument(
+        document_id,
+        model.Target("", 0),
+        "Ref.md",
+        model.Inline(markdown),
+        visible,
+      ),
+    ),
+  ]
+  let rejected =
+    list.append(commands, [
+      model.Operation("delete", [], model.RemoveAsset(hash, "png", False)),
+    ])
+  let assert Ok(model.Receipt(decision: model.Rejected(_), ..)) =
+    engine.push(root, workspace_id, actor, batch("reject", initial, rejected))
+  let assert Ok(current) =
+    state.current(root, workspace_id, actor, account.Member)
+  let assert Error(problem.Missing(_)) = state.asset(current, hash, "png")
+  let assert Error(problem.Missing(_)) = state.object(current, document_id)
+
+  let accepted =
+    list.map(commands, fn(operation) {
+      model.Operation(..operation, op_id: "accepted_" <> operation.op_id)
+    })
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(root, workspace_id, actor, batch("accept", current, accepted))
+  let assert Ok(saved) =
+    state.current(root, workspace_id, actor, account.Member)
+  let force = [
+    model.Operation("force", [], model.RemoveAsset(hash, "png", True)),
+  ]
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(root, workspace_id, actor, batch("force", saved, force))
+  let assert Ok(removed) =
+    state.current(root, workspace_id, actor, account.Member)
+  let assert Ok(model.Page(items: [original], ..)) =
+    state.assets(saved, None, 20)
+  assert state.assets(removed, None, 20) == Ok(model.Page([], None))
+  let assert Error(problem.Missing(_)) = state.asset_by_hash(removed, hash)
+  let assert Error(problem.Missing(_)) = state.asset(removed, hash, "jpeg")
+  let assert Ok(retained) = state.asset(removed, hash, "png")
+  assert retained == original
+  assert state.retained_assets(removed, None, 20)
+    == Ok(model.Page([retained], None))
+  let scoped = port.scoped(root, "workspaces/" <> workspace_id)
+  let reply =
+    asset.serve_published(
+      scoped,
+      retained.payload_path,
+      hash,
+      "png",
+      None,
+      None,
+    )
+  let assert asset.Stored(read:, size:) = reply.body
+  assert read(0, size) == Ok(bytes)
+}
+
+fn batch(
+  key: String,
+  view: state.View,
+  commands: List(model.Operation),
+) -> model.Batch {
+  model.Batch(
+    model.Idempotent(key),
+    engine.digest(commands),
+    state.cursor(view),
+    0,
+    commands,
+  )
+}
+
+pub fn a_paged_zip_import_publishes_only_with_its_batch_receipt_test() {
+  let #(_, root) = mem_storage.new()
+  let workspace_id = "ws_archive"
+  let author = "usr_author"
+  let actor = model.Actor(author, account.all_scopes, fn() { Ok(Nil) })
+  let workspace =
+    account.Workspace(
+      workspace_id,
+      "Archive",
+      author,
+      1,
+      [account.Membership(author, account.Owner, 1)],
+      [],
+    )
+  let assert Ok(initial) = engine.initialize(root, workspace)
+  let visible = model.Audience(state.members_rev(initial), 0)
+  let allow = fn(_) { Ok(Nil) }
+  let upload = "aaa9876543210fedcba9876543210bbb"
+  let assert Ok(scope) = stage.make(root, workspace_id, author)
+  let raw = <<"# 原稿\r\n\r\nkeep & preserve\r\n":utf8>>
+  let png = fx.decode(fx.png_37x21)
+  let hash = stage.digest(png)
+  let linked = <<"![图](image.png)\r\n":utf8>>
+  let deleted_asset = fx.decode(fx.jpeg_301x127)
+  let deleted_hash = stage.digest(deleted_asset)
+  let deleted_path = asset.path_of(deleted_hash, "jpg")
+  let deleted_raw = <<
+    "# Deleted\r\n\r\n![Only in trash](":utf8,
+    deleted_path:utf8,
+    ")\r\n":utf8,
+  >>
+  let notes =
+    int.range(from: 0, to: 66, with: [], run: fn(notes, i) {
+      [#("paper-" <> int.to_string(i) <> ".md", raw), ..notes]
+    })
+    |> list.reverse
+  let assert Ok(bytes) =
+    zip.create(
+      list.append(notes, [
+        #("linked.md", linked),
+        #("image.png", png),
+        #("empty/", <<>>),
+        #(".trash/lost.md", deleted_raw),
+        #(deleted_path, deleted_asset),
+      ]),
+    )
+  let size = bit_array.byte_size(bytes)
+  let plan =
+    stage.Plan(
+      stage.Zip,
+      stage.digest(bytes),
+      size,
+      stage.Audience(visible.members_rev, None),
+    )
+  let assert Ok(_) = stage.start(scope, upload, plan, size, allow)
+  let assert Ok(_) =
+    stage.put_part(
+      scope,
+      upload,
+      0,
+      fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) },
+      allow,
+    )
+  let assert Ok(_) = stage.seal(scope, upload, allow)
+  let assert Ok(manifest) =
+    importer.prepare_recovery(
+      scope,
+      upload,
+      "workspace.zip",
+      8192,
+      65_536,
+      allow,
+    )
+  let ref = importer.reference(manifest)
+  let import_command =
+    model.ImportManifest(
+      upload,
+      ref.key,
+      ref.sha256,
+      model.Target("", 0),
+      visible,
+    )
+  let rejected =
+    batch("zip_rejected", initial, [
+      model.Operation("try_zip", [], import_command),
+      model.Operation(
+        "missing_delete",
+        [],
+        model.Delete(model.Target("missing", 1), 0, 0, 0, False),
+      ),
+    ])
+  let assert Ok(model.Receipt(decision: model.Rejected(_), ..)) =
+    engine.push(root, workspace_id, actor, rejected)
+  let assert Ok(current) =
+    state.current(root, workspace_id, actor, account.Member)
+  let assert Error(problem.Missing(_)) = state.at_path(current, "paper-0.md")
+  let assert Error(problem.Missing(_)) = state.asset(current, hash, "png")
+  let assert Ok(source) = stage.original(scope, upload, stage.Zip)
+  assert source.read(0, size) == Ok(bytes)
+
+  let accepted =
+    batch("zip_accepted", current, [
+      model.Operation("import_zip", [], import_command),
+    ])
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..) as receipt) =
+    engine.push(root, workspace_id, actor, accepted)
+  assert engine.push(root, workspace_id, actor, accepted) == Ok(receipt)
+  let assert Ok(published) =
+    state.current(root, workspace_id, actor, account.Member)
+  assert state.cursor(published) == receipt.cursor
+  let assert Ok(note) = state.at_path(published, "paper-65.md")
+  assert state.body(published, note.id) == Ok(raw)
+  let assert Ok(linked) = state.at_path(published, "linked.md")
+  assert state.body(published, linked.id)
+    == Ok(<<"![图](":utf8, asset.path_of(hash, "png"):utf8, ")\r\n":utf8>>)
+  let assert Ok(model.Object(kind: model.Folder, ..)) =
+    state.at_path(published, "empty")
+  let assert Ok(model.Page(items: [deleted], ..)) =
+    state.trash(published, None, 10)
+  assert deleted.name == ""
+  assert state.body(published, deleted.id) == Ok(deleted_raw)
+  let remove = [
+    model.Operation(
+      "remove_only_referenced_in_trash",
+      [],
+      model.RemoveAsset(deleted_hash, "jpg", False),
+    ),
+  ]
+  let assert Ok(model.Receipt(
+    decision: model.Rejected("asset is still referenced"),
+    ..,
+  )) =
+    engine.push(
+      root,
+      workspace_id,
+      actor,
+      batch("keep_recovery_asset", published, remove),
+    )
+  let assert Ok(found) = state.asset(published, hash, "png")
+  assert #(found.width, found.height) == #(Some(37), Some(21))
+  let scoped = port.scoped(root, "workspaces/" <> workspace_id)
+  assert scoped.read_all(found.payload_path) == Ok(png)
+  let assert Ok(recovery_asset) = state.asset(published, deleted_hash, "jpg")
+  assert #(recovery_asset.width, recovery_asset.height)
+    == #(Some(301), Some(127))
+  assert scoped.read_all(recovery_asset.payload_path) == Ok(deleted_asset)
+}
+
+pub fn a_revoked_personal_token_cuts_off_the_open_media_route_test() {
+  let #(_, root) = mem_storage.new()
+  let services = support.services_on(root, "http://127.0.0.1:9")
+  let owner = support.ctx(services, support.sign_in(services, 19, "library"))
+  let assert Ok(actor) = context.sync_actor(owner)
+  let assert Ok(ws) = workspace.create_sync(owner, "Media", "media_setup")
+  let assert Ok(view) = state.current(root, ws.id, actor, account.Member)
+  let audience = model.Audience(state.members_rev(view), 0)
+  let allow = fn(captured: stage.Audience) {
+    state.check_audience(view, captured.members_rev, captured.target)
+  }
+  let assert Ok(scope) = stage.make(root, ws.id, actor.user_id)
+  let png = fx.decode(fx.png_37x21)
+  let hash = stage.digest(png)
+  let size = bit_array.byte_size(png)
+  let upload = "12345678901234567890123456789012"
+  let plan =
+    stage.Plan(
+      stage.Asset,
+      hash,
+      size,
+      stage.Audience(audience.members_rev, None),
+    )
+  let assert Ok(_) = stage.start(scope, upload, plan, size, allow)
+  let assert Ok(_) =
+    stage.put_part(
+      scope,
+      upload,
+      0,
+      fn(_) { Ok(transport.Chunk(png, transport.no_body())) },
+      allow,
+    )
+  let assert Ok(_) = stage.seal(scope, upload, allow)
+  let commands = [
+    model.Operation(
+      "photo",
+      [],
+      model.PublishAsset(upload, hash, "png", None, audience),
+    ),
+  ]
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(root, ws.id, actor, batch("authorize_media", view, commands))
+
+  let assert Ok(issued) =
+    tokens.create(owner, "Download", [account.ScopeRead], None)
+  let request =
+    sim.request(
+      http.Get,
+      "/api/v1/workspaces/" <> ws.id <> "/assets/" <> hash <> ".png",
+    )
+    |> sim.header("authorization", "Bearer " <> issued.secret)
+  let reply = router.handle(request, services)
+  assert reply.status == 200
+  assert list.key_find(reply.headers, "cache-control") == Ok("no-store")
+  let assert transport.Pieces(size: remaining, read:) = reply.body
+  assert remaining == size
+  assert read(0, 4) == Ok(<<0x89, 0x50, 0x4E, 0x47>>)
+  let assert Ok(Nil) = tokens.revoke(owner, issued.token.id)
+  assert read(4, 4) == Error(Nil)
+  assert router.handle(request, services).status == 401
+}

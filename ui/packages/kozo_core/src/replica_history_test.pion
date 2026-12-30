@@ -1,0 +1,280 @@
+import "json"
+
+let history_owner : String = "https%3A%2F%2Fkozo.example/usr_history"
+let history_ws : String = "local_history"
+let history_server : String = "ws_history"
+let history_document : String = "obj_history"
+let history_empty_hash : String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+fn history_fixture_json(value : String) -> json::Json {
+  match json::parse(value) { Ok(v) => v; Err(_) => panic("invalid history fixture") }
+}
+
+fn history_fixture_cursor(seq : Int64) -> SyncCursor {
+  SyncCursor::{ epoch: if seq < 5L { "epoch_older" } else { "epoch_test" }, seq, commit_id: "commit_\{seq}" }
+}
+
+fn history_fixture_entry() -> Entry {
+  let e = new_entry(1, history_ws, "Moved.md")
+  e.object_id = history_document
+  e.generation = 2
+  e.content_rev = 8L
+  e.location_rev = 9L
+  e.share_rev = 3L
+  e.title = "Moved"
+  e.local_body = "latest\r\n"
+  e.base_body = e.local_body
+  e.seq = 5
+  e
+}
+
+fn history_fixture_engine(entry : StoredDoc) -> Sync {
+  let engine = Sync::new(history_owner)
+  engine.unlocked = "unlock_history"
+  engine.configure_workspace(history_ws, history_server, "sync_v1")
+  engine.book(true, [entry], [])
+  let replica = must(engine.replicas.get(history_ws))
+  replica.token = "replica_history"
+  replica.selected = true
+  replica.cursor = Some(history_fixture_cursor(9L))
+  replica.members_rev = 4L
+  replica.changed = false
+  replica.stored = true
+  replica.pull = false
+  ignore(engine.take_out())
+  engine
+}
+
+fn history_fixture_restart(store : MockStore) -> Sync {
+  let engine = Sync::new(history_owner)
+  engine.unlocked = "unlock_history"
+  engine.online = false
+  engine.configure_workspace(history_ws, history_server, "sync_v1")
+  for event in store.handle("history-restart", LocalCmd::OpenBook(history_owner)) {
+    match event { LocalEvent::Book(_, ok, rows, folders) => engine.book(ok, rows, folders); _ => () }
+  }
+  ignore(engine.take_out())
+  engine
+}
+
+fn history_fixture_request(engine : Sync) -> (Int, json::Json) {
+  for action in engine.take_out() {
+    match action {
+      SyncOut::Send(ApiCmd::Scoped(owned, ApiCmd::WorkspaceSync(server, SyncRpc::Snapshot, id, args))) => {
+        assert([owned.owner, owned.ws, owned.generation, owned.server_ws] == [history_owner, history_ws, "unlock_history", history_server])
+        assert(server == history_server)
+        return (id, history_fixture_json(args))
+      }
+      _ => ()
+    }
+  }
+  panic("missing history snapshot request")
+}
+
+fn history_fixture_host(engine : Sync, operation : String) -> (Int, json::Json) {
+  for action in engine.take_out() {
+    match action {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, op, args))) if op == operation =>
+      return (id, history_fixture_json("{\"fixture\":true\{args}}"))
+      _ => ()
+    }
+  }
+  panic("missing history host request")
+}
+
+fn history_fixture_reply(engine : Sync, id : Int, op : String, extra : String) -> Unit {
+  let payload = "{\"store\":\{id},\"ok\":true,\"owner\":\{q(history_owner)},\"ws\":\{q(history_ws)},\"generation\":\"unlock_history\"\{extra}}"
+  engine.store_said(LocalEvent::HostReply(id, op, history_fixture_json(payload)))
+}
+
+fn history_fixture_page(snapshot : SyncCursor, seq : Int64, next : String, inline : Bool) -> String {
+  let cursor = history_fixture_cursor(seq)
+  let text = if inline { ",\"text\":\"\"" } else { "" }
+  let url = history_download_url(history_server, history_document, history_empty_hash, cursor)
+  "{\"kind\":\"document_history\",\"status\":\"ok\",\"snapshot\":\{snapshot.encode()},\"object_id\":\{q(history_document)},\"generation\":2," +
+  "\"versions\":[{\"cursor\":\{cursor.encode()},\"content_rev\":\{seq},\"updated_at\":1234,\"author_id\":null,\"device_label\":null," +
+  "\"body\":{\"sha256\":\{q(history_empty_hash)},\"url\":\{q(url)},\"size\":0\{text}}}],\"next_before\":\{next}}"
+}
+
+fn history_fixture_store(engine : Sync, store : MockStore) -> Unit {
+  for _ in 0..<4 {
+    for action in engine.take_out() {
+      match action {
+        SyncOut::Send(ApiCmd::Local(cmd)) => {
+          for event in store.handle("history-tab", cmd) { engine.store_said(event) }
+        }
+        _ => ()
+      }
+    }
+  }
+}
+
+test "published history persists pinned pages, compares empty versions offline, and refuses a stale restore" {
+  let store = MockStore::new()
+  let source = history_fixture_entry()
+  ignore(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], [])))
+  let current_key = history_owner + "/" + source.key()
+  let engine = history_fixture_engine(must(store.doc(current_key)))
+  engine.request_history(history_ws, history_document, 2)
+  let (first, request) = history_fixture_request(engine)
+  assert(n(must(obj(request, "history")), "generation") == 2)
+  let snapshot = history_fixture_cursor(9L)
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply(history_server, SyncRpc::Snapshot, first, 200,
+    history_fixture_page(snapshot, 8L, "8", true))))
+  let (verify, args) = history_fixture_host(engine, "sha256")
+  assert(items(args, "items").length() == 1)
+  assert(s(items(args, "items")[0], "text") == "")
+  assert(engine.document_history(history_ws, history_document, 2).versions.length() == 0)
+  history_fixture_reply(engine, verify, "sha256", "")
+  history_fixture_store(engine, store)
+  let page = engine.document_history(history_ws, history_document, 2)
+  assert(page.more && page.versions.length() == 1 && page.versions[0].author_id is None)
+  engine.request_history(history_ws, history_document, 2, more=true)
+  let (second, continuation) = history_fixture_request(engine)
+  assert(optional_cursor(continuation, "snapshot") == Some(snapshot))
+  assert(n64(must(obj(continuation, "history")), "before") == 8L)
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply(history_server, SyncRpc::Snapshot, second, 200,
+    history_fixture_page(snapshot, 3L, "null", false))))
+  let (read, asset) = history_fixture_host(engine, "body_fetch")
+  assert(s(asset, "url").ends_with("?epoch=epoch_older&seq=3&commit_id=commit_3"))
+  history_fixture_reply(engine, read, "body_fetch", ",\"text\":\"\"")
+  history_fixture_store(engine, store)
+  let versions = engine.document_history(history_ws, history_document, 2)
+  assert(!versions.more && versions.versions.length() == 2 && versions.versions[1].content_rev == 3L)
+  let restarted = history_fixture_restart(store)
+  let ready = restarted.document_history(history_ws, history_document, 2)
+  assert(ready.versions.length() == 2)
+  assert(!must(restarted.find_object(history_ws, history_document)).body_present)
+  let selected = ready.versions[1].id
+  restarted.select_history(history_ws, history_document, 2, selected)
+  history_fixture_store(restarted, store)
+  let comparison = must(restarted.history_comparison(history_ws, history_document, 2))
+  assert(comparison.previous == "" && comparison.current == "latest\r\n")
+  let current = must(restarted.find_object(history_ws, history_document))
+  restarted.edited(current, "later edit", current.title)
+  assert(!restarted.restore_history(history_ws, history_document, 2, selected, false))
+  assert(current.local_body == "later edit")
+  history_fixture_store(restarted, store)
+  restarted.select_history(history_ws, history_document, 2, selected)
+  history_fixture_store(restarted, store)
+  assert(restarted.restore_history(history_ws, history_document, 2, selected, true))
+  assert(current.local_body == "later edit")
+  restarted.select_history(history_ws, history_document, 2, selected)
+  history_fixture_store(restarted, store)
+  assert(restarted.restore_history(history_ws, history_document, 2, selected, false))
+  assert(current.local_body == "" && current.dirty)
+}
+
+test "ordinary or wrong-generation snapshot never supplies document history" {
+  let engine = history_fixture_engine(history_fixture_entry().stored(history_owner))
+  let root = history_fixture_cursor(9L)
+  let page = history_fixture_page(root, 8L, "null", true)
+  let same_seq_other_commit = SyncCursor::{ epoch: root.epoch, seq: root.seq, commit_id: "different_commit" }
+  for wrong in ["{}", page.replace("\"generation\":2", "\"generation\":1"), page.replace("&seq=8", "&seq=7"),
+    history_fixture_page(same_seq_other_commit, 9L, "null", true)] {
+    engine.request_history(history_ws, history_document, 2)
+    let (request, _) = history_fixture_request(engine)
+    assert(engine.remote_said(ApiEvent::WorkspaceSyncReply(history_server, SyncRpc::Snapshot, request, 200, wrong)))
+    let result = engine.document_history(history_ws, history_document, 2)
+    assert(result.versions.length() == 0 && !result.busy && result.error != "")
+  }
+}
+
+test "the previous offline save becomes history in the same commit and survives restart" {
+  let store = MockStore::new()
+  let source = history_fixture_entry()
+  let original = "\u{feff}# local before\r\n\r\n"
+  source.local_body = original
+  source.base_body = original
+  ignore(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], [])))
+  let key = history_owner + "/" + source.key()
+  let engine = history_fixture_engine(must(store.doc(key)))
+  engine.online = false
+  let entry = must(engine.find_object(history_ws, history_document))
+  engine.edited(entry, "new offline save", entry.title)
+  assert(engine.document_history(history_ws, history_document, 2).versions.length() == 0)
+  let mut replaced = false
+  for action in engine.take_out() {
+    match action {
+      SyncOut::Send(ApiCmd::Local(cmd)) =>
+      match cmd {
+        LocalCmd::Guarded(_, LocalCmd::Commit(_, puts, _)) if puts.length() >= 2 => {
+          let mut captured = false
+          for row in puts {
+            match reserved_record(history_owner, row.key) {
+              Some((_, kind)) if kind.starts_with("history/") => captured = row.body == original
+              _ => ()
+            }
+          }
+          assert(captured)
+          for ev in store.handle("history-tab", cmd) { engine.store_said(ev) }
+          replaced = true
+        }
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  assert(replaced)
+  let restarted = history_fixture_restart(store)
+  let versions = restarted.document_history(history_ws, history_document, 2).versions
+  assert(versions.length() == 1 && versions[0].local)
+  assert(versions[0].author_id is None && versions[0].updated_at is None)
+  restarted.select_history(history_ws, history_document, 2, versions[0].id)
+  history_fixture_store(restarted, store)
+  let comparison = must(restarted.history_comparison(history_ws, history_document, 2))
+  assert(comparison.previous == original && comparison.current == "new offline save")
+  assert(restarted.restore_history(history_ws, history_document, 2, versions[0].id, false))
+  assert(must(restarted.find_object(history_ws, history_document)).local_body == original)
+}
+
+test "small saves in a large document store an exact history delta and reopen it offline" {
+  let store = MockStore::new()
+  let source = history_fixture_entry()
+  let text = StringBuilder::new()
+  for _ in 0..<4000 { text.write_string("原样 CRLF\r\n") }
+  let prefix = "\u{feff}" + text.to_string()
+  let original = prefix + "🦊\r\n结尾"
+  let next = prefix + "🦝\r\n结尾"
+  let current = prefix + "🦉\r\n结尾"
+  source.local_body = original
+  source.base_body = original
+  ignore(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], [])))
+  let key = history_owner + "/" + source.key()
+  let engine = history_fixture_engine(must(store.doc(key)))
+  engine.online = false
+  let entry = must(engine.find_object(history_ws, history_document))
+  engine.edited(entry, next, entry.title)
+  history_fixture_store(engine, store)
+  engine.edited(entry, current, entry.title)
+  history_fixture_store(engine, store)
+  let restarted = history_fixture_restart(store)
+  let list = restarted.document_history(history_ws, history_document, 2).versions
+  assert(list.length() == 2 && list[0].local && list[1].local)
+  let delta = must(store.doc(history_owner + "/" + history_inner(history_ws, history_document, list[0])))
+  assert(delta.body.length() < 90)
+  assert(s(history_fixture_json(delta.head), "base_id") == list[1].id)
+  restarted.select_history(history_ws, history_document, 2, list[0].id)
+  history_fixture_store(restarted, store)
+  let comparison = must(restarted.history_comparison(history_ws, history_document, 2))
+  assert(comparison.previous == next && comparison.current == current)
+
+  for bad in ["{\"prefix\":1,\"suffix\":0,\"length\":1,\"text\":\"\"}",
+    "{\"prefix\":0,\"suffix\":\{original.length() - 1},\"length\":\{original.length() - 1},\"text\":\"\"}",
+    "{\"prefix\":3,\"suffix\":0,\"length\":2,\"text\":\"\"}",
+    "{\"prefix\":2147483647,\"suffix\":1,\"length\":0,\"text\":\"\"}",
+    "{\"prefix\":3,\"suffix\":0,\"length\":3,\"text\":\"\",\"extra\":true}"] {
+    let stored = must(store.doc(delta.key))
+    let broken = StoredDoc::{
+      key: stored.key, seq: stored.seq, dirty: stored.dirty, updated: stored.updated, head: stored.head, body: bad,
+    }
+    ignore(store.handle("history-seed", LocalCmd::Commit(2, [broken], [])))
+    assert(must(store.doc(delta.key)).body == bad)
+    let cold = history_fixture_restart(store)
+    cold.select_history(history_ws, history_document, 2, list[0].id)
+    history_fixture_store(cold, store)
+    assert(cold.history_comparison(history_ws, history_document, 2) is None)
+    assert(!cold.restore_history(history_ws, history_document, 2, list[0].id, false))
+    assert(must(cold.find_object(history_ws, history_document)).local_body == current)
+  }
+}

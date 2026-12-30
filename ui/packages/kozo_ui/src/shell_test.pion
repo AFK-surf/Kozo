@@ -153,8 +153,13 @@ test "a token is issued once, listed by its prefix, and revoked" {
   debug_assert(app.tokens.untracked().length() == 1, "the existing token")
   app.token_name.set("Claude Desktop")
   app.token_scopes.set(["read", "write", "share"])
-  app.send(kozo_core::ApiCmd::CreateToken("Claude Desktop", app.token_scopes.untracked()))
+  app.request_account_change(kozo_core::ApiCmd::CreateToken("Claude Desktop", app.token_scopes.untracked()), review=true)
   t.frames(20)
+  debug_assert(app.issued.untracked() is None && app.sheet.untracked() == SheetKind::NeedsAttention, "not issued before confirmation")
+  let pending = app.attention_items(app.workspace.untracked())
+  debug_assert(pending.length() == 1 && pending[0].actions.contains(kozo_core::SyncAction::Confirm), "the original token request awaits confirmation")
+  app.sync_action(pending[0].ws, pending[0].id, kozo_core::SyncAction::Confirm)
+  t.frames(40)
   let (tok, secret) = match app.issued.untracked() {
     Some(p) => p
     None => return debug_assert(false, "issued")

@@ -1,0 +1,275 @@
+import "json"
+
+let replica_stage_body_budget : Int64 = 1048576L
+
+///| A fragmented commit and even an unfragmented page of large bodies
+///| use the archive records of the existing device transaction.
+fn replica_stage_required(partial : Bool, rows : Array[RemoteObject]) -> Bool {
+  if partial { return true }
+  let mut left = replica_stage_body_budget
+  for row in rows {
+    if row.kind != "doc" || row.body_size < 0L { continue }
+    if row.body_size > left { return true }
+    left -= row.body_size
+  }
+  false
+}
+
+struct StagedReplicaObject {
+  record : StoredDoc
+  before : OfflineInventory
+  after : OfflineInventory
+}
+
+struct ReplicaStage {
+  cursor : SyncCursor
+  mut manifest : String
+  mut version : Int
+  mut parts : Int
+  mut availability : ReplicaAvailability
+  mut awaiting : Option[ReplicaAvailability]
+  mut original : Option[(String, Int)]
+}
+
+fn new_replica_stage(cursor : SyncCursor, availability : ReplicaAvailability) -> ReplicaStage {
+  ReplicaStage::{ cursor, manifest: "", version: -1, parts: 0, availability, awaiting: None, original: None }
+}
+
+fn ReplicaStage::begin_args(self : ReplicaStage, scope_json : String) -> String {
+  ignore(self)
+  scope_json + ",\"records\":true"
+}
+
+///| The caller also checks the guarded owner, workspace and generation.
+fn ReplicaStage::accept_begin(self : ReplicaStage, reply : json::Json) -> Bool {
+  let manifest = s(reply, "manifest")
+  let version = reply.get_i64("workspace_version").unwrap_or(-1L)
+  if !b(reply, "ok") || self.manifest != "" || !manifest.starts_with("zip:") ||
+  manifest.length() <= 4 || version < 0L || version > 2147483647L {
+    return false
+  }
+  self.manifest = manifest
+  self.version = version.to_int()
+  true
+}
+
+fn staged_replica_bytes(row : StagedReplicaObject) -> Int64 {
+  2L * (row.record.head.length().to_int64() + row.record.body.length().to_int64()) +
+  row.record.key.length().to_int64() + 512L
+}
+
+fn ReplicaStage::record_args(self : ReplicaStage, scope_json : String, rows : Array[StagedReplicaObject]) -> Option[String] {
+  if self.manifest == "" || self.awaiting is Some(_) || rows.length() == 0 { return None }
+  let mut remaining = replica_stage_body_budget
+  let mut next = self.availability
+  let records : Array[String] = []
+  for row in rows {
+    let size = staged_replica_bytes(row)
+    if rows.length() > 1 && size > remaining { return None }
+    remaining -= size
+    records.push(stored_json(row.record))
+    next = next.replace(row.before, row.after)
+  }
+  self.awaiting = Some(next)
+  Some(scope_json + ",\"manifest\":\{q(self.manifest)},\"part\":\{self.parts},\"records\":[\{records.join(",")}]")
+}
+
+fn ReplicaStage::accept_record(self : ReplicaStage, reply : json::Json) -> Bool {
+  let next = match self.awaiting { Some(next) => next; None => return false }
+  if !b(reply, "ok") || reply.get_i64("next_part") != Some(self.parts.to_int64() + 1L) { return false }
+  self.availability = next
+  self.parts += 1
+  self.awaiting = None
+  true
+}
+
+fn ReplicaStage::commit(self : ReplicaStage, k : Int, puts : Array[StoredDoc], dels : Array[LocalDel]) -> Option[LocalCmd] {
+  if self.manifest == "" || self.awaiting is Some(_) { return None }
+  Some(LocalCmd::CommitArchive(k, puts, dels, self.manifest, self.parts, self.version))
+}
+
+fn ReplicaStage::discard_args(self : ReplicaStage, scope_json : String) -> Option[String] {
+  if self.manifest == "" { return None }
+  Some(scope_json + ",\"manifest\":\{q(self.manifest)}")
+}
+
+fn stage_object(
+  owner : String, ws : String, row : RemoteObject, local : Option[Entry], receipt : Option[SyncBatch],
+) -> Option[StagedReplicaObject] {
+  if row.kind != "doc" && row.kind != "folder" { return None }
+  match receipt {
+    Some(batch) if batch.object_id == row.id => return None
+    _ => ()
+  }
+  let path = if row.path != "" { row.path } else {
+    match local {
+      Some(entry) => entry.path
+      None => if row.deleted { ".trash/" + row.id } else { return None }
+    }
+  }
+  let remote = match row.text {
+    Some(text) => text
+    None if row.kind == "folder" => ""
+    _ => return None
+  }
+  let entry = match local {
+    Some(old) if old.ws == ws && old.object_id == row.id && old.entry_kind == row.kind &&
+    old.seq > 0 && old.kept() && !old.open && !old.dirty && !old.pending_create && !old.conflict &&
+    old.pending.length() == 0 && old.media.length() == 0 && old.archive_waiting == "" &&
+    old.stuck == "" && old.recovery_reason == "" && old.sent.length() == 0 &&
+    old.local_events.length() == 0 && old.revocation_batch == 0L => {
+      // Serialization may refresh the search snapshot. Use a detached
+      // entry so neither its head nor editor state changes before the CAS.
+      Entry::{ ..old, id: 0 }
+    }
+    None => new_entry(0, ws, path)
+    _ => return None
+  }
+  entry.local_body = remote
+  apply_published_fields(entry, row, path, remote, true, row.deleted)
+  apply_published_titles(entry, remote)
+  Some(StagedReplicaObject::{ record: entry.stored(owner), before: availability_entry(local), after: availability_entry(Some(entry)) })
+}
+
+fn Sync::stage_import_wait(
+  self : Sync, read : ReplicaRead, row : RemoteObject, old : Entry,
+) -> Bool {
+  let placeholder = if old.body_present {
+    old.pending.length() == 1 && old.pending[0].kind == "import.wait"
+  } else {
+    old.pending.length() == 0 && old.archive_waiting != ""
+  }
+  (row.kind == "doc" || row.kind == "folder") && old.entry_kind == row.kind &&
+  old.object_id == row.id && old.seq > 0 && old.kept() && !old.open && !old.dirty &&
+  !old.pending_create && !old.conflict && old.media.length() == 0 && old.local_events.length() == 0 &&
+  old.stuck == "" && old.recovery_reason == "" && old.sent.length() == 0 && old.revocation_batch == 0L &&
+  placeholder && self.is_imported_row(old, read.receipt, read.cursor)
+}
+
+fn Sync::stage_import_object(
+  self : Sync, r : WorkspaceReplica, read : ReplicaRead, row : RemoteObject, old : Entry,
+) -> Option[StagedReplicaObject] {
+  if !self.stage_import_wait(read, row, old) || !old.body_present || !old.kept_body_known ||
+  old.ws != r.id || old.generation != row.generation || old.path != row.path ||
+  old.parent_id != row.parent || old.trashed != row.deleted {
+    return None
+  }
+  let text = match row.text {
+    Some(text) => text
+    None if row.kind == "folder" => ""
+    _ => return None
+  }
+  if old.kept_body != text || old.local_body != text || old.base_body != text { return None }
+
+  let entry = Entry::{ ..old, id: 0, pending: old.pending.copy() }
+  apply_published_fields(entry, row, row.path, text, true, row.deleted)
+  self.settle_imported_row(r, entry, text, read.cursor)
+  apply_published_titles(entry, text)
+  Some(StagedReplicaObject::{
+    record: entry.stored(self.owner), before: availability_entry(Some(old)), after: availability_entry(Some(entry)),
+  })
+}
+
+fn Sync::stage_replica_object(
+  self : Sync, r : WorkspaceReplica, read : ReplicaRead, row : RemoteObject, local : Option[Entry],
+) -> Option[StagedReplicaObject] {
+  match local {
+    Some(old) if self.stage_import_wait(read, row, old) => self.stage_import_object(r, read, row, old)
+    _ => stage_object(self.owner, r.id, row, local, read.receipt)
+  }
+}
+
+fn Sync::stage_fetch_cold_import(
+  self : Sync, r : WorkspaceReplica, read : ReplicaRead, row : RemoteObject,
+) -> Bool {
+  let stage = match r.stage { Some(stage) => stage; None => return false }
+  let old = match self.find_object(r.id, row.id) {
+    Some(old) if !old.body_present && self.stage_import_wait(read, row, old) => old
+    _ => return false
+  }
+  if stage.original is Some(_) { return true }
+  let key = self.owner + "/" + old.key()
+  stage.original = Some((key, old.seq))
+  self.local_command(r.id, LocalCmd::GetAt(key, old.seq))
+  true
+}
+
+fn Sync::stage_receive_import_source(
+  self : Sync, key : String, seq : Int, record : Option[StoredDoc],
+) -> Bool {
+  let (ws, _) = match reserved_record(self.owner, key) { Some(pair) => pair; None => return false }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return false }
+  let stage = match r.stage {
+    Some(stage) if stage.original == Some((key, seq)) => stage
+    _ => return false
+  }
+  stage.original = None
+  let read = match r.reading {
+    Some(read) if read.cursor == stage.cursor && read.at < read.rows.length() => read
+    _ => { self.reset_replica_stage(r); return true }
+  }
+  let row = read.rows[read.at]
+  let saved = match record {
+    Some(saved) if saved.key == key && saved.seq == seq => saved
+    _ => { self.reset_replica_stage(r); return true }
+  }
+  let original = match entry_of(self.owner, 0, saved) {
+    Some(original) if original.body_present => original
+    _ => { self.reset_replica_stage(r); return true }
+  }
+  let current = match self.find_object(ws, row.id) {
+    Some(current) if current.seq == seq => current
+    _ => { self.reset_replica_stage(r); return true }
+  }
+  let projected = if self.stage_import_wait(read, row, current) {
+    self.stage_import_object(r, read, row, original)
+  } else { None }
+  match projected {
+    Some(projected) =>
+    match stage.record_args(self.scope_args(ws), [projected]) {
+      Some(args) => self.host("zip_add", args, SyncHostWait::StageRecord(ws, stage.cursor, 1))
+      None => self.reset_replica_stage(r)
+    }
+    None => {
+      // Normal merge/recovery needs the original words when the archive
+      // placeholder did not match the committed document exactly.
+      self.sync_read(key, Some(saved))
+    }
+  }
+  true
+}
+
+///| These fields have the same published meaning for a staged and a regular
+///| commit. Local move, deletion and merge decisions stay with apply_object.
+fn apply_published_fields(
+  entry : Entry, row : RemoteObject, path : String, remote : String,
+  project_path : Bool, projected_trash : Bool,
+) -> Unit {
+  entry.object_id = row.id
+  if row.generation > 0 { entry.generation = row.generation }
+  entry.entry_kind = row.kind
+  entry.published_path = path
+  entry.published_parent = row.parent
+  entry.published_trashed = row.deleted
+  if project_path {
+    entry.path = path
+    entry.parent_id = row.parent
+  }
+  entry.trashed = projected_trash
+  entry.base_body = remote
+  if row.body_hash != "" { entry.base_rev = row.body_hash }
+  entry.location_rev = row.location_rev
+  entry.content_rev = row.content_rev
+  entry.share_rev = row.share_rev
+  entry.share_expanded_rev = row.share_expanded_rev
+  entry.tree_rev = row.tree_rev
+  entry.updated_at = row.updated
+  entry.body_present = true
+  entry.offline_body_bytes = availability_verified_body(row)
+}
+
+fn apply_published_titles(entry : Entry, remote : String) -> Unit {
+  entry.base_title = EditDoc::open(remote).title()
+  entry.title = EditDoc::open(entry.local_body).title()
+  if entry.title == "" { entry.title = stem_of(entry.path) }
+}

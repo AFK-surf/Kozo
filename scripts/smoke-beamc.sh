@@ -63,7 +63,7 @@ echo "PASS kozo $version, 100 of 100 starts with nothing else on stdout or stder
 if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$EXE")" "$WORK/smoke.log"; then
   fail "the checks did not run in the isolated executable"
 fi
-if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 4 ]; then fail "expected 4 passing checks"; fi
+if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 5 ]; then fail "expected 5 passing checks"; fi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"

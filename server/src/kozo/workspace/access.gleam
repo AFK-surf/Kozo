@@ -1,21 +1,18 @@
 //// Workspace RBAC: `owner` > `admin` > `member`.  A workspace the caller is
 //// not a member of answers `Missing`, so ids cannot be probed.
 
-import gleam/list
-import gleam/option.{Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import kozo/auth/context.{type AuthContext}
 import kozo/auth/problem.{type Problem, Forbidden, Missing}
 import kozo/storage/port.{type Storage}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Membership, type Role, type User, type Workspace}
+import kozo/store/workspace_record
+import kozo/sync/state
 
 pub fn rank(role: Role) -> Int {
-  case role {
-    model.Member -> 1
-    model.Admin -> 2
-    model.Owner -> 3
-  }
+  model.role_rank(role)
 }
 
 pub fn role_name(role: Role) -> String {
@@ -28,7 +25,7 @@ pub fn parse_role(name: String) -> Result(Role, Problem) {
 }
 
 pub fn membership(ws: Workspace, user_id: String) -> Result(Membership, Nil) {
-  list.find(ws.members, fn(m) { m.user_id == user_id })
+  model.membership(ws, user_id)
 }
 
 /// The caller's membership if their role is at least `min`.
@@ -51,10 +48,50 @@ pub fn check(
 }
 
 pub fn read(c: Control, ws_id: String) -> Result(Workspace, Problem) {
-  case control.read(c, model.workspace_path(ws_id), model.workspace_decoder()) {
-    Ok(Some(ws)) -> Ok(ws)
-    Ok(_) -> Error(Missing("no such workspace"))
-    Error(e) -> Error(problem.storage_problem(e))
+  read_with_mode(c, ws_id) |> result.map(fn(found) { found.0 })
+}
+
+/// Read membership and mode from the same source. A registered sync format
+/// that is currently unreadable must never fall through to ordinary files.
+pub fn read_with_mode(
+  c: Control,
+  ws_id: String,
+) -> Result(#(Workspace, String), Problem) {
+  use #(ws, revision) <- result.map(read_with_revision(c, ws_id))
+  case revision {
+    None -> #(ws, "files")
+    Some(_) -> #(ws, "sync_v1")
+  }
+}
+
+pub fn read_with_revision(
+  c: Control,
+  ws_id: String,
+) -> Result(#(Workspace, Option(Int)), Problem) {
+  use record <- result.try(workspace_record.read(c, ws_id))
+  case record {
+    Some(workspace_record.Ordinary(ws)) -> Ok(#(ws, None))
+    Some(workspace_record.Synced(location)) -> {
+      use view <- result.try(state.open_registered(
+        control.storage(c),
+        ws_id,
+        location,
+      ))
+      use _ <- result.map(live(view))
+      #(state.workspace(view), Some(state.members_rev(view)))
+    }
+    None | Some(workspace_record.Retired) -> Error(Missing("no such workspace"))
+  }
+}
+
+/// Explicit migration can only read ordinary source metadata before activation.
+pub fn read_plain(c: Control, ws_id: String) -> Result(Workspace, Problem) {
+  use record <- result.try(workspace_record.read(c, ws_id))
+  case record {
+    Some(workspace_record.Ordinary(ws)) -> Ok(ws)
+    Some(workspace_record.Synced(_)) ->
+      Error(problem.Conflict("workspace is already synchronized"))
+    None | Some(workspace_record.Retired) -> Error(Missing("no such workspace"))
   }
 }
 
@@ -74,28 +111,65 @@ pub fn require(
 
 /// Workspace ids name files: only `ws_` and Crockford base32.
 pub fn valid_id(ws_id: String) -> Result(Nil, Problem) {
-  case ws_id {
-    "ws_" <> rest ->
-      case rest != "" && is_alnum(rest) {
-        True -> Ok(Nil)
-        False -> Error(Missing("no such workspace"))
-      }
-    _ -> Error(Missing("no such workspace"))
+  case model.valid_workspace_id(ws_id) {
+    True -> Ok(Nil)
+    False -> Error(Missing("no such workspace"))
   }
 }
 
-@external(erlang, "kozo_control_ffi", "is_alnum")
-fn is_alnum(s: String) -> Bool
+pub type Resolved {
+  Ordinary(Storage)
+  Synced(state.View)
+}
 
-/// The storage of a workspace the caller holds at least `min` in
-/// (`workspaces/<id>/` of the instance storage): the entry point for
-/// document operations.
+/// Check the role once against the root that will serve the request.
+pub fn resolve(
+  ctx: AuthContext,
+  ws_id: String,
+  min: Role,
+) -> Result(Resolved, Problem) {
+  use user <- result.try(context.require_user(ctx))
+  use record <- result.try(workspace_record.read(ctx.store, ws_id))
+  case record {
+    Some(workspace_record.Ordinary(ws)) -> {
+      use _ <- result.map(check(ws, user.id, min))
+      Ordinary(context.workspace_storage(ctx.services.storage, ws_id))
+    }
+    Some(workspace_record.Synced(location)) -> {
+      use _ <- result.try(context.revalidate(ctx))
+      use view <- result.try(state.open_registered(
+        control.storage(ctx.store),
+        ws_id,
+        location,
+      ))
+      use _ <- result.try(live(view))
+      use _ <- result.map(check(state.workspace(view), user.id, min))
+      Synced(view)
+    }
+    None | Some(workspace_record.Retired) -> Error(Missing("no such workspace"))
+  }
+}
+
+fn live(view: state.View) -> Result(Nil, Problem) {
+  case state.terminated(view) {
+    True -> Error(Missing("no such workspace"))
+    False -> Ok(Nil)
+  }
+}
+
+/// The ordinary-file entry point. The synchronized publication tree cannot
+/// be accessed as a writable directory.
 pub fn storage(
   ctx: AuthContext,
   ws_id: String,
   min: Role,
 ) -> Result(Storage, Problem) {
-  use user <- result.try(context.require_user(ctx))
-  use _ <- result.map(require(ctx.store, user, ws_id, min))
-  context.workspace_storage(ctx.services.storage, ws_id)
+  use resolved <- result.try(resolve(ctx, ws_id, min))
+  case resolved {
+    Ordinary(storage) -> Ok(storage)
+    Synced(_) ->
+      Error(problem.PreconditionRequired(
+        "synchronized operations need a published view",
+      ))
+  }
 }

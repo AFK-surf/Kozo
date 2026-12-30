@@ -133,14 +133,35 @@ public final class KozoClient {
 
     /** {@code method path} with a JSON (or no) body, read whole. */
     public Response request(String method, String path, String jsonBody) {
+        return request(method, path, jsonBody, null);
+    }
+
+    Response request(String method, String path, String jsonBody, Map<String, String> headers) {
         byte[] b = jsonBody == null || jsonBody.isEmpty() ? null : jsonBody.getBytes(StandardCharsets.UTF_8);
-        return send(method, path, b == null ? null : bytes(b), b == null ? null : "application/json");
+        return send(method, path, b == null ? null : bytes(b), b == null ? null : "application/json", headers);
     }
 
     /** {@code method path} with a body read as it is sent (an upload: never held whole), its answer read whole. */
     public Response send(String method, String path, Body body, String contentType) {
-        try (Stream s = exchange(method, path, body, contentType, null, READ_TIMEOUT_MS)) {
+        return send(method, path, body, contentType, null);
+    }
+
+    private Response send(String method, String path, Body body, String contentType, Map<String, String> headers) {
+        try (Stream s = exchange(method, path, body, contentType, headers, READ_TIMEOUT_MS)) {
             if (s.status == 0) return new Response(0, offline(s.conn == null ? "no server" : "unreachable"));
+            return new Response(s.status, s.readAll());
+        } catch (IOException e) {
+            return new Response(0, offline(e.toString()));
+        }
+    }
+
+    /** Sends a transfer part once. The shared sync core owns retries and progress. */
+    Response sendOnce(String method, String path, Body body, String contentType, Map<String, String> headers) {
+        String current = origin;
+        if (current.isEmpty() || !path.startsWith("/") || path.startsWith("//")) {
+            return new Response(0, offline("no server"));
+        }
+        try (Stream s = once(current, method, path, body, contentType, headers, READ_TIMEOUT_MS, creds.token())) {
             return new Response(s.status, s.readAll());
         } catch (IOException e) {
             return new Response(0, offline(e.toString()));
@@ -159,6 +180,7 @@ public final class KozoClient {
     private Stream exchange(String method, String path, Body body, String contentType, Map<String, String> headers,
                             int readTimeoutMs) throws IOException {
         String o = origin;
+        long generation = jar.generation();
         if (o.isEmpty()) throw new IOException("no server is chosen");
         if (!path.startsWith("/")) throw new IOException("not a path of the server: " + path);
         for (int attempt = 0; ; attempt++) {
@@ -172,6 +194,7 @@ public final class KozoClient {
                 return s;
             }
             if (attempt > 0 || path.startsWith("/auth/")) return s;
+            if (generation != jar.generation() || !o.equals(origin)) return s;
             Renewal how = refresh(seen);
             if (how == Renewal.ENDED) return s;
             s.close();
@@ -181,6 +204,8 @@ public final class KozoClient {
 
     private Stream once(String o, String method, String path, Body body, String contentType,
                         Map<String, String> headers, int readTimeoutMs, String token) throws IOException {
+        long generation = jar.generation();
+        if (!origin.equals(o)) throw new IOException("server changed");
         HttpURLConnection c = (HttpURLConnection) new URL(o + path).openConnection();
         c.setInstanceFollowRedirects(false);
         // (auth.me is what the app starts with: no server soon is no server)
@@ -222,7 +247,9 @@ public final class KozoClient {
         }
         for (Map.Entry<String, List<String>> h : c.getHeaderFields().entrySet()) {
             if (h.getKey() != null && h.getKey().equalsIgnoreCase("Set-Cookie")) {
-                for (String v : h.getValue()) jar.take(v, path, System.currentTimeMillis());
+                if (origin.equals(o)) {
+                    for (String v : h.getValue()) jar.take(v, path, System.currentTimeMillis(), generation);
+                }
             }
         }
         InputStream in = status >= 400 ? c.getErrorStream() : c.getInputStream();

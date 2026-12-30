@@ -3,15 +3,19 @@
 
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import kozo/auth/password.{type Password}
 import kozo/auth/problem.{type Problem, Forbidden, Unauthenticated}
 import kozo/auth/provider.{type AuthProvider}
+import kozo/auth/session
 import kozo/auth/signing.{type Keyring}
 import kozo/events/hubs.{type Hubs}
 import kozo/index/index.{type Index}
 import kozo/storage/port.{type Storage}
 import kozo/store/control.{type Control}
+import kozo/store/id
 import kozo/store/model.{type Scope, type Token, type User}
+import kozo/sync/model as sync
 
 /// Process-wide services, built once at start.  None of them is local
 /// state: everything persistent is in `storage`.
@@ -98,6 +102,44 @@ pub fn require_user(ctx: AuthContext) -> Result(User, Problem) {
     Some(u) -> Ok(u)
     None -> Error(Unauthenticated("sign in or send a bearer token"))
   }
+}
+
+/// Re-read the credential that named this account before continuing an
+/// operation across a publication retry, page boundary or long-lived stream.
+pub fn revalidate(ctx: AuthContext) -> Result(Nil, Problem) {
+  use user <- result.try(require_user(ctx))
+  use current <- result.try(
+    case ctx.via {
+      Anonymous -> Ok(False)
+      WebSession(sid) -> session.revalidate(ctx.store, user.id, sid)
+      PersonalToken(original) ->
+        control.read(
+          ctx.store,
+          model.token_path(original.hash),
+          model.token_decoder(),
+        )
+        |> result.map(fn(found) {
+          case found {
+            Some(token) ->
+              token == original
+              && token.user_id == user.id
+              && !token.revoked
+              && { token.expires_at == 0 || token.expires_at > id.now_ms() }
+            None -> False
+          }
+        })
+    }
+    |> result.map_error(problem.storage_problem),
+  )
+  case current {
+    True -> Ok(Nil)
+    False -> Error(Unauthenticated("the credential is no longer current"))
+  }
+}
+
+pub fn sync_actor(ctx: AuthContext) -> Result(sync.Actor, Problem) {
+  use user <- result.map(require_user(ctx))
+  sync.Actor(user.id, ctx.token_scopes, fn() { revalidate(ctx) })
 }
 
 pub fn anonymous(services: Services) -> AuthContext {

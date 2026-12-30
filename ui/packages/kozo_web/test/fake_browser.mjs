@@ -11,7 +11,18 @@ export class FakeIndexedDB {
     setImmediate(() => {
       if (this.broken) { r.error = new Error(this.broken); r.onerror && r.onerror(); return; }
       r.result = this.db();
-      if (!this.data) { this.data = new Map(); r.onupgradeneeded(); }
+      if (!this.data) {
+        this.data = new Map();
+        r.transaction = { objectStore: () => ({
+          indexNames: { contains: () => false }, createIndex() {},
+          openCursor: () => {
+            const request = {};
+            queueMicrotask(() => request.onsuccess());
+            return request;
+          },
+        }), abort() {} };
+        r.onupgradeneeded();
+      }
       r.onsuccess();
     });
     return r;
@@ -25,6 +36,7 @@ export class FakeIndexedDB {
     const idb = this;
     return {
       close() {},
+      objectStoreNames: { contains: (name) => idb.data.has(name) },
       createObjectStore(name) { idb.data.set(name, new Map()); },
       transaction(names) {
         const tx = { error: null };
@@ -72,6 +84,7 @@ export class FakeIndexedDB {
         const within = (range) => (k) => !range || (k >= range.low && k < range.high);
         tx.objectStore = (n) => ({
           get: (key) => ask(() => structuredClone(work.get(n).get(key))),
+          getAllKeys: (range) => ask(() => [...work.get(n).keys()].filter((key) => within(range)(key))),
           getAll: (range) => ask(() => [...work.get(n).values()].filter((v) => within(range)(v.key)).sort((a, b) => (a.key < b.key ? -1 : 1)).map((v) => structuredClone(v))),
           put: (v) => { const c = structuredClone(v); return ask(() => { work.get(n).set(c.key, c); }); },
           delete: (key) => ask(() => {
@@ -104,6 +117,8 @@ export class FakeCaches {
     return {
       match: async (k) => { const r = m.get(String(k)); return r && r.clone(); },
       put: async (k, r) => { m.set(String(k), r); },
+      keys: async () => [...m.keys()].map((url) => ({ url })),
+      delete: async (k) => m.delete(String(k)),
     };
   }
   async keys() { return [...this.all.keys()]; }

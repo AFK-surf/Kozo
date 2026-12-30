@@ -60,6 +60,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setOrigin:(nullable NSString *)origin;
 - (NSString *)origin;
 
+/// Same JSON request with a frozen synchronization account constraint.
+- (KozoResponse *)request:(NSString *)method path:(NSString *)path body:(nullable NSString *)jsonBody
+                  headers:(nullable NSDictionary<NSString *, NSString *> *)headers;
+/// Send a transfer part once. The shared client owns retries.
+- (KozoResponse *)sendOnce:(NSString *)method path:(NSString *)path body:(id<KozoBody>)body
+               contentType:(NSString *)contentType headers:(NSDictionary<NSString *, NSString *> *)headers;
 /// `method path` with a JSON (or no) body, read whole.
 - (KozoResponse *)request:(NSString *)method path:(NSString *)path body:(nullable NSString *)jsonBody;
 /// `method path` with a body read as it is sent (an upload: never held whole), its answer read whole.

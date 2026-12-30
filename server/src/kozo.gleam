@@ -1,10 +1,12 @@
-//// Command line entry point: `kozo [serve | smoke | ssh-fingerprint | version]`.
+//// Command line entry point: `kozo [serve | smoke | ssh-fingerprint | version | sync …]`.
 
 import gleam/erlang/process
 import gleam/io
+import gleam/json
 import gleam/string
 import kozo/app
 import kozo/config
+import kozo/maintenance/cli
 import kozo/smoke
 import kozo/version
 
@@ -34,6 +36,14 @@ pub fn main() -> Nil {
       io.println("kozo " <> version.current())
       halt(0)
     }
+    ["sync", ..args] ->
+      case cli.run(config.load(), args) {
+        Ok(report) -> {
+          io.println(json.to_string(report))
+          halt(0)
+        }
+        Error(reason) -> fail(reason)
+      }
     other -> fail("unknown arguments: " <> string.join(other, " "))
   }
 }

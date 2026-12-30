@@ -13,6 +13,7 @@ import gleam/string
 import kozo/auth/context.{type Services}
 import kozo/auth/httpc_fetch
 import kozo/auth/password
+import kozo/auth/problem
 import kozo/config.{type Config}
 import kozo/doc/service
 import kozo/events/relay
@@ -25,6 +26,7 @@ import kozo/storage/instance
 import kozo/storage/otp_ssh
 import kozo/storage/port.{type Storage}
 import kozo/store/control
+import kozo/sync/state
 import kozo/workspace/access
 import logging
 import mist
@@ -61,13 +63,42 @@ pub fn start_redis(
       let idx =
         index.Index(client:, reconcile_ms: cfg.redis_reconcile_seconds * 1000)
       reconcile.start_periodic(idx, fn(ws_id) {
-        use _ <- result.map(access.read(c, ws_id) |> result.replace_error(Nil))
-        service.workspace(
-          ws_id,
-          context.workspace_storage(storage, ws_id),
-          fn(_) { Nil },
-          fn(_) { Nil },
-        )
+        case state.probe(storage, ws_id) {
+          Ok(Some(view)) -> {
+            let _ = case state.terminated(view) {
+              True ->
+                index.purge(idx, ws_id)
+                |> result.replace(Nil)
+                |> result.replace_error(Nil)
+              False ->
+                reconcile.advance_sync(idx, view)
+                |> result.replace(Nil)
+                |> result.replace_error(Nil)
+            }
+            Nil
+          }
+          Ok(None) -> {
+            case access.read_plain(c, ws_id) {
+              Ok(_) -> {
+                let ws =
+                  service.workspace(
+                    ws_id,
+                    context.workspace_storage(storage, ws_id),
+                    fn(_) { Nil },
+                    fn(_) { Nil },
+                  )
+                let _ = reconcile.run_periodic(idx, ws)
+                Nil
+              }
+              Error(problem.Missing(_)) -> {
+                let _ = index.purge(idx, ws_id)
+                Nil
+              }
+              Error(_) -> Nil
+            }
+          }
+          Error(_) -> Nil
+        }
       })
       Some(services.Redis(
         index: idx,

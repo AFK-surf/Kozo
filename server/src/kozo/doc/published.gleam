@@ -1,0 +1,604 @@
+//// A read-only workspace file view backed by one published sync commit.
+
+import gleam/bit_array
+import gleam/dynamic/decode
+import gleam/int
+import gleam/json
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/result
+import gleam/string
+import kozo/auth/problem.{type Problem}
+import kozo/doc/markdown
+import kozo/doc/path
+import kozo/doc/service
+import kozo/media/archive
+import kozo/media/asset
+import kozo/media/stage
+import kozo/storage/path as storage_path
+import kozo/storage/port.{type Entry, type Stat, type Storage, type StorageError}
+import kozo/store/model as account
+import kozo/sync/model
+import kozo/sync/state.{type View}
+
+/// Revalidate an in-progress read without changing its original source.
+pub fn authorize_cursor(
+  root: Storage,
+  workspace_id: String,
+  actor: model.Actor,
+  at: model.Cursor,
+) -> Result(View, Problem) {
+  use current <- result.try(state.current(
+    root,
+    workspace_id,
+    actor,
+    account.Member,
+  ))
+  use _ <- result.map(state.verify_cursor(current, at))
+  current
+}
+
+pub fn files(view: View, originals: Storage) -> Storage {
+  port.Storage(
+    list: list_directory(view, _),
+    stat: fn(at) {
+      case at {
+        "assets/" <> _ -> asset_file(view, at) |> result.try(originals.stat)
+        _ -> stat(view, at)
+      }
+    },
+    read_range: fn(at, offset, count) {
+      case at {
+        "assets/" <> _ -> {
+          use at <- result.try(asset_file(view, at))
+          originals.read_range(at, offset, count)
+        }
+        _ -> read_range(view, at, offset, count)
+      }
+    },
+    read_all: fn(at) {
+      case at {
+        "assets/" <> _ -> asset_file(view, at) |> result.try(originals.read_all)
+        _ -> read(view, at)
+      }
+    },
+    write_atomic: fn(_, _) { Error(port.PermissionDenied) },
+    delete: fn(_) { Error(port.PermissionDenied) },
+    mkdir_p: fn(_) { Error(port.PermissionDenied) },
+    test_connection: fn() { Ok("published workspace") },
+    open_temp_write: fn(_) { Error(port.PermissionDenied) },
+    publication: port.PublicationUnsupported,
+    read_head: fn(_) { Error(port.UnsupportedPublication) },
+    publish: fn(_, _, _) { Error(port.PermissionDenied) },
+  )
+}
+
+fn asset_file(view: View, at: String) -> Result(String, StorageError) {
+  let #(_, name) = path.split(at)
+  use #(hash, ext) <- result.try(
+    string.split_once(name, ".") |> result.replace_error(port.NotFound),
+  )
+  case at == asset.path_of(hash, ext) {
+    True ->
+      state.asset(view, hash, ext)
+      |> result.map(fn(found) { found.payload_path })
+      |> result.map_error(storage_error)
+    False -> Error(port.NotFound)
+  }
+}
+
+/// Compatibility storage consumers may request a whole directory. Sync
+/// listings with a page budget use the engine's page directly.
+fn list_directory(view: View, at: String) -> Result(List(Entry), StorageError) {
+  use at <- result.try(storage_path.check(at))
+  use parent <- result.try(
+    folder_id(view, at) |> result.map_error(storage_error),
+  )
+  collect_children(view, at, parent, None, [])
+}
+
+fn collect_children(
+  view: View,
+  folder: String,
+  parent: String,
+  after: Option(String),
+  collected: List(Entry),
+) -> Result(List(Entry), StorageError) {
+  use page <- result.try(
+    state.children(view, parent, after, 100)
+    |> result.map_error(storage_error),
+  )
+  let collected =
+    list.fold(page.items, collected, fn(entries, object) {
+      [
+        port.Entry(
+          path: path.join(folder, object.name),
+          is_dir: object.kind == model.Folder,
+          size: object.size,
+          mtime_ms: object.updated_at,
+        ),
+        ..entries
+      ]
+    })
+  case page.next {
+    None -> Ok(list.reverse(collected))
+    Some(_) -> collect_children(view, folder, parent, page.next, collected)
+  }
+}
+
+pub fn folder_id(view: View, at: String) -> Result(String, Problem) {
+  case at {
+    "" -> Ok("")
+    _ -> {
+      use object <- result.try(state.at_path(view, at))
+      case object.kind, object.deleted_at {
+        model.Folder, None -> Ok(object.id)
+        _, _ -> Error(problem.Missing("no such folder"))
+      }
+    }
+  }
+}
+
+type Position {
+  Position(parent: String, folder: String, after: Option(String))
+}
+
+/// Walk only enough indexed children to produce a page. The cursor carries
+/// the remaining ancestor positions and pins the traversal to this commit.
+pub fn list_page(
+  view: View,
+  folder: String,
+  recursive: Bool,
+  limit: Int,
+  cursor: Option(String),
+) -> Result(service.Page, Problem) {
+  use parent <- result.try(folder_id(view, folder))
+  let commit = state.cursor(view).commit_id
+  use positions <- result.try(case cursor {
+    None -> Ok([Position(parent, folder, None)])
+    Some(token) -> parse_positions(token, commit, folder, recursive)
+  })
+  use #(entries, rest) <- result.map(
+    walk(view, positions, recursive, limit, []),
+  )
+  let next = case rest {
+    [] -> None
+    _ -> Some(positions_token(commit, folder, recursive, rest))
+  }
+  service.Page(
+    folders: list.filter_map(entries, fn(entry) {
+      case entry.is_dir {
+        True -> Ok(service.Folder(entry.path, path.split(entry.path).1))
+        False -> Error(Nil)
+      }
+    }),
+    docs: list.filter_map(entries, fn(entry) {
+      case entry.is_dir {
+        True -> Error(Nil)
+        False -> Ok(service.Entry(entry.path, entry.size, entry.mtime_ms))
+      }
+    }),
+    next_cursor: next,
+    has_more: next != None,
+  )
+}
+
+fn walk(
+  view: View,
+  positions: List(Position),
+  recursive: Bool,
+  remaining: Int,
+  entries: List(Entry),
+) -> Result(#(List(Entry), List(Position)), Problem) {
+  case positions, remaining {
+    [], _ | _, 0 -> Ok(#(list.reverse(entries), positions))
+    [current, ..rest], _ -> {
+      let step = int.min(remaining, 100)
+      use page <- result.try(state.children(
+        view,
+        current.parent,
+        current.after,
+        step,
+      ))
+      let children =
+        list.take_while(page.items, fn(object) {
+          !recursive || object.kind != model.Folder
+        })
+      let add = fn(entries, object) {
+        [entry_of(current.folder, object), ..entries]
+      }
+      let entries = list.fold(children, entries, add)
+      let remaining = remaining - list.length(children)
+      case list.drop(page.items, list.length(children)) {
+        [folder, ..tail] -> {
+          let parent = case tail != [] || page.next != None {
+            True -> [
+              Position(
+                ..current,
+                after: Some(state.child_key(current.parent, folder.name)),
+              ),
+              ..rest
+            ]
+            False -> rest
+          }
+          let sub =
+            Position(folder.id, path.join(current.folder, folder.name), None)
+          walk(
+            view,
+            [sub, ..parent],
+            recursive,
+            remaining - 1,
+            add(entries, folder),
+          )
+        }
+        [] -> {
+          let next = case page.next {
+            Some(_) -> [Position(..current, after: page.next), ..rest]
+            None -> rest
+          }
+          walk(view, next, recursive, remaining, entries)
+        }
+      }
+    }
+  }
+}
+
+/// The compatibility move response counts documents in the moved subtree.
+pub fn count_docs(view: View, folder: String) -> Result(Int, Problem) {
+  use at <- result.try(state.path_of(view, folder))
+  count_pages(view, [Position(folder, at, None)], 0)
+}
+
+fn count_pages(
+  view: View,
+  positions: List(Position),
+  count: Int,
+) -> Result(Int, Problem) {
+  case positions {
+    [] -> Ok(count)
+    _ -> {
+      use #(entries, next) <- result.try(walk(view, positions, True, 100, []))
+      count_pages(
+        view,
+        next,
+        count + list.count(entries, fn(entry) { !entry.is_dir }),
+      )
+    }
+  }
+}
+
+fn entry_of(folder: String, object: model.Object) -> Entry {
+  port.Entry(
+    path.join(folder, object.name),
+    object.kind == model.Folder,
+    object.size,
+    object.updated_at,
+  )
+}
+
+fn positions_token(
+  commit: String,
+  folder: String,
+  recursive: Bool,
+  positions: List(Position),
+) -> String {
+  let text =
+    json.object([
+      #("commit", json.string(commit)),
+      #("folder", json.string(folder)),
+      #("recursive", json.bool(recursive)),
+      #(
+        "positions",
+        json.array(positions, fn(position) {
+          json.object([
+            #("parent", json.string(position.parent)),
+            #("folder", json.string(position.folder)),
+            #("after", json.nullable(position.after, json.string)),
+          ])
+        }),
+      ),
+    ])
+    |> json.to_string
+  bit_array.base64_url_encode(<<text:utf8>>, False)
+}
+
+fn parse_positions(
+  token: String,
+  commit: String,
+  folder: String,
+  recursive: Bool,
+) -> Result(List(Position), Problem) {
+  let position = {
+    use parent <- decode.field("parent", decode.string)
+    use folder <- decode.field("folder", decode.string)
+    use after <- decode.field("after", decode.optional(decode.string))
+    decode.success(Position(parent, folder, after))
+  }
+  let decoder = {
+    use commit <- decode.field("commit", decode.string)
+    use folder <- decode.field("folder", decode.string)
+    use recursive <- decode.field("recursive", decode.bool)
+    use positions <- decode.field("positions", decode.list(position))
+    decode.success(#(commit, folder, recursive, positions))
+  }
+  let invalid = problem.Invalid("Invalid synchronized directory cursor.")
+  use bytes <- result.try(
+    bit_array.base64_url_decode(token) |> result.replace_error(invalid),
+  )
+  use text <- result.try(
+    bit_array.to_string(bytes) |> result.replace_error(invalid),
+  )
+  use #(at, scope, rec, positions) <- result.try(
+    json.parse(text, decoder) |> result.replace_error(invalid),
+  )
+  case at == commit, scope == folder && rec == recursive {
+    False, _ ->
+      Error(problem.Conflict("The workspace changed; start a new listing."))
+    True, False -> Error(invalid)
+    True, True -> Ok(positions)
+  }
+}
+
+fn stat(view: View, at: String) -> Result(Stat, StorageError) {
+  use at <- result.try(storage_path.check(at))
+  case at {
+    "" -> Ok(port.Stat(0, 0, True))
+    _ -> {
+      use object <- result.map(live(view, at))
+      port.Stat(object.size, object.updated_at, object.kind == model.Folder)
+    }
+  }
+}
+
+fn live(view: View, at: String) -> Result(model.Object, StorageError) {
+  use object <- result.try(
+    state.at_path(view, at) |> result.map_error(storage_error),
+  )
+  case object.deleted_at {
+    None -> Ok(object)
+    Some(_) -> Error(port.NotFound)
+  }
+}
+
+fn read(view: View, at: String) -> Result(BitArray, StorageError) {
+  use object <- result.try(document(view, at))
+  state.body(view, object.id) |> result.map_error(storage_error)
+}
+
+fn read_range(
+  view: View,
+  at: String,
+  offset: Int,
+  count: Int,
+) -> Result(BitArray, StorageError) {
+  use object <- result.try(document(view, at))
+  state.body_range(view, object.id, object.body_hash, offset, count)
+  |> result.map_error(storage_error)
+}
+
+fn document(view: View, at: String) -> Result(model.Object, StorageError) {
+  use at <- result.try(storage_path.check(at))
+  use object <- result.try(live(view, at))
+  case object.kind {
+    model.Document -> Ok(object)
+    model.Folder -> Error(port.NotFound)
+  }
+}
+
+pub fn storage_error(error: Problem) -> StorageError {
+  case error {
+    problem.Missing(_) -> port.NotFound
+    problem.Forbidden(_) | problem.Unauthenticated(_) -> port.PermissionDenied
+    problem.Invalid(message) -> port.InvalidPath(message)
+    problem.Conflict(_) -> port.AlreadyExists
+    problem.OutcomeUnknown(message) -> port.OutcomeUnknown(message)
+    problem.PreconditionRequired(_) -> port.PreconditionFailed
+    problem.Unavailable(message) -> port.ConnectionFailed(message)
+  }
+}
+
+/// Build a verified archive of either one published document or a fixed
+/// workspace. The caller provides actor-scoped destination storage.
+pub fn export_zip(
+  view: View,
+  originals: Storage,
+  output: Storage,
+  destination: String,
+  document: Option(String),
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(stage.Source, Problem) {
+  archive.prepare(output, destination, fn(writer) {
+    case document {
+      None -> {
+        use writer <- result.try(archive_objects(view, writer, None, authorize))
+        use writer <- result.try(archive_assets(
+          originals,
+          writer,
+          None,
+          fn(after, limit) { state.assets(view, after, limit) },
+          authorize,
+        ))
+        archive_assets(
+          originals,
+          writer,
+          None,
+          fn(after, limit) { state.retained_assets(view, after, limit) },
+          authorize,
+        )
+      }
+      Some(id) -> {
+        use object <- result.try(
+          state.object(view, id) |> result.map_error(archive_problem),
+        )
+        use _ <- result.try(case object.kind, object.deleted_at {
+          model.Document, None -> Ok(Nil)
+          _, _ ->
+            Error(
+              archive_problem(problem.Missing("No live document to export.")),
+            )
+        })
+        use at <- result.try(
+          state.path_of(view, id) |> result.map_error(archive_problem),
+        )
+        use references <- result.try(export_references(
+          view,
+          at,
+          object,
+          authorize,
+        ))
+        use writer <- result.try(archive_object(
+          view,
+          writer,
+          at,
+          object,
+          authorize,
+        ))
+        list.try_fold(references, writer, fn(writer, found) {
+          archive_asset(originals, writer, found, authorize)
+        })
+      }
+    }
+  })
+  |> result.map_error(export_problem)
+}
+
+fn archive_objects(
+  view: View,
+  writer: archive.Writer,
+  after: Option(String),
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(archive.Writer, archive.Error) {
+  use page <- result.try(
+    state.objects(view, after, 100) |> result.map_error(archive_problem),
+  )
+  use writer <- result.try(
+    list.try_fold(page.items, writer, fn(writer, object) {
+      use at <- result.try(case object.deleted_at {
+        None ->
+          state.path_of(view, object.id) |> result.map_error(archive_problem)
+        Some(_) -> Ok(path.trash <> "/" <> object.id <> ".md")
+      })
+      use _ <- result.try(case object.kind {
+        model.Document -> export_references(view, at, object, authorize)
+        model.Folder -> Ok([])
+      })
+      archive_object(view, writer, at, object, authorize)
+    }),
+  )
+  case page.next {
+    None -> Ok(writer)
+    Some(_) -> archive_objects(view, writer, page.next, authorize)
+  }
+}
+
+fn archive_object(
+  view: View,
+  writer: archive.Writer,
+  at: String,
+  object: model.Object,
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(archive.Writer, archive.Error) {
+  case object.kind, object.deleted_at {
+    model.Document, _ ->
+      archive.add(
+        writer,
+        at,
+        object.body_hash,
+        stage.Source(object.size, fn(offset, length) {
+          use _ <- result.try(authorize() |> result.map_error(storage_error))
+          state.body_range(view, object.id, object.body_hash, offset, length)
+          |> result.map_error(storage_error)
+        }),
+      )
+    model.Folder, None -> archive.add_directory(writer, at)
+    model.Folder, Some(_) -> Ok(writer)
+  }
+}
+
+fn export_references(
+  view: View,
+  at: String,
+  object: model.Object,
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(List(model.Asset), archive.Error) {
+  use _ <- result.try(authorize() |> result.map_error(archive_problem))
+  use bytes <- result.try(
+    state.body(view, object.id)
+    |> result.map_error(fn(error) {
+      case error {
+        problem.Missing(_) -> archive.Missing(at)
+        _ -> archive_problem(error)
+      }
+    }),
+  )
+  use contents <- result.try(
+    bit_array.to_string(bytes)
+    |> result.replace_error(archive.BadContents(at)),
+  )
+  list.try_map(markdown.asset_refs(contents), fn(reference) {
+    state.asset(view, reference.0, reference.1)
+    |> result.map_error(fn(error) {
+      case error {
+        problem.Missing(_) ->
+          archive.Missing(
+            at <> " references " <> asset.path_of(reference.0, reference.1),
+          )
+        _ -> archive_problem(error)
+      }
+    })
+  })
+}
+
+fn archive_assets(
+  originals: Storage,
+  writer: archive.Writer,
+  after: Option(String),
+  load: fn(Option(String), Int) -> Result(model.Page(model.Asset), Problem),
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(archive.Writer, archive.Error) {
+  use page <- result.try(load(after, 100) |> result.map_error(archive_problem))
+  use writer <- result.try(
+    list.try_fold(page.items, writer, fn(writer, asset) {
+      archive_asset(originals, writer, asset, authorize)
+    }),
+  )
+  case page.next {
+    None -> Ok(writer)
+    Some(_) -> archive_assets(originals, writer, page.next, load, authorize)
+  }
+}
+
+fn archive_asset(
+  originals: Storage,
+  writer: archive.Writer,
+  found: model.Asset,
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(archive.Writer, archive.Error) {
+  archive.add(
+    writer,
+    asset.path_of(found.sha256, found.ext),
+    found.sha256,
+    stage.Source(found.size, fn(offset, length) {
+      use _ <- result.try(authorize() |> result.map_error(storage_error))
+      originals.read_range(found.payload_path, offset, length)
+    }),
+  )
+}
+
+fn archive_problem(error: Problem) -> archive.Error {
+  archive.Storage(storage_error(error))
+}
+
+fn export_problem(error: archive.Error) -> Problem {
+  case error {
+    archive.InvalidName(name) ->
+      problem.Invalid("Invalid export path: " <> name)
+    archive.CollidingNames(first, second) ->
+      problem.Conflict("Export paths collide: " <> first <> " and " <> second)
+    archive.Missing(name) ->
+      problem.Unavailable("Missing export file: " <> name)
+    archive.BadContents(name) ->
+      problem.Unavailable("Export bytes failed verification: " <> name)
+    archive.Storage(reason) -> problem.storage_problem(reason)
+  }
+}

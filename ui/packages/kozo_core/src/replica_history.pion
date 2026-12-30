@@ -1,0 +1,770 @@
+import "json"
+
+///| An immutable version. Missing attribution stays unknown.
+#derive(Eq)
+pub struct DocumentVersion {
+  pub id : String
+  pub content_rev : Int64
+  pub local : Bool
+  pub author_id : Option[String]
+  pub device_label : Option[String]
+  pub updated_at : Option[Int64]
+}
+
+pub struct DocumentHistory {
+  pub versions : Array[DocumentVersion]
+  pub more : Bool
+  pub busy : Bool
+  pub error : String
+}
+
+pub struct HistoryComparison {
+  pub version_id : String
+  pub previous : String
+  pub current : String
+}
+
+struct HistoryRecord {
+  version : DocumentVersion
+  key : String
+  seq : Int
+  base_id : String
+}
+
+struct HistoryRow {
+  cursor : SyncCursor
+  version : DocumentVersion
+  hash : String
+  size : Int64
+  url : String
+  mut text : Option[String]
+}
+
+#derive(Eq)
+enum HistoryPhase {
+  Idle
+  Queued
+  Network
+  Verify
+  Fetch
+  Commit
+}
+
+struct HistoryQuery {
+  object_id : String
+  generation : Int
+  mut phase : HistoryPhase
+  mut snapshot : Option[SyncCursor]
+  mut before : Option[Int64]
+  mut next : Option[Int64]
+  mut rows : Array[HistoryRow]
+  mut at : Int
+  mut error : String
+  mut following : Option[(String, Int)]
+}
+
+struct HistoryWrite {
+  ws : String
+  records : Array[StoredDoc]
+}
+
+struct HistoryDelta {
+  prefix : Int
+  suffix : Int
+  length : Int
+  text : String
+}
+
+struct HistoryCheckpoint {
+  document : String
+  id : String
+  body : String
+  mut uses : Int
+}
+
+struct HistoryCapture {
+  head : StoredDoc
+  base_id : String
+  checkpoint : Option[HistoryCheckpoint]
+}
+
+struct HistorySelection {
+  object_id : String
+  generation : Int
+  record : HistoryRecord
+  entry_key : String
+  entry_seq : Int
+  edit : Int
+  content_rev : Int64
+  location_rev : Int64
+  share_rev : Int64
+  members_rev : Int64
+  mut previous : Option[String]
+  mut delta : Option[HistoryDelta]
+  mut current : Option[String]
+}
+
+struct HistoryState {
+  documents : Map[String, Map[String, HistoryRecord]]
+  queries : Map[String, HistoryQuery]
+  writes : Map[Int, HistoryWrite]
+  captures : Map[Int, Array[HistoryCapture]]
+  mut checkpoint : Option[HistoryCheckpoint]
+  selections : Map[String, HistorySelection]
+}
+
+fn new_history_state() -> HistoryState {
+  HistoryState::{ documents: Map::new(), queries: Map::new(), writes: Map::new(), captures: Map::new(), checkpoint: None, selections: Map::new() }
+}
+
+fn Sync::clear_history(self : Sync) -> Unit {
+  self.history_state.documents.clear()
+  self.history_state.queries.clear()
+  self.history_state.writes.clear()
+  self.history_state.captures.clear()
+  self.history_state.checkpoint = None
+  self.history_state.selections.clear()
+}
+
+fn Sync::history_changed(self : Sync, ws : String, object_id : String, generation : Int) -> Unit {
+  self.out.push(SyncOut::Event(ApiEvent::DocumentHistoryChanged(ws, object_id, generation)))
+}
+
+fn Sync::history_target(self : Sync, ws : String, object_id : String, generation : Int) -> Option[Entry] {
+  if self.unlocked == "" || object_id == "" || generation <= 0 { return None }
+  match self.find_object(ws, object_id) {
+    Some(e) if e.entry_kind == "doc" && e.generation == generation && self.lives(e) => Some(e)
+    _ => None
+  }
+}
+
+fn history_order(number : Int64) -> String {
+  let digits = "\{number}"
+  "0000000000000000000".slice(0, 19 - digits.length()) + digits
+}
+
+fn history_sort_id(revision : Int64, cursor : SyncCursor) -> String {
+  history_order(revision) + "/" + cursor.epoch + "/\{cursor.seq}/" + cursor.commit_id
+}
+
+fn history_device_version(seq : Int) -> DocumentVersion {
+  DocumentVersion::{
+    id: "local/" + history_order(seq.to_int64()), content_rev: 0L, local: true,
+    author_id: None, device_label: None, updated_at: None,
+  }
+}
+
+fn history_optional(v : Option[String]) -> Option[String] {
+  match v { Some(value) if value != "" => Some(value); _ => None }
+}
+
+fn history_version(row : json::Json, cursor : SyncCursor) -> Option[DocumentVersion] {
+  let content_rev = n64(row, "content_rev")
+  if content_rev <= 0L || content_rev != cursor.seq || !sync_id(cursor.epoch) || !sync_id(cursor.commit_id) {
+    return None
+  }
+  let time = n64(row, "updated_at")
+  Some(DocumentVersion::{
+    id: history_sort_id(content_rev, cursor), content_rev, local: false,
+    author_id: history_optional(row.get_str("author_id")),
+    device_label: history_optional(row.get_str("device_label")),
+    updated_at: if time > 0L { Some(time) } else { None },
+  })
+}
+
+fn history_head(version : DocumentVersion, cursor : SyncCursor, object_id : String) -> String {
+  let author = match version.author_id { Some(id) => q(id); None => "null" }
+  let device = match version.device_label { Some(label) => q(label); None => "null" }
+  let time = version.updated_at.unwrap_or(0L)
+  "{\"object_id\":\{q(object_id)},\"cursor\":\{cursor.encode()},\"content_rev\":\{version.content_rev}," +
+  "\"author_id\":\{author},\"device_label\":\{device},\"updated_at\":\{time}}"
+}
+
+fn history_inner(ws : String, object_id : String, version : DocumentVersion) -> String {
+  reserved_key(ws, "history/" + object_id + "/" + version.id)
+}
+
+///| Local sessions and competing tabs project only the immutable head. A raw
+///| empty body is still a stored version, just like any other body.
+fn Sync::history_record(self : Sync, ws : String, kind : String, record : StoredDoc) -> Unit {
+  if self.unlocked == "" || !kind.starts_with("history/") || record.seq <= 0 { return }
+  let head = match json::parse(record.head) { Ok(v) => v; Err(_) => return }
+  let local = n(head, "local_seq")
+  let version = if local > 0 {
+    history_device_version(local)
+  } else {
+    let cursor = match optional_cursor(head, "cursor") { Some(v) => v; None => return }
+    match history_version(head, cursor) { Some(v) => v; None => return }
+  }
+  let object_id = s(head, "object_id")
+  if !sync_id(object_id) || record.key != self.owner + "/" + history_inner(ws, object_id, version) { return }
+  let key = inner_key(ws, object_id)
+  let rows = match self.history_state.documents.get(key) {
+    Some(v) => v
+    None => {
+      let versions : Map[String, HistoryRecord] = Map::new()
+      self.history_state.documents.set(key, versions)
+      versions
+    }
+  }
+  match rows.get(version.id) {
+    Some(old) if old.seq >= record.seq => return
+    _ => ()
+  }
+  let base_id = if local > 0 { s(head, "base_id") } else { "" }
+  rows.set(version.id, HistoryRecord::{ version, key: record.key, seq: record.seq, base_id })
+  match self.find_object(ws, object_id) {
+    Some(e) => self.history_changed(ws, object_id, e.generation)
+    None => ()
+  }
+}
+
+pub fn Sync::document_history(self : Sync, ws : String, object_id : String, generation : Int) -> DocumentHistory {
+  let versions : Array[DocumentVersion] = []
+  if self.history_target(ws, object_id, generation) is None {
+    return DocumentHistory::{ versions, more: false, busy: false, error: "" }
+  }
+  match self.history_state.documents.get(inner_key(ws, object_id)) {
+    Some(rows) => {
+      let keys = rows.keys()
+      keys.sort()
+      let mut at = keys.length()
+      while at > 0 {
+        at -= 1
+        match rows.get(keys[at]) { Some(row) => versions.push(row.version); None => () }
+      }
+    }
+    None => ()
+  }
+  match self.history_state.queries.get(ws) {
+    Some(job) if job.object_id == object_id && job.generation == generation =>
+    DocumentHistory::{ versions, more: job.before is Some(_), busy: job.phase != HistoryPhase::Idle && (self.online || job.phase != HistoryPhase::Queued), error: job.error }
+    Some(job) if job.following == Some((object_id, generation)) =>
+    DocumentHistory::{ versions, more: false, busy: self.online, error: "" }
+    _ => DocumentHistory::{ versions, more: false, busy: false, error: "" }
+  }
+}
+
+pub fn Sync::request_history(self : Sync, ws : String, object_id : String, generation : Int, more~ : Bool = false) -> Unit {
+  if self.history_target(ws, object_id, generation) is None { return }
+  let r = match self.replicas.get(ws) { Some(v) if v.server_id != "" => v; _ => return }
+  match self.history_state.queries.get(ws) {
+    Some(job) if job.phase != HistoryPhase::Idle && job.phase != HistoryPhase::Queued => {
+      if job.object_id != object_id || job.generation != generation { job.following = Some((object_id, generation)) }
+    }
+    Some(job) if more && job.object_id == object_id && job.generation == generation => {
+      if job.before is Some(_) {
+        job.phase = HistoryPhase::Queued
+        job.error = ""
+      }
+    }
+    _ => {
+      if more { return }
+      self.history_state.queries.set(ws, HistoryQuery::{
+        object_id, generation, phase: HistoryPhase::Queued, snapshot: None, before: None, next: None, rows: [],
+        at: 0, error: "", following: None,
+      })
+    }
+  }
+  self.history_changed(ws, object_id, generation)
+  self.drive_replica(r.id)
+}
+
+fn Sync::drive_history(self : Sync, r : WorkspaceReplica) -> Bool {
+  let job = match self.history_state.queries.get(r.id) {
+    Some(job) if job.phase == HistoryPhase::Queued => job
+    _ => return false
+  }
+  if self.history_target(r.id, job.object_id, job.generation) is None {
+    self.finish_history(r.id, job, "The selected document changed.")
+    return false
+  }
+  let snapshot = match job.snapshot { Some(c) => ",\"snapshot\":" + c.encode(); None => "" }
+  let before = match job.before { Some(n) => ",\"before\":\{n}"; None => "" }
+  job.phase = HistoryPhase::Network
+  self.rpc(r, SyncRpc::Snapshot, "{\"limit\":20\{snapshot},\"history\":{\"object_id\":\{q(job.object_id)},\"generation\":\{job.generation}\{before}}}")
+  true
+}
+
+fn history_download_url(server : String, id : String, hash : String, cursor : SyncCursor) -> String {
+  "/api/v1/workspaces/" + url_encode(server) + "/sync/content/" + url_encode(id) + "/" + hash +
+  "?epoch=\{url_encode(cursor.epoch)}&seq=\{cursor.seq}&commit_id=\{url_encode(cursor.commit_id)}"
+}
+
+fn history_page_rows(r : WorkspaceReplica, job : HistoryQuery, page : json::Json, snapshot : SyncCursor) -> Option[(Array[HistoryRow], Option[Int64])] {
+  if page.get_array("versions") is None || page.get("next_before") is None { return None }
+  let rows : Array[HistoryRow] = []
+  let mut previous = job.before
+  for v in items(page, "versions") {
+    let cursor = match optional_cursor(v, "cursor") { Some(at) => at; None => return None }
+    let version = match history_version(v, cursor) { Some(value) => value; None => return None }
+    let body = match obj(v, "body") { Some(value) => value; None => return None }
+    let hash = s(body, "sha256")
+    let size = body.get_i64("size").unwrap_or(-1L)
+    let url = s(body, "url")
+    if !is_digest(hash) || size < 0L || url != history_download_url(r.server_id, job.object_id, hash, cursor) ||
+    (body.get("text") is Some(_) && body.get_str("text") is None) ||
+    cursor.seq > snapshot.seq ||
+    (cursor.seq == snapshot.seq && cursor != snapshot) { return None }
+    match previous {
+      Some(rev) if rev <= version.content_rev => return None
+      _ => ()
+    }
+    rows.push(HistoryRow::{ cursor, version, hash, size, url, text: body.get_str("text") })
+    previous = Some(version.content_rev)
+  }
+  let next = page.get_i64("next_before")
+  if next is Some(_) {
+    if rows.length() == 0 || next != previous { return None }
+  } else if obj(page, "next_before") is Some(_) { return None }
+  Some((rows, next))
+}
+
+fn Sync::history_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, status : Int, body : String) -> Bool {
+  let job = match self.history_state.queries.get(r.id) {
+    Some(job) if rpc == SyncRpc::Snapshot && job.phase == HistoryPhase::Network => job
+    _ => return false
+  }
+  if status < 200 || status >= 300 || self.history_target(r.id, job.object_id, job.generation) is None {
+    self.finish_history(r.id, job, "Published history is unavailable.")
+    return true
+  }
+  let page = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
+  let snapshot = match optional_cursor(page, "snapshot") {
+    Some(c) if c.seq > 0L && sync_id(c.epoch) && sync_id(c.commit_id) => c
+    _ => {
+      self.finish_history(r.id, job, "The history page could not be verified.")
+      return true
+    }
+  }
+  if s(page, "status") != "ok" || s(page, "kind") != "document_history" || s(page, "object_id") != job.object_id ||
+  n(page, "generation") != job.generation || (job.snapshot is Some(_) && job.snapshot != Some(snapshot)) {
+    self.finish_history(r.id, job, "The history page could not be verified.")
+    return true
+  }
+  let (rows, next) = match history_page_rows(r, job, page, snapshot) {
+    Some(page) => page
+    None => {
+      self.finish_history(r.id, job, "The history page could not be verified.")
+      return true
+    }
+  }
+  job.snapshot = Some(snapshot)
+  job.next = next
+  job.rows = rows
+  job.at = 0
+  let inline : Array[String] = []
+  for row in rows {
+    match row.text {
+      Some(text) => inline.push("{\"text\":\{q(text)},\"sha256\":\{q(row.hash)},\"size\":\{row.size}}")
+      None => ()
+    }
+  }
+  if inline.length() == 0 {
+    self.history_fetch_next(r, job)
+  } else {
+    job.phase = HistoryPhase::Verify
+    let id = self.number()
+    r.flight = id
+    self.host_with_id(id, "sha256", self.scope_args(r.id) + ",\"items\":[" + inline.join(",") + "]", SyncHostWait::HistoryVerify(r.id))
+  }
+  true
+}
+
+fn Sync::history_verified(self : Sync, ws : String, reply : json::Json) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) if r.flight == n(reply, "store") => r; _ => return }
+  let job = match self.history_state.queries.get(ws) { Some(job) if job.phase == HistoryPhase::Verify => job; _ => return }
+  r.flight = 0
+  if !self.host_scope(ws, reply) || !b(reply, "ok") {
+    self.finish_history(ws, job, "The history page could not be verified.")
+    return
+  }
+  self.history_fetch_next(r, job)
+}
+
+fn Sync::history_body(self : Sync, ws : String, reply : json::Json) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) if r.flight == n(reply, "store") => r; _ => return }
+  let job = match self.history_state.queries.get(ws) { Some(job) if job.phase == HistoryPhase::Fetch => job; _ => return }
+  r.flight = 0
+  match reply.get_str("text") {
+    Some(content) if self.host_scope(ws, reply) && b(reply, "ok") && job.at < job.rows.length() => {
+      job.rows[job.at].text = Some(content)
+      job.at += 1
+      self.history_fetch_next(r, job)
+    }
+    _ => self.finish_history(ws, job, "A published version could not be read.")
+  }
+}
+
+fn Sync::history_fetch_next(self : Sync, r : WorkspaceReplica, job : HistoryQuery) -> Unit {
+  if self.history_target(r.id, job.object_id, job.generation) is None {
+    self.finish_history(r.id, job, "The selected document changed.")
+    return
+  }
+  let saved = self.history_state.documents.get(inner_key(r.id, job.object_id))
+  while job.at < job.rows.length() {
+    let row = job.rows[job.at]
+    if row.text is None && !(match saved { Some(rows) => rows.contains(row.version.id); None => false }) {
+      job.phase = HistoryPhase::Fetch
+      let id = self.number()
+      r.flight = id
+      let args = self.scope_args(r.id) + ",\"server_ws\":\{q(r.server_id)},\"url\":\{q(row.url)},\"sha256\":\{q(row.hash)},\"size\":\{row.size}"
+      self.host_with_id(id, "body_fetch", args, SyncHostWait::HistoryBody(r.id))
+      return
+    }
+    job.at += 1
+  }
+  let records : Array[StoredDoc] = []
+  for row in job.rows {
+    if match saved { Some(rows) => rows.contains(row.version.id); None => false } { continue }
+    match row.text {
+      Some(text) => records.push(StoredDoc::{
+        key: self.owner + "/" + history_inner(r.id, job.object_id, row.version), seq: 0, dirty: false,
+        updated: row.version.updated_at.unwrap_or(0L),
+        head: history_head(row.version, row.cursor, job.object_id), body: text,
+      })
+      None => {
+        self.finish_history(r.id, job, "A published version could not be read.")
+        return
+      }
+    }
+  }
+  job.rows = []
+  if records.length() == 0 {
+    job.before = job.next
+    self.finish_history(r.id, job, "")
+    return
+  }
+  job.phase = HistoryPhase::Commit
+  let id = self.number()
+  self.history_state.writes.set(id, HistoryWrite::{ ws: r.id, records })
+  self.local_command(r.id, LocalCmd::Commit(id, records, []))
+}
+
+fn Sync::finish_history(self : Sync, ws : String, job : HistoryQuery, error : String) -> Unit {
+  job.phase = HistoryPhase::Idle
+  job.rows = []
+  job.at = 0
+  job.error = error
+  self.history_changed(ws, job.object_id, job.generation)
+  let next = job.following
+  job.following = None
+  match next { Some((id, generation)) => self.request_history(ws, id, generation); None => () }
+}
+
+fn Sync::history_awaits(self : Sync, k : Int) -> Bool {
+  self.history_state.writes.contains(k)
+}
+
+fn Sync::history_store_said(self : Sync, event : LocalEvent) -> Bool {
+  let k = match event {
+    LocalEvent::Kept(k, _) | LocalEvent::NotKept(k, _) | LocalEvent::Clash(k, _) => k
+    _ => return false
+  }
+  let write = match self.history_state.writes.get(k) { Some(write) => write; None => return false }
+  self.history_state.writes.remove(k)
+  let job = match self.history_state.queries.get(write.ws) { Some(job) => job; None => return true }
+  match event {
+    LocalEvent::Kept(_, seqs) if seqs.length() == write.records.length() && self.unlocked != "" => {
+      for i in 0..<seqs.length() {
+        if seqs[i] <= 0 {
+          self.finish_history(write.ws, job, "Published history could not be saved.")
+          return true
+        }
+      }
+      for i in 0..<seqs.length() {
+        let row = write.records[i]
+        match reserved_record(self.owner, row.key) {
+          Some((ws, kind)) => self.history_record(ws, kind, StoredDoc::{ key: row.key, seq: seqs[i], dirty: false, updated: row.updated, head: row.head, body: "" })
+          None => ()
+        }
+      }
+      job.before = job.next
+      self.finish_history(write.ws, job, "")
+    }
+    LocalEvent::Clash(_, records) => {
+      for row in records {
+        match reserved_record(self.owner, row.key) {
+          Some((ws, kind)) if ws == write.ws => self.history_record(ws, kind, row)
+          _ => ()
+        }
+      }
+      self.finish_history(write.ws, job, "History changed in another window. Open it again to continue.")
+    }
+    _ => self.finish_history(write.ws, job, "Published history could not be saved.")
+  }
+  true
+}
+
+fn Sync::history_selection_current(self : Sync, ws : String, pick : HistorySelection) -> Option[Entry] {
+  if self.local_views.contains(ws) { return None }
+  let e = match self.history_target(ws, pick.object_id, pick.generation) { Some(e) => e; None => return None }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return None }
+  if e.seq != pick.entry_seq || e.n != pick.edit || e.content_rev != pick.content_rev ||
+  e.location_rev != pick.location_rev || e.share_rev != pick.share_rev || r.members_rev != pick.members_rev {
+    return None
+  }
+  Some(e)
+}
+
+pub fn Sync::select_history(self : Sync, ws : String, object_id : String, generation : Int, version_id : String) -> Unit {
+  self.history_state.selections.remove(ws)
+  let e = match self.history_target(ws, object_id, generation) { Some(e) => e; None => return }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  let record = match self.history_state.documents.get(inner_key(ws, object_id)) {
+    Some(rows) => rows.get(version_id)
+    None => None
+  }
+  let version = match record {
+    Some(row) => row
+    None => {
+      self.out.push(SyncOut::Say("The selected version is unavailable on this device."))
+      self.history_changed(ws, object_id, generation)
+      return
+    }
+  }
+  let key = self.owner + "/" + e.key()
+  if !e.body_present && e.seq <= 0 {
+    self.out.push(SyncOut::Say("The current document has not been saved to this device."))
+    self.history_changed(ws, object_id, generation)
+    return
+  }
+  self.history_state.selections.set(ws, HistorySelection::{
+    object_id, generation, record: version, entry_key: key, entry_seq: e.seq, edit: e.n,
+    content_rev: e.content_rev, location_rev: e.location_rev, share_rev: e.share_rev, members_rev: r.members_rev,
+    previous: None, delta: None, current: if e.body_present { Some(e.local_body) } else { None },
+  })
+  self.local_command(ws, LocalCmd::GetAt(version.key, version.seq))
+  if !e.body_present { self.local_command(ws, LocalCmd::GetAt(key, e.seq)) }
+  self.history_changed(ws, object_id, generation)
+}
+
+fn Sync::history_compare_failed(self : Sync, ws : String, pick : HistorySelection) -> Unit {
+  self.history_state.selections.remove(ws)
+  self.out.push(SyncOut::Say("The selected version or current document could not be read."))
+  self.history_changed(ws, pick.object_id, pick.generation)
+}
+
+fn Sync::history_checkpoint_record(self : Sync, ws : String, pick : HistorySelection) -> Option[HistoryRecord] {
+  if pick.record.base_id == "" { return None }
+  match self.history_state.documents.get(inner_key(ws, pick.object_id)) {
+    Some(rows) =>
+    match rows.get(pick.record.base_id) {
+      Some(base) if base.version.local && base.base_id == "" => Some(base)
+      _ => None
+    }
+    None => None
+  }
+}
+
+fn history_delta_of(v : json::Json) -> Option[HistoryDelta] {
+  match v.as_obj() { Some(fields) if fields.len() == 4 => (); _ => return None }
+  let prefix = v.get_i64("prefix").unwrap_or(-1L)
+  let suffix = v.get_i64("suffix").unwrap_or(-1L)
+  let length = v.get_i64("length").unwrap_or(-1L)
+  if prefix < 0L || suffix < 0L || length < 0L ||
+  prefix > 2147483647L || suffix > 2147483647L || length > 2147483647L { return None }
+  match v.get_str("text") {
+    Some(text) => Some(HistoryDelta::{ prefix: prefix.to_int(), suffix: suffix.to_int(), length: length.to_int(), text })
+    None => None
+  }
+}
+
+fn history_splice_boundary(text : String, offset : Int) -> Bool {
+  offset == text.length() || (text.code_unit_at(offset) & 0xC0) != 0x80
+}
+
+fn HistoryDelta::apply(self : HistoryDelta, base : String) -> Option[String] {
+  let size = base.length()
+  if self.prefix < 0 || self.suffix < 0 || self.prefix > size || self.suffix > size - self.prefix { return None }
+  let suffix_at = size - self.suffix
+  if !history_splice_boundary(base, self.prefix) || !history_splice_boundary(base, suffix_at) ||
+  self.prefix.to_int64() + self.suffix.to_int64() + self.text.length().to_int64() != self.length.to_int64() {
+    return None
+  }
+  Some(base.slice(0, self.prefix) + self.text + base.slice(suffix_at, size))
+}
+
+fn Sync::history_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  let (ws, _) = match reserved_record(self.owner, key) { Some(pair) => pair; None => return }
+  let pick = match self.history_state.selections.get(ws) { Some(pick) => pick; None => return }
+  let version = key == pick.record.key && seq == pick.record.seq
+  let current = key == pick.entry_key && seq == pick.entry_seq && pick.current is None
+  let checkpoint = pick.delta is Some(_) &&
+  match self.history_checkpoint_record(ws, pick) {
+    Some(base) => key == base.key && seq == base.seq
+    None => false
+  }
+  if !version && !current && !checkpoint { return }
+  if self.history_selection_current(ws, pick) is None {
+    self.history_compare_failed(ws, pick)
+    return
+  }
+  let row = match record {
+    Some(row) if row.key == key && row.seq == seq => row
+    _ => {
+      self.history_compare_failed(ws, pick)
+      return
+    }
+  }
+  if version {
+    if pick.record.base_id == "" {
+      pick.previous = Some(row.body)
+    } else {
+      let delta = match json::parse(row.body) { Ok(data) => history_delta_of(data); Err(_) => None }
+      match (delta, self.history_checkpoint_record(ws, pick)) {
+        (Some(delta), Some(base)) => {
+          pick.delta = Some(delta)
+          self.local_command(ws, LocalCmd::GetAt(base.key, base.seq))
+        }
+        _ => {
+          self.history_compare_failed(ws, pick)
+          return
+        }
+      }
+    }
+  } else if checkpoint {
+    match pick.delta {
+      Some(delta) => pick.previous = delta.apply(row.body)
+      None => ()
+    }
+    pick.delta = None
+    if pick.previous is None {
+      self.history_compare_failed(ws, pick)
+      return
+    }
+  } else {
+    ignore(self.replica_record(row))
+    match self.history_selection_current(ws, pick) {
+      Some(e) if e.body_present => pick.current = Some(e.local_body)
+      _ => {
+        self.history_compare_failed(ws, pick)
+        return
+      }
+    }
+  }
+  self.history_changed(ws, pick.object_id, pick.generation)
+}
+
+pub fn Sync::history_comparison(self : Sync, ws : String, object_id : String, generation : Int) -> Option[HistoryComparison] {
+  let pick = match self.history_state.selections.get(ws) {
+    Some(pick) if pick.object_id == object_id && pick.generation == generation => pick
+    _ => return None
+  }
+  if self.history_selection_current(ws, pick) is None { return None }
+  match (pick.previous, pick.current) {
+    (Some(previous), Some(current)) => Some(HistoryComparison::{ version_id: pick.record.version.id, previous, current })
+    _ => None
+  }
+}
+
+pub fn Sync::restore_history(self : Sync, ws : String, object_id : String, generation : Int, version_id : String, as_copy : Bool) -> Bool {
+  let pick = match self.history_state.selections.get(ws) {
+    Some(pick) if pick.object_id == object_id && pick.generation == generation && pick.record.version.id == version_id => pick
+    _ => return false
+  }
+  let e = match self.history_selection_current(ws, pick) {
+    Some(e) => e
+    None => {
+      self.out.push(SyncOut::Say("The document changed. Compare the version again before restoring it."))
+      self.history_changed(ws, object_id, generation)
+      return false
+    }
+  }
+  let text = match (pick.previous, pick.current) {
+    (Some(previous), Some(current)) if e.body_present && current == e.local_body => previous
+    _ => return false
+  }
+  if as_copy {
+    let title = if e.title != "" { e.title } else { base_of(e.path) }
+    ignore(self.make(ws, folder_of(e.path), title + " (restored version)", text))
+  } else {
+    if e.trashed || e.conflict { return false }
+    let title = EditDoc::open(text).title()
+    self.edited(e, text, if title == "" { e.title } else { title })
+    self.out.push(SyncOut::Text(e))
+  }
+  self.history_state.selections.remove(ws)
+  self.history_changed(ws, object_id, generation)
+  true
+}
+
+///| Store a byte-exact splice against a kept checkpoint when it is smaller
+///| than the original. A version needs at most one extra cold body read.
+fn encode_history_delta(base : String, text : String) -> String {
+  let mut prefix = 0
+  while prefix < base.length() && prefix < text.length() &&
+  base.code_unit_at(prefix) == text.code_unit_at(prefix) { prefix += 1 }
+  while prefix > 0 && ((prefix < base.length() && (base.code_unit_at(prefix) & 0xC0) == 0x80) ||
+    (prefix < text.length() && (text.code_unit_at(prefix) & 0xC0) == 0x80)) { prefix -= 1 }
+  let mut suffix = 0
+  while suffix < base.length() - prefix && suffix < text.length() - prefix &&
+  base.code_unit_at(base.length() - suffix - 1) == text.code_unit_at(text.length() - suffix - 1) { suffix += 1 }
+  while suffix > 0 && (base.code_unit_at(base.length() - suffix) & 0xC0) == 0x80 { suffix -= 1 }
+  let changed = text.slice(prefix, text.length() - suffix)
+  "{\"prefix\":\{prefix},\"suffix\":\{suffix},\"length\":\{text.length()},\"text\":\{q(changed)}}"
+}
+
+///| A replacement and the previous device save have the same commit point.
+fn Sync::capture_history(self : Sync, k : Int, puts : Array[StoredDoc], marks : Array[Mark]) -> Unit {
+  let captured : Array[HistoryCapture] = []
+  for mark in marks {
+    let e = mark.entry
+    if !e.kin || !e.kept_body_known || e.seq <= 0 || !e.body_present || !sync_id(e.object_id) || e.generation <= 0 ||
+    e.entry_kind != "doc" || e.conflict || e.kept_body == mark.body { continue }
+    let version = history_device_version(e.seq)
+    let document = inner_key(e.ws, e.object_id)
+    match self.history_state.documents.get(document) {
+      Some(rows) if rows.contains(version.id) => continue
+      _ => ()
+    }
+    let text = e.kept_body
+    let (base_id, body, checkpoint) = match self.history_state.checkpoint {
+      Some(base) if base.document == document && base.uses < 32 && base.id != version.id => {
+        let delta = encode_history_delta(base.body, text)
+        if delta.length() < text.length() { (base.id, delta, None) }
+        else { ("", text, Some(HistoryCheckpoint::{ document, id: version.id, body: text, uses: 0 })) }
+      }
+      _ => ("", text, Some(HistoryCheckpoint::{ document, id: version.id, body: text, uses: 0 }))
+    }
+    let key = self.owner + "/" + history_inner(e.ws, e.object_id, version)
+    let head = "{\"object_id\":\{q(e.object_id)},\"local_seq\":\{e.seq},\"base_id\":\{q(base_id)}}"
+    puts.push(StoredDoc::{ key, seq: 0, dirty: false, updated: 0L, head, body })
+    captured.push(HistoryCapture::{
+      head: StoredDoc::{ key, seq: 0, dirty: false, updated: 0L, head, body: "" },
+      base_id, checkpoint,
+    })
+  }
+  if captured.length() > 0 { self.history_state.captures.set(k, captured) }
+}
+
+fn Sync::history_capture_count(self : Sync, k : Int) -> Int {
+  match self.history_state.captures.get(k) { Some(rows) => rows.length(); None => 0 }
+}
+
+fn Sync::history_capture_kept(self : Sync, k : Int, seqs : Array[Int], offset : Int) -> Unit {
+  let rows = match self.history_state.captures.get(k) { Some(rows) => rows; None => return }
+  if self.unlocked == "" || offset + rows.length() != seqs.length() { return }
+  for i in 0..<rows.length() {
+    let capture = rows[i]
+    let row = capture.head
+    match capture.checkpoint {
+      Some(checkpoint) => self.history_state.checkpoint = Some(checkpoint)
+      None =>
+      match self.history_state.checkpoint {
+        Some(checkpoint) if checkpoint.id == capture.base_id => checkpoint.uses += 1
+        _ => ()
+      }
+    }
+    match reserved_record(self.owner, row.key) {
+      Some((ws, kind)) => self.history_record(ws, kind, StoredDoc::{
+        key: row.key, seq: seqs[offset + i], dirty: false, updated: row.updated, head: row.head, body: "",
+      })
+      None => ()
+    }
+  }
+}
+
+fn Sync::history_capture_clear(self : Sync, k : Int) -> Unit {
+  self.history_state.captures.remove(k)
+}

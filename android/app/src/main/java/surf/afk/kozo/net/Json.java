@@ -48,6 +48,29 @@ public final class Json {
         return b.append('}').toString();
     }
 
+    /** Serializes values returned by parse, preserving object field order. */
+    static String encode(Object value) {
+        if (value instanceof Map) {
+            StringBuilder out = new StringBuilder("{");
+            for (Map.Entry<?, ?> entry : ((Map<?, ?>) value).entrySet()) {
+                if (out.length() > 1) out.append(',');
+                out.append(quote((String) entry.getKey())).append(':').append(encode(entry.getValue()));
+            }
+            return out.append('}').toString();
+        }
+        if (value instanceof List) {
+            StringBuilder out = new StringBuilder("[");
+            for (Object item : (List<?>) value) {
+                if (out.length() > 1) out.append(',');
+                out.append(encode(item));
+            }
+            return out.append(']').toString();
+        }
+        if (value instanceof String) return quote((String) value);
+        if (value instanceof Raw) return ((Raw) value).json;
+        return String.valueOf(value);
+    }
+
     /** JSON text put into {@link #object} as it is. */
     public static final class Raw {
         final String json;

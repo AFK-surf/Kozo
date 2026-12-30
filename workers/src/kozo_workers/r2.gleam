@@ -7,6 +7,7 @@
 //// visible only at `commit`.
 
 import gleam/bit_array
+import gleam/int
 import gleam/list
 import gleam/result
 import gleam/string
@@ -26,6 +27,7 @@ pub type Config {
 pub type R2Error {
   NotFound
   Io(String)
+  PreconditionFailed
 }
 
 type Handle
@@ -35,6 +37,17 @@ fn r2_head(key: String) -> Result(#(Int, Int), R2Error)
 
 @external(erlang, "kozo_r2_ffi", "get")
 fn r2_get(key: String, offset: Int, length: Int) -> Result(BitArray, R2Error)
+
+@external(erlang, "kozo_r2_ffi", "get_versioned")
+fn r2_get_versioned(key: String) -> Result(#(BitArray, String), R2Error)
+
+@external(erlang, "kozo_r2_ffi", "put_conditional")
+fn r2_put_conditional(
+  key: String,
+  header: String,
+  version: String,
+  bytes: BitArray,
+) -> Result(Nil, R2Error)
 
 @external(erlang, "kozo_r2_ffi", "list")
 fn r2_list(
@@ -66,6 +79,7 @@ fn storage_error(e: R2Error) -> StorageError {
   case e {
     NotFound -> port.NotFound
     Io(message) -> port.IoError(message)
+    PreconditionFailed -> port.PreconditionFailed
   }
 }
 
@@ -89,6 +103,28 @@ pub fn storage(cfg: Config) -> port.Storage {
     read_all: fn(p) {
       use p <- result.try(path.check_child(p))
       r2_get(key(cfg, p), 0, -1) |> result.map_error(storage_error)
+    },
+    publication: port.AppendOnly,
+    read_head: fn(p) {
+      use p <- result.try(writable(p))
+      use #(bytes, etag) <- result.map(
+        r2_get_versioned(key(cfg, p)) |> result.map_error(storage_error),
+      )
+      port.Versioned(bytes, port.version(etag))
+    },
+    publish: fn(p, expected, data) {
+      use p <- result.try(writable(p))
+      let #(header, version) = case expected {
+        port.Absent -> #("if-none-match", "*")
+        port.Matching(version) -> #("if-match", port.version_token(version))
+      }
+      case r2_put_conditional(key(cfg, p), header, version, data) {
+        Ok(_) -> Ok(Nil)
+        Error(PreconditionFailed) -> Error(port.PreconditionFailed)
+        Error(Io(reason)) -> Error(port.OutcomeUnknown(reason))
+        Error(NotFound) ->
+          Error(port.OutcomeUnknown("R2 key missing during PUT"))
+      }
     },
     write_atomic: fn(p, data) {
       use p <- result.try(writable(p))
@@ -252,16 +288,35 @@ fn read_range(
 ) -> Result(BitArray, StorageError) {
   case length {
     0 -> stat(cfg, p) |> result.replace(<<>>)
-    _ ->
-      r2_get(key(cfg, p), offset, length)
-      |> result.map(fn(bytes) {
-        // At most `length`, whatever the host sends.
-        case bit_array.byte_size(bytes) > length {
-          True -> bit_array.slice(bytes, 0, length) |> result.unwrap(bytes)
-          False -> bytes
+    _ -> {
+      let k = key(cfg, p)
+      case r2_get(k, offset, length) {
+        Ok(bytes) -> shorten(bytes, length)
+        Error(e) -> {
+          // Some R2 endpoints reject ranges crossing EOF. Recheck only
+          // on failure so ordinary frame reads avoid another round trip.
+          case r2_head(k) {
+            Ok(#(size, _)) if offset >= size -> Ok(<<>>)
+            Ok(#(size, _)) if offset + length > size -> {
+              let length = int.min(length, size - offset)
+              r2_get(k, offset, length)
+              |> result.map_error(storage_error)
+              |> result.try(shorten(_, length))
+            }
+            _ -> Error(storage_error(e))
+          }
         }
-      })
-      |> result.map_error(storage_error)
+      }
+    }
+  }
+}
+
+fn shorten(bytes: BitArray, length: Int) -> Result(BitArray, StorageError) {
+  case bit_array.byte_size(bytes) > length {
+    True ->
+      bit_array.slice(bytes, 0, length)
+      |> result.replace_error(port.IoError("invalid R2 range length"))
+    False -> Ok(bytes)
   }
 }
 

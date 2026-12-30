@@ -73,6 +73,21 @@ pub fn pinned_host_key_and_primitives_test() {
   sshd.stop(s)
 }
 
+pub fn sftp_keeps_ordinary_files_and_refuses_publication_test() {
+  let server = sshd.start()
+  let storage = sshd.storage(server)
+  assert storage.publication == port.PublicationUnsupported
+  assert storage.publish("record", port.Absent, <<"x">>)
+    == Error(port.UnsupportedPublication)
+  assert storage.read_head("record") == Error(port.UnsupportedPublication)
+  assert port.verify_publication(storage, "probe")
+    == Error(port.UnsupportedPublication)
+  assert storage.read_all("record") == Error(NotFound)
+  let assert Ok(Nil) = storage.write_atomic("record", <<"ordinary">>)
+  assert storage.read_all("record") == Ok(<<"ordinary">>)
+  sshd.stop(server)
+}
+
 pub fn host_key_mismatch_is_refused_test() {
   let s = sshd.start()
   let wrong = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"

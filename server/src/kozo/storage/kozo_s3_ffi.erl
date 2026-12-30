@@ -35,9 +35,17 @@ request(Method, Url, Headers, Body, TimeoutMs) ->
         post -> {UrlS, Hs, "application/xml", Body};
         _ -> {UrlS, Hs}
     end,
-    HttpOpts = [{timeout, TimeoutMs}, {connect_timeout, 10000}, {autoredirect, false}]
-        ++ tls(UrlS),
-    try httpc:request(M, Req, HttpOpts, [{body_format, binary}], ?PROFILE) of
+    HttpOpts = [{timeout, TimeoutMs}, {connect_timeout, 10000}, {autoredirect, false}],
+    RequestOpts = [{body_format, binary}],
+    {Http, Options} = case conditional_put(M, Headers) of
+        true ->
+            %% Per-request socket_opts forces a fresh HTTP/1.1 handler in
+            %% OTP 29. A remote close before its first response fails the
+            %% request rather than rescheduling it in the keep-alive queue.
+            {[{autoretry, 0} | HttpOpts], [{socket_opts, [{nodelay, true}]} | RequestOpts]};
+        false -> {HttpOpts, RequestOpts}
+    end,
+    try httpc:request(M, Req, Http ++ tls(UrlS), Options, ?PROFILE) of
         {ok, {{_, Status, _}, RespHeaders, RespBody}} ->
             {ok, {Status,
                   [{list_to_binary(string:lowercase(K)), unicode:characters_to_binary(V)}
@@ -47,6 +55,11 @@ request(Method, Url, Headers, Body, TimeoutMs) ->
     catch
         Class:Reason -> {error, text({Class, Reason})}
     end.
+
+conditional_put(put, Headers) ->
+    lists:keymember(<<"if-match">>, 1, Headers) orelse
+        lists:keymember(<<"if-none-match">>, 1, Headers);
+conditional_put(_, _) -> false.
 
 tls("https://" ++ Rest) ->
     Host = lists:takewhile(fun(C) -> C =/= $/ andalso C =/= $: andalso C =/= $? end, Rest),

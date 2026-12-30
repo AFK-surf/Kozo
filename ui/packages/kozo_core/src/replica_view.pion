@@ -1,0 +1,183 @@
+///| A cross-window notification only requests a view. Every changed record
+///| needed for merge is read at its head's exact sequence before application.
+struct LocalReplicaView {
+  ws : String
+  mut required : Int
+  mut notified : Int
+  attempts : Int
+  mut records : Array[StoredDoc]
+  mut unresolved : Array[StoredDoc]
+}
+
+fn Sync::read_local_view(self : Sync, ws : String, seq : Int, attempts~ : Int = 0) -> Unit {
+  if self.unlocked == "" || self.owner == "" { return }
+  match self.local_views.get(ws) {
+    Some(view) => if seq > view.notified { view.notified = seq }
+    None => {
+      self.local_views.set(ws, LocalReplicaView::{ ws, required: seq, notified: seq, attempts, records: [], unresolved: [] })
+      self.local_command(ws, LocalCmd::ReadWorkspace(self.owner, ws))
+    }
+  }
+}
+
+fn Sync::local_view_book(self : Sync, ws : String, ok : Bool, records : Array[StoredDoc]) -> Unit {
+  let view = match self.local_views.get(ws) { Some(view) => view; None => return }
+  if !ok {
+    self.local_views.remove(ws)
+    self.sync_read_failed(self.owner + "/" + reserved_key(ws, "space"), "local_view_unavailable")
+    return
+  }
+  for record in records {
+    match reserved_record(self.owner, record.key) {
+      Some((key_ws, kind)) if key_ws == ws => {
+        let live = self.docs.get(reserved_key(ws, kind))
+        let need = kind == "space" || kind.starts_with("batch/") || record.dirty ||
+        match live { Some(e) => e.open || !e.kept(); None => false }
+        if need && record.body == "" {
+          view.unresolved.push(record)
+        } else {
+          view.records.push(record)
+        }
+      }
+      _ => ()
+    }
+  }
+  self.local_view_next(view)
+}
+
+fn Sync::local_view_next(self : Sync, view : LocalReplicaView) -> Unit {
+  if view.unresolved.length() > 0 {
+    let head = view.unresolved[0]
+    self.local_command(view.ws, LocalCmd::GetAt(head.key, head.seq))
+    return
+  }
+  self.local_views.remove(view.ws)
+  if view.notified > view.required {
+    self.read_local_view(view.ws, view.notified)
+    return
+  }
+  // Space binds the batch reference. Apply it first, then the frozen batch
+  // and object rows. No new network requests run while the view is in flight.
+  for r in view.records {
+    if reserved_record(self.owner, r.key) == Some((view.ws, "space")) { ignore(self.replica_record(r)) }
+  }
+  match self.replicas.get(view.ws) { Some(replica) => replica.imports.clear(); None => () }
+  for r in view.records {
+    if reserved_record(self.owner, r.key) != Some((view.ws, "space")) { ignore(self.replica_record(r)) }
+  }
+  self.rebuild_projection(view.ws)
+  self.state_changed = true
+  self.out.push(SyncOut::Event(ApiEvent::WorkspaceChanged(view.ws)))
+}
+
+fn Sync::local_view_record(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  let (ws, _) = match reserved_record(self.owner, key) { Some(pair) => pair; None => return }
+  let view = match self.local_views.get(ws) { Some(view) if view.unresolved.length() > 0 => view; _ => return }
+  let head = view.unresolved[0]
+  if head.key != key || head.seq != seq { return }
+  match record {
+    Some(r) if r.seq == seq && r.body != "" => {
+      arr_remove(view.unresolved, 0)
+      view.records.push(r)
+      self.local_view_next(view)
+    }
+    _ => {
+      self.local_views.remove(ws)
+      if view.attempts == 0 || view.notified > view.required {
+        self.read_local_view(ws, view.notified, attempts=view.attempts + 1)
+      } else {
+        self.sync_read_failed(key, "The device copy changed while it was being read.")
+      }
+    }
+  }
+}
+
+fn Sync::adopt_replica_entry(self : Sync, local : Entry, current : Entry) -> Unit {
+  let from = local.path
+  let previous = local.local_body
+  let here = if local.kept() { None } else { Some(previous) }
+  let base = local.kept_body
+  let changed_here = here is Some(_)
+  let can_merge = changed_here && current.body_present && local.generation == current.generation &&
+  !current.trashed && local.pending.length() > 0 && local.pending[0].kind == "doc.write" &&
+  match self.replicas.get(local.ws) {
+    Some(r) => audience_allows(local.draft_members, r.members_rev, r.members_expanded_rev) &&
+    audience_allows(local.draft_share, current.share_rev, current.share_expanded_rev)
+    None => false
+  }
+  let merged = if can_merge {
+    match merge3(base, previous, current.local_body) {
+      Merge3::Clean(text) => Some(text)
+      Merge3::Conflict(_, _) => None
+    }
+  } else { None }
+  if changed_here && merged is None {
+    let suffix = "local:" + current.seq.to_string() + ":" + self.number().to_string()
+    self.preserve_replica_draft(local, suffix, previous, local.base_body, "Another window made a different change to this document.")
+  }
+  local.adopt_persisted(current)
+  local.kept_n = local.n
+  local.kept_body = current.local_body
+  local.kept_body_known = current.kept_body_known
+  local.kept_rev = current.base_rev
+  match (merged, self.replicas.get(local.ws)) {
+    (Some(text), Some(replica)) if text != current.local_body => {
+      local.local_body = text
+      self.queue_text(replica, local)
+      self.touch(local)
+    }
+    _ => ()
+  }
+  self.track(local)
+  self.observe_missing_asset(local)
+  self.index_local(local, from)
+  if from != local.path && local.open { self.out.push(SyncOut::Renamed(local, from, local.path)) }
+  if previous != local.local_body && local.open { self.out.push(SyncOut::Text(local)) }
+}
+
+///| Replace the persisted record, keeping the open editors' in-memory identity.
+fn Entry::adopt_persisted(local : Entry, current : Entry) -> Unit {
+  local.object_id = current.object_id
+  local.generation = current.generation
+  local.parent_id = current.parent_id
+  local.published_path = current.published_path
+  local.published_parent = current.published_parent
+  local.published_trashed = current.published_trashed
+  local.path = current.path
+  local.title = current.title
+  local.base_title = current.base_title
+  local.location_rev = current.location_rev
+  local.content_rev = current.content_rev
+  local.share_rev = current.share_rev
+  local.share_expanded_rev = current.share_expanded_rev
+  local.tree_rev = current.tree_rev
+  local.entry_kind = current.entry_kind
+  local.base_rev = current.base_rev
+  local.base_body = current.base_body
+  local.local_body = current.local_body
+  local.draft_members = current.draft_members
+  local.draft_share = current.draft_share
+  local.pending = current.pending
+  local.archive_waiting = current.archive_waiting
+  local.search_terms = current.search_terms
+  local.offline_body_bytes = current.offline_body_bytes
+  local.next_intent = current.next_intent
+  local.media = current.media
+  local.asset_meta = current.asset_meta
+  local.stuck = current.stuck
+  local.pending_create = current.pending_create
+  local.trashed = current.trashed
+  local.body_present = current.body_present
+  local.dirty = current.dirty
+  local.seq = current.seq
+  local.conflict = current.conflict
+  local.recovery_reason = current.recovery_reason
+  local.updated_at = current.updated_at
+  local.sync_created = current.sync_created
+  local.sent = current.sent
+  local.auto_named = current.auto_named
+  local.wanted = current.wanted
+  local.number = current.number
+  local.revocation_batch = current.revocation_batch
+  local.revocation_digest = current.revocation_digest
+}

@@ -1,10 +1,11 @@
 //// The public share routes on the HTTP server.
 
 import gleam/http/request.{type Request}
+import kozo/auth/problem.{type Problem}
 import kozo/doc/service.{type Workspace}
 import kozo/http/transport.{type In, type Reply}
 import kozo/media/http as media_http
-import kozo/share/share.{type Route, type Shares, type Site}
+import kozo/share/share.{type Resolved, type Route, type Shares, type Site}
 
 /// What a request for a share route says besides its path.  The router
 /// decides the route with this.
@@ -23,6 +24,22 @@ pub fn handle(
   share.respond(
     shares,
     open,
+    site,
+    route,
+    range: media_http.header(req, "range"),
+    if_none_match: media_http.header(req, "if-none-match"),
+  )
+  |> media_http.send
+}
+
+pub fn handle_resolved(
+  req: In,
+  resolve: fn(String) -> Result(Resolved, Problem),
+  site: Site,
+  route: Route,
+) -> Reply {
+  share.respond_resolved(
+    resolve,
     site,
     route,
     range: media_http.header(req, "range"),

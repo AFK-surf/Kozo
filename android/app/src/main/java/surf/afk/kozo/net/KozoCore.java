@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
+import java.util.Map;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -43,6 +44,10 @@ public final class KozoCore {
         /** Saves an export where the person says ({@code done(true)} once written, false where they declined). */
         void save(String name, String type, byte[] data, Consumer<Boolean> done);
 
+        default void saveFile(String name, String type, Source source, Consumer<Boolean> done) {
+            done.accept(false);
+        }
+
         /** The server's sign-in page at {@code url} in a login screen, back with its cookies ({@link #signedIn}). */
         void openLogin(String url);
     }
@@ -50,6 +55,7 @@ public final class KozoCore {
     /** A file to send as it is read (a picked document's stream). */
     public interface Source {
         InputStream open() throws IOException;
+        default void finished() {}
 
         long length();
     }
@@ -79,6 +85,9 @@ public final class KozoCore {
     private volatile String fontsDir = "";
     /** The device's store (null: none, everything is answered as not kept), and its one thread: in order. */
     private volatile LocalStore store;
+    private volatile ReplicaFiles files;
+    private volatile Object subscription;
+    private final ReplicaAccess access = new ReplicaAccess();
     private final ExecutorService storing = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "kozo-store");
         t.setDaemon(true);
@@ -97,7 +106,7 @@ public final class KozoCore {
             }
 
             @Override public void tokenRefused() {
-                useToken("");
+                keepTokenValue("");
             }
 
             @Override public void sessionEnded() {
@@ -105,8 +114,7 @@ public final class KozoCore {
             }
         });
         client.setOrigin(origin);
-        events = new Events(client, (ws, name, data) -> answer(Json.object("sse", data, "event", name, "ws", ws)),
-                () -> host("resumed"));
+        events = new Events(client, this::workspaceEvent, () -> host("resumed"));
     }
 
     public KozoClient client() {
@@ -119,6 +127,8 @@ public final class KozoCore {
 
     public void setMediaRoot(String root) {
         mediaRoot = root;
+        ReplicaFiles f = files;
+        if (f != null) f.setMediaRoot(root);
     }
 
     public void setFontsDir(String dir) {
@@ -127,6 +137,14 @@ public final class KozoCore {
 
     public void setStore(LocalStore s) {
         store = s;
+    }
+
+    ReplicaFiles replicaFiles() {
+        return files;
+    }
+
+    public void setReplicaRoot(java.io.File directory) {
+        files = new ReplicaFiles(directory, client, access);
     }
 
     /** Something of the host's the program should know: the network is there ({@code online}) or gone. */
@@ -153,16 +171,48 @@ public final class KozoCore {
         }
     }
 
+    private void workspaceEvent(String ws, String event, String data) {
+        workspaceEvent(ws, event, data, null);
+    }
+
+    private void workspaceEvent(String ws, String event, String data, Object scope) {
+        if (scope != subscription || !workspace.equals(ws)) return;
+        if (scope == null) {
+            answer(Json.object("sse", data, "event", event, "ws", ws));
+            return;
+        }
+        String owner = Json.str(scope, "owner"), local = Json.str(scope, "ws"), generation = Json.str(scope, "generation");
+        if (!ws.equals(Json.str(scope, "server_ws")) || !access.allows(owner, local, generation)) return;
+        answer(Json.object("sse", data, "event", event, "owner", owner, "ws", local, "generation", generation, "server_ws", ws));
+    }
+
     /** The program asks for something done (on its own thread: handed to the bridge's, at once). */
     public void tell(String name, String arg) {
         switch (name) {
             case "kozo.request": request(arg); break;
             case "kozo.store": keep(arg); break;
             case "kozo.subscribe":
-                workspace = arg;
-                events.follow(arg);
+                if (arg.startsWith("{")) {
+                    Object scope = Json.parse(arg);
+                    if (!access.allows(Json.str(scope, "owner"), Json.str(scope, "ws"), Json.str(scope, "generation"))) break;
+                    String remote = Json.str(scope, "server_ws");
+                    String owner = Json.str(scope, "owner");
+                    if (owner.endsWith("/local") || !remote.matches("[A-Za-z0-9_-]+")) break;
+                    Object binding = scope.equals(subscription) ? subscription : scope;
+                    subscription = binding;
+                    workspace = remote;
+                    events.follow(remote, binding, ReplicaAccess.expectedUser(owner), (ws, event, data) -> workspaceEvent(ws, event, data, binding));
+                } else {
+                    subscription = null;
+                    workspace = arg;
+                    events.follow(workspace);
+                }
                 break;
             case "kozo.pick": {
+                if (arg.startsWith("{")) {
+                    platform.pick(arg);
+                    break;
+                }
                 int nl = arg.indexOf('\n');
                 String pickWs = nl >= 0 ? arg.substring(0, nl) : arg;
                 long uid = 0;
@@ -184,6 +234,10 @@ public final class KozoCore {
                 break;
             }
             case "kozo.pick_import": {
+                if (arg.startsWith("{")) {
+                    platform.pickImport(arg);
+                    break;
+                }
                 String importWs = arg.trim();
                 String targetWs = !importWs.isEmpty() ? importWs : workspace;
                 if (!importWs.isEmpty()) {
@@ -210,9 +264,189 @@ public final class KozoCore {
 
     private void keep(String arg) {
         LocalStore s = store;
+        ReplicaFiles f = files;
+        long epoch = access.epoch();
         storing.execute(() -> {
-            answer((s == null ? new LocalStore(null) : s).answer(arg));
+            if (s == null || f == null) {
+                answer(s == null ? LocalStore.unavailable(arg) : s.answer(arg));
+                return;
+            }
+            Object question;
+            try {
+                question = Json.parse(arg);
+            } catch (IllegalArgumentException e) {
+                answer(LocalStore.unavailable(arg));
+                return;
+            }
+            String op = Json.str(question, "op");
+            long id = Json.num(question, "id", 0);
+            String owner = Json.str(question, "owner");
+            String ws = Json.str(question, "ws");
+            String generation = Json.str(question, "generation");
+            if (epoch != access.epoch()) return;
+            String reply;
+            try {
+                switch (op) {
+                    case "session":
+                    case "keep_session":
+                        if (!Paths.encode(client.origin()).equals(Json.str(question, "key"))) throw new IOException("locked");
+                        reply = s.answer(arg);
+                        if (op.equals("session")) {
+                            String saved = Json.str(Json.parse(reply), "value");
+                            if (!saved.isEmpty() && epoch == access.epoch()) access.restore(client.origin(), Json.parse(saved));
+                        }
+                        break;
+                    case "unlock":
+                        String next = access.unlock(client.origin(), owner, ws);
+                        if (next.isEmpty()) throw new IOException("locked");
+                        reply = Json.object("store", id, "ok", true, "generation", next, "owner", owner, "ws", ws);
+                        break;
+                    case "lock":
+                        access.lock(owner, ws);
+                        if (f != null) f.discardLockedPicks();
+                        Object current = subscription;
+                        if (current != null && owner.equals(Json.str(current, "owner")) &&
+                                (ws.isEmpty() || ws.equals(Json.str(current, "ws")))) events.stop();
+                        reply = Json.object("store", id, "ok", true, "owner", owner, "ws", ws, "generation", generation);
+                        break;
+                    case "guest_list":
+                        if (!access.allows(owner, "", generation)) throw new IOException("locked");
+                        reply = s.answer(arg);
+                        break;
+                    case "guest_claim":
+                        if (!access.allows(owner, ws, generation)) throw new IOException("locked");
+                        reply = f.guestClaim(s, question);
+                        break;
+                    case "open":
+                    case "forget":
+                        if (!access.allowsBook(owner, generation) ||
+                                (!ws.isEmpty() && !access.allows(owner, ws, generation))) throw new IOException("locked");
+                        if (op.equals("open") && question instanceof Map) {
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> storeQuestion = (Map<String, Object>) question;
+                            storeQuestion.put("omit", new ArrayList<>(access.blockedWorkspaces()));
+                            reply = s.answer(Json.encode(storeQuestion));
+                        } else {
+                            reply = s.answer(arg);
+                        }
+                        break;
+                    case "get":
+                    case "keep_folder":
+                        if (!access.allowsRecord(Json.str(question, "key"), owner, generation, ws)) throw new IOException("locked");
+                        reply = s.answer(arg);
+                        break;
+                    case "commit":
+                        synchronized (access) {
+                            if (((Map<?, ?>) question).containsKey("import") &&
+                                    (ws.isEmpty() || !access.allows(owner, ws, generation))) throw new IOException("locked");
+                            for (String field : new String[]{"put", "del"}) {
+                                Object rows = ((Map<?, ?>) question).get(field);
+                                if (!(rows instanceof List)) throw new IOException("invalid changes");
+                                for (Object row : (List<?>) rows) {
+                                    if (!access.allowsRecord(Json.str(row, "key"), owner, generation, ws)) throw new IOException("locked");
+                                }
+                            }
+                            reply = s.answer(arg);
+                        }
+                        break;
+                    case "zip_save":
+                    case "text_save":
+                        pool.execute(() -> saveReplicaFile(f, question, epoch));
+                        return;
+                    case "asset_stage":
+                    case "asset_send":
+                    case "body_fetch":
+                        pool.execute(() -> fileAnswer(f, question, epoch));
+                        return;
+                    default:
+                        reply = f.answer(question, s);
+                        break;
+                }
+            } catch (IOException | RuntimeException e) {
+                reply = ReplicaFiles.failure(question, e);
+            }
+            if (epoch == access.epoch()) {
+                if (!generation.isEmpty() && (op.equals("open") || op.equals("get") || op.equals("commit")
+                        || op.equals("forget") || op.equals("keep_folder") || op.equals("guest_list"))) {
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> fields = (Map<String, Object>) Json.parse(reply);
+                    fields.put("owner", owner);
+                    fields.put("ws", ws);
+                    fields.put("generation", generation);
+                    Object changed = fields.remove("changes");
+                    reply = Json.encode(fields);
+                    answer(reply);
+                    if (changed instanceof List) {
+                        for (Object item : (List<?>) changed) {
+                            if (access.allows(Json.str(item, "owner"), Json.str(item, "ws"), generation)) {
+                                answer(Json.object("sync_changed", new Json.Raw(Json.encode(item))));
+                            }
+                        }
+                    }
+                } else {
+                    answer(reply);
+                }
+            }
         });
+    }
+
+    private void saveReplicaFile(ReplicaFiles files, Object request, long epoch) {
+        ReplicaFiles.Scope scope = new ReplicaFiles.Scope(request);
+        try {
+            ReplicaArchive.Export export = files.export(request);
+            platform.saveFile(export.name(), export.mime(), new Source() {
+                @Override public InputStream open() throws IOException {
+                    files.require(scope);
+                    return new java.io.FilterInputStream(new java.io.FileInputStream(export.file())) {
+                        @Override public int read(byte[] b, int offset, int length) throws IOException {
+                            files.require(scope);
+                            return super.read(b, offset, length);
+                        }
+                    };
+                }
+                @Override public long length() { return export.file().length(); }
+            }, ok -> {
+                export.file().delete();
+                if (epoch == access.epoch() && access.allows(scope.owner, scope.ws, scope.generation)) {
+                    answer(ok ? ReplicaFiles.success(request) : ReplicaFiles.reply(request, false, "error", "not_saved"));
+                }
+            });
+        } catch (ReplicaArchive.Missing e) {
+            if (epoch == access.epoch()) {
+                answer(ReplicaFiles.reply(request, false, "error", "missing_entries", "missing", new Json.Raw(Json.encode(e.paths))));
+            }
+        } catch (IOException | RuntimeException e) {
+            if (epoch == access.epoch()) answer(ReplicaFiles.failure(request, e));
+        }
+    }
+
+    private void fileAnswer(ReplicaFiles f, Object q, long epoch) {
+        if (epoch != access.epoch()) return;
+        String reply = f.answer(q, store);
+        if (epoch == access.epoch()) answer(reply);
+    }
+
+    private static boolean scopedPath(String method, String path, String local, String remote) {
+        int query = path.indexOf('?');
+        String route = query < 0 ? path : path.substring(0, query);
+        if (!remote.isEmpty()) {
+            if (local.isEmpty() || !remote.matches("[A-Za-z0-9_-]+")) return false;
+            String workspace = Paths.workspace(remote);
+            return route.equals(workspace) || route.startsWith(workspace + "/");
+        }
+        if (!local.isEmpty()) return method.equals("POST") && route.equals("/api/v1/sync/workspaces");
+        switch (method) {
+            case "GET":
+                return route.equals("/api/v1/auth/me") || route.equals("/api/v1/auth/providers") ||
+                        route.equals("/api/v1/workspaces") || route.equals("/api/v1/system/health") ||
+                        route.equals("/api/v1/tokens") || route.equals("/api/v1/tokens/status");
+            case "POST":
+                return route.equals("/api/v1/sync/tokens") || route.equals("/api/v1/invites/accept");
+            case "DELETE":
+                return route.matches("/api/v1/tokens/tok_[0-9a-f]{16}");
+            default:
+                return false;
+        }
     }
 
     private void request(String arg) {
@@ -227,16 +461,40 @@ public final class KozoCore {
         String path = Json.str(r, "path");
         String body = Json.str(r, "body");
         boolean save = Json.bool(r, "save");
+        String scopedOwner = Json.str(r, "owner");
+        String scopedWorkspace = Json.str(r, "ws");
+        String generation = Json.str(r, "generation");
+        String scopeServer = Json.str(r, "server_ws");
+        boolean scoped = !scopedOwner.isEmpty() || path.startsWith("/api/v1/sync/") ||
+                path.matches("/api/v1/workspaces/[^/]+/(sync/.*|stages(?:/.*)?)");
+        boolean correctPath = !scopedOwner.endsWith("/local") && scopedPath(method, path, scopedWorkspace, scopeServer);
+        if (scoped && (!correctPath || !access.allows(scopedOwner, scopedWorkspace, generation))) {
+            answer(Json.object("id", id, "status", 409, "body", Json.object("code", "account_changed"),
+                    "owner", scopedOwner, "ws", scopedWorkspace, "generation", generation, "server_ws", Json.str(r, "server_ws")));
+            return;
+        }
+        boolean logout = path.equals("/auth/logout");
+        if (logout) access.changed();
+        long epoch = access.epoch();
         pool.execute(() -> {
-            KozoClient.Response res = client.request(method, path, body);
-            if (method.equals("GET") && path.equals("/api/v1/auth/me") && res.status == 200 && !token.isEmpty()
-                    && !token.equals(keptToken)) {
-                // the token just typed is someone's: kept from now on
-                keptToken = token;
-                platform.keepToken(token);
+            if (epoch != access.epoch()) return;
+            if (scoped && !access.allows(scopedOwner, scopedWorkspace, generation)) return;
+            KozoClient.Response res = client.request(method, path, body, scoped ? ReplicaAccess.expectedUser(scopedOwner) : null);
+            if (scoped && !access.allows(scopedOwner, scopedWorkspace, generation)) return;
+            if (epoch != access.epoch()) return;
+            if (method.equals("GET") && path.equals("/api/v1/auth/me") && res.status == 200) {
+                try {
+                    Object profile = Json.parse(res.text());
+                    if (profile instanceof Map) access.verified(client.origin(), Json.str(((Map<?, ?>) profile).get("user"), "id"));
+                } catch (IllegalArgumentException ignored) {
+                    // The app still receives the malformed response and can report it.
+                }
+                if (!token.isEmpty() && !token.equals(keptToken)) {
+                    keptToken = token;
+                    platform.keepToken(token);
+                }
             }
-            if (path.equals("/auth/logout")) {
-                // signed out here whatever the server said, or did not: nothing of the session stays on the device
+            if (logout) {
                 jar.clear();
                 useToken("");
             }
@@ -244,7 +502,8 @@ public final class KozoCore {
                 saveExport(id, res);
                 return;
             }
-            answer(Json.object("id", id, "status", res.status, "body", res.text()));
+            answer(Json.object("id", id, "status", res.status, "body", res.text(),
+                    "owner", scopedOwner, "ws", scopedWorkspace, "generation", generation, "server_ws", Json.str(r, "server_ws")));
         });
     }
 
@@ -276,6 +535,8 @@ public final class KozoCore {
 
     /** The login screen came back from the server's sign-in with its cookies ({@code name=value} pairs, by path). */
     public void signedIn(List<String[]> cookies) {
+        access.changed();
+        jar.clear();
         for (String[] c : cookies) jar.put(c[0], c[1], c[2]);
         useToken("");
         answer(Json.object("host", "signed_in", "value", ""));
@@ -292,6 +553,7 @@ public final class KozoCore {
         String o = origin.isEmpty() ? "" : ServerUrl.origin(origin);
         if (o == null) return;
         if (!o.equals(client.origin())) {
+            access.changed();
             events.stop();
             jar.clear();
             useToken("");
@@ -302,6 +564,11 @@ public final class KozoCore {
 
     void useToken(String t) {
         String next = t == null ? "" : t.trim();
+        if (!next.equals(token)) access.changed();
+        keepTokenValue(next);
+    }
+
+    private void keepTokenValue(String next) {
         token = next;
         if (next.isEmpty() && !keptToken.isEmpty()) {
             keptToken = "";
@@ -351,8 +618,24 @@ public final class KozoCore {
         });
     }
 
+    public void pickerUnreadable(String target, String name) {
+        ReplicaFiles f = files;
+        if (f == null || target == null || !target.startsWith("{")) return;
+        String reply = f.pickerFailure(target, name);
+        if (!reply.isEmpty()) answer(reply);
+    }
+
     /** Routes a picked file into {@code targetWs}: when {@code importOnly} is true, only Markdown/ZIP imports are accepted. */
     public boolean handlePicked(String targetWs, String name, String type, Source src, boolean importOnly) {
+        ReplicaFiles f = files;
+        if (f != null && targetWs != null && targetWs.startsWith("{")) {
+            String typeOf = kindOf(name, type, importOnly);
+            if (typeOf.isEmpty()) return false;
+            String kind = typeOf.equals("upload") ? "asset" : name.toLowerCase(Locale.ROOT).endsWith(".zip") ? "zip" : "markdown";
+            String picked = f.picked(targetWs, kind, name, type == null ? "" : type, src);
+            if (!picked.isEmpty()) answer(picked);
+            return !picked.isEmpty();
+        }
         switch (kindOf(name, type, importOnly)) {
             case "upload": upload(targetWs, name, type, src); return true;
             case "import": importFile(targetWs, name, src); return true;

@@ -5,16 +5,15 @@
 //// it is written.
 
 import gleam/bit_array
-import gleam/dict.{type Dict}
+import gleam/dict
 import gleam/list
-import gleam/option
 import gleam/result
 import gleam/string
-import gleam/uri
 import kozo/doc/markdown
 import kozo/doc/path
 import kozo/doc/service.{type DocError, type Workspace}
 import kozo/media/asset
+import kozo/media/relink
 import kozo/media/zip.{type ZipError}
 import kozo/storage/port
 
@@ -80,17 +79,6 @@ fn title_of(name: String) -> String {
   }
 }
 
-fn is_markdown(name: String) -> Bool {
-  let lower = string.lowercase(name)
-  string.ends_with(lower, ".md") || string.ends_with(lower, ".markdown")
-}
-
-/// Hidden files and what macOS adds to an archive.
-fn is_junk(name: String) -> Bool {
-  string.split(name, "/")
-  |> list.any(fn(s) { string.starts_with(s, ".") || s == "__MACOSX" })
-}
-
 /// Every `.md` of the archive as a new document under `folder`, keeping the
 /// archive's folders.  Images and videos the documents link to by a relative
 /// path are stored as assets and the links rewritten to
@@ -112,9 +100,10 @@ pub fn import_zip(
   let files =
     zip.files(checked)
     |> list.map(fn(f) { #(zip.name(f), f) })
-    |> list.filter(fn(f) { !is_junk(f.0) })
-    |> strip_common_root
-  let #(documents, others) = list.partition(files, fn(f) { is_markdown(f.0) })
+    |> list.filter(fn(f) { !relink.is_junk(f.0) })
+    |> relink.strip_common_root
+  let #(documents, others) =
+    list.partition(files, fn(f) { relink.is_markdown(f.0) })
   let others = dict.from_list(others)
   let storage = ws.storage
   case documents {
@@ -138,8 +127,8 @@ pub fn import_zip(
             Error(_) -> skipped("not UTF-8 text")
             Ok(text) -> {
               let #(text, stored, warnings) =
-                relink(text, fn(src) {
-                  case find_linked(others, dir, src) {
+                relink.relink(text, fn(src) {
+                  case relink.find_linked(others, dir, src) {
                     Error(_) -> Error(Nil)
                     Ok(#(linked, media)) ->
                       case asset.put(storage, zip.contents(media)) {
@@ -186,168 +175,6 @@ pub fn import_zip(
         assets: list.length(list.unique(placed)),
         warnings: list.unique(list.reverse(done.warnings)),
       ))
-    }
-  }
-}
-
-/// `Export-123/a.md`, `Export-123/img/x.png` -> `a.md`, `img/x.png`.
-fn strip_common_root(files: List(#(String, a))) -> List(#(String, a)) {
-  let roots =
-    list.map(files, fn(f) {
-      case string.split_once(f.0, "/") {
-        Ok(#(root, _)) -> Ok(root)
-        Error(_) -> Error(Nil)
-      }
-    })
-  case list.unique(roots) {
-    [Ok(root)] ->
-      list.map(files, fn(f) {
-        #(string.drop_start(f.0, string.length(root) + 1), f.1)
-      })
-    _ -> files
-  }
-}
-
-/// The archive member a link in a document in `dir` points to: relative to the
-/// document, else to the archive root.
-fn find_linked(
-  others: Dict(String, a),
-  dir: String,
-  src: String,
-) -> Result(#(String, a), Nil) {
-  let external =
-    string.contains(src, "://")
-    || string.starts_with(src, "data:")
-    || string.starts_with(src, "#")
-    || string.starts_with(src, "//")
-  use <- bool_guard(!external)
-  let src = case string.split_once(src, "#") {
-    Ok(#(before, _)) -> before
-    Error(_) -> src
-  }
-  let src = case string.split_once(src, "?") {
-    Ok(#(before, _)) -> before
-    Error(_) -> src
-  }
-  let decoded = uri.percent_decode(src) |> result.unwrap(src)
-  [normalize(path.join(dir, decoded)), normalize(decoded)]
-  |> list.find_map(fn(candidate) {
-    use name <- result.try(candidate)
-    dict.get(others, name) |> result.map(fn(bytes) { #(name, bytes) })
-  })
-}
-
-fn bool_guard(ok: Bool, then: fn() -> Result(a, Nil)) -> Result(a, Nil) {
-  case ok {
-    True -> then()
-    False -> Error(Nil)
-  }
-}
-
-/// Resolve `.` and `..`; a path that climbs out of the root is no path.
-fn normalize(name: String) -> Result(String, Nil) {
-  string.split(name, "/")
-  |> list.try_fold([], fn(done, segment) {
-    case segment, done {
-      "", _ | ".", _ -> Ok(done)
-      "..", [] -> Error(Nil)
-      "..", [_, ..up] -> Ok(up)
-      _, _ -> Ok([segment, ..done])
-    }
-  })
-  |> result.map(fn(segments) { string.join(list.reverse(segments), "/") })
-}
-
-/// Rewrite the destinations of `![alt](dest)` in prose (not in code or raw
-/// blocks).  `place(dest)` answers `Error(Nil)` to leave a link alone,
-/// `Ok(Ok(new))` to rewrite it, `Ok(Error(warning))` to leave it and say why.
-/// Returns the new source, the destinations written, and the warnings.
-fn relink(
-  source: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-) -> #(String, List(String), List(String)) {
-  case string.contains(source, "![") {
-    // Nothing to rewrite: the source as it is (`serialize(parse(md)) == md`).
-    False -> #(source, [], [])
-    True -> relink_blocks(source, place)
-  }
-}
-
-/// `relink` by blocks, for any source.  On one without `![` it gives the
-/// source back byte for byte, which `relink` takes for granted.
-fn relink_blocks(
-  source: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-) -> #(String, List(String), List(String)) {
-  let doc = markdown.parse(source)
-  let head = option_raw(doc.frontmatter)
-  let #(parts, placed, warnings) =
-    list.fold(doc.blocks, #([], [], []), fn(acc, block) {
-      let #(parts, placed, warnings) = acc
-      case block.block {
-        markdown.CodeBlock(..) | markdown.RawBlock -> #(
-          [block.raw, ..parts],
-          placed,
-          warnings,
-        )
-        _ -> {
-          let #(raw, placed, warnings) =
-            relink_text(block.raw, place, placed, warnings)
-          #([raw, ..parts], placed, warnings)
-        }
-      }
-    })
-  #(head <> string.concat(list.reverse(parts)), placed, list.reverse(warnings))
-}
-
-fn option_raw(front: option.Option(markdown.Frontmatter)) -> String {
-  case front {
-    option.Some(f) -> f.raw
-    option.None -> ""
-  }
-}
-
-fn relink_text(
-  text: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-  placed: List(String),
-  warnings: List(String),
-) -> #(String, List(String), List(String)) {
-  let unchanged = #(text, placed, warnings)
-  case string.split_once(text, "![") {
-    Error(_) -> unchanged
-    Ok(#(before, rest)) -> {
-      let skip = fn() {
-        let #(rest, placed, warnings) =
-          relink_text(rest, place, placed, warnings)
-        #(before <> "![" <> rest, placed, warnings)
-      }
-      case string.split_once(rest, "](") {
-        Error(_) -> unchanged
-        Ok(#(alt, after)) ->
-          case string.contains(alt, "!["), string.split_once(after, ")") {
-            // The `![` found opens no link; the next one may.
-            True, _ | _, Error(_) -> skip()
-            False, Ok(#(dest, tail)) -> {
-              let #(src, title) = case string.split_once(dest, " ") {
-                Ok(#(src, title)) -> #(src, " " <> title)
-                Error(_) -> #(dest, "")
-              }
-              let #(new, placed, warnings) = case place(src) {
-                Ok(Ok(new)) -> #(new, [new, ..placed], warnings)
-                Ok(Error(warning)) -> #(src, placed, [warning, ..warnings])
-                Error(_) -> #(src, placed, warnings)
-              }
-              let #(tail, placed, warnings) =
-                relink_text(tail, place, placed, warnings)
-              #(
-                before <> "![" <> alt <> "](" <> new <> title <> ")" <> tail,
-                placed,
-                warnings,
-              )
-            }
-          }
-      }
     }
   }
 }

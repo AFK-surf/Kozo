@@ -54,6 +54,7 @@
   NSThread *_thread;
   KozoStream *_open;
   NSString *_following;
+  id _binding;
 }
 
 + (NSArray<NSString *> *)names {
@@ -72,16 +73,23 @@
 }
 
 - (void)follow:(NSString *)ws {
+  [self follow:ws binding:nil headers:@{} said:_said];
+}
+
+- (void)follow:(NSString *)ws binding:(id)binding headers:(NSDictionary *)headers said:(KozoEventListener)said {
   [_cond lock];
-  BOOL same = [ws isEqualToString:_following] && _thread && !_thread.isFinished;
+  BOOL same = [ws isEqualToString:_following] && binding == _binding && _thread && !_thread.isFinished;
   [_cond unlock];
   if (same) return;
   [self stop];
   if (!ws.length) return;
   [_cond lock];
   _following = [ws copy];
+  _binding = binding;
+  NSMutableDictionary *accept = [headers mutableCopy];
+  accept[@"Accept"] = @"text/event-stream";
   NSThread *t = [[NSThread alloc] initWithBlock:^{
-    [self run:ws];
+    [self run:ws headers:accept said:said];
   }];
   t.name = @"kozo-events";
   _thread = t;
@@ -92,8 +100,10 @@
 - (void)stop {
   [_cond lock];
   _following = @"";
+  _binding = nil;
   _thread = nil;
   KozoStream *s = _open;
+  _open = nil;
   [_cond broadcast];
   [_cond unlock];
   [s close];
@@ -106,7 +116,7 @@
   return yes;
 }
 
-- (void)run:(NSString *)ws {
+- (void)run:(NSString *)ws headers:(NSDictionary *)headers said:(KozoEventListener)said {
   double backoff = 1000;
   BOOL before = NO;
   NSString *path = [NSString stringWithFormat:@"/api/v1/workspaces/%@/events", [KozoPaths encode:ws]];
@@ -114,7 +124,7 @@
   while ([self current:ws]) {
     BOOL heard = NO;
     @autoreleasepool {
-      KozoStream *s = [_client open:path headers:@{@"Accept" : @"text/event-stream"} readTimeoutMs:0 error:NULL];
+      KozoStream *s = [_client open:path headers:headers readTimeoutMs:0 error:NULL];
       if (s) {
         [_cond lock];
         BOOL still = _thread == NSThread.currentThread;
@@ -125,7 +135,7 @@
           return;
         }
         // refused even after the client renewed the session (it said so): nothing to follow
-        if (s.status == 401 || s.status == 403 || s.status == 404) {
+        if (s.status == 401 || s.status == 403 || s.status == 404 || s.status == 409) {
           [s close];
           return;
         }
@@ -136,7 +146,7 @@
           for (NSString *line; [self current:ws] && (line = [s readLine]);) {
             heard = YES;
             KozoSseEvent *e = [sse line:line];
-            if (e && [wanted containsObject:e.name]) _said(ws, e.name, e.data);
+            if (e && [wanted containsObject:e.name] && [self current:ws]) said(ws, e.name, e.data);
           }
         }
         [s close];

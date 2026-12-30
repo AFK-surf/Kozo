@@ -1,0 +1,533 @@
+import "json"
+
+enum ReplicaAssetState { Staged; Published; Retained; Removed }
+
+struct ReplicaAssetMeta {
+  size : Int64
+  width : Int
+  height : Int
+  available : Bool
+  state : ReplicaAssetState
+}
+
+pub struct SyncAssetItem {
+  pub asset : Asset
+  pub size : Int64
+  pub available : Bool
+  pub published : Bool
+  pub change_seq : Int64
+}
+
+pub struct SyncPurgeTarget {
+  pub id : String
+  pub generation : Int
+  pub tree_rev : Int64
+  pub path : String
+}
+
+pub enum SyncPurgeStatus {
+  Reading
+  Ready
+  AwaitingConnection
+  Changed
+  Confirmed
+  Removed
+  Rejected(String)
+}
+
+fn asset_meta_json(meta : Option[ReplicaAssetMeta]) -> String {
+  let a = match meta { Some(a) => a; None => return "null" }
+  let state = match a.state {
+    ReplicaAssetState::Staged => "staged"
+    ReplicaAssetState::Published => "published"
+    ReplicaAssetState::Retained => "retained"
+    ReplicaAssetState::Removed => "removed"
+  }
+  "{\"size\":\{a.size},\"width\":\{a.width},\"height\":\{a.height},\"available\":\{a.available},\"state\":\{q(state)}}"
+}
+
+fn replica_asset_meta_of(v : json::Json) -> Option[ReplicaAssetMeta] {
+  let size = v.get_i64("size").unwrap_or(-1L)
+  if size < 0L { return None }
+  let state = match s(v, "state") {
+    "staged" => ReplicaAssetState::Staged
+    "published" => ReplicaAssetState::Published
+    "retained" => ReplicaAssetState::Retained
+    "removed" => ReplicaAssetState::Removed
+    _ => return None
+  }
+  Some(ReplicaAssetMeta::{ size, width: n(v, "width"), height: n(v, "height"), available: b(v, "available"), state })
+}
+
+fn valid_asset_path_parts(hash : String, ext : String) -> Bool {
+  if !is_digest(hash) || ext == "" || ext.length() > 16 { return false }
+  for at in 0..<ext.length() {
+    let code = ext.code_unit_at(at)
+    if !(code >= 48 && code <= 57 || code >= 97 && code <= 122) { return false }
+  }
+  true
+}
+
+fn asset_entry_id(hash : String, ext : String) -> String { "asset:" + hash + "." + ext }
+
+fn replica_asset_path(hash : String, ext : String) -> String {
+  "assets/\{hash.slice(0, 2)}/\{hash}.\{ext}"
+}
+
+fn Sync::asset_entry(self : Sync, ws : String, hash : String, ext : String) -> Entry {
+  let id = asset_entry_id(hash, ext)
+  match self.find_object(ws, id) {
+    Some(e) => e
+    None => self.internal_entry(ws, id, replica_asset_path(hash, ext), "asset")
+  }
+}
+
+fn verified_staged_asset(v : json::Json, previous : Option[ReplicaAssetMeta]) -> Option[ReplicaAssetMeta] {
+  let size = v.get_i64("size").unwrap_or(-1L)
+  if size < 0L { return None }
+  let (state, width, height) = match previous {
+    Some(a) => (a.state, a.width, a.height)
+    None => (ReplicaAssetState::Staged, 0, 0)
+  }
+  let (width, height) = if width > 0 && height > 0 {
+    (width, height)
+  } else {
+    asset_pixel_dimensions(v).unwrap_or((0, 0))
+  }
+  Some(ReplicaAssetMeta::{ size, width, height, available: true, state })
+}
+
+fn Sync::note_staged_asset(self : Sync, ws : String, v : json::Json) -> Unit {
+  let hash = s(v, "hash")
+  let ext = s(v, "ext")
+  if !valid_asset_path_parts(hash, ext) || v.get_i64("size").unwrap_or(-1L) < 0L { return }
+  let e = self.asset_entry(ws, hash, ext)
+  let before = availability_entry(Some(e))
+  e.asset_meta = verified_staged_asset(v, e.asset_meta)
+  e.body_present = true
+  self.note_local_asset_inventory(e, before)
+}
+
+fn Sync::note_local_asset_inventory(self : Sync, e : Entry, before : OfflineInventory) -> Unit {
+  let after = availability_entry(Some(e))
+  if before.assets != after.assets || before.bytes != after.bytes {
+    match self.replicas.get(e.ws) {
+      Some(r) => {
+        r.availability = r.availability.replace(before, after)
+        r.changed = true
+      }
+      None => ()
+    }
+  }
+  self.touch(e)
+}
+
+///| The archive transaction owns publishing these entries with its documents.
+fn Sync::archive_asset_record(self : Sync, ws : String, v : json::Json) -> Option[StoredDoc] {
+  let hash = s(v, "hash")
+  let ext = s(v, "ext")
+  if !valid_asset_path_parts(hash, ext) { return None }
+  let id = asset_entry_id(hash, ext)
+  if self.find_object(ws, id) is Some(_) { return None }
+  let meta = match verified_staged_asset(v, None) { Some(a) => a; None => return None }
+  let e = self.entry(ws, replica_asset_path(hash, ext))
+  e.object_id = id
+  e.generation = 1
+  e.entry_kind = "asset"
+  e.asset_meta = Some(meta)
+  Some(e.stored(self.owner))
+}
+
+fn asset_pixel_dimensions(v : json::Json) -> Option[(Int, Int)] {
+  let width = v.get_i64("width").unwrap_or(0L)
+  let height = v.get_i64("height").unwrap_or(0L)
+  if width > 0L && width <= 2147483647L && height > 0L && height <= 2147483647L {
+    Some((width.to_int(), height.to_int()))
+  } else {
+    None
+  }
+}
+
+fn downloaded_asset_text(row : RemoteObject, v : json::Json) -> String {
+  let (width, height) = row.asset_dimensions.unwrap_or(asset_pixel_dimensions(v).unwrap_or((0, 0)))
+  asset_meta_json(Some(ReplicaAssetMeta::{
+    size: row.body_size, width, height, available: true,
+    state: if row.retained { ReplicaAssetState::Retained } else { ReplicaAssetState::Published },
+  }))
+}
+
+fn Sync::cleanup_row_receipt(self : Sync, r : WorkspaceReplica, e : Entry, at : SyncCursor, receipt : Option[SyncBatch], kind : String) -> Unit {
+  match receipt {
+    Some(batch) if batch.kind == kind && batch.object_id == e.object_id &&
+    batch.outcome == "committed" && batch.receipt == Some(at) =>
+    self.settle_intent(r, e, batch)
+    _ => ()
+  }
+}
+
+fn Sync::apply_asset_row(self : Sync, r : WorkspaceReplica, row : RemoteObject, at : SyncCursor, receipt : Option[SyncBatch]) -> Bool {
+  if row.kind != "asset" && row.kind != "asset_removed" { return false }
+  if !valid_asset_path_parts(row.body_hash, row.name) { return true }
+  let e = self.asset_entry(r.id, row.body_hash, row.name)
+  let before = e.asset_meta
+  if row.kind == "asset_removed" {
+    e.asset_meta = Some(ReplicaAssetMeta::{
+      size: match before { Some(a) => a.size; None => 0L },
+      width: 0, height: 0, available: false, state: ReplicaAssetState::Removed,
+    })
+  } else {
+    let downloaded = match row.text {
+      Some(text) => match json::parse(text) { Ok(v) => replica_asset_meta_of(v); Err(_) => None }
+      None => None
+    }
+    let (width, height, available) = match (downloaded, before) {
+      (Some(a), _) if a.size == row.body_size && a.width > 0 && a.height > 0 => (a.width, a.height, a.available)
+      (Some(a), Some(b)) if a.size == row.body_size && b.size == row.body_size => (b.width, b.height, a.available)
+      (Some(a), _) if a.size == row.body_size => (0, 0, a.available)
+      (_, Some(b)) if b.size == row.body_size => (b.width, b.height, b.available)
+      _ => (0, 0, false)
+    }
+    e.asset_meta = Some(ReplicaAssetMeta::{
+      size: row.body_size, width, height, available,
+      state: if row.retained { ReplicaAssetState::Retained } else { ReplicaAssetState::Published },
+    })
+  }
+  e.content_rev = at.seq
+  e.body_present = true
+  self.cleanup_row_receipt(r, e, at, receipt, "asset.remove")
+  self.observe_missing_asset(e)
+  self.touch(e)
+  true
+}
+
+fn asset_needs_repair(a : ReplicaAssetMeta) -> Bool {
+  !a.available && (a.state is ReplicaAssetState::Published || a.state is ReplicaAssetState::Retained)
+}
+
+fn Sync::observe_missing_asset(self : Sync, e : Entry) -> Unit {
+  if e.asset_meta is Some(a) && asset_needs_repair(a) {
+    match self.replicas.get(e.ws) {
+      Some(r) => r.asset_repairs_pending = true
+      None => ()
+    }
+  }
+}
+
+fn Sync::asset_file_missing(self : Sync, ws : String, src : String) -> Unit {
+  let e = match self.exact_asset_entry(ws, src) { Some(e) => e; None => return }
+  let a = match e.asset_meta { Some(a) => a; None => return }
+  if a.available {
+    let before = availability_entry(Some(e))
+    e.asset_meta = Some(ReplicaAssetMeta::{ size: a.size, width: a.width, height: a.height, available: false, state: a.state })
+    e.body_present = true
+    self.note_local_asset_inventory(e, before)
+  }
+  self.observe_missing_asset(e)
+  if a.state is ReplicaAssetState::Staged {
+    self.out.push(SyncOut::Say("This local original is missing. Restore it from an offline backup or attach the original file again."))
+  }
+}
+
+struct ReplicaAssetRepair {
+  src : String
+  hash : String
+  ext : String
+  size : Int64
+  cursor : SyncCursor
+  change_seq : Int64
+}
+
+fn replica_asset_download_url(server_ws : String, hash : String, ext : String, at : SyncCursor) -> String {
+  "/api/v1/workspaces/" + url_encode(server_ws) + "/assets/" + hash + "." + ext +
+  "?epoch=\{url_encode(at.epoch)}&seq=\{at.seq}&commit_id=\{url_encode(at.commit_id)}"
+}
+
+fn ReplicaAssetRepair::remote_args(self : ReplicaAssetRepair, server_ws : String) -> String {
+  let url = replica_asset_download_url(server_ws, self.hash, self.ext, self.cursor)
+  ",\"server_ws\":\{q(server_ws)},\"remote\":{\"url\":\{q(url)},\"sha256\":\{q(self.hash)},\"ext\":\{q(self.ext)},\"size\":\{self.size}}"
+}
+
+fn Sync::next_asset_repair(self : Sync, r : WorkspaceReplica) -> Option[ReplicaAssetRepair] {
+  if !r.asset_repairs_pending || !r.stored || r.changed || r.paused || !r.selected { return None }
+  let cursor = match r.cursor { Some(c) => c; None => return None }
+  let mut pending = false
+  for key in self.docs.keys() {
+    let e = match self.docs.get(key) { Some(e) if e.ws == r.id && e.entry_kind == "asset" => e; _ => continue }
+    let a = match e.asset_meta { Some(a) if asset_needs_repair(a) => a; _ => continue }
+    if !e.kept() { pending = true; continue }
+    let hash = asset_hash(e.path)
+    let name = base_of(e.path)
+    if !is_digest(hash) || name.length() <= 65 { continue }
+    let ext = name.slice(65, name.length())
+    if !valid_asset_path_parts(hash, ext) || e.path != replica_asset_path(hash, ext) { continue }
+    return Some(ReplicaAssetRepair::{ src: e.path, hash, ext, size: a.size, cursor, change_seq: e.content_rev })
+  }
+  r.asset_repairs_pending = pending
+  None
+}
+
+fn asset_download_verified(v : json::Json, hash : String, ext : String, size : Int64) -> Bool {
+  s(v, "hash") == hash && s(v, "ext") == ext && v.get_i64("size") == Some(size)
+}
+
+fn Sync::finish_asset_repair(self : Sync, r : WorkspaceReplica, repair : ReplicaAssetRepair, scoped_ok : Bool, v : json::Json) -> Bool {
+  if !scoped_ok || self.unlocked == "" || r.cursor != Some(repair.cursor) || r.paused ||
+  !asset_download_verified(v, repair.hash, repair.ext, repair.size) { return false }
+  let e = match self.exact_asset_entry(r.id, repair.src) { Some(e) if e.content_rev == repair.change_seq => e; _ => return false }
+  match e.asset_meta {
+    Some(a) if asset_needs_repair(a) && a.size == repair.size => {
+      let before = availability_entry(Some(e))
+      e.asset_meta = verified_staged_asset(v, e.asset_meta)
+      e.body_present = true
+      self.media_urls.remove(inner_key(r.id, repair.src))
+      e.local_events.push(ApiEvent::LocalAssetReady(r.id, repair.src, ""))
+      self.note_local_asset_inventory(e, before)
+      true
+    }
+    _ => false
+  }
+}
+
+fn Sync::exact_asset_entry(self : Sync, ws : String, src : String) -> Option[Entry] {
+  let hash = asset_hash(src)
+  let name = base_of(src)
+  if !is_digest(hash) || name.length() <= 65 { return None }
+  let ext = name.slice(65, name.length())
+  if !valid_asset_path_parts(hash, ext) || src != replica_asset_path(hash, ext) { return None }
+  self.find_object(ws, asset_entry_id(hash, ext))
+}
+
+pub fn Sync::asset_dimensions(self : Sync, ws : String, src : String) -> Option[(Int, Int)] {
+  let e = match self.exact_asset_entry(ws, src) { Some(e) => e; None => return None }
+  match e.asset_meta {
+    Some(a) if !(a.state is ReplicaAssetState::Removed) && a.width > 0 && a.height > 0 => Some((a.width, a.height))
+    _ => None
+  }
+}
+
+fn asset_visible(state : ReplicaAssetState) -> Bool {
+  state is ReplicaAssetState::Published || state is ReplicaAssetState::Staged
+}
+
+pub fn Sync::workspace_assets(self : Sync, ws : String) -> Array[SyncAssetItem] {
+  let keys = self.docs.keys()
+  keys.sort()
+  let result : Array[SyncAssetItem] = []
+  for key in keys {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws && e.entry_kind == "asset" =>
+      match e.asset_meta {
+        Some(a) if asset_visible(a.state) => result.push(SyncAssetItem::{
+          asset: Asset::{ src: e.path, width: a.width, height: a.height },
+          size: a.size, available: a.available && e.kept(), published: a.state is ReplicaAssetState::Published,
+          change_seq: e.content_rev,
+        })
+        _ => ()
+      }
+      _ => ()
+    }
+  }
+  result
+}
+
+fn Sync::local_asset_info(self : Sync, ws : String, src : String) -> Unit {
+  if is_digest(src) {
+    let mut found : Option[Asset] = None
+    for item in self.workspace_assets(ws) {
+      if !item.published || asset_hash(item.asset.src) != src { continue }
+      if found is Some(_) {
+        found = None
+        break
+      }
+      found = Some(item.asset)
+    }
+    if found is Some(asset) {
+      self.out.push(SyncOut::Event(ApiEvent::AssetSized(asset)))
+      return
+    }
+  } else if self.exact_asset_entry(ws, src) is Some(e) {
+    if e.asset_meta is Some(a) && !(a.state is ReplicaAssetState::Removed) {
+      self.out.push(SyncOut::Event(ApiEvent::AssetSized(Asset::{ src: e.path, width: a.width, height: a.height })))
+      return
+    }
+  }
+  self.out.push(SyncOut::Event(ApiEvent::Failed("asset.info", "The asset details are unavailable on this device.")))
+}
+
+pub fn Sync::remove_workspace_asset(self : Sync, ws : String, src : String, change_seq : Int64) -> Bool {
+  if self.unlocked == "" { return false }
+  let r = match self.replicas.get(ws) { Some(r) if r.cursor is Some(_) => r; _ => return false }
+  let e = match self.exact_asset_entry(ws, src) { Some(e) => e; None => return false }
+  if !(e.asset_meta is Some(a) && a.state is ReplicaAssetState::Published) ||
+  e.content_rev != change_seq || self.has_intent(e, "asset.remove") { return false }
+  e.stuck = ""
+  self.queue_intent(r, e, "asset.remove", "", confirm=true)
+  self.touch(e)
+  true
+}
+
+fn visible_trash(e : Entry) -> Bool {
+  e.trashed && !e.conflict && e.object_id != "" && (e.entry_kind == "doc" || e.entry_kind == "folder")
+}
+
+fn purge_target(e : Entry) -> Option[SyncPurgeTarget] {
+  if !visible_trash(e) || !e.published_trashed || !sync_id(e.object_id) || e.generation < 1 {
+    return None
+  }
+  Some(SyncPurgeTarget::{ id: e.object_id, generation: e.generation, tree_rev: e.tree_rev, path: e.path })
+}
+
+pub fn Sync::trash_purge_targets(self : Sync, ws : String) -> Array[SyncPurgeTarget] {
+  let result : Array[SyncPurgeTarget] = []
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws => if purge_target(e) is Some(target) { result.push(target) }
+      _ => ()
+    }
+  }
+  result
+}
+
+fn matching_purge_target(e : Entry, target : SyncPurgeTarget) -> Bool {
+  purge_target(e) is Some(current) && current.id == target.id &&
+  current.generation == target.generation && current.tree_rev == target.tree_rev
+}
+
+fn queued_purge(e : Entry) -> Option[SyncIntent] {
+  if e.pending.length() == 1 && e.pending[0].kind == "purge" &&
+  e.local_body == e.base_body && !e.pending_create && e.stuck == "" {
+    Some(e.pending[0])
+  } else {
+    None
+  }
+}
+
+pub fn Sync::purge_trash(self : Sync, ws : String, targets : Array[SyncPurgeTarget]) -> Bool {
+  if self.unlocked == "" || targets.length() == 0 { return false }
+  let r = match self.replicas.get(ws) { Some(r) if r.cursor is Some(_) => r; _ => return false }
+  let selected : Map[String, Bool] = Map::new()
+  for target in targets {
+    if selected.contains(target.id) { continue }
+    let e = match self.find_object(ws, target.id) { Some(e) => e; None => continue }
+    if !matching_purge_target(e, target) { continue }
+    if queued_purge(e) is Some(intent) && cleanup_compatible(e, intent) {
+      selected.set(target.id, true)
+    } else if !e.dirty && !e.pending_create && e.pending.length() == 0 && e.local_body == e.base_body {
+      selected.set(target.id, true)
+      let key = self.owner + "/" + e.key()
+      if !self.local_edits.contains(key) { self.with_local_body(r, e, LocalEdit::Purge(target.tree_rev)) }
+    }
+  }
+  selected.keys().length() > 0
+}
+
+fn Sync::queue_purge_entry(self : Sync, r : WorkspaceReplica, e : Entry, tree_rev : Int64) -> Unit {
+  if !(purge_target(e) is Some(target) && target.tree_rev == tree_rev) ||
+  e.dirty || e.pending_create || e.pending.length() > 0 || e.local_body != e.base_body {
+    self.out.push(SyncOut::Say("The Trash item changed. Review its current version before requesting removal."))
+    return
+  }
+  e.stuck = ""
+  self.queue_intent(r, e, "purge", "", confirm=true)
+  self.touch(e)
+}
+
+pub fn Sync::trash_purge_status(self : Sync, ws : String, target : SyncPurgeTarget) -> SyncPurgeStatus {
+  let e = match self.find_object(ws, target.id) { Some(e) => e; None => return SyncPurgeStatus::Changed }
+  if e.entry_kind == "purged" && e.generation == target.generation && e.tree_rev == target.tree_rev {
+    return if e.kept() { SyncPurgeStatus::Removed } else { SyncPurgeStatus::Reading }
+  }
+  if !matching_purge_target(e, target) { return SyncPurgeStatus::Changed }
+  if e.stuck != "" {
+    return if e.kept() { SyncPurgeStatus::Rejected(e.stuck) } else { SyncPurgeStatus::Reading }
+  }
+  if self.local_edits.contains(self.owner + "/" + e.key()) { return SyncPurgeStatus::Reading }
+  let intent = match queued_purge(e) { Some(i) => i; None => return SyncPurgeStatus::Changed }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return SyncPurgeStatus::Changed }
+  if !cleanup_compatible(e, intent) || intent.members_rev != r.members_rev || intent.share_rev != e.share_rev ||
+  intent.content_rev != e.content_rev { return SyncPurgeStatus::Changed }
+  if !e.kept() { return SyncPurgeStatus::Reading }
+  if !intent.awaiting_confirmation { return SyncPurgeStatus::Confirmed }
+  if self.unlocked == "" || !self.online || r.held_for_confirmation() { return SyncPurgeStatus::AwaitingConnection }
+  SyncPurgeStatus::Ready
+}
+
+pub fn Sync::confirm_trash_purge(self : Sync, ws : String, targets : Array[SyncPurgeTarget]) -> Array[SyncPurgeStatus] {
+  let result : Array[SyncPurgeStatus] = []
+  for target in targets {
+    match self.trash_purge_status(ws, target) {
+      SyncPurgeStatus::Ready =>
+      match (self.replicas.get(ws), self.find_object(ws, target.id)) {
+        (Some(r), Some(e)) if queued_purge(e) is Some(intent) =>
+        result.push(if self.confirm_sync_intent(r, e, intent) { SyncPurgeStatus::Confirmed } else { SyncPurgeStatus::Changed })
+        _ => result.push(SyncPurgeStatus::Changed)
+      }
+      status => result.push(status)
+    }
+  }
+  result
+}
+
+fn cleanup_compatible(e : Entry, intent : SyncIntent) -> Bool {
+  match intent.kind {
+    "purge" => purge_target(e) is Some(target) && target.generation == intent.generation && target.tree_rev == intent.tree_rev
+    "asset.remove" => e.content_rev == intent.content_rev && e.asset_meta is Some(a) && a.state is ReplicaAssetState::Published
+    _ => true
+  }
+}
+
+fn cleanup_command(e : Entry, intent : SyncIntent) -> Option[String] {
+  if !cleanup_compatible(e, intent) { return None }
+  match intent.kind {
+    "purge" => Some("[\"purge\",[\{q(e.object_id)},\{intent.generation}],\{intent.tree_rev}]")
+    "asset.remove" => {
+      let hash = asset_hash(e.path)
+      let name = base_of(e.path)
+      if !is_digest(hash) || name.length() <= 65 { return None }
+      Some("[\"asset.remove\",\{q(hash)},\{q(name.slice(65, name.length()))},false]")
+    }
+    _ => None
+  }
+}
+
+fn Sync::settle_cleanup_failure(self : Sync, r : WorkspaceReplica, e : Entry, batch : SyncBatch) -> Bool {
+  if batch.kind != "purge" && batch.kind != "asset.remove" { return false }
+  self.settle_intent(r, e, batch)
+  let reason = if batch.reason == "" { batch.outcome } else { batch.reason }
+  if batch.kind == "purge" && e.pending.length() == 0 { e.stuck = reason }
+  r.local_events.push(ApiEvent::Failed(batch.kind, e.path + ": " + reason))
+  self.touch(e)
+  true
+}
+
+fn cleanup_label(kind : String) -> String {
+  if kind == "purge" { "Permanently remove from Trash" } else { "Remove workspace asset" }
+}
+
+fn Sync::apply_purged_row(self : Sync, r : WorkspaceReplica, row : RemoteObject, at : SyncCursor, receipt : Option[SyncBatch]) -> Unit {
+  let e = match self.find_object(r.id, row.id) { Some(e) => e; None => return }
+  self.cleanup_row_receipt(r, e, at, receipt, "purge")
+  let mut preserve = e.local_body != e.base_body || e.pending_create
+  for intent in e.pending {
+    if intent.kind != "purge" { preserve = true }
+  }
+  for asset in e.media {
+    if !asset.published { preserve = true }
+  }
+  if preserve && e.body_present {
+    self.preserve_replica_draft(e, at.commit_id, e.local_body, e.base_body, "The synced document was permanently removed.")
+  }
+  e.pending = []
+  e.media = []
+  e.dirty = false
+  e.stuck = ""
+  e.pending_create = false
+  e.entry_kind = "purged"
+  e.trashed = true
+  e.published_trashed = true
+  e.local_body = ""
+  e.base_body = ""
+  e.body_present = true
+  self.index_local(e, e.path)
+  self.touch(e)
+}

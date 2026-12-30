@@ -4,6 +4,7 @@ import "kozo_core"
 import "lg"
 import "signals"
 import "ui"
+import "view"
 
 let essay : String = "essays/on-quiet-tools.md"
 
@@ -346,5 +347,118 @@ test "signed out with a device that keeps nothing: the words wait in memory, for
   r.app.start()
   r.t.frames(40)
   debug_assert(r.body_on_server("ws_personal", essay) == essay_body("我写的。"), "and sent")
+  r.t.dispose()
+}
+
+test "sync view follows the open identity when the old path gains an identical document" {
+  let r = essay_rig()
+  let ws = r.app.workspace.untracked()
+  let pane = r.app.active_untracked()
+  let original = match pane.entry.v {
+    Some(e) => e
+    None => panic("expected an open document")
+  }
+  original.object_id = "original-doc"
+  let before = pane.doc.to_markdown()
+  let replacement = kozo_core::Entry::{ ..original, object_id: "another-doc" }
+  debug_assert(!pane.shows(replacement), "an identical path, body, and local handle cannot identify another object")
+
+  let ordinary = kozo_core::Entry::{ ..original, object_id: "" }
+  debug_assert(!pane.shows(ordinary), "a reply without the stable identity cannot take over this pane")
+
+  let moved = kozo_core::Entry::{ ..original, path: "archive/on-quiet-tools.md" }
+  r.app.see_to(kozo_core::SyncOut::Renamed(moved, essay, moved.path))
+  r.app.turn()
+  r.t.frames(5)
+  debug_assert(r.app.open_path() == moved.path && pane.doc.to_markdown() == before, "the original remains open at its new path")
+
+  replacement.local_body = before + "\nWrong document.\n"
+  r.app.see_to(kozo_core::SyncOut::Text(replacement))
+  debug_assert(pane.doc.to_markdown() == before && ws == r.app.workspace.untracked(), "a text update for the replacement is ignored")
+  let share = kozo_core::Share::{ token: "sample-link", path: essay, url: "", markdown_url: "", created_at: 1L }
+  let link = kozo_core::BoundShare::{
+    summary: share, object_id: moved.object_id, generation: moved.generation, share_rev: 1L,
+  }
+  r.app.see_to(kozo_core::SyncOut::Event(kozo_core::ApiEvent::SyncShares(ws, [link])))
+  debug_assert(pane.share.untracked() == Some(kozo_core::Share::{ ..share, path: moved.path }),
+    "the verified link follows the stable document even if the response has the old path")
+  let other_link = kozo_core::BoundShare::{ ..link, object_id: replacement.object_id }
+  r.app.see_to(kozo_core::SyncOut::Event(kozo_core::ApiEvent::SyncShares(ws, [other_link])))
+  debug_assert(pane.share.untracked() is None, "the old path's replacement link does not take over")
+  let upload = r.app.begin_upload()
+  let asset = kozo_core::Asset::{ src: "assets/aa/sample.png", width: 16, height: 16 }
+  r.app.see_to(kozo_core::SyncOut::Event(kozo_core::ApiEvent::SyncAssetUploaded(
+    ws, upload, moved.object_id, moved.generation + 1, "photo.png", asset,
+  )))
+  debug_assert(pane.doc.to_markdown() == before, "an attachment selected for a different document generation is not inserted")
+  lg::assert_apple_ui(r.t, label="kozo_sync_stable_open_identity")
+  r.t.dispose()
+}
+
+test "sync wake advances to an earlier replica pull deadline even while idle" {
+  let worker = ui::Worker::inline(fn(_ : kozo_core::ApiCmd, _ : (kozo_core::ApiEvent) -> Unit) { () })
+  let app = App::new(worker, origin="https://kozo.example")
+  let t = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  let first = 2000000000000L
+  t.set_wall(first.to_double())
+  app.sync_wake_at.set(first + 60000L)
+  t.frames(20, ms=16.0)
+  app.sync_wake_at.set(first + 1500L)
+  t.frames(20, ms=16.0)
+  debug_assert(app.sync.v.now == 0L, "the deadline has not arrived yet")
+  t.frames(90, ms=16.0)
+  debug_assert(app.sync.v.now >= first + 1500L && app.sync_wake_at.untracked() == 0L,
+    "the earlier idle deadline ran and the app consumed it")
+  lg::assert_apple_ui(t, label="kozo_sync_idle_wake")
+  t.dispose()
+}
+
+test "sync transport accepts only live scoped HTTP and event replies" {
+  let r = essay_rig()
+  let transport = Transport::new()
+  let current = signals::ref_new("first-unlock")
+  let frozen = kozo_core::SyncScope::{
+    owner: "https://kozo.example/lin",
+    ws: "local-notes",
+    generation: "first-unlock",
+    server_ws: "ws_notes",
+  }
+  transport.scope_live = fn(candidate) { candidate.generation == current.v }
+  let seen : Array[kozo_core::ApiEvent] = []
+  let emit = fn(e : kozo_core::ApiEvent) { seen.push(e) }
+  transport.handle(kozo_core::ApiCmd::Scoped(frozen, kozo_core::ApiCmd::Subscribe("ws_notes")), emit)
+  transport.handle(kozo_core::ApiCmd::Scoped(frozen, kozo_core::ApiCmd::WorkspaceSync("ws_notes", kozo_core::SyncRpc::Pull, 21, "{}")), emit)
+  transport.poll_answers("[{\"id\":1,\"status\":401,\"unauthenticated\":true}]")
+  debug_assert(seen.length() == 0, "missing scope cannot expire the account")
+
+  let ownership = scope_fields(frozen)
+  transport.poll_answers("[{\"id\":1,\"status\":200,\"body\":\"{}\"," + ownership + "}]")
+  transport.poll_answers("[{\"event\":\"workspace.changed\",\"sse\":\"{}\"," + ownership + "}]")
+  debug_assert(seen.length() == 2, "verified HTTP and notification replies are delivered once")
+  match seen[0] {
+    kozo_core::ApiEvent::WorkspaceSyncReply("ws_notes", kozo_core::SyncRpc::Pull, 21, 200, "{}") => ()
+    _ => debug_assert(false, "sync reply retains the remote request and number")
+  }
+  match seen[1] {
+    kozo_core::ApiEvent::WorkspaceChanged("ws_notes") => ()
+    _ => debug_assert(false, "the core receives the server identity to normalize")
+  }
+  transport.handle(kozo_core::ApiCmd::Scoped(frozen, kozo_core::ApiCmd::WorkspaceSync("ws_notes", kozo_core::SyncRpc::Pull, 22, "{}")), emit)
+  let store_owner = kozo_core::SyncScope::{ ..frozen, ws: "", server_ws: "" }
+  let open = kozo_core::ApiCmd::Local(kozo_core::LocalCmd::Guarded(store_owner, kozo_core::LocalCmd::OpenBook(frozen.owner)))
+  let local_fields = ",\"owner\":\"https://kozo.example/lin\",\"ws\":\"\",\"generation\":\"first-unlock\""
+  transport.handle(open, emit)
+  transport.poll_answers("[{\"store\":3,\"ok\":true}]")
+  debug_assert(seen.length() == 2, "a store reply without its owner and unlock cannot settle a request")
+  transport.poll_answers("[{\"store\":3,\"ok\":true" + local_fields + "}]")
+  match seen[2] {
+    kozo_core::ApiEvent::Local(kozo_core::LocalEvent::Book("https://kozo.example/lin", true, _, _)) => ()
+    _ => debug_assert(false, "the matching local store reply ends the request")
+  }
+  transport.handle(open, emit)
+  current.v = "second-unlock"
+  transport.poll_answers("[{\"id\":2,\"status\":401," + ownership + "},{\"event\":\"workspace.changed\",\"sse\":\"{}\"," + ownership + "}]")
+  transport.poll_answers("[{\"store\":4,\"ok\":true" + local_fields + "}]")
+  debug_assert(seen.length() == 3, "a previous unlock cannot deliver store or network results")
   r.t.dispose()
 }

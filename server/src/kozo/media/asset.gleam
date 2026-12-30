@@ -11,6 +11,7 @@ import gleam/string
 import kozo/doc/path
 import kozo/media/sniff.{type Kind}
 import kozo/storage/port.{type Storage, type StorageError, type WriteHandle}
+import kozo/storage/verified_read
 
 pub type Asset {
   Asset(
@@ -29,6 +30,7 @@ pub type MediaError {
   /// Not one of PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, WebM, MOV.
   Unsupported
   Empty
+  HashMismatch
   TooLarge(limit: Int)
   NotFound
   Storage(StorageError)
@@ -38,7 +40,7 @@ pub type MediaError {
 pub const max_bytes = 2_147_483_648
 
 /// How much of a file is read to learn its kind and size.
-const head_bytes = 262_144
+pub const head_bytes = 262_144
 
 pub fn path_of(hash: String, ext: String) -> String {
   path.assets <> "/" <> string.slice(hash, 0, 2) <> "/" <> hash <> "." <> ext
@@ -53,6 +55,10 @@ pub fn markdown(asset: Asset, alt: String) -> String {
 pub fn is_hash(text: String) -> Bool {
   string.length(text) == 64
   && list.all(string.to_graphemes(text), string.contains("0123456789abcdef", _))
+}
+
+pub fn supported_extension(ext: String) -> Bool {
+  ext != "" && result.is_ok(sniff.of_ext(ext))
 }
 
 fn asset(hash: String, kind: Kind, size: Int, head: BitArray) -> Asset {
@@ -79,6 +85,7 @@ pub opaque type Upload {
     hasher: crypto.Hasher,
     size: Int,
     head: BitArray,
+    audio_header: BitArray,
     kind: Option(Kind),
     max_bytes: Int,
   )
@@ -88,9 +95,16 @@ pub opaque type Upload {
 const sniff_bytes = 4096
 
 pub fn begin(storage: Storage, max_bytes: Int) -> Result(Upload, MediaError) {
+  begin_at(storage, path.assets, max_bytes)
+}
+
+pub fn begin_at(
+  storage: Storage,
+  prefix: String,
+  max_bytes: Int,
+) -> Result(Upload, MediaError) {
   use handle <- result.map(
-    // Beside where it will land, so that committing is a rename.
-    storage.open_temp_write(path.assets) |> result.map_error(Storage),
+    storage.open_temp_write(prefix) |> result.map_error(Storage),
   )
   Upload(
     storage:,
@@ -98,6 +112,7 @@ pub fn begin(storage: Storage, max_bytes: Int) -> Result(Upload, MediaError) {
     hasher: crypto.new_hasher(crypto.Sha256),
     size: 0,
     head: <<>>,
+    audio_header: <<>>,
     kind: None,
     max_bytes:,
   )
@@ -117,10 +132,22 @@ pub fn feed(upload: Upload, chunk: BitArray) -> Result(Upload, MediaError) {
     }
     False -> upload.head
   }
-  let kind = case upload.kind, bit_array.byte_size(head) >= sniff_bytes {
+  let tagged_audio_at = sniff.mp3_offset(head)
+  let audio_header = case tagged_audio_at, upload.kind {
+    Ok(at), None -> capture_header(at, chunk, upload.size, upload.audio_header)
+    _, _ -> upload.audio_header
+  }
+  let kind = case upload.kind, tagged_audio_at {
     Some(kind), _ -> Ok(Some(kind))
-    None, True -> sniff.sniff(head) |> result.map(Some)
-    None, False -> Ok(None)
+    None, Ok(at) if size < at + 4 -> Ok(None)
+    None, Ok(_) ->
+      case sniff.mp3_frame(audio_header) {
+        True -> Ok(Some(sniff.Mp3))
+        False -> Error(Nil)
+      }
+    None, Error(_) if size >= sniff_bytes ->
+      sniff.sniff(head) |> result.map(Some)
+    None, Error(_) -> Ok(None)
   }
   let failed = fn(error) {
     upload.handle.abort()
@@ -139,6 +166,7 @@ pub fn feed(upload: Upload, chunk: BitArray) -> Result(Upload, MediaError) {
               hasher: crypto.hash_chunk(upload.hasher, chunk),
               size:,
               head:,
+              audio_header:,
               kind:,
             ),
           )
@@ -146,9 +174,47 @@ pub fn feed(upload: Upload, chunk: BitArray) -> Result(Upload, MediaError) {
   }
 }
 
+fn capture_header(
+  at: Int,
+  chunk: BitArray,
+  offset: Int,
+  previous: BitArray,
+) -> BitArray {
+  // Previous short transport reads may have split the frame's four bytes.
+  let first = int.max(at, offset)
+  let last = int.min(at + 4, offset + bit_array.byte_size(chunk))
+  case last > first {
+    True -> {
+      let assert Ok(bytes) =
+        bit_array.slice(chunk, first - offset, last - first)
+      <<previous:bits, bytes:bits>>
+    }
+    False -> previous
+  }
+}
+
 /// Move the upload to `assets/<h0..2>/<sha256>.<ext>`, the extension being
 /// what the content is.  Bytes that are already stored are left as they are.
 pub fn finish(upload: Upload) -> Result(Asset, MediaError) {
+  commit_upload(upload, None, path_of, False)
+}
+
+/// Commit a verified asset to a caller-selected content address. The caller
+/// owns the authorization of that address; it need not be a public asset path.
+pub fn finish_as(
+  upload: Upload,
+  expected_hash: Option(String),
+  destination: fn(String, String) -> String,
+) -> Result(Asset, MediaError) {
+  commit_upload(upload, expected_hash, destination, True)
+}
+
+fn commit_upload(
+  upload: Upload,
+  expected_hash: Option(String),
+  destination: fn(String, String) -> String,
+  verify_existing: Bool,
+) -> Result(Asset, MediaError) {
   let failed = fn(error) {
     upload.handle.abort()
     Error(error)
@@ -165,20 +231,47 @@ pub fn finish(upload: Upload) -> Result(Asset, MediaError) {
         crypto.digest(upload.hasher)
         |> bit_array.base16_encode
         |> string.lowercase
-      let found = asset(hash, kind, upload.size, upload.head)
-      let at = path_of(hash, found.ext)
-      case upload.storage.stat(at) {
-        Ok(port.Stat(size:, ..)) if size == found.size -> {
-          upload.handle.abort()
-          Ok(found)
+      case expected_hash {
+        Some(expected) if expected != hash -> failed(HashMismatch)
+        _ -> {
+          let found = asset(hash, kind, upload.size, upload.head)
+          let at = destination(hash, found.ext)
+          case upload.storage.stat(at) {
+            Ok(port.Stat(is_dir: False, size:, ..)) if size == found.size -> {
+              upload.handle.abort()
+              case verify_existing {
+                False -> Ok(found)
+                True ->
+                  verify(upload.storage, at, found.size, hash)
+                  |> result.replace(found)
+              }
+            }
+            Ok(_) if verify_existing -> failed(HashMismatch)
+            Error(port.NotFound) | Ok(_) ->
+              upload.handle.commit(at)
+              |> result.map_error(Storage)
+              |> result.replace(found)
+            Error(error) -> failed(Storage(error))
+          }
         }
-        _ ->
-          // `commit` creates the directory and ends the handle either way.
-          upload.handle.commit(at)
-          |> result.map_error(Storage)
-          |> result.replace(found)
       }
     }
+  }
+}
+
+/// Compare the exact bytes at an immutable address, in bounded reads.
+pub fn verify(
+  storage: Storage,
+  at: String,
+  size: Int,
+  hash: String,
+) -> Result(Nil, MediaError) {
+  use actual <- result.try(
+    verified_read.digest(storage, at, size) |> result.map_error(missing),
+  )
+  case actual == hash {
+    True -> Ok(Nil)
+    False -> Error(HashMismatch)
   }
 }
 
@@ -228,9 +321,17 @@ pub fn describe(
   hash: String,
   ext: String,
 ) -> Result(Asset, MediaError) {
+  describe_at(storage, path_of(hash, ext), hash, ext)
+}
+
+pub fn describe_at(
+  storage: Storage,
+  at: String,
+  hash: String,
+  ext: String,
+) -> Result(Asset, MediaError) {
   use <- guard(is_hash(hash))
   use kind <- result.try(sniff.of_ext(ext) |> result.replace_error(NotFound))
-  let at = path_of(hash, ext)
   use stat <- result.try(storage.stat(at) |> result.map_error(missing))
   use head <- result.map(
     storage.read_range(at, 0, int.min(head_bytes, stat.size))
@@ -258,6 +359,31 @@ pub type Body {
   /// A whole stored file, too large to hold: whoever sends it calls
   /// `read(offset, length)` piece by piece.
   Stored(read: fn(Int, Int) -> Result(BitArray, StorageError), size: Int)
+}
+
+/// Recheck the authorization of this fixed source before every storage
+/// piece. The transport may send that piece in smaller frames.
+pub fn guard_read(
+  read: fn(Int, Int) -> Result(BitArray, error),
+  authorize: fn() -> Result(Nil, error),
+) -> fn(Int, Int) -> Result(BitArray, error) {
+  fn(offset, length) {
+    use _ <- result.try(authorize())
+    read(offset, length)
+  }
+}
+
+/// Attach continuing authorization to an already authorized reply. Once
+/// a stream has started any error closes it with the remaining bytes unsent.
+pub fn with_authorized_read(
+  reply: Reply,
+  authorize: fn() -> Result(Nil, StorageError),
+) -> Reply {
+  case reply.body {
+    Stored(read:, size:) ->
+      Reply(..reply, body: Stored(guard_read(read, authorize), size))
+    Bytes(_) -> reply
+  }
 }
 
 /// The most one answer holds in memory.  A player asking for `bytes=0-` gets
@@ -330,8 +456,44 @@ pub fn serve(
   range range: Option(String),
   if_none_match if_none_match: Option(String),
 ) -> Reply {
-  let at = path_of(hash, ext)
+  serve_file(
+    storage,
+    path_of(hash, ext),
+    hash,
+    ext,
+    range,
+    if_none_match,
+    False,
+  )
+}
+
+/// Stream an already authorized media address in the published workspace
+/// view. Shared HTTP caches must never stand in for a fresh authorization.
+pub fn serve_published(
+  storage: Storage,
+  at: String,
+  hash: String,
+  ext: String,
+  range: Option(String),
+  if_none_match: Option(String),
+) -> Reply {
+  serve_file(storage, at, hash, ext, range, if_none_match, True)
+}
+
+fn serve_file(
+  storage: Storage,
+  at: String,
+  hash: String,
+  ext: String,
+  range: Option(String),
+  if_none_match: Option(String),
+  published: Bool,
+) -> Reply {
   let kind = sniff.of_ext(ext)
+  let cache = case published {
+    True -> "no-store"
+    False -> "public, max-age=31536000, immutable"
+  }
   case is_hash(hash), storage.stat(at) {
     True, Ok(port.Stat(is_dir: False, size:, ..)) -> {
       let etag = "\"" <> hash <> "\""
@@ -343,7 +505,7 @@ pub fn serve(
           #("content-type", content_type),
           #("accept-ranges", "bytes"),
           #("etag", etag),
-          #("cache-control", "public, max-age=31536000, immutable"),
+          #("cache-control", cache),
           #("x-content-type-options", "nosniff"),
         ]
         |> list.append(case kind {
@@ -365,15 +527,8 @@ pub fn serve(
       let wanted = option.map(range, parse_range) |> option.unwrap(Whole)
       case has_it, wanted, resolve_range(wanted, size) {
         True, _, _ -> Reply(304, headers, Bytes(<<>>))
-        False, Whole, _ if size > max_range_bytes ->
-          Reply(
-            200,
-            headers,
-            Stored(
-              fn(offset, length) { storage.read_range(at, offset, length) },
-              size,
-            ),
-          )
+        False, Whole, _ if published || size > max_range_bytes ->
+          stream(storage, at, 0, size, 200, headers)
         False, Whole, _ -> body(storage.read_all(at), 200, headers)
         False, _, Error(_) ->
           Reply(
@@ -381,8 +536,8 @@ pub fn serve(
             [#("content-range", "bytes */" <> int.to_string(size)), ..headers],
             Bytes(<<>>),
           )
-        False, _, Ok(#(first, length)) ->
-          body(storage.read_range(at, first, length), 206, [
+        False, _, Ok(#(first, length)) -> {
+          let headers = [
             #(
               "content-range",
               "bytes "
@@ -393,11 +548,47 @@ pub fn serve(
                 <> int.to_string(size),
             ),
             ..headers
-          ])
+          ]
+          case published {
+            True -> stream(storage, at, first, length, 206, headers)
+            False -> body(storage.read_range(at, first, length), 206, headers)
+          }
+        }
       }
     }
+    True, Error(error) if published && error != port.NotFound ->
+      body(Error(error), 502, [])
     _, _ -> not_found()
   }
+}
+
+fn stream(
+  storage: Storage,
+  at: String,
+  start: Int,
+  size: Int,
+  status: Int,
+  headers: List(#(String, String)),
+) -> Reply {
+  Reply(
+    status,
+    headers,
+    Stored(
+      fn(offset, length) {
+        let requested = int.min(length, size - offset)
+        use bytes <- result.try(storage.read_range(
+          at,
+          start + offset,
+          requested,
+        ))
+        case bit_array.byte_size(bytes) == requested {
+          True -> Ok(bytes)
+          False -> Error(port.IoError("short media response"))
+        }
+      },
+      size,
+    ),
+  )
 }
 
 fn body(

@@ -18,6 +18,7 @@ import kozo/auth/problem
 import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/signing
+import kozo/auth/tokens
 import kozo/auth/users
 import kozo/http/router
 import kozo/http/transport
@@ -828,4 +829,34 @@ pub fn github_allowlist_denies_unlisted_and_fail_closed_test() {
   // Fail-closed: non-empty blank/invalid allowlist denies everyone.
   assert_denied(" , ")
   assert_denied("id:abc, id:0, id:-1, id:+1")
+}
+
+pub fn token_issuance_replay_returns_only_the_original_metadata_test() {
+  let services = support.services()
+  let owner = support.sign_in(services, 1, "lin")
+  let ctx = support.ctx(services, owner)
+  let assert Ok(issued) =
+    tokens.create_once(ctx, "fixture", [model.ScopeRead], None, "request1")
+  let assert Error(problem.Conflict(_)) =
+    tokens.create_once(ctx, "fixture", [model.ScopeRead], None, "request1")
+  assert tokens.status(ctx, "request1") == Ok(issued.token)
+  let assert Error(problem.Conflict(_)) =
+    tokens.create_once(ctx, "different", [model.ScopeRead], None, "request1")
+  let other = support.sign_in(services, 2, "kai")
+  let assert Error(problem.Missing(_)) =
+    tokens.status(support.ctx(services, other), "request1")
+  let assert Ok(Nil) = tokens.revoke(ctx, issued.token.id)
+  let assert Ok(revoked) = tokens.status(ctx, "request1")
+  assert revoked.revoked
+  let assert Error(problem.Unauthenticated(_)) =
+    tokens.authenticate_current(ctx, issued.secret)
+}
+
+pub fn a_logged_out_family_fails_revalidation_on_existing_context_test() {
+  let services = support.services()
+  let owner = support.sign_in(services, 1, "lin")
+  let ctx = support.ctx(services, owner)
+  assert context.revalidate(ctx) == Ok(Nil)
+  let assert Ok(Some(_)) = session.sign_out(services.control, owner.refresh)
+  let assert Error(problem.Unauthenticated(_)) = context.revalidate(ctx)
 }

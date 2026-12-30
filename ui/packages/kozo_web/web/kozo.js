@@ -17,12 +17,14 @@
   let refreshing = null;
   const refresh = () => {
     if (!refreshing) {
-      refreshing = fetch('/auth/refresh', { method: 'POST', credentials: 'same-origin' })
-        .then((r) => (r.ok || r.status === 409 ? 'renewed' : r.status === 401 || r.status === 403 ? 'ended' : 'offline'), () => 'offline')
-        .then((how) => {
-          if (how === 'ended') answer({ unauthenticated: true });
-          return how;
-        })
+      refreshing = accountEpoch().then(async (epoch) => {
+        const r = await fetch('/auth/refresh', { method: 'POST', credentials: 'same-origin' });
+        if (r.ok || r.status === 409) return 'renewed';
+        if (r.status !== 401 && r.status !== 403) return 'offline';
+        const ended = await setAccount('', true, undefined, epoch).catch((error) => error.message !== 'account_changed');
+        if (!ended) return 'offline';
+        return 'ended';
+      }).catch(() => 'offline')
         .finally(() => { setTimeout(() => { refreshing = null; }, 0); });
     }
     return refreshing;
@@ -33,16 +35,22 @@
   const timed = (path, init) => {
     if (typeof AbortController !== 'function') return fetch(path, { credentials: 'same-origin', ...init });
     const stop = new AbortController();
+    const signal = init.signal ? AbortSignal.any([init.signal, stop.signal]) : stop.signal;
+    signal.throwIfAborted();
     const late = setTimeout(() => stop.abort(), patience(init.method || 'GET', path));
-    return fetch(path, { credentials: 'same-origin', ...init, signal: stop.signal }).finally(() => clearTimeout(late));
+    return fetch(path, { credentials: 'same-origin', ...init, signal }).finally(() => clearTimeout(late));
   };
   // fetch, renewing the session once on a 401 (never for /auth/* itself).
-  const authed = async (path, init, send = timed) => {
+  const authed = async (path, init, send = timed, scope) => {
     const r = await send(path, init);
     if (r.status !== 401 || path.startsWith('/auth/')) return r;
+    const expired = scope ? await r.text() : '';
     const how = await refresh();
     if (how === 'offline') throw new Error('the session could not be renewed');
-    return how === 'renewed' ? send(path, init) : r;
+    if (how === 'renewed') return send(path, init);
+    if (scope) throw Object.assign(new Error('reauthentication_required'), { status: 401, body: expired });
+    answer({ unauthenticated: true });
+    return r;
   };
 
   // --- requests -----------------------------------------------------------------------------------------
@@ -53,27 +61,53 @@
   const keepalive = (method, body) =>
     leaving && method !== 'GET' && new TextEncoder().encode(body || '').length < 60000;
   const offline = (e) => JSON.stringify({ code: 'offline', message: `Offline: ${e && e.message || e}` });
-  const request = ({ id, method, path, body, save }) => {
-    authed(path, {
-      method,
-      headers: body ? { 'content-type': 'application/json' } : {},
-      body: body || undefined,
-      keepalive: keepalive(method, body),
-    }).then(async (r) => {
-      const text = await r.text();
-      // An export (`export.doc`) answers { name, content_type, data_base64 }: saved here, and only
-      // its name goes on to the program.
-      if (save && r.ok) {
-        try {
-          const file = JSON.parse(text);
-          saveFile(file.name, file.content_type, file.data_base64);
-          return answer({ id, status: r.status, body: JSON.stringify({ name: file.name }) });
-        } catch (e) {
-          return answer({ id, status: 0, body: JSON.stringify({ code: 'bad_export', message: `The export could not be saved: ${e && e.message || e}` }) });
-        }
+  const request = async (input) => {
+    const { id, method, path, body, save, owner, ws, generation, server_ws } = input;
+    const scope = owner ? { owner, ws, generation, server_ws } : {};
+    try {
+      const auth = path === '/api/v1/auth/me' || path === '/auth/password' || path === '/auth/logout';
+      const epoch = auth ? await accountEpoch() : undefined;
+      if (path === '/auth/logout') {
+        const result = await updateLogout(epoch);
+        if (result === 'account_changed') return answer({ id, status: 409, body: JSON.stringify({ code: result }) });
       }
-      answer({ id, status: r.status, body: text });
-    }, (e) => answer({ id, status: 0, body: offline(e) }));
+      const sync = ['/api/v1/sync/workspaces', '/api/v1/sync/tokens'].includes(path) ||
+        /^\/api\/v1\/workspaces\/[^/]+\/(sync|stages)(\/|$)/.test(path);
+      if (sync && !owner) throw new Error('locked');
+      const send = async (c, signal) => {
+        const init = {
+          method, signal,
+          headers: body ? { 'content-type': 'application/json' } : {},
+          body: body || undefined,
+          keepalive: !owner && keepalive(method, body),
+        };
+        const r = c ? await guardedFetch(c, path, init, timed) : await authed(path, init);
+        const text = await r.text();
+        if (!c && r.ok && (path === '/api/v1/auth/me' || path === '/auth/password')) {
+          const user = JSON.parse(text).user?.id;
+          if (user) await setAccount(user, false, undefined, epoch).catch((error) => {
+            if (error.message === 'account_changed') throw error;
+          });
+        }
+        if (save && r.ok) {
+          try {
+            const file = JSON.parse(text);
+            saveFile(file.name, file.content_type, file.data_base64);
+            return { status: r.status, body: JSON.stringify({ name: file.name }) };
+          } catch (error) {
+            return { status: 0, body: JSON.stringify({ code: 'bad_export', message: error.message }) };
+          }
+        }
+        return { status: r.status, body: text };
+      };
+      const result = owner ? await withScope(input, send) : await send();
+      answer({ id, ...scope, ...result });
+    } catch (error) {
+      const changed = error.message === 'account_changed';
+      const status = error.status || (changed ? 409 : 0);
+      const body = error.body || (changed ? JSON.stringify({ code: 'account_changed' }) : offline(error));
+      answer({ id, ...scope, status, body });
+    }
   };
 
   // --- signing in: to the provider's login_url, back to this page (with its invite, if any) ------------------
@@ -144,6 +178,7 @@
   let events = null;
   let following = '';
   const subscribe = (ws) => {
+    if (ws.startsWith('{')) return subscribeScoped(JSON.parse(ws));
     following = ws;
     if (events) events.close();
     events = null;
@@ -171,17 +206,84 @@
           if (events !== source) return;
           if (how === 'renewed') { subscribe(ws); answer({ host: 'resumed', value: '' }); }
           if (how === 'offline') again(Math.min(ms * 2, 30000));
+          if (how === 'ended') answer({ unauthenticated: true });
         });
       }, ms);
       again(1000);
     };
   };
 
+  // EventSource cannot attach the expected-account header. A scoped stream
+  // uses fetch and stays under the same abort and authorization as other RPCs.
+  const subscribeScoped = (scope) => {
+    events?.close();
+    following = '';
+    const { owner, ws, generation, server_ws } = scope;
+    if (!server_ws) { events = null; return; }
+    const stop = new AbortController();
+    let reopen, opened = false, delay = 1000;
+    const source = { close() { stop.abort(); clearTimeout(reopen); } };
+    events = source;
+    const run = async () => {
+      let retry = true;
+      try {
+        await withScope(scope, async (c, signal) => {
+          const request = '/api/v1/workspaces/' + D.encode(server_ws) + '/events';
+          const r = await guardedFetch(c, request, { method: 'GET', signal: AbortSignal.any([signal, stop.signal]) });
+          if (!r.ok || !r.body || !r.headers.get('content-type')?.startsWith('text/event-stream')) {
+            retry = r.status >= 500;
+            return;
+          }
+          delay = 1000;
+          if (opened) answer({ host: 'resumed', value: '', ...scope });
+          opened = true;
+          const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+          let text = '', event = '', data = [];
+          try {
+            for (;;) {
+              const part = await reader.read();
+              if (part.done) break;
+              text += part.value;
+              for (let end; (end = text.indexOf('\n')) !== -1;) {
+                const line = text.slice(0, end).replace(/\r$/, '');
+                text = text.slice(end + 1);
+                if (!line) {
+                  if (event && data.length) {
+                    await verify(c);
+                    signal.throwIfAborted();
+                    stop.signal.throwIfAborted();
+                    answer({ sse: data.join('\n'), event, owner, ws, generation, server_ws });
+                  }
+                  event = '';
+                  data = [];
+                } else if (line.startsWith('event:')) {
+                  event = line.slice(6).replace(/^ /, '');
+                } else if (line.startsWith('data:')) {
+                  data.push(line.slice(5).replace(/^ /, ''));
+                }
+              }
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+          }
+        });
+      } catch (error) {
+        if (error.message === 'locked' || error.name === 'AbortError' || error.status === 401) retry = false;
+      }
+      if (retry && events === source && !stop.signal.aborted) {
+        reopen = setTimeout(run, delay);
+        delay = Math.min(delay * 2, 30000);
+      }
+    };
+    run();
+  };
+
   // --- files: picked or dropped go straight to the server (their bytes never enter the program) -------------
   // Media: `PUT …/assets` of the raw bytes (streamed by the server, answered 201 with the asset). Markdown and ZIP:
   // `import.markdown` { name, content } and `import.zip` { data_base64 }, as ops.gleam declares them.
   let workspace = '';
-  const isMedia = (f) => /^(image|video)\//.test(f.type) || /\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm)$/i.test(f.name);
+  let pickContext = null;
+  const isMedia = (f) => /^(image|video)\//.test(f.type) || /\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm|mp3|m4a)$/i.test(f.name);
   const isZip = (f) => /\.zip$/i.test(f.name);
   const isMarkdown = (f) => /\.(md|markdown)$/i.test(f.name);
   const base64Of = async (f) => {
@@ -215,7 +317,27 @@
       answer({ [kind]: f.name, ws, uid, target_path: targetPath, status: 0, body: offline(e) });
     }
   };
+  const picked = async (file, context) => {
+    const kind = isMedia(file) ? 'asset' : isZip(file) ? 'zip' : isMarkdown(file) ? 'markdown' : '';
+    if (!kind) return;
+    try {
+      answer({ host: 'picked', value: JSON.stringify(await files.pick(file, context, kind)) });
+    } catch (error) {
+      answer({ host: 'picked', value: JSON.stringify({ ...context, name: file.name, kind, error: error.message }) });
+    }
+  };
+  const pickLocal = (arg, onlyImport = false) => {
+    const context = JSON.parse(arg);
+    if (!context.local) return;
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = !context.restore;
+    input.accept = context.restore ? '.zip' : onlyImport ? '.md,.markdown,.zip' : 'image/*,video/*,.mp3,.m4a,.md,.markdown,.zip';
+    input.onchange = () => { for (const file of input.files || []) picked(file, context); };
+    input.click();
+  };
   const pick = (arg) => {
+    if (arg.startsWith('{')) return pickLocal(arg);
     const parts = String(arg || '').split('\n');
     const pickWs = parts[0] || workspace;
     const pickUid = parts.length > 1 ? (parseInt(parts[1], 10) || 0) : 0;
@@ -223,11 +345,12 @@
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
-    input.accept = 'image/*,video/*,.md,.markdown,.zip';
+    input.accept = 'image/*,video/*,.mp3,.m4a,.md,.markdown,.zip';
     input.onchange = () => { for (const f of input.files || []) send(f, pickWs, pickUid, ''); };
     input.click();
   };
   const pickImport = (arg) => {
+    if (arg.startsWith('{')) return pickLocal(arg, true);
     const pickWs = String(arg || '').trim() || workspace;
     if (pickWs) workspace = pickWs;
     const input = document.createElement('input');
@@ -242,7 +365,10 @@
     e.preventDefault();
     const dropWs = currentRoute.ws || workspace;
     const dropDoc = currentRoute.doc || '';
-    for (const f of (e.dataTransfer && e.dataTransfer.files) || []) send(f, dropWs, 0, dropDoc);
+    for (const f of (e.dataTransfer && e.dataTransfer.files) || []) {
+      if (pickContext?.local) picked(f, pickContext);
+      else send(f, dropWs, 0, dropDoc);
+    }
   });
 
   const saveFile = (name, type, data) => {
@@ -259,153 +385,549 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  // --- the device's store (kozo_core's local.pion has the protocol and what is in the records) ----------------
-  // IndexedDB `kozo_offline_v1`: `docs` (documents as they are here, unsent words among them), `folders` (listings),
-  // `session` (who was last signed in), `meta` (the count every write takes its `seq` from). Best effort: where it is
-  // not there, full or broken, everything is answered `ok: false`, nothing throws, and the program goes on from memory.
-  //
-  // Two pages of one browser never write over each other's unsent words: a commit reads what is there in the same
-  // transaction, and is refused whole (`clash`, with the records) when another page has written unsent words since.
-  // What is written is told to the other pages (BroadcastChannel).
-  const page = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  // --- the device's store (kozo_core/local.pion owns the record encoding) ---
+  const D = KozoDisk;
+  const { asked, transact } = D;
+  const page = typeof crypto !== 'undefined' ? crypto.randomUUID() : Math.random().toString(36).slice(2);
+  const originKey = D.encode(location.origin);
+  const ownerOf = (user) => originKey + '/' + D.encode(user);
+  const guestOwner = ownerOf('local');
+  const guestVersion = (ws) => D.workspaceVersion(guestOwner, ws);
+  const scopeOf = (key) => {
+    const [origin, user, ws] = key.split('/');
+    return { owner: origin + '/' + user, ws: decodeURIComponent(ws || '') };
+  };
+  const record = (d) => ({ key: d.key, seq: d.seq, dirty: d.dirty, updated: d.updated, head: d.head, body: d.body || '' });
   const DOCS_MOST = 500;
-  const asked = (r) => new Promise((done, failed) => { r.onsuccess = () => done(r.result); r.onerror = () => failed(r.error); });
-  let opening = null;
-  const database = () => {
-    if (!opening) {
-      opening = new Promise((done, failed) => {
-        const r = indexedDB.open('kozo_offline_v1', 1);
-        const late = setTimeout(() => failed(new Error('the store did not open')), 3000);
-        r.onupgradeneeded = () => {
-          for (const name of ['docs', 'folders', 'session', 'meta']) r.result.createObjectStore(name, { keyPath: 'key' });
-        };
-        r.onerror = () => { clearTimeout(late); failed(r.error || new Error('the store did not open')); };
-        r.onsuccess = () => {
-          clearTimeout(late);
-          const db = r.result;
-          // Gone under us (cleared by the person, another version): opened anew by the next that needs it.
-          db.onclose = () => { opening = null; };
-          db.onversionchange = () => { db.close(); opening = null; };
-          done(db);
-        };
-      });
-      opening.catch(() => { opening = null; });
-    }
-    return opening;
+  let unlocked;
+  const running = new Set();
+  const abortIn = (owner, ws) => {
+    for (const stop of running) if (stop.owner === owner && (!ws || stop.ws === ws)) stop.abort();
   };
-  // `work(store of each name)` in one transaction: all of it or nothing; done once it is on the device.
-  const transact = async (names, mode, work, durability) => {
-    const run = (db) => new Promise((done, failed) => {
-      const tx = db.transaction(names, mode, durability ? { durability } : undefined);
-      let out;
-      let why = null;
-      tx.oncomplete = () => done(out);
-      tx.onabort = () => failed(why || tx.error || new Error('the store gave up'));
-      work(...names.map((n) => tx.objectStore(n))).then((v) => { out = v; }, (e) => {
-        why = e;
-        try { tx.abort(); } catch (_) { failed(e); }
-      });
-    });
-    const db = await database();
-    try {
-      return await run(db);
-    } catch (e) {
-      // A connection the browser closed: once more on a new one.
-      if (!e || e.name !== 'InvalidStateError') throw e;
-      opening = null;
-      return run(await database());
-    }
+  const grant = (c) => {
+    if (!unlocked || c.owner !== unlocked.owner || (c.generation && c.generation !== unlocked.generation)) throw new Error('locked');
+    return { ...c, page, generation: unlocked.generation };
   };
-  const below = (owner) => IDBKeyRange.bound(`${owner}/`, `${owner}0`, false, true); // ('0' is what follows '/')
-  const record = (d) => ({ key: d.key, seq: d.seq, dirty: d.dirty, updated: d.updated, head: d.head, body: d.body });
+  const scopeGuard = (access, c) => D.authorize(access, grant(c));
+  const checkBookOwner = async (access, owner) => {
+    if (D.isLocal(owner)) {
+      if (unlocked?.owner !== owner) throw new Error('locked');
+      return;
+    }
+    const account = await asked(access.get(D.accountKey));
+    if (account && account.owner !== owner) throw new Error('locked');
+  };
+  const verify = (c) => transact(['access'], 'readonly', (access) => scopeGuard(access, c));
+  const notifyWorker = (data) => globalThis.navigator?.serviceWorker?.controller?.postMessage(data);
+  const localLock = (owner, ws) => {
+    abortIn(owner, ws);
+    if (!ws && unlocked?.owner === owner) unlocked = undefined;
+    files.revoke(owner, ws);
+    notifyWorker({ revoke: { owner, ws } });
+  };
+
   let channel = null;
+  const tellPages = (said) => { try { channel?.postMessage(said); } catch (_) { /* notifications are hints */ } };
   try {
     channel = new BroadcastChannel('kozo_offline_v1');
-    channel.onmessage = (m) => { if (m && m.data) answer(m.data); };
-  } catch (_) { /* one page at a time, then */ }
-  const tellPages = (said) => { try { if (channel) channel.postMessage(said); } catch (_) { /* as above */ } };
+    channel.onmessage = ({ data }) => {
+      if (!data) return;
+      if (data.lock) {
+        localLock(data.lock.owner, data.lock.ws);
+        if (data.lock.account && pageOwner === data.lock.owner) answer({ host: 'signed_out', value: '' });
+        return;
+      }
+      if (!data.sync_changed) { answer(data); return; }
+      const { owner, ws, seq } = data.sync_changed;
+      const current = unlocked;
+      if (!current || owner !== current.owner) return;
+      verify({ owner, ws, generation: current.generation }).then(() => {
+        if (unlocked === current) answer({ sync_changed: { owner, ws, seq } });
+      }).catch(() => { /* a later lock can invalidate an earlier wake-up */ });
+    };
+  } catch (_) { /* storage CAS also works without notifications */ }
 
-  const commit = ({ put = [], del = [] }) => transact(['docs', 'meta'], 'readwrite', async (docs, meta) => {
-    const there = await Promise.all(put.map((p) => asked(docs.get(p.key))));
-    const clash = there.filter((r, i) => r && r.dirty && r.by !== page && r.seq !== put[i].seq);
-    if (clash.length) return { clash: clash.map(record) };
-    const gone = await Promise.all(del.map((d) => asked(docs.get(d.key))));
-    const count = await asked(meta.get('seq'));
-    let seq = (count && count.value) || 0;
-    const said = [];
-    const seqs = [];
-    for (const p of put) {
-      const r = { key: p.key, seq: ++seq, dirty: !!p.dirty, updated: p.updated, head: p.head, body: p.body };
-      docs.put({ ...r, by: page });
-      seqs.push(seq);
-      said.push({ stored: r });
-    }
-    del.forEach((d, i) => {
-      const r = gone[i];
-      // (unsent words another page wrote there since stay)
-      if (!r || (r.dirty && r.by !== page && r.seq !== d.seq)) return;
-      docs.delete(d.key);
-      said.push({ unstored: d.key, to: d.to || '', seq: ++seq });
+  const accountEpoch = () => transact(['access'], 'readonly', async (access) =>
+    (await asked(access.get(D.accountKey)))?.epoch || '').catch(() => undefined);
+  let pageOwner = '';
+  const setAccount = async (user, ended, save, epoch, expectedOwner) => {
+    const owner = user ? ownerOf(user) : '';
+    const old = await transact(['access', 'session', 'archives'], 'readwrite', async (access, session, archives) => {
+      const current = await asked(access.get(D.accountKey));
+      if ((epoch !== undefined && (current?.epoch || '') !== epoch) ||
+          (expectedOwner && current?.owner && current.owner !== expectedOwner)) throw new Error('account_changed');
+      const next = ended ? '' : owner;
+      if (!current || current.owner !== next) {
+        if (current?.owner) await D.cleanRecordStages(archives, current.owner, '', () => true);
+        access.put({ key: D.accountKey, owner: next, epoch: crypto.randomUUID() });
+        // The cached account is useful only for the identity just confirmed.
+        if (save === undefined) session.delete(originKey);
+      }
+      if (save !== undefined) {
+        if (save) session.put({ key: originKey, value: save });
+        else session.delete(originKey);
+      }
+      return current?.owner;
     });
-    meta.put({ key: 'seq', value: seq });
-    return { seqs, said };
-  }, put.some((p) => p.dirty) ? 'strict' : undefined);
-  // Documents the server has anyway go, the oldest first, until `most` are left.
-  const evict = (most) => transact(['docs'], 'readwrite', async (docs) => {
-    const clean = (await asked(docs.getAll())).filter((d) => !d.dirty).sort((a, b) => b.updated - a.updated);
-    for (const d of clean.slice(most)) docs.delete(d.key);
+    if (!ended) pageOwner = owner;
+    if (old && (ended || old !== owner)) {
+      localLock(old);
+      tellPages({ lock: { owner: old, account: !ended } });
+    }
+    return true;
+  };
+  const updateLogout = async (epoch) => {
+    try {
+      await setAccount('', true, undefined, epoch, pageOwner);
+    } catch (error) {
+      if (error.message === 'account_changed') return 'account_changed';
+      if (unlocked && !D.isLocal(unlocked.owner)) localLock(unlocked.owner);
+    }
+  };
+  const unlock = async ({ owner, ws, generation: expected }) => {
+    if (ws) {
+      const c = grant({ owner, generation: expected });
+      await transact(['access'], 'readwrite', async (access) => {
+        await D.authorize(access, c);
+        const key = D.workspaceKey(owner, ws);
+        if ((await asked(access.get(key)))?.claimed) throw new Error('guest_already_claimed');
+        access.delete(key);
+      });
+      return { generation: c.generation };
+    }
+    if (!owner.startsWith(originKey + '/') || owner.split('/').length !== 2) throw new Error('locked');
+    const generation = crypto.randomUUID();
+    await transact(['access', 'session'], 'readwrite', async (access, session) => {
+      let account = await asked(access.get(D.accountKey));
+      if (!D.isLocal(owner) && !account) {
+        const saved = JSON.parse((await asked(session.get(originKey)))?.value || '{}');
+        if (saved.user?.id && !saved.ended && !saved.leaving) {
+          account = { key: D.accountKey, owner: ownerOf(saved.user.id), epoch: crypto.randomUUID() };
+          access.put(account);
+        }
+      }
+      if (!D.isLocal(owner) && account?.owner !== owner) throw new Error('locked');
+      access.put({ key: D.windowKey(page), owner, generation, epoch: account?.epoch });
+    });
+    if (unlocked) localLock(unlocked.owner);
+    unlocked = { owner, generation };
+    if (!D.isLocal(owner)) pageOwner = owner;
+    return { generation };
+  };
+  const lock = async ({ owner, ws, generation }) => {
+    const c = grant({ owner, generation });
+    localLock(owner, ws);
+    await transact(['access', 'archives'], 'readwrite', async (access, archives) => {
+      if (ws) {
+        await D.authorize(access, c);
+        const key = D.workspaceKey(owner, ws);
+        if (!await asked(access.get(key))) access.put({ key });
+        await D.revokeMedia(access, (lease) => lease.owner === owner && lease.ws === ws);
+        await D.cleanRecordStages(archives, owner, ws, () => true);
+      } else if ((await asked(access.get(D.windowKey(page))))?.generation === c.generation) {
+        access.delete(D.windowKey(page));
+        await D.revokeMedia(access, (lease) => lease.page === page);
+        await D.cleanRecordStages(archives, owner, '', (stage) => stage.page === page);
+      }
+    });
+    if (ws) tellPages({ lock: { owner, ws } });
+    notifyWorker({ revoke: { owner, ws } });
+  };
+
+  const commit = ({ put = [], del = [], owner, ws, generation, import: staged }) => transact(
+    ['docs', 'heads', 'meta', 'access', 'archives'], 'readwrite', async (docs, heads, meta, access, archives) => {
+      const check = new Set();
+      const keys = new Set();
+      if (generation !== undefined || staged) {
+        if (!owner || !generation) throw new Error('locked');
+        await scopeGuard(access, { owner, ws, generation });
+      }
+      let archive, commitDigest;
+      if (staged) {
+        if (!ws || !staged.manifest?.startsWith('zip:') || !Number.isSafeInteger(staged.parts) ||
+            staged.parts < 0 || !Number.isSafeInteger(staged.workspace_version)) throw new Error('invalid_archive_commit');
+        const key = D.importKey({ owner, ws, manifest: staged.manifest });
+        archive = await asked(archives.get(key));
+        if (archive?.type !== 'import' || archive.workspace_version !== staged.workspace_version ||
+            (archive.parts || 0) !== staged.parts) throw new Error('invalid_archive_commit');
+        if (archive.page && (archive.page !== page || archive.generation !== generation)) throw new Error('locked');
+        commitDigest = window.sha256(JSON.stringify([put, del]));
+        if (archive.completed) {
+          if (archive.commitDigest !== commitDigest) throw new Error('archive_commit_conflict');
+          return { seqs: archive.seqs, said: [], imported: archive.completed };
+        }
+        const current = (await asked(meta.get(D.workspaceVersion(owner, ws))))?.value || 0;
+        if (current !== staged.workspace_version || archive.restore && current !== 0) throw new Error('view_changed');
+      }
+      for (const { key } of [...put, ...del]) {
+        if (generation === undefined && !D.syncKey(key)) continue;
+        if (keys.has(key)) throw new Error('duplicate_record');
+        keys.add(key);
+        const scope = scopeOf(key);
+        if (owner && owner !== scope.owner) throw new Error('locked');
+        if (ws && ws !== scope.ws) throw new Error('locked');
+        if (check.has(scope.ws)) continue;
+        await scopeGuard(access, { ...scope, generation });
+        check.add(scope.ws);
+      }
+      const there = await Promise.all(put.map((p) => asked(heads.get(p.key))));
+      const gone = await Promise.all(del.map((d) => asked(heads.get(d.key))));
+      const stale = (p, r) => D.syncKey(p.key) ? (r?.seq || 0) !== p.seq : r?.dirty && r.by !== page && r.seq !== p.seq;
+      const mismatches = put.filter((p, i) => stale(p, there[i]))
+        .concat(del.filter((d, i) => D.syncKey(d.key) && stale(d, gone[i])));
+      if (mismatches.length) {
+        const clash = await Promise.all(mismatches.map(async (p) => {
+          const row = await asked(docs.get(p.key));
+          return record(row || { key: p.key, seq: 0, head: '', body: '', dirty: false, updated: 0 });
+        }));
+        return { clash };
+      }
+      const count = await asked(meta.get('seq'));
+      let seq = count?.value || 0;
+      const said = [];
+      const changed = new Map();
+      const changedKey = (key, seq) => {
+        const scope = scopeOf(key);
+        changed.set(D.partKey(scope.owner, scope.ws), { sync_changed: { ...scope, seq } });
+      };
+      const seqs = [];
+      const write = (p) => {
+        const r = { key: p.key, seq: ++seq, dirty: !!p.dirty, updated: p.updated, head: p.head, body: p.body, by: page };
+        docs.put(r);
+        heads.put(D.head(r));
+        if (D.syncKey(r.key)) changedKey(r.key, r.seq);
+        else said.push({ stored: record(r) });
+        return seq;
+      };
+      for (let i = 0; i < put.length; i++) {
+        const p = put[i];
+        // Preserve the v1 draft and its merge base when this space first
+        // acquires a strong-sync record.
+        if (D.spaceKey(p.key) && !there[i]) {
+          const prefix = p.key.slice(0, p.key.lastIndexOf('/') + 1);
+          const oldHeads = await asked(heads.getAll(D.below(prefix)));
+          for (const h of oldHeads) {
+            if (!D.syncKey(h.key) && h.dirty) {
+              const original = await asked(docs.get(h.key));
+              archives.put({ key: 'legacy:' + original.key, original });
+            }
+          }
+        }
+        seqs.push(write(p));
+      }
+      let imported, records = 0;
+      if (archive) {
+        for (let part = 0; part < staged.parts; part++) {
+          const row = await asked(archives.get(D.importPart(archive.key, part)));
+          if (!row) throw new Error('missing_archive_part');
+          for (const p of row.records) {
+            if (keys.has(p.key)) throw new Error('duplicate_record');
+            keys.add(p.key);
+            const scope = scopeOf(p.key);
+            if (!D.syncKey(p.key) || scope.owner !== owner || scope.ws !== ws) throw new Error('locked');
+            const past = await asked(heads.get(p.key));
+            if ((past?.seq || 0) !== p.seq) {
+              const now = await asked(docs.get(p.key));
+              throw Object.assign(new Error('view_changed'), { clash: now ? [record(now)] : [] });
+            }
+            write(p);
+            records++;
+          }
+          archives.put({ key: row.key, digest: row.digest });
+        }
+      }
+      del.forEach((d, i) => {
+        const r = gone[i];
+        if (D.syncKey(d.key)) {
+          const tombstone = { key: d.key, seq: ++seq, head: '', body: '', dirty: false, updated: 0, tombstone: true };
+          docs.put(tombstone);
+          heads.put(D.head(tombstone));
+          changedKey(d.key, tombstone.seq);
+        } else if (r && !stale(d, r)) {
+          docs.delete(d.key);
+          heads.delete(d.key);
+          said.push({ unstored: d.key, to: d.to || '', seq: ++seq });
+        }
+      });
+      if (archive) {
+        const workspace_version = changed.get(D.partKey(owner, ws))?.sync_changed.seq || archive.workspace_version;
+        if (!workspace_version) throw new Error('invalid_archive_commit');
+        imported = { manifest: staged.manifest, records, workspace_version };
+        archives.put({ ...archive, commitDigest, seqs, completed: imported });
+        if (archive.page) archives.delete(D.recordStage(archive.key));
+      }
+      for (const { sync_changed: scope } of changed.values()) {
+        meta.put({ key: D.workspaceVersion(scope.owner, scope.ws), value: scope.seq });
+      }
+      meta.put({ key: 'seq', value: seq });
+      return { seqs, said: said.concat([...changed.values()]), imported };
+    });
+  const evict = (most) => transact(['docs', 'heads'], 'readwrite', async (docs, heads) => {
+    const clean = (await asked(heads.getAll())).filter((d) => !D.syncKey(d.key) && !d.dirty).sort((a, b) => b.updated - a.updated);
+    for (const d of clean.slice(most)) { docs.delete(d.key); heads.delete(d.key); }
     return clean.length;
   });
-
+  const guestSpace = (row) => {
+    if (!row?.body || !D.spaceKey(row.key)) return null;
+    const state = JSON.parse(row.body);
+    if (state.server_id !== '' || !state.replica || state.cursor || state.batch_id || state.consumed) return null;
+    return { ws: scopeOf(row.key).ws, name: state.name, seq: row.seq };
+  };
+  const guestScope = (c) => {
+    if (!c.generation || D.isLocal(c.owner)) throw new Error('locked');
+    return grant({ owner: c.owner, generation: c.generation });
+  };
+  const guestList = (input) => {
+    const c = guestScope(input);
+    return transact(['heads', 'meta', 'access'], 'readonly', async (heads, meta, access) => {
+      await D.authorize(access, c);
+      const guests = [];
+      for (const row of await asked(heads.index('owner_spaces').getAll(guestOwner))) {
+        const space = guestSpace(row);
+        if (!space || await asked(access.get(D.workspaceKey(guestOwner, space.ws)))) continue;
+        guests.push({ ...space, seq: (await asked(meta.get(guestVersion(space.ws))))?.value || space.seq });
+      }
+      return { guests };
+    });
+  };
+  const guestClaim = async (input) => {
+    const c = guestScope(input);
+    const { ws, seq } = input;
+    if (typeof ws !== 'string' || !ws || !Number.isSafeInteger(seq) || seq < 1) throw new Error('invalid_guest');
+    const copy = () => transact(['docs', 'heads', 'meta', 'objects', 'archives', 'access'], 'readwrite',
+      async (docs, heads, meta, objects, archives, access) => {
+        await D.authorize(access, c);
+        const flag = D.workspaceKey(guestOwner, ws);
+        const claimed = await asked(access.get(flag));
+        if (claimed?.claimed === c.owner && claimed.seq === seq) return;
+        if (claimed) throw new Error('guest_already_claimed');
+        const segment = '/' + D.encode(ws) + '/';
+        const from = guestOwner + segment;
+        const to = c.owner + segment;
+        const source = guestSpace(await asked(heads.get(from + '%00sync%2Fspace')));
+        const current = (await asked(meta.get(guestVersion(ws))))?.value || source?.seq;
+        if (!source || current !== seq) throw new Error('guest_changed');
+        const sourceArchives = D.partKey(guestOwner, ws) + '/zip:';
+        const targetArchives = D.partKey(c.owner, ws) + '/zip:';
+        if (await asked(heads.getKey(D.below(to))) || await asked(objects.getKey(D.objectRange(c.owner, ws))) ||
+            await asked(archives.getKey(D.below(targetArchives)))) throw new Error('guest_target_exists');
+        await D.applyCursor(docs.openCursor(D.below(from)), (r) => {
+          const copied = { ...r, key: to + r.key.slice(from.length) };
+          docs.put(copied);
+          heads.put(D.head(copied));
+        });
+        // Both private metadata rows can refer to the same immutable bytes.
+        // Existing originals were fully checked and published before linking.
+        await D.applyCursor(objects.openCursor(D.objectRange(guestOwner, ws)), (r) => {
+          objects.put({ ...r, key: D.objectKey(c.owner, ws, r.hash, r.ext) });
+        });
+        await D.applyCursor(archives.openCursor(D.below(sourceArchives)), (r) => {
+          archives.put({ ...r, key: targetArchives + r.key.slice(sourceArchives.length) });
+        });
+        meta.put({ key: D.workspaceVersion(c.owner, ws), value: seq });
+        access.put({ key: flag, claimed: c.owner, seq });
+      });
+    const locks = globalThis.navigator?.locks;
+    if (locks) {
+      // The local writer holds this lock in shared mode while copying a
+      // selected original or import. A crash releases it automatically.
+      await locks.request(D.guestLock(guestOwner, ws), copy);
+    } else {
+      await copy();
+    }
+    localLock(guestOwner, ws);
+    tellPages({ lock: { owner: guestOwner, ws } });
+    return { ws };
+  };
+  const sha256 = async (c) => {
+    const encoder = new TextEncoder();
+    const digest = async (bytes) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+      .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+    if (!Object.hasOwn(c, 'items')) return { sha256: await digest(encoder.encode(c.text)) };
+    if (!Array.isArray(c.items)) throw new Error('invalid_body_page');
+    if (!c.ws) throw new Error('locked');
+    return withScope(c, async (_, signal) => {
+      for (const item of c.items) {
+        signal.throwIfAborted();
+        if (typeof item?.text !== 'string' || /[\uD800-\uDFFF]/u.test(item.text) ||
+            !Number.isSafeInteger(item.size) || item.size < 0 || !/^[a-f0-9]{64}$/.test(item.sha256 || '')) {
+          throw new Error('invalid_body_page');
+        }
+        const bytes = encoder.encode(item.text);
+        if (bytes.length !== item.size) throw new Error('length_mismatch');
+        if (await digest(bytes) !== item.sha256) throw new Error('checksum_mismatch');
+      }
+      return {};
+    });
+  };
   const storeOps = {
-    session: async ({ key }) => ({ value: ((await transact(['session'], 'readonly', (s) => asked(s.get(key)))) || {}).value || '' }),
+    session: async ({ key }) => ({ value: (await transact(['session'], 'readonly', (s) => asked(s.get(key))))?.value || '' }),
     keep_session: async ({ key, value }) => {
-      await transact(['session'], 'readwrite', async (s) => { if (value) s.put({ key, value }); else s.delete(key); });
-      // Signed out here: every page of the browser is.
-      const leaving = !!value && JSON.parse(value).leaving === true;
-      if (!value || leaving) tellPages({ host: 'signed_out', value: leaving ? 'leaving' : '' });
+      const snap = JSON.parse(value || '{}');
+      const ending = !!snap.leaving || !!snap.ended;
+      if (key === originKey && (!value || ending)) {
+        await setAccount(snap.user?.id, true, value, undefined, pageOwner);
+      } else {
+        await transact(['session', 'access'], 'readwrite', async (s, access) => {
+          if (key === originKey && snap.user?.id) {
+            const current = await asked(access.get(D.accountKey));
+            if (current && current.owner !== ownerOf(snap.user.id)) throw new Error('account_changed');
+          }
+          if (value) s.put({ key, value });
+          else s.delete(key);
+        });
+      }
+      if (!value || ending) tellPages({ host: 'signed_out', value: snap.leaving ? 'leaving' : '' });
+    },
+    unlock,
+    lock,
+    guest_list: guestList,
+    guest_claim: guestClaim,
+    uuid: ({ count }) => {
+      if (!Number.isSafeInteger(count) || count < 1 || count > 1024) throw new Error('invalid_count');
+      return { ids: Array.from({ length: count }, () => crypto.randomUUID()) };
     },
     keep_folder: ({ key, value }) => transact(['folders'], 'readwrite', async (s) => { s.put({ key, value }); }),
-    open: async ({ owner }) => {
-      const found = await transact(['docs', 'folders'], 'readonly', async (docs, folders) => {
-        const [d, f] = await Promise.all([asked(docs.getAll(below(owner))), asked(folders.getAll(below(owner)))]);
-        return { docs: d.map((x) => (x.dirty ? record(x) : { ...record(x), body: '' })), folders: f };
+    open: async ({ owner, ws, generation }) => {
+      const found = await transact(['docs', 'heads', 'folders', 'access', 'meta'], 'readonly', async (docs, heads, folders, access, meta) => {
+        await checkBookOwner(access, owner);
+        if (generation !== undefined) await scopeGuard(access, { owner, ws, generation });
+        const range = D.below(owner + '/' + (ws ? D.encode(ws) + '/' : ''));
+        const [d, f] = await Promise.all([asked(heads.getAll(range)), asked(folders.getAll(range))]);
+        const allowed = new Map();
+        const visible = [];
+        for (const row of d) {
+          if (row.tombstone) continue;
+          if (D.syncKey(row.key)) {
+            const scope = scopeOf(row.key);
+            if (!allowed.has(scope.ws)) {
+              const ok = await Promise.resolve().then(() => scopeGuard(access, { ...scope, generation })).then(() => true, () => false);
+              allowed.set(scope.ws, ok);
+            }
+            if (!allowed.get(scope.ws)) continue;
+          }
+          visible.push(record(row.dirty && !D.syncKey(row.key) ? await asked(docs.get(row.key)) : row));
+        }
+        const version = ws ? (await asked(meta.get(D.workspaceVersion(owner, ws))))?.value || 0 : undefined;
+        return { docs: visible, folders: f, workspace_version: version };
       });
-      if (found.docs.length > DOCS_MOST) evict(DOCS_MOST).catch(() => {});
+      if (found.docs.filter((d) => !D.syncKey(d.key)).length > DOCS_MOST) evict(DOCS_MOST).catch(() => {});
       return found;
     },
-    get: async ({ key }) => {
-      const d = await transact(['docs'], 'readonly', (s) => asked(s.get(key)));
+    get: ({ key, owner, ws, generation, seq }) => transact(['docs', 'access'], 'readonly', async (docs, access) => {
+      if (generation !== undefined || D.syncKey(key)) {
+        const scope = scopeOf(key);
+        if ((owner && owner !== scope.owner) || (ws && ws !== scope.ws)) throw new Error('locked');
+        await scopeGuard(access, { ...scope, generation });
+      }
+      await checkBookOwner(access, scopeOf(key).owner);
+      const d = await asked(docs.get(key));
+      if (seq !== undefined && (!d || d.seq !== seq || d.tombstone)) throw new Error('view_changed');
       return { doc: d ? record(d) : null };
-    },
+    }),
     commit: async (c) => {
       let r;
-      try {
-        r = await commit(c);
-      } catch (e) {
-        if (!e || e.name !== 'QuotaExceededError') throw e;
-        // No room: what the server has anyway makes some.
-        const had = await evict(0);
-        if (!had) throw e;
+      try { r = await commit(c); } catch (e) {
+        if (c.import && ['duplicate_record', 'view_changed'].includes(e.message)) {
+          const key = D.importKey({ ...c, manifest: c.import.manifest });
+          await transact(['access', 'archives'], 'readwrite', async (access, archives) => {
+            await scopeGuard(access, c);
+            await D.cleanRecordStages(archives, c.owner, c.ws, (stage) => stage.archive === key && stage.page === page);
+          }).catch(() => {});
+        }
+        if (e.clash?.length) return { ok: false, clash: e.clash };
+        if (c.import || e.name !== 'QuotaExceededError' || [...(c.put || []), ...(c.del || [])].some((d) => D.syncKey(d.key))) throw e;
+        if (!await evict(0)) throw e;
         r = await commit(c);
       }
       if (r.clash) return { ok: false, clash: r.clash };
       for (const s of r.said) tellPages(s);
-      return { seqs: r.seqs };
+      return { seqs: r.seqs, import: r.imported };
     },
-    forget: ({ owner }) => transact(['docs', 'folders'], 'readwrite', async (docs, folders) => {
-      for (const d of await asked(docs.getAll(below(owner)))) if (!d.dirty) docs.delete(d.key);
-      folders.delete(below(owner));
+    forget: ({ owner }) => transact(['docs', 'heads', 'folders'], 'readwrite', async (docs, heads, folders) => {
+      const range = D.below(owner + '/');
+      for (const d of await asked(heads.getAll(range))) {
+        if (!d.dirty && !D.syncKey(d.key)) { docs.delete(d.key); heads.delete(d.key); }
+      }
+      folders.delete(range);
     }),
+    sha256,
+    storage: async ({ persist }) => {
+      const storage = globalThis.navigator?.storage;
+      const persisted = persist ? await storage?.persist() : await storage?.persisted();
+      const { usage = 0, quota = 0 } = await storage?.estimate() || {};
+      return { usage, quota, persisted: Boolean(persisted), shell_ready: shellReady };
+    },
   };
+  const withScope = async (input, work) => {
+    if (!input.generation) throw new Error('locked');
+    const c = grant(input);
+    const stop = Object.assign(new AbortController(), { owner: c.owner, ws: c.ws });
+    running.add(stop);
+    try {
+      await verify(c);
+      stop.signal.throwIfAborted();
+      const result = await work(c, stop.signal);
+      stop.signal.throwIfAborted();
+      await verify(c);
+      return result;
+    } finally {
+      running.delete(stop);
+    }
+  };
+  const guardedFetch = (c, path, init, send = (p, i) => fetch(p, { credentials: 'same-origin', ...i })) => {
+    const target = new URL(path, location.origin);
+    const { pathname } = target;
+    const method = init.method || 'GET';
+    const base = '/api/v1/workspaces/' + D.encode(c.server_ws || '');
+    const accountAction = !c.ws && !c.server_ws && (
+      method === 'GET' && ['/api/v1/auth/me', '/api/v1/auth/providers', '/api/v1/system/health', '/api/v1/workspaces', '/api/v1/tokens', '/api/v1/tokens/status'].includes(pathname) ||
+      method === 'POST' && ['/api/v1/sync/tokens', '/api/v1/invites/accept'].includes(pathname) ||
+      method === 'DELETE' && /^\/api\/v1\/tokens\/[a-zA-Z0-9_-]+$/.test(pathname) && pathname !== '/api/v1/tokens/status'
+    );
+    const createsWorkspace = c.ws && !c.server_ws && method === 'POST' && pathname === '/api/v1/sync/workspaces';
+    const workspaceAction = c.ws && c.server_ws && (pathname === base || pathname.startsWith(base + '/'));
+    if (D.isLocal(c.owner) || !path.startsWith('/api/v1/') || target.origin !== location.origin ||
+        (!accountAction && !createsWorkspace && !workspaceAction)) throw new Error('invalid_source');
+    const headers = { ...init.headers, 'X-Kozo-Expected-User': decodeURIComponent(c.owner.split('/')[1]) };
+    return authed(path, { ...init, headers, cache: 'no-store', redirect: 'error' }, async (p, i) => {
+      await verify(c);
+      i.signal?.throwIfAborted();
+      return send(p, i);
+    }, c);
+  };
+  const worker = (data) => new Promise((resolve, reject) => {
+    const controller = globalThis.navigator?.serviceWorker?.controller;
+    if (!controller) return reject(new Error('worker_unavailable'));
+    const ports = new MessageChannel();
+    const done = (result) => {
+      clearTimeout(timeout);
+      ports.port1.close();
+      if (result?.error) reject(new Error(result.error));
+      else resolve(result);
+    };
+    const timeout = setTimeout(() => done({ error: 'worker_unavailable' }), 5000);
+    ports.port1.onmessage = ({ data }) => done(data);
+    controller.postMessage(data, [ports.port2]);
+  });
+  const files = kozoFiles({ grant, verify, withScope, guardedFetch, worker });
+  if (globalThis.navigator?.locks) files.cleanInterruptedStages().catch(() => {});
+
   const store = async (arg) => {
     let id = 0;
+    let scope = {};
     try {
       const c = JSON.parse(arg);
       id = c.id;
-      answer({ store: id, ok: true, ...(await storeOps[c.op](c)) });
-    } catch (e) {
-      answer({ store: id, ok: false, error: String((e && (e.name || e.message)) || e) });
+      const { owner, ws, generation } = c;
+      if (owner) scope = { owner, ws, generation };
+      const op = storeOps[c.op] || files.ops[c.op];
+      if (!op || !Object.hasOwn(storeOps, c.op) && !Object.hasOwn(files.ops, c.op)) throw new Error('unknown_operation');
+      answer({ store: id, ...scope, ok: true, ...await op(c) });
+    } catch (error) {
+      const code = error.name === 'QuotaExceededError' ? 'quota' : error.name === 'Error' ? error.message : error.name;
+      answer({ store: id, ...scope, ok: false, error: code, ...(error.status ? { status: error.status } : {}),
+        ...(error.missing ? { missing: error.missing } : {}) });
     }
   };
 
@@ -413,17 +935,21 @@
   window.addEventListener('online', () => answer({ host: 'online', value: '' }));
   window.addEventListener('offline', () => answer({ host: 'offline', value: '' }));
 
-  // --- the page itself with no server in reach: sw.js, which keeps the app's own files (never an answer of the API) -
-  if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
-    const keepApp = () => navigator.serviceWorker.register('/sw.js').then(() => navigator.serviceWorker.ready).then((reg) => {
-      const files = performance.getEntriesByType('resource').map((e) => e.name.split('#')[0]);
-      const iconLink = typeof document !== 'undefined' && document.querySelector ? document.querySelector('link[rel="icon"]') : null;
-      if (iconLink && iconLink.href) files.push(iconLink.href.split('#')[0]);
-      else if (typeof location !== 'undefined' && location.origin) files.push(`${location.origin}/favicon.svg`);
-      if (reg.active) reg.active.postMessage({ keep: [...new Set(files)] });
-    }).catch(() => {});
-    // (once the app runs: its files have all been asked for)
-    window.addEventListener('load', () => setTimeout(keepApp, 4000));
+  // --- prepare the complete app build, including every self-hosted font ---
+  let shellReady = false;
+  const build = document.querySelector?.('meta[name="kozo-build"]')?.content;
+  if (build && globalThis.navigator?.serviceWorker) {
+    const service = navigator.serviceWorker;
+    const complete = () => {
+      if (shellReady) return;
+      shellReady = true;
+      answer({ host: 'shell_ready', value: '1' });
+    };
+    const prepare = () => worker({ build }).then(({ ready }) => { if (ready) complete(); }).catch(() => {});
+    service.addEventListener('message', ({ data }) => { if (data?.shell_ready === build) complete(); });
+    service.addEventListener('controllerchange', prepare);
+    window.addEventListener('online', prepare);
+    service.register('/sw.js').then(() => service.ready).then(prepare).catch(() => {});
   }
 
   // --- words only in memory: written as the page is hidden or goes; leaving it while there are any is asked --------
@@ -454,9 +980,13 @@
     tell(name, arg) {
       if (name === 'kozo.request') return request(JSON.parse(arg));
       if (name === 'kozo.store') { store(arg); return; }
-      if (name === 'kozo.subscribe') { workspace = arg; return subscribe(arg); }
+      if (name === 'kozo.subscribe') {
+        workspace = arg.startsWith('{') ? JSON.parse(arg).ws : arg;
+        return subscribe(arg);
+      }
       if (name === 'kozo.pick') return pick(arg);
       if (name === 'kozo.pick_import') return pickImport(arg);
+      if (name === 'kozo.pick_context') { pickContext = arg.startsWith('{') ? JSON.parse(arg) : null; return; }
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken();
       if (name === 'kozo.route') return setRoute(arg);

@@ -212,6 +212,10 @@ fn with_obj(cmd : ApiCmd, v : json::Json, key : String, make : (json::Json) -> A
 
 ///| The events a command's answer (`status`, JSON `body`) brings.
 pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEvent] {
+  match cmd {
+    ApiCmd::Scoped(_, inner) => return decode_answer(inner, status, body)
+    _ => ()
+  }
   // A password is the sign-in itself: its 401 is the password refused, not a session that ended.
   match cmd {
     ApiCmd::PasswordSignIn(_, _) =>
@@ -226,6 +230,15 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     } else {
       [ApiEvent::SignInRefused("Signing in failed (HTTP \{status}).")]
     }
+    _ => ()
+  }
+  match cmd {
+    ApiCmd::AccountCall(request, _, _) =>
+    if status != 401 { return [ApiEvent::AccountReply(request, status, body)] }
+    ApiCmd::PrepareImport(ws, _, request) | ApiCmd::MediaStage(ws, _, request, _) =>
+    if status != 401 { return [ApiEvent::MediaStageReply(ws, request, status, body)] }
+    ApiCmd::WorkspaceSync(ws, rpc, request, _) =>
+    if status != 401 { return [ApiEvent::WorkspaceSyncReply(ws, rpc, request, status, body)] }
     _ => ()
   }
   // Signed out (or the session could not be renewed by the page): the sign-in page, whatever was asked.
@@ -285,6 +298,14 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     }
   }
   match cmd {
+    ApiCmd::SystemHealth =>
+    if s(v, "status") == "ok" { [ApiEvent::ServerHealth(s(v, "version"))] } else { [ApiEvent::Offline(cmd)] }
+    ApiCmd::RebuildIndex(ws) =>
+    match (v.get_i64("docs"), v.get_i64("folders")) {
+      (Some(docs), Some(folders)) if docs >= 0L && folders >= 0L =>
+      [ApiEvent::IndexRebuilt(ws, docs.to_int(), folders.to_int())]
+      _ => [ApiEvent::Offline(cmd)]
+    }
     ApiCmd::Providers => {
       let out : Array[Provider] = []
       for p in items(v, "providers") {
@@ -311,13 +332,40 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     ApiCmd::RevokeToken(id) => [ApiEvent::TokenRevoked(id)]
     ApiCmd::ListWorkspaces => {
       let out : Array[Workspace] = []
+      let events : Array[ApiEvent] = []
       for w in items(v, "workspaces") {
-        out.push(workspace_of(w))
+        let work = workspace_of(w)
+        if work.id != "" {
+          out.push(work)
+          match w.get_str("sync_mode") { Some(mode) if mode != "" => events.push(ApiEvent::WorkspaceMode(work.id, mode)); _ => () }
+        }
       }
-      [ApiEvent::Workspaces(out)]
+      events.push(ApiEvent::Workspaces(out))
+      events
     }
-    ApiCmd::CreateWorkspace(_) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::WorkspaceCreated(workspace_of(w)) })
-    ApiCmd::RenameWorkspace(_, _) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::WorkspaceUpdated(workspace_of(w)) })
+    ApiCmd::CreateWorkspace(_) =>
+    match obj(v, "workspace") {
+      Some(w) =>
+      match w.get_str("sync_mode") {
+        Some(mode) if mode != "" => [ApiEvent::WorkspaceMode(s(w, "id"), mode), ApiEvent::WorkspaceCreated(workspace_of(w))]
+        _ => [ApiEvent::WorkspaceCreated(workspace_of(w))]
+      }
+      None => [ApiEvent::Offline(cmd)]
+    }
+    ApiCmd::CreateSyncWorkspace(_, id) =>
+    with_obj(cmd, v, "workspace", fn(w) { ApiEvent::SyncWorkspaceCreated(id, workspace_of(w), s(w, "sync_mode")) })
+    ApiCmd::GetWorkspace(_) | ApiCmd::RenameWorkspace(_, _) =>
+    match obj(v, "workspace") {
+      Some(w) =>
+      match w.get_str("sync_mode") {
+        Some(mode) if mode != "" => [ApiEvent::WorkspaceMode(s(w, "id"), mode), ApiEvent::WorkspaceUpdated(workspace_of(w))]
+        _ => [ApiEvent::WorkspaceUpdated(workspace_of(w))]
+      }
+      None => [ApiEvent::Offline(cmd)]
+    }
+    ApiCmd::DeleteWorkspace(ws) => [ApiEvent::WorkspaceDeleted(ws)]
+    ApiCmd::UpdateMemberRole(ws, user, _) =>
+    if s(v, "role") != "" { [ApiEvent::MemberRoleUpdated(ws, user, s(v, "role"))] } else { [ApiEvent::Offline(cmd)] }
     ApiCmd::AcceptInvite(_) => with_obj(cmd, v, "workspace", fn(w) { ApiEvent::Joined(workspace_of(w)) })
     ApiCmd::ListMembers(ws) => {
       let out : Array[Member] = []
@@ -414,14 +462,16 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     ApiCmd::Export(_, _, _) => [ApiEvent::Exported(s(v, "name"))]
     ApiCmd::ListShares(ws) => {
       let out : Array[Share] = []
+      let bound : Array[BoundShare] = []
       for sh in items(v, "shares") {
         out.push(share_of(sh))
+        match bound_share_of(sh) { Some(link) => bound.push(link); None => () }
       }
-      [ApiEvent::Shares(ws, out)]
+      if bound.length() > 0 { [ApiEvent::SyncShares(ws, bound)] } else { [ApiEvent::Shares(ws, out)] }
     }
     ApiCmd::CreateShare(ws, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareCreated(ws, share_of(sh)) })
     ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
-    ApiCmd::Subscribe(_) | ApiCmd::Local(_) => []
+    ApiCmd::Subscribe(_) | ApiCmd::Local(_) | ApiCmd::WorkspaceSync(_, _, _, _) | ApiCmd::Scoped(_, _) | ApiCmd::MediaStage(_, _, _, _) | ApiCmd::PrepareImport(_, _, _) | ApiCmd::AccountCall(_, _, _) => []
   }
 }
 

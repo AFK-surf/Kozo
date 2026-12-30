@@ -3,20 +3,27 @@
 
 import gleam/bit_array
 import gleam/dynamic/decode
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/http
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
+import kozo/auth/context
 import kozo/auth/tokens
 import kozo/doc/service
 import kozo/http/mist_adapter
+import kozo/http/router
+import kozo/http/transport
 import kozo/media/zip
 import kozo/media_fixtures as fx
+import kozo/sim
 import kozo/store/model
 import kozo/support
+import kozo/sync/head
 import kozo/workspace/workspace
 import mist
 
@@ -33,10 +40,17 @@ type Api {
 
 fn start() -> Api {
   let #(services, _) = support.with_index(support.services(), "redisearch")
+  start_with(services)
+}
+
+fn start_with(services: context.Services) -> Api {
   let owner = support.ctx(services, support.sign_in(services, 1, "lin"))
   let other = support.ctx(services, support.sign_in(services, 2, "mei"))
   let assert Ok(ws) = workspace.create(owner, "Paper")
-  support.index_now(services, ws.id)
+  case services.index {
+    Some(_) -> support.index_now(services, ws.id)
+    None -> Nil
+  }
   let assert Ok(full) = tokens.create(owner, "agent", model.all_scopes, None)
   let assert Ok(read) = tokens.create(owner, "reader", [model.ScopeRead], None)
   let assert Ok(theirs) = tokens.create(other, "other", model.all_scopes, None)
@@ -56,6 +70,257 @@ fn start() -> Api {
     reader: read.secret,
     outsider: theirs.secret,
   )
+}
+
+pub fn sync_creation_and_legacy_write_preconditions_over_http_test_() {
+  #(
+    atom.create("timeout"),
+    20,
+    sync_creation_and_legacy_write_preconditions_over_http,
+  )
+}
+
+fn sync_creation_and_legacy_write_preconditions_over_http() {
+  let services = support.services()
+  let api = start_with(services)
+  let request = fn(method, path, token, headers, body) {
+    let json_bytes = case method, body {
+      http.Delete, [] -> <<>>
+      _, _ -> <<json.to_string(json.object(body)):utf8>>
+    }
+    let #(status, _, bytes) =
+      http_call(
+        method,
+        api.base <> path,
+        [
+          #("authorization", "Bearer " <> token),
+          #("content-type", "application/json"),
+          ..headers
+        ],
+        json_bytes,
+      )
+    let assert Ok(text) = bit_array.to_string(bytes)
+    #(status, text)
+  }
+  let body = [
+    #("name", json.string("Offline notes")),
+    #("creation_id", json.string("test-create-once")),
+  ]
+  let #(old_status, _) =
+    request(http.Post, "/api/v1/workspaces", api.token, [], [
+      #("sync_mode", json.string("sync_v1")),
+      ..body
+    ])
+  assert old_status == 400
+  let #(mismatch, refused) =
+    request(
+      http.Post,
+      "/api/v1/sync/workspaces",
+      api.token,
+      [
+        #("x-kozo-expected-user", "usr_different_account"),
+      ],
+      body,
+    )
+  assert mismatch == 409
+  assert field(refused, ["code"]) == "account_changed"
+
+  let issuance = [
+    #("name", json.string("Read fixture")),
+    #("scopes", json.array(["read"], json.string)),
+    #("operation_id", json.string("issue-once")),
+  ]
+  let #(status, _) =
+    request(http.Post, "/api/v1/tokens", api.token, [], issuance)
+  assert status == 400
+  let status_path = "/api/v1/tokens/status?operation_id=issue-once"
+  let #(status, _) = request(http.Get, status_path, api.token, [], [])
+  assert status == 404
+  let #(status, issued) =
+    request(http.Post, "/api/v1/sync/tokens", api.token, [], issuance)
+  assert status == 200
+  let #(status, _) =
+    request(http.Post, "/api/v1/sync/tokens", api.token, [], issuance)
+  assert status == 409
+  let #(status, found) = request(http.Get, status_path, api.token, [], [])
+  assert status == 200
+  assert field(found, ["token", "id"]) == field(issued, ["token", "id"])
+  assert result.is_error(json.parse(found, decode.at(["secret"], decode.string)))
+
+  let #(created, first) =
+    request(http.Post, "/api/v1/sync/workspaces", api.token, [], body)
+  assert created == 200
+  assert field(first, ["workspace", "sync_mode"]) == "sync_v1"
+  let ws = field(first, ["workspace", "id"])
+  let #(replayed, second) =
+    request(http.Post, "/api/v1/sync/workspaces", api.token, [], body)
+  assert replayed == 200
+  assert field(second, ["workspace", "id"]) == ws
+  let base = "/api/v1/workspaces/" <> ws
+  let document = [
+    #("path", json.string("A.md")),
+    #("content", json.string("周五出发\r\n")),
+  ]
+  let #(guarded, refused) =
+    request(http.Put, base <> "/doc", api.token, [], document)
+  assert guarded == 428
+  assert field(refused, ["code"]) == "sync_precondition_required"
+  let #(private, refused) =
+    request(http.Put, base <> "/doc", api.outsider, [], document)
+  assert private == 404
+  assert field(refused, ["code"]) == "not_found"
+  let #(ordinary, answer) = call(api, api.token, http.Put, "/doc", document)
+  assert ordinary == 200
+  assert field(answer, ["doc", "content"]) == "周五出发\r\n"
+
+  let #(code, initial) =
+    request(http.Post, base <> "/sync/snapshot", api.token, [], [])
+  assert code == 200
+  let assert Ok(cursor) =
+    json.parse(initial, decode.at(["snapshot"], head.cursor_decoder()))
+  let assert Ok(members) =
+    json.parse(initial, decode.at(["members_rev"], decode.int))
+  let #(status, synced_roster) =
+    request(http.Get, base <> "/members", api.token, [], [])
+  assert status == 200
+  assert json.parse(synced_roster, decode.at(["members_rev"], decode.int))
+    == Ok(members)
+  let #(status, ordinary_roster) =
+    call(api, api.token, http.Get, "/members", [])
+  assert status == 200
+  assert result.is_error(json.parse(
+    ordinary_roster,
+    decode.at(["members_rev"], decode.int),
+  ))
+  let guard =
+    json.object([
+      #("idempotency_key", json.string("create-doc-once")),
+      #("cursor", head.cursor_json(cursor)),
+      #("object_id", json.string("doc_socket_fixture")),
+      #("parent_id", json.null()),
+      #("members_rev", json.int(members)),
+    ])
+  let creation = [#("sync", guard), ..document]
+  let #(status, published) =
+    request(http.Put, base <> "/doc", api.token, [], creation)
+  assert status == 200
+  assert field(published, ["doc", "content"]) == "周五出发\r\n"
+  let #(status, replay) =
+    request(http.Put, base <> "/doc", api.token, [], creation)
+  assert status == 200
+  assert field(replay, ["doc", "rev"]) == field(published, ["doc", "rev"])
+  let #(status, state) =
+    request(http.Post, base <> "/sync/snapshot", api.token, [], [])
+  assert status == 200
+  let document_state = {
+    use url <- decode.field("body", decode.at(["url"], decode.string))
+    use generation <- decode.field("generation", decode.int)
+    use content <- decode.field("content_rev", decode.int)
+    use share <- decode.field("share_rev", decode.int)
+    decode.success(#(url, generation, content, share))
+  }
+  let assert Ok([#(body_url, generation, content_rev, share_rev)]) =
+    json.parse(state, decode.at(["entries"], decode.list(document_state)))
+  let assert Ok(pin) =
+    json.parse(state, decode.at(["snapshot"], head.cursor_decoder()))
+  let operations =
+    json.preprocessed_array([
+      json.preprocessed_array([
+        json.string("test-op"),
+        json.preprocessed_array([]),
+        json.preprocessed_array([
+          json.string("folder.create"),
+          json.string("folder_socket_fixture"),
+          json.preprocessed_array([json.string(""), json.int(0)]),
+          json.string("Offline"),
+          json.preprocessed_array([json.int(members), json.int(0)]),
+        ]),
+      ]),
+      json.preprocessed_array([
+        json.string("test-edit"),
+        json.preprocessed_array([]),
+        json.preprocessed_array([
+          json.string("doc.write"),
+          json.preprocessed_array([
+            json.string("doc_socket_fixture"),
+            json.int(generation),
+          ]),
+          json.int(content_rev),
+          json.preprocessed_array([json.string("inline"), json.string("次日\n")]),
+          json.preprocessed_array([json.int(members), json.int(share_rev)]),
+        ]),
+      ]),
+    ])
+  let lookup = [
+    #("replica_id", json.string("device-test")),
+    #("batch_id", json.int(1)),
+    #("cursor", head.cursor_json(pin)),
+    #(
+      "digest",
+      json.string(service.rev_of(<<json.to_string(operations):utf8>>)),
+    ),
+  ]
+  let #(status, unknown) =
+    request(http.Post, base <> "/sync/status", api.token, [], lookup)
+  assert status == 200
+  assert field(unknown, ["status"]) == "not_found"
+  let #(status, committed) =
+    request(http.Post, base <> "/sync/push", api.token, [], [
+      #("consumed", json.int(0)),
+      #("operations", operations),
+      ..lookup
+    ])
+  assert status == 200
+  assert field(committed, ["status"]) == "committed"
+  let #(status, recovered) =
+    request(http.Post, base <> "/sync/status", api.token, [], lookup)
+  assert status == 200
+  assert recovered == committed
+  let #(status, delta) =
+    request(http.Post, base <> "/sync/pull", api.reader, [], [
+      #("epoch", json.string(pin.epoch)),
+      #("after", json.int(pin.seq)),
+      #("commit_id", json.string(pin.commit_id)),
+    ])
+  assert status == 200
+  let assert Ok(delta_cursor) =
+    json.parse(delta, decode.at(["cursor"], head.cursor_decoder()))
+  let assert Ok(receipt_cursor) =
+    json.parse(
+      committed,
+      decode.at(["receipt", "cursor"], head.cursor_decoder()),
+    )
+  assert delta_cursor == receipt_cursor
+  let #(status, new_document) =
+    request(http.Get, base <> "/doc?path=A.md", api.reader, [], [])
+  assert status == 200
+  assert field(new_document, ["doc", "content"]) == "次日\n"
+  let #(status, _, bytes) =
+    http_call(
+      http.Get,
+      api.base <> body_url,
+      [
+        #("authorization", "Bearer " <> api.reader),
+        #("range", "bytes=0-2"),
+      ],
+      <<>>,
+    )
+  assert status == 206
+  assert bytes == <<"周":utf8>>
+
+  // Pause at the same storage-reader boundary the real transports call.
+  let response =
+    sim.request(http.Get, body_url)
+    |> sim.header("authorization", "Bearer " <> api.reader)
+    |> router.handle(services)
+  assert response.status == 200
+  let assert transport.Pieces(read:, ..) = response.body
+  assert read(0, 3) == Ok(<<"周":utf8>>)
+  let reader_id = model.token_id(service.rev_of(<<api.reader:utf8>>))
+  let #(status, _) =
+    request(http.Delete, "/api/v1/tokens/" <> reader_id, api.token, [], [])
+  assert status == 200
+  assert read(3, 3) == Error(Nil)
 }
 
 @external(erlang, "kozo_media_test_ffi", "http")

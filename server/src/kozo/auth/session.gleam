@@ -2,7 +2,7 @@
 //// long-lived refresh token kept (hashed) in the instance storage.
 ////
 //// - `kozo_access` (15 min): `{uid, sid, exp}` signed by the instance key;
-////   checked without storage IO.
+////   its signature and expiry are checked before revalidating its family.
 //// - `kozo_refresh` (30 days, `Path=/auth`): only its sha256 is stored,
 ////   in `.kozo/sessions/<hash>.json`.  `POST /auth/refresh` rotates it:
 ////   the old one is marked revoked and `replaced_by` the new one.  A
@@ -15,6 +15,7 @@ import gleam/int
 import gleam/json
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/string
 import kozo/auth/signing.{type Keyring}
 import kozo/storage/port.{type StorageError}
 import kozo/store/control.{type Control, Keep, Put}
@@ -69,7 +70,7 @@ fn access_token(
   ring: Keyring,
   user_id: String,
   sid: String,
-  ttl_ms: Int,
+  expires_at: Int,
 ) -> String {
   signing.sign(
     ring,
@@ -78,10 +79,46 @@ fn access_token(
         #("t", json.string("access")),
         #("uid", json.string(user_id)),
         #("sid", json.string(sid)),
-        #("exp", json.int(id.now_ms() + ttl_ms)),
+        #("exp", json.int(expires_at)),
       ]),
     ),
   )
+}
+
+/// The signed session id includes the family and expiry to let an in-flight
+/// operation or SSE stream recheck the credential before another read or
+/// publication. Access cookies issued before this format can refresh.
+pub fn revalidate(
+  c: Control,
+  user_id: String,
+  sid: String,
+) -> Result(Bool, StorageError) {
+  case string.split(sid, ".") {
+    ["fam_" <> _ as family_id, "sid_" <> _, expiry] -> {
+      case int.parse(expiry) {
+        Ok(expiry) -> {
+          case expiry > id.now_ms() {
+            False -> Ok(False)
+            True ->
+              control.read(
+                c,
+                model.family_path(family_id),
+                model.family_decoder(),
+              )
+              |> result.map(fn(found) {
+                case found {
+                  Some(Family(user_id: owner, revoked: False, ..)) ->
+                    owner == user_id
+                  _ -> False
+                }
+              })
+          }
+        }
+        Error(_) -> Ok(False)
+      }
+    }
+    _ -> Ok(False)
+  }
 }
 
 pub type Lifetimes {
@@ -96,10 +133,12 @@ pub fn start(
   ttl: Lifetimes,
 ) -> Result(Pair, StorageError) {
   let family_id = id.new("fam")
-  use _ <- result.try(control.write(
+  use _ <- result.try(control.create(
     c,
     model.family_path(family_id),
-    model.family_to_json(Family(family_id:, user_id:, revoked: False)),
+    model.family_decoder(),
+    model.family_to_json,
+    Family(family_id:, user_id:, revoked: False),
   ))
   issue(c, ring, user_id, family_id, ttl)
 }
@@ -124,15 +163,19 @@ fn issue(
       replaced_by: None,
       rotated_at: 0,
     )
-  use _ <- result.map(control.write(
+  use _ <- result.map(control.create(
     c,
     model.session_path(id.sha256_hex(secret)),
-    model.session_to_json(s),
+    model.session_decoder(),
+    model.session_to_json,
+    s,
   ))
+  let expires_at = now + ttl.access_ms
+  let sid = family_id <> "." <> s.sid <> "." <> int.to_string(expires_at)
   Pair(
-    access: access_token(ring, user_id, s.sid, ttl.access_ms),
+    access: access_token(ring, user_id, sid, expires_at),
     refresh: secret,
-    sid: s.sid,
+    sid:,
   )
 }
 
@@ -185,7 +228,9 @@ pub fn refresh(
               |> result.map_error(StorageFailed),
             )
             case family {
-              Some(Family(revoked: False, ..)) -> {
+              Some(Family(user_id:, revoked: False, ..))
+                if user_id == s.user_id
+              -> {
                 use pair <- result.map(
                   issue(c, ring, s.user_id, s.family_id, ttl)
                   |> result.map_error(StorageFailed),
@@ -211,7 +256,9 @@ pub fn refresh(
   case outcome {
     Ok(Ok(pair)) -> Ok(pair)
     Ok(Error(reused)) -> {
-      let _ = revoke_family(c, reused.family_id)
+      use _ <- result.try(
+        revoke_family(c, reused.family_id) |> result.map_error(StorageFailed),
+      )
       Error(Reused)
     }
     Error(e) -> Error(e)

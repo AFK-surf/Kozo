@@ -7,7 +7,7 @@
 %% with at most `PageCap` keys per page), CopyObject and the four multipart
 %% upload requests, and can fail the next requests with 503 to test retries.
 -module(kozo_s3_loopback).
--export([start/5, stop/1, fail_next/2, stats/1, keys/1]).
+-export([start/5, stop/1, fail_next/2, drop_next_put/1, ignore_conditions/1, stats/1, keys/1]).
 
 -define(TIMEOUT, 30000).
 
@@ -32,7 +32,7 @@ start(Bucket, AccessKey, Secret, Token, PageCap) ->
         Acceptor = spawn_link(fun() -> accept(Listen, St) end),
         ok = gen_tcp:controlling_process(Listen, Acceptor),
         receive
-            {stop, From} -> exit(Acceptor, kill), gen_tcp:close(Listen), From ! stopped
+            {stop, From} -> gen_tcp:close(Listen), From ! stopped
         end
     end),
     receive {Server, Port} -> {Port, Server} after 5000 -> error(s3_loopback_start) end.
@@ -44,6 +44,16 @@ stop(Server) ->
 fail_next(Server, N) ->
     {_, _, Counters} = named(Server),
     ets:insert(Counters, {fail, N}),
+    nil.
+
+drop_next_put(Server) ->
+    {_, _, Counters} = named(Server),
+    ets:insert(Counters, {drop_next_put, true}),
+    nil.
+
+ignore_conditions(Server) ->
+    {_, _, Counters} = named(Server),
+    ets:insert(Counters, {ignore_conditions, true}),
     nil.
 
 %% {objects, uploads in progress, requests, bad signatures}
@@ -101,14 +111,22 @@ serve(Sock, St) ->
                                              end),
                            <<"\r\n\r\n">>,
                            case M of <<"HEAD">> -> <<>>; _ -> RespBody end],
-                    case gen_tcp:send(Sock, Out) of
-                        ok -> serve(Sock, St);
-                        _ -> gen_tcp:close(Sock)
+                    case drop_reply(M, Status, St) of
+                        true -> gen_tcp:close(Sock);
+                        false ->
+                            case gen_tcp:send(Sock, Out) of
+                                ok -> serve(Sock, St);
+                                _ -> gen_tcp:close(Sock)
+                            end
                     end;
                 _ -> gen_tcp:close(Sock)
             end;
         _ -> gen_tcp:close(Sock)
     end.
+
+drop_reply(<<"PUT">>, 200, #{counters := C}) ->
+    ets:take(C, drop_next_put) =/= [];
+drop_reply(_, _, _) -> false.
 
 method(M) when is_atom(M) -> atom_to_binary(M);
 method(M) -> M.
@@ -244,8 +262,10 @@ object(<<"PUT">>, Key, Q, Hs, Body, St = #{objects := O, uploads := U}) ->
                 _ -> {404, [], error_xml(<<"NoSuchUpload">>, <<>>)}
             end;
         {undefined, _} ->
-            ets:insert(O, {Key, Body, now_ms()}),
-            {200, [{<<"etag">>, [$", etag(Body), $"]}], <<>>};
+            case put_object(Key, Body, Hs, St) of
+                true -> {200, [{<<"etag">>, [$", etag(Body), $"]}], <<>>};
+                false -> {412, [], error_xml(<<"PreconditionFailed">>, <<>>)}
+            end;
         {Source, _} ->
             Bucket = maps:get(bucket, St),
             Prefix = <<"/", Bucket/binary, "/">>,
@@ -296,6 +316,25 @@ object(<<"DELETE">>, Key, Q, _Hs, _Body, #{objects := O, uploads := U}) ->
                 _ -> {404, [], error_xml(<<"NoSuchUpload">>, <<>>)}
             end;
         _ -> ets:delete(O, Key), {204, [], <<>>}
+    end.
+
+put_object(Key, Body, Hs, #{objects := O, counters := C}) ->
+    Replacement = {Key, Body, now_ms()},
+    case ets:member(C, ignore_conditions) of
+        true -> ets:insert(O, Replacement);
+        false ->
+            case Hs of
+                #{<<"if-none-match">> := <<"*">>} -> ets:insert_new(O, Replacement);
+                #{<<"if-match">> := Etag} ->
+                    case ets:lookup(O, Key) of
+                        [{_, Bin, _} = Previous] ->
+                            Encoded = iolist_to_binary([$", etag(Bin), $"]),
+                            Encoded =:= Etag andalso
+                                ets:select_replace(O, [{Previous, [], [{const, Replacement}]}]) =:= 1;
+                        [] -> false
+                    end;
+                _ -> ets:insert(O, Replacement)
+            end
     end.
 
 re_all(Body) ->
