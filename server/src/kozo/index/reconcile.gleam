@@ -320,8 +320,21 @@ fn reconcile(
   // What the index holds is read first, the storage after: whatever is
   // created in between is in the storage's listing or written by its own
   // request, never taken for a ghost.
-  use indexed_docs <- result.try(members(index, index.all_docs_key(id)))
-  use indexed_dirs <- result.try(members(index, index.all_dirs_key(id)))
+  use all_docs <- result.try(members(index, index.all_docs_key(id)))
+  use all_dirs <- result.try(members(index, index.all_dirs_key(id)))
+  // Each folder's own sets too: the commands of two replicas may interleave,
+  // leaving a path in its folder's set and not in the workspace's.
+  let every = ["", ..all_dirs]
+  use in_folders <- result.try(members_of(
+    index,
+    list.map(every, index.docs_key(id, _)),
+  ))
+  use below_folders <- result.try(members_of(
+    index,
+    list.map(every, index.dirs_key(id, _)),
+  ))
+  let indexed_docs = union(all_docs, in_folders)
+  let indexed_dirs = union(all_dirs, below_folders)
   // What each indexed document's hash says (its size, mtime and `stamp`),
   // once, before the storage is listed: what is unchanged is not read
   // again, and a ghost is removed or a document written only if nobody
@@ -548,14 +561,38 @@ fn read(
 }
 
 fn members(index: Index, key: String) -> Result(List(String), ReconcileError) {
-  case redis.command(index.client, ["ZRANGEBYLEX", key, "-", "+"]) {
-    Ok(redis.Array(items)) ->
-      Ok(
-        list.filter_map(items, fn(i) { redis.text(i) |> option.to_result(Nil) }),
-      )
-    Ok(_) -> Ok([])
-    Error(why) -> Error(Failed(why))
-  }
+  members_of(index, [key])
+}
+
+/// The members of all the sorted sets `keys`.
+fn members_of(
+  index: Index,
+  keys: List(String),
+) -> Result(List(String), ReconcileError) {
+  list.sized_chunk(keys, chunk)
+  |> list.try_map(fn(part) {
+    redis.pipeline(
+      index.client,
+      list.map(part, fn(key) { ["ZRANGEBYLEX", key, "-", "+"] }),
+    )
+    |> result.map_error(Failed)
+    |> result.map(
+      list.flat_map(_, fn(reply) {
+        case reply {
+          redis.Array(items) ->
+            list.filter_map(items, fn(i) {
+              redis.text(i) |> option.to_result(Nil)
+            })
+          _ -> []
+        }
+      }),
+    )
+  })
+  |> result.map(list.flatten)
+}
+
+fn union(a: List(String), b: List(String)) -> List(String) {
+  set.to_list(set.union(set.from_list(a), set.from_list(b)))
 }
 
 /// Reconcile every indexed workspace every `index.reconcile_ms` (0: never),
