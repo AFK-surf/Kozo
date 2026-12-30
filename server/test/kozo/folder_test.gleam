@@ -601,3 +601,54 @@ pub fn shares_follow_before_the_originals_go_test() {
   assert list.sort(drain(w.moves), fn(x, y) { string.compare(x.0, y.0) })
     == [#("a/one.md", "b/one.md"), #("a/two.md", "b/two.md")]
 }
+
+/// Another replica took `a/gone.md` away after the folder was listed: the
+/// rest of the folder still goes, and nothing answers 404.
+pub fn a_file_that_goes_meanwhile_does_not_stop_a_folder_test() {
+  let raced = fn(w: World) {
+    plant(w, "a/gone.md", "# gone\n")
+    plant(w, "a/one.md", "# one\n")
+    plant(w, "a/zwei.md", "# zwei\n")
+    let storage = w.ws.storage
+    let gone = fn(at) {
+      case at {
+        "a/gone.md" -> {
+          let _ = storage.delete(at)
+          True
+        }
+        _ -> False
+      }
+    }
+    Workspace(
+      ..w.ws,
+      storage: port.Storage(
+        ..storage,
+        stat: fn(at) {
+          case gone(at) {
+            True -> Error(port.NotFound)
+            False -> storage.stat(at)
+          }
+        },
+        read_all: fn(at) {
+          case gone(at) {
+            True -> Error(port.NotFound)
+            False -> storage.read_all(at)
+          }
+        },
+      ),
+    )
+  }
+  let w = world()
+  let assert Ok(service.FolderMoved("a", "b", 2)) =
+    service.move_folder(raced(w), from: "a", to: "b", actor: "t")
+  assert exists(w, "b/one.md") && exists(w, "b/zwei.md")
+  assert !exists(w, "b/gone.md") && !exists(w, "a/one.md")
+  assert list.sort(drain(w.moves), fn(x, y) { string.compare(x.0, y.0) })
+    == [#("a/one.md", "b/one.md"), #("a/zwei.md", "b/zwei.md")]
+
+  let w = world()
+  let assert Ok(#("a", 2)) =
+    service.delete_folder(raced(w), at: "a", recursive: True, actor: "t")
+  assert !exists(w, "a/one.md") && !exists(w, "a/zwei.md")
+  let assert Ok([_, _]) = service.trash_list(w.ws)
+}
