@@ -42,7 +42,7 @@ fn account_intent(cmd : ApiCmd) -> Option[AccountIntent] {
 fn account_read_scope(cmd : ApiCmd) -> Option[String] {
   match cmd {
     ApiCmd::GetWorkspace(ws) | ApiCmd::ListMembers(ws) | ApiCmd::ListInvites(ws) => Some(ws)
-    ApiCmd::Me | ApiCmd::Providers | ApiCmd::ListWorkspaces | ApiCmd::ListTokens | ApiCmd::SystemHealth => Some("")
+    ApiCmd::ListWorkspaces | ApiCmd::ListTokens | ApiCmd::SystemHealth => Some("")
     _ => None
   }
 }
@@ -217,8 +217,6 @@ fn AccountSnapshot::encode(self : AccountSnapshot) -> String {
 
 fn account_summary_cmd(kind : String, ws : String) -> Option[ApiCmd] {
   match kind {
-    "auth.me" => Some(ApiCmd::Me)
-    "auth.providers" => Some(ApiCmd::Providers)
     "workspace.list" => Some(ApiCmd::ListWorkspaces)
     "workspace.get" => Some(ApiCmd::GetWorkspace(ws))
     "workspace.members.list" => Some(ApiCmd::ListMembers(ws))
@@ -253,22 +251,6 @@ fn account_snapshot_payload(kind : String, v : json::Json, restored : Bool) -> O
   match kind {
     "system.health" =>
     if s(v, "status") == "ok" { Some("{\"status\":\"ok\"}") } else { None }
-    "auth.me" =>
-    match obj(v, "user") {
-      Some(user) if s(user, "id") != "" => {
-        let profile = account_fields(user, ["id", "name", "email", "avatar_url"], [])
-        if user.get("identities") is Some(_) {
-          match account_summary_rows(
-            user, "identities", "provider", ["provider", "display", "email"], ["linked_at"], "",
-          ) {
-            Some(identities) => profile.push(identities)
-            None => return None
-          }
-        }
-        Some("{\"user\":{" + profile.join(",") + "}}")
-      }
-      _ => None
-    }
     "workspace.get" =>
     match obj(v, "workspace") {
       Some(workspace) if s(workspace, "id") != "" =>
@@ -284,9 +266,6 @@ fn account_snapshot_payload(kind : String, v : json::Json, restored : Bool) -> O
     )
     "token.list" => account_summary_list(
       v, "tokens", "id", ["id", "name", "prefix"], ["created_at", "expires_at"], "scopes",
-    )
-    "auth.providers" => account_summary_list(
-      v, "providers", "id", ["id", "label", "kind", "login_url"], [], "",
     )
     _ => None
   }
@@ -391,21 +370,8 @@ fn account_summary_rows(
   Some(q(list_key) + ":[" + encoded.join(",") + "]")
 }
 
-pub fn AccountSnapshot::profile(self : AccountSnapshot) -> Option[User] {
-  if self.kind != "auth.me" { return None }
-  match json::parse(self.payload) {
-    Ok(v) =>
-    match obj(v, "user") {
-      Some(user) => Some(user_of(user))
-      None => None
-    }
-    Err(_) => None
-  }
-}
-
 fn AccountSnapshot::event(self : AccountSnapshot, local_ws : String) -> Option[ApiEvent] {
-  // A cached profile is display-only. It must never produce SignedIn.
-  if self.kind == "auth.me" || self.kind == "system.health" { return None }
+  if self.kind == "system.health" { return None }
   let command = match account_summary_cmd(self.kind, local_ws) {
     Some(cmd) => cmd
     None => return None
@@ -427,20 +393,6 @@ pub fn Sync::account_snapshot_at(self : Sync, ws : String, kind : String) -> Opt
     Some(r) =>
     match r.account_summaries.get(kind) {
       Some(summary) if summary.at > 0L => Some(summary.at)
-      _ => None
-    }
-    None => None
-  }
-}
-
-///| Cached profile for presentation, independent of current credentials.
-pub fn Sync::account_profile(self : Sync) -> Option[User] {
-  if self.unlocked == "" { return None }
-  let account = match self.replicas.get(account_space_id) { Some(r) => r; None => return None }
-  match account.account_summaries.get("auth.me") {
-    Some(summary) =>
-    match summary.profile() {
-      Some(user) if self.owner.ends_with("/" + url_encode(user.id)) => Some(user)
       _ => None
     }
     None => None

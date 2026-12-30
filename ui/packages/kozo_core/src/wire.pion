@@ -245,6 +245,9 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
   if status == 401 {
     return [ApiEvent::Unauthenticated]
   }
+  if cmd is ApiCmd::CreateSyncWorkspace(_, _) && (status < 200 || status >= 300) {
+    return [ApiEvent::Offline(cmd)]
+  }
   // A server from before `auth.providers` signs in with GitHub only.
   match cmd {
     ApiCmd::Providers => if status == 404 { return [ApiEvent::Providers(github_only.copy())] }
@@ -353,7 +356,10 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       None => [ApiEvent::Offline(cmd)]
     }
     ApiCmd::CreateSyncWorkspace(_, id) =>
-    with_obj(cmd, v, "workspace", fn(w) { ApiEvent::SyncWorkspaceCreated(id, workspace_of(w), s(w, "sync_mode")) })
+    match obj(v, "workspace") {
+      Some(w) => [ApiEvent::SyncWorkspaceCreated(id, workspace_of(w), s(w, "sync_mode"))]
+      None => [ApiEvent::Offline(cmd)]
+    }
     ApiCmd::GetWorkspace(_) | ApiCmd::RenameWorkspace(_, _) =>
     match obj(v, "workspace") {
       Some(w) =>
@@ -494,7 +500,7 @@ fn number_of(cmd : ApiCmd) -> Int {
 ///| Whether an answer without a body would be mistaken for an empty document or list.
 fn carries_words(cmd : ApiCmd) -> Bool {
   match cmd {
-    ApiCmd::WriteDoc(_, _, _, _, _, _) | ApiCmd::OpenDoc(_, _, _) | ApiCmd::ListFolder(_, _, _, _) | ApiCmd::Me => true
+    ApiCmd::WriteDoc(_, _, _, _, _, _) | ApiCmd::OpenDoc(_, _, _) | ApiCmd::ListFolder(_, _, _, _) | ApiCmd::Me | ApiCmd::CreateSyncWorkspace(_, _) => true
     _ => false
   }
 }

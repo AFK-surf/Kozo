@@ -25,8 +25,7 @@ pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
     }
     return true
   }
-  // Me is the existing connection probe and must reach the server even while offline.
-  if !(cmd is ApiCmd::Me || cmd is ApiCmd::Providers) && self.account_command(cmd) { return true }
+  if self.account_command(cmd) { return true }
   let r = match replica { Some(r) => r; None => return false }
   if self.unlocked == "" {
     let why = "Unlock this workspace to use its local copy."

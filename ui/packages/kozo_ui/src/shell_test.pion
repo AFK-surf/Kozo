@@ -166,6 +166,40 @@ test "invite review remains open when the first workspace arrives" {
   t.dispose()
 }
 
+test "offline account details keep independent server response times" {
+  let (t, app) = tester(390.0, 844.0)
+  let user = match app.user.untracked() { Some(user) => user; None => panic("fixture account missing") }
+  let one = 1790000000000L
+  let two = one + 120000L
+  app.providers_at.v = 0L
+  app.snap.set(None)
+  app.sync.v.now = one
+  app.take_event(kozo_core::ApiEvent::Providers([
+    kozo_core::Provider::{ id: "fixture", label: "Fixture sign-in", kind: "oauth", login_url: "/auth/fixture" },
+  ]))
+  app.sync.v.now = two
+  app.take_event(kozo_core::ApiEvent::SignedIn(user, app.scopes.untracked()))
+  let known = match app.account_snapshot() { Some(snapshot) => snapshot; None => panic("account snapshot missing") }
+  debug_assert(known.profile_at == two && known.providers_at == one && known.provider_labels == ["Fixture sign-in"], "providers can arrive before the profile")
+  debug_assert(!known.encode().contains("/auth/fixture"), "the device remembers labels without sign-in URLs")
+
+  app.offline.set(true)
+  app.open_sheet(SheetKind::SyncDetails)
+  app.keep_session()
+  t.frames(20)
+  let offline = match app.account_snapshot() { Some(snapshot) => snapshot; None => panic("account snapshot missing") }
+  debug_assert(offline.profile_at == two && offline.providers_at == one, "offline UI and session saves keep the original times")
+  lg::assert_apple_ui(t, label="kozo_offline_account_details", allow_large_overlay=true)
+
+  app.sync.v.now = two + 120000L
+  app.take_event(kozo_core::ApiEvent::Providers([
+    kozo_core::Provider::{ id: "later", label: "Later sign-in", kind: "password", login_url: "/auth/later" },
+  ]))
+  let updated = match app.account_snapshot() { Some(snapshot) => snapshot; None => panic("account snapshot missing") }
+  debug_assert(updated.profile_at == two && updated.providers_at == two + 120000L && updated.provider_labels == ["Later sign-in"], "a later provider response changes only its own details")
+  t.dispose()
+}
+
 test "a token is issued once, listed by its prefix, and revoked" {
   let (t, app) = tester(1440.0, 900.0)
   app.open_sheet(SheetKind::Tokens)

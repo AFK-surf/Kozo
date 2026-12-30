@@ -4,9 +4,23 @@
 ///| Every change goes through `EditDoc::apply`, which records undo steps: consecutive typing in one block within
 ///| `coalesce_ms` is one step (as a text editor's typing burst is).
 
-///| A block being edited. While unedited (`source_to >= 0`), `source_doc[source_from..<source_to]` is the exact raw
-///| Markdown it was read from (blank lines after it included), sliced lazily on serialization; `raw_text` is the source
-///| a `RawBlock` is edited as.
+#derive(Eq)
+enum BlockSourceEnd {
+  Original(Int)
+  Rewritten(RewriteSource)
+  Generated
+}
+
+#derive(Eq)
+struct RewriteSource {
+  body_end : Int
+  tail_from : Int
+  tail_to : Int
+  original_boundary : Bool
+}
+
+///| A block's source range includes the following blank lines. An in-place edit keeps that range for its line
+///| separators. `raw_text` is the source a `RawBlock` is edited as.
 #derive(Eq)
 pub struct EditBlock {
   pub id : Int
@@ -14,23 +28,60 @@ pub struct EditBlock {
   pub raw_text : String
   source_doc : String
   source_from : Int
-  source_to : Int
+  source_to : BlockSourceEnd
 }
 
 pub fn EditBlock::is_edited(self : EditBlock) -> Bool {
-  self.source_to < 0
+  !(self.source_to is BlockSourceEnd::Original(_))
 }
 
 pub fn EditBlock::source_str(self : EditBlock) -> Option[String] {
-  if self.source_to < 0 {
-    None
-  } else {
-    Some(raw_slice(self.source_doc, self.source_from, self.source_to))
+  match self.source_to {
+    BlockSourceEnd::Original(end) => Some(raw_slice(self.source_doc, self.source_from, end))
+    _ => None
   }
 }
 
 fn edited_block(id : Int, block : Block, raw_text : String) -> EditBlock {
-  EditBlock::{ id, block, raw_text, source_doc: "", source_from: 0, source_to: -1 }
+  EditBlock::{ id, block, raw_text, source_doc: "", source_from: 0, source_to: BlockSourceEnd::Generated }
+}
+
+fn rewritten_block(b : EditBlock, block : Block, raw_text : String) -> EditBlock {
+  if b.block.type_name() != block.type_name() {
+    return edited_block(b.id, block, raw_text)
+  }
+  let source_to = match rewrite_source(b) {
+    Some(source) => BlockSourceEnd::Rewritten(source)
+    None => BlockSourceEnd::Generated
+  }
+  EditBlock::{ ..b, block, raw_text, source_to }
+}
+
+fn rewrite_source(b : EditBlock) -> Option[RewriteSource] {
+  match b.source_to {
+    BlockSourceEnd::Original(end) => {
+      let tail_from = blank_tail_start(b.source_doc, b.source_from, end)
+      Some(RewriteSource::{ body_end: tail_from, tail_from, tail_to: end, original_boundary: true })
+    }
+    BlockSourceEnd::Rewritten(source) => Some(source)
+    BlockSourceEnd::Generated => None
+  }
+}
+
+///| A join consumes the boundaries in its selection. Its surviving tail is the last consumed block's tail.
+fn inherit_ending(joined : EditBlock, last : EditBlock) -> EditBlock {
+  let ending = match rewrite_source(last) {
+    Some(ending) => ending
+    None => return edited_block(joined.id, joined.block, joined.raw_text)
+  }
+  let (source_from, body_end) = match rewrite_source(joined) {
+    Some(start) => (joined.source_from, start.body_end)
+    None => (ending.tail_from, ending.tail_from)
+  }
+  let source_to = BlockSourceEnd::Rewritten(RewriteSource::{
+    ..ending, body_end, original_boundary: ending.original_boundary && joined.block.type_name() == last.block.type_name(),
+  })
+  EditBlock::{ ..joined, source_doc: last.source_doc, source_from, source_to }
 }
 
 ///| The words a person edits in a block: its `text` (inline Markdown), a raw block's source, an image's alt text.
@@ -272,12 +323,16 @@ pub fn EditDoc::load(self : EditDoc, source : String) -> Unit {
         Block::RawBlock => strip_blank_tail(raw_slice(source, raw_from, raw_to))
         _ => ""
       }
-      blocks.push(EditBlock::{ id, block, raw_text, source_doc: source, source_from: raw_from, source_to: raw_to })
+      blocks.push(EditBlock::{ id, block, raw_text, source_doc: source, source_from: raw_from, source_to: BlockSourceEnd::Original(raw_to) })
     },
     fn(leading_from, _leading_to) {
       let b0 = blocks[0]
       let raw_text = match b0.block {
-        Block::RawBlock => strip_blank_tail(raw_slice(source, leading_from, b0.source_to))
+        Block::RawBlock =>
+        match b0.source_to {
+          BlockSourceEnd::Original(end) => strip_blank_tail(raw_slice(source, leading_from, end))
+          _ => b0.raw_text
+        }
         _ => b0.raw_text
       }
       blocks[0] = EditBlock::{
@@ -413,23 +468,33 @@ pub fn EditDoc::block_sources(self : EditDoc) -> Array[String] {
   for i in 0..<n {
     let b = live[i]
     let next = if i + 1 < n { Some(live[i + 1]) } else { None }
-    let text = match b.source_str() {
-      Some(raw) => {
-        // An unedited block keeps its bytes, unless the block after it is new or edited and would run into it.
+    let text = match b.source_to {
+      BlockSourceEnd::Original(end) => {
+        let raw = raw_slice(b.source_doc, b.source_from, end)
         match next {
-          Some(nb) => if nb.is_edited() && absorbs(b.block) && needs_blank_after(b.block, nb.block) {
-            ensure_blank_tail(raw)
-          } else {
-            raw
-          }
-          None => raw
+          Some(nb) if !source_neighbors(end, nb) =>
+          preserve_boundary(raw, absorbs(b.block) && needs_blank_after(b.block, nb.block))
+          _ => raw
         }
       }
-      None => {
+      BlockSourceEnd::Rewritten(bounds) => {
+        let source = b.source_doc
+        let start = if b.block == Block::RawBlock { b.source_from } else {
+          leading_blank_end(source, b.source_from, bounds.body_end)
+        }
+        let body = keep_line_breaks(markdown_of(b, columns), source, start, bounds.body_end)
+        let raw = raw_slice(source, b.source_from, start) + body + raw_slice(source, bounds.tail_from, bounds.tail_to)
+        match next {
+          Some(nb) if !bounds.original_boundary || !source_neighbors(bounds.tail_to, nb) =>
+          preserve_boundary(raw, needs_blank_after(b.block, nb.block))
+          _ => raw
+        }
+      }
+      BlockSourceEnd::Generated => {
         let body = markdown_of(b, columns)
         match next {
-          Some(nb) => if needs_blank_after(b.block, nb.block) { body + "\n\n" } else { body + "\n" }
-          None => body + "\n"
+          Some(nb) if needs_blank_after(b.block, nb.block) => body + "\n\n"
+          _ => body + "\n"
         }
       }
     }
@@ -457,22 +522,90 @@ fn absorbs(a : Block) -> Bool {
   }
 }
 
-fn ensure_blank_tail(raw : String) -> String {
-  if raw.ends_with("\n\n") || raw.ends_with("\n\r\n") {
-    raw
-  } else if raw.ends_with("\n") {
-    raw + "\n"
-  } else {
-    raw + "\n\n"
+///| Source ranges in a document all refer to its last load. A different neighbor can need a new separator.
+fn source_neighbors(end : Int, next : EditBlock) -> Bool {
+  next.source_from == end && !(next.source_to is BlockSourceEnd::Generated)
+}
+
+fn preserve_boundary(raw : String, blank : Bool) -> String {
+  if !blank { return if raw.ends_with("\n") { raw } else { raw + "\n" } }
+  let tail = blank_tail_start(raw, 0, raw.length())
+  let mut lines = 0
+  for i in tail..<raw.length() {
+    if raw.code_unit_at(i) == 10 { lines += 1 }
+    if lines == 2 { break }
   }
+  if lines >= 2 && raw.ends_with("\n") { raw }
+  else if lines >= 1 { raw + "\n" }
+  else { raw + "\n\n" }
+}
+
+///| Start of the final line break and any blank lines after it, including whitespace on those blank lines.
+fn blank_tail_start(source : String, from : Int, to : Int) -> Int {
+  let mut end = to
+  let mut tail = to
+  while end > from {
+    let mut content_end = end
+    if source.code_unit_at(end - 1) == 10 {
+      content_end -= 1
+      if content_end > from && source.code_unit_at(content_end - 1) == 13 { content_end -= 1 }
+    }
+    let mut start = content_end
+    while start > from {
+      let c = source.code_unit_at(start - 1)
+      if c == 10 || !is_space(c) { break }
+      start -= 1
+    }
+    if start > from && source.code_unit_at(start - 1) != 10 {
+      return if content_end < end { content_end } else { tail }
+    }
+    tail = start
+    end = start
+  }
+  tail
 }
 
 fn strip_blank_tail(raw : String) -> String {
-  let mut end = raw.length()
-  while end > 0 && (raw.code_unit_at(end - 1) == 10 || raw.code_unit_at(end - 1) == 13) {
-    end -= 1
+  raw_slice(raw, 0, blank_tail_start(raw, 0, raw.length()))
+}
+
+fn leading_blank_end(source : String, from : Int, to : Int) -> Int {
+  let mut end = from
+  for i in from..<to {
+    let c = source.code_unit_at(i)
+    if !is_space(c) { break }
+    if c == 10 { end = i + 1 }
   }
-  raw.slice(0, end)
+  end
+}
+
+///| Rendering uses line feeds internally. Reuse the original separators when the body still has the same line count.
+fn keep_line_breaks(body : String, source : String, from : Int, to : Int) -> String {
+  if !body.contains("\n") { return body }
+  let carriage_returns : Array[Bool] = []
+  for i in from..<to {
+    if source.code_unit_at(i) == 10 {
+      carriage_returns.push(i > from && source.code_unit_at(i - 1) == 13)
+    }
+  }
+  if !carriage_returns.contains(true) { return body }
+  let words = StringBuilder::new()
+  let mut line = 0
+  let mut start = 0
+  for i in 0..<body.length() {
+    if body.code_unit_at(i) != 10 { continue }
+    if line >= carriage_returns.length() { return body }
+    words.write_string(raw_slice(body, start, i))
+    if carriage_returns[line] && (i == start || body.code_unit_at(i - 1) != 13) {
+      words.write_string("\r")
+    }
+    words.write_string("\n")
+    start = i + 1
+    line += 1
+  }
+  if line != carriage_returns.length() { return body }
+  words.write_string(raw_slice(body, start, body.length()))
+  words.to_string()
 }
 
 ///| The content columns of the open list items, by depth, as `source` (a list item's) leaves them.
@@ -832,7 +965,7 @@ fn EditDoc::replace(self : EditDoc, i : Int, block : Block) -> Unit {
   if b.block == block {
     return
   }
-  self.blocks[i] = edited_block(b.id, block, b.raw_text)
+  self.blocks[i] = rewritten_block(b, block, b.raw_text)
 }
 
 fn EditDoc::replace_raw(self : EditDoc, i : Int, text : String) -> Unit {
@@ -840,7 +973,7 @@ fn EditDoc::replace_raw(self : EditDoc, i : Int, text : String) -> Unit {
   if b.raw_text == text {
     return
   }
-  self.blocks[i] = edited_block(b.id, Block::RawBlock, text)
+  self.blocks[i] = rewritten_block(b, Block::RawBlock, text)
 }
 
 fn clamp(v : Int, lo : Int, hi : Int) -> Int {
@@ -898,7 +1031,7 @@ fn with_words(b : EditBlock, text : String) -> EditBlock {
     return if b.raw_text == text {
       b
     } else {
-      edited_block(b.id, Block::RawBlock, text)
+      rewritten_block(b, Block::RawBlock, text)
     }
     Block::Divider => return b
     Block::Paragraph(_) | Block::Heading(_, _) =>
@@ -912,7 +1045,7 @@ fn with_words(b : EditBlock, text : String) -> EditBlock {
   if block == b.block {
     b
   } else {
-    edited_block(b.id, block, b.raw_text)
+    rewritten_block(b, block, b.raw_text)
   }
 }
 
@@ -1374,15 +1507,15 @@ pub fn EditDoc::backspace_at_start(self : EditDoc, i : Int, now~ : Double = 0.0)
         self.put(Caret::{ block: i - 1, offset: 0 })
       }
       Block::RawBlock => {
-        let joined = prev.raw_text + b.text()
-        self.replace_raw(i - 1, joined)
+        let joined = rewritten_block(prev, Block::RawBlock, prev.raw_text + b.text())
+        self.blocks[i - 1] = inherit_ending(joined, b)
         arr_remove(self.blocks, i)
         self.put(Caret::{ block: i - 1, offset: prev.raw_text.length() })
       }
       _ => {
         let p = prev.text()
         let joined = if p == "" { b.text() } else { p + b.text() }
-        self.replace(i - 1, with_text(prev.block, joined))
+        self.blocks[i - 1] = inherit_ending(rewritten_block(prev, with_text(prev.block, joined), prev.raw_text), b)
         arr_remove(self.blocks, i)
         // At the seam, in the edited words (a heading's are after its `#` marks).
         self.put(Caret::{ block: i - 1, offset: prev.edit_text().length() })
@@ -1641,7 +1774,8 @@ fn EditDoc::delete_range(self : EditDoc, lo : Caret, hi : Caret) -> Unit {
   let mut tail_put = false
   if !first_goes {
     if first_takes {
-      out.push(with_words(first, head + tail))
+      let ending = if last_kept { self.blocks[hi.block - 1] } else { last }
+      out.push(inherit_ending(with_words(first, head + tail), ending))
       at = Caret::{ block: lo.block, offset: first.lead() + head.length() }
       tail_put = true
     } else {
@@ -1658,7 +1792,7 @@ fn EditDoc::delete_range(self : EditDoc, lo : Caret, hi : Caret) -> Unit {
       Block::Image(_, _) | Block::Video(_, _) =>
       // (its frame selected: what is left of its caption stays as words)
       if tail != "" {
-        out.push(edited_block(last.id, Block::Paragraph(tail), ""))
+        out.push(inherit_ending(edited_block(last.id, Block::Paragraph(tail), ""), last))
         at = Caret::{ block: out.length() - 1, offset: 0 }
       }
       _ => {
@@ -1921,7 +2055,7 @@ pub fn EditDoc::delete_by(self : EditDoc, kind : Deletion, now~ : Double = 0.0) 
     _ => next.text()
   }
   self.apply_span(i, 2, fn() {
-    self.set_words(i, words + more)
+    self.blocks[i] = inherit_ending(with_words(b, words + more), next)
     arr_remove(self.blocks, i + 1)
     self.put(self.placed(Caret::{ block: i, offset: c.offset }))
   }, now~)

@@ -576,8 +576,12 @@ pub let session_leaving : String = "{\"leaving\":true}"
 
 ///| Who was last signed in here, their workspaces, and where they were: what the app starts from with no server in
 ///| reach. `ended`: the server has since said the session is over, so it opens nothing by itself.
+#derive(Eq)
 pub struct SessionSnap {
   pub user : User
+  pub profile_at : Int64
+  pub provider_labels : Array[String]
+  pub providers_at : Int64
   pub scopes : Array[String]
   pub workspaces : Array[Workspace]
   pub workspace : String
@@ -595,6 +599,7 @@ pub fn SessionSnap::encode(self : SessionSnap) -> String {
     )
   }
   "{\"user\":{\"id\":\{q(u.id)},\"name\":\{q(u.name)},\"email\":\{q(u.email)},\"avatar_url\":\{q(u.avatar_url)}}," +
+  "\"profile_at\":\{self.profile_at},\"provider_labels\":\{str_array(self.provider_labels)},\"providers_at\":\{self.providers_at}," +
   "\"scopes\":\{str_array(self.scopes)},\"workspaces\":[\{ws.to_string()}],\"workspace\":\{q(self.workspace)}," +
   "\"path\":\{q(self.path)},\"ended\":\{self.ended}}"
 }
@@ -617,6 +622,9 @@ pub fn session_snap_of(text : String) -> Option[SessionSnap] {
   }
   Some(SessionSnap::{
     user,
+    profile_at: v.get_i64("profile_at").unwrap_or(0L),
+    provider_labels: strs(v, "provider_labels"),
+    providers_at: v.get_i64("providers_at").unwrap_or(0L),
     scopes: strs(v, "scopes"),
     workspaces: list,
     workspace: s(v, "workspace"),

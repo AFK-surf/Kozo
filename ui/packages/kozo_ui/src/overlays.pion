@@ -2087,6 +2087,27 @@ fn SyncDetailsBody(parent : view::View, app~ : App, loc~ : String = "") -> view:
     body.show(fn() { status.get().last_synced_at > 0L }, fn(last : view::View) {
       caption(last, fn() { "Last synced " + contact_time(status.get().last_synced_at) }, weight=450)
     }, at_once=true)
+    body.show(fn() { app.offline.get() && !app.guest.get() && app.auth.get() == AuthState::SignedIn }, fn(account : view::View) {
+      account.gap(4.0)
+      account.pick(fn() {
+        match app.account_snapshot() {
+          Some(snapshot) => Some((snapshot.user.name, snapshot.profile_at, snapshot.provider_labels, snapshot.providers_at))
+          None => None
+        }
+      }, fn(summary : view::View, details : Option[(String, Int64, Array[String], Int64)]) {
+        if details is Some((name, profile_at, labels, providers_at)) {
+          summary.gap(4.0)
+          if name != "" {
+            let date = if profile_at > 0L { contact_time(profile_at) } else { "verification time unavailable" }
+            caption(summary, fn() { "Last known account: " + name + " · " + date }, weight=450)
+          }
+          let methods = if providers_at == 0L { "Sign-in methods are unavailable on this device." }
+          else if labels.length() == 0 { "No sign-in methods listed · " + contact_time(providers_at) }
+          else { "Last known sign-in methods: " + labels.join(", ") + " · " + contact_time(providers_at) }
+          caption(summary, fn() { methods }, weight=450)
+        }
+      }, at_once=true)
+    }, at_once=true)
     body.show(fn() { !status.get().ready && !app.guest.get() && app.sync.v.server_workspace_id(app.workspace.get()) != "" }, fn(download : view::View) {
       <lg::Button in={download} flat height={lg::button_h} label_by=>{
         let current = status.get()

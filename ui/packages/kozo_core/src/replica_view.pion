@@ -97,7 +97,8 @@ fn Sync::adopt_replica_entry(self : Sync, local : Entry, current : Entry) -> Uni
   let previous = local.local_body
   let here = if local.kept() { None } else { Some(previous) }
   let base = local.kept_body
-  let changed_here = here is Some(_)
+  let already_saved = self.accept_saved_invites(local, current)
+  let changed_here = here is Some(_) && !already_saved
   let can_merge = changed_here && current.body_present && local.generation == current.generation &&
   !current.trashed && local.pending.length() > 0 && local.pending[0].kind == "doc.write" &&
   match self.replicas.get(local.ws) {

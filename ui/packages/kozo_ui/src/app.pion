@@ -277,8 +277,10 @@ pub struct App {
   kept_rev : signals::Signal[Int]
   kept_count : signals::Ref[Int]
   ///| Who was last signed in here, as the device remembers (`None` too until it answered: `snap_known`).
-  snap : signals::Ref[Option[kozo_core::SessionSnap]]
+  snap : signals::Signal[Option[kozo_core::SessionSnap]]
   snap_known : signals::Ref[Bool]
+  session_epoch : signals::Ref[Int]
+  providers_at : signals::Ref[Int64]
   ///| The first `auth.me` found no server.
   no_server : signals::Ref[Bool]
   ///| What waits for words to be on the server (moving, trashing, signing out), frozen to its originating workspace/doc.
@@ -460,8 +462,10 @@ pub fn App::new(
     probe_ms: signals::ref_new(probe_first_ms),
     kept_rev: signals::signal(0),
     kept_count: signals::ref_new(0),
-    snap: signals::ref_new(None),
+    snap: signals::signal(None),
     snap_known: signals::ref_new(false),
+    session_epoch: signals::ref_new(0),
+    providers_at: signals::ref_new(0L),
     no_server: signals::ref_new(false),
     after_save: signals::ref_new(None),
     move_target: signals::ref_new(None),
@@ -953,7 +957,8 @@ pub fn App::start(self : App) -> Unit {
     self.auth.set(AuthState::SignedOut)
     return
   }
-  self.snap.v = None
+  self.session_epoch.v += 1
+  self.snap.set(None)
   self.snap_known.v = false
   self.no_server.v = false
   self.leaving.v = false
@@ -961,7 +966,7 @@ pub fn App::start(self : App) -> Unit {
   // Who was here last (the app starts from that with no server in reach; or they signed out and the server is still to
   // be told), then who is (`auth.me`, once that is known).
   self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(kozo_core::url_encode(self.origin))))
-  self.send(kozo_core::ApiCmd::Providers)
+  if self.providers_at.v == 0L { self.send(kozo_core::ApiCmd::Providers) }
 }
 
 ///| The server the person typed (an address, or an invite link to it): used from now on, and asked how to sign in.
@@ -973,9 +978,12 @@ pub fn App::connect(self : App, input : String) -> Unit {
       if invite != "" {
         self.pending_invite.v = invite
       }
+      if origin != self.origin {
+        self.providers.set([])
+        self.providers_at.v = 0L
+      }
       self.origin = origin
       self.server.set(origin)
-      self.providers.set([])
       self.sign_in_error.set("")
       self.sign_in_way.set(SignInWay::Ways)
       (self.use_server.v)(origin)
@@ -1093,7 +1101,7 @@ fn App::told_out(self : App) -> Unit {
 }
 
 fn App::keep_no_one(self : App, value : String) -> Unit {
-  self.snap.v = None
+  self.snap.set(None)
   self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), value)))
 }
 
@@ -2498,7 +2506,7 @@ fn App::start_offline(self : App) -> Unit {
   if self.auth.get() == AuthState::SignedIn || !self.no_server.v || !self.snap_known.v {
     return
   }
-  match self.snap.v {
+  match self.snap.untracked() {
     Some(snap) =>
     if !snap.ended {
       ignore(self.is_person(snap.user, snap.scopes))
@@ -2521,20 +2529,64 @@ fn App::start_offline(self : App) -> Unit {
   )
 }
 
+///| Display data for the account currently open on this device.
+fn App::account_snapshot(self : App) -> Option[kozo_core::SessionSnap] {
+  match (self.snap.get(), self.user.get()) {
+    (Some(snapshot), Some(user)) if !snapshot.ended && snapshot.user.id == user.id => Some(snapshot)
+    _ => None
+  }
+}
+
+fn App::verified_providers(self : App, snapshot : kozo_core::SessionSnap) -> kozo_core::SessionSnap {
+  let at = self.providers_at.v
+  if at == 0L || at < snapshot.providers_at { return snapshot }
+  let labels : Array[String] = []
+  for provider in self.providers.untracked() { labels.push(provider.label) }
+  kozo_core::SessionSnap::{ ..snapshot, provider_labels: labels, providers_at: at }
+}
+
+fn App::persist_session(self : App, snapshot : kozo_core::SessionSnap) -> Unit {
+  self.snap.set(Some(snapshot))
+  self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), snapshot.encode())))
+}
+
+fn App::record_profile(self : App, user : kozo_core::User, scopes : Array[String]) -> Unit {
+  let at = self.sync.v.now
+  let snapshot = match self.snap.untracked() {
+    Some(previous) if previous.user.id == user.id =>
+    kozo_core::SessionSnap::{ ..previous, user, scopes, profile_at: at, ended: false }
+    _ => kozo_core::SessionSnap::{
+      user, scopes, profile_at: at, provider_labels: [], providers_at: 0L,
+      workspaces: [], workspace: "", path: "", ended: false,
+    }
+  }
+  self.persist_session(self.verified_providers(snapshot))
+}
+
 ///| What the app starts from next time, with a server in reach or not.
 fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
   match self.user.untracked() {
     Some(u) => {
+      let previous = match self.snap.untracked() {
+        Some(snapshot) if snapshot.user.id == u.id => Some(snapshot)
+        _ => None
+      }
+      let (profile_at, provider_labels, providers_at) = match previous {
+        Some(snapshot) => (snapshot.profile_at, snapshot.provider_labels, snapshot.providers_at)
+        None => (0L, [], 0L)
+      }
       let snap = kozo_core::SessionSnap::{
         user: u,
+        profile_at,
+        provider_labels,
+        providers_at,
         scopes: self.scopes.untracked(),
         workspaces: self.workspaces.untracked(),
         workspace: self.workspace.untracked(),
         path: self.open_path(),
         ended,
       }
-      self.snap.v = Some(snap)
-      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), snap.encode())))
+      self.persist_session(self.verified_providers(snap))
     }
     None => ()
   }
@@ -2595,7 +2647,7 @@ fn App::enter_workspaces(self : App) -> Unit {
     self.open_first.v = ""
     self.notice.set("Workspace not found.")
   }
-  match (self.snap.v, self.user.get()) {
+  match (self.snap.untracked(), self.user.get()) {
     (Some(snap), Some(u)) =>
     if snap.user.id == u.id {
       for w in list {
@@ -3372,6 +3424,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.sign_in_error.set("")
       let first = self.auth.get() != AuthState::SignedIn
       let another = self.is_person(u, scopes)
+      self.record_profile(u, scopes)
       if first || another {
         self.offline.set(false)
         self.auth.set(AuthState::SignedIn)
@@ -3382,8 +3435,8 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::Local(l) =>
     match l {
-      kozo_core::LocalEvent::Session(_, value) => {
-        self.snap.v = kozo_core::session_snap_of(value)
+      kozo_core::LocalEvent::Session(key, value) if key == kozo_core::url_encode(self.origin) => {
+        self.snap.set(kozo_core::session_snap_of(value))
         self.snap_known.v = true
         if value == kozo_core::session_leaving {
           self.leaving.v = true
@@ -3449,6 +3502,11 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::Providers(list) => {
       self.providers.set(list)
+      self.providers_at.v = self.sync.v.now
+      match self.account_snapshot() {
+        Some(snapshot) => self.persist_session(self.verified_providers(snapshot))
+        None => ()
+      }
       self.trying.set(false)
     }
     kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated if self.guest.untracked() => ()

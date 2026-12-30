@@ -9,13 +9,13 @@ fn test_host_reply(engine : Sync, id : Int, op : String, reply : String) -> Unit
   }
 }
 
-fn apply_local_outputs(engine : Sync, store : MockStore) -> Unit {
+fn apply_local_outputs(engine : Sync, store : MockStore, page~ : String = "same-window") -> Unit {
   for output in engine.take_out() {
     match output {
       SyncOut::Send(ApiCmd::Local(cmd)) =>
       match cmd {
         LocalCmd::Host(_, _, _) => ()
-        _ => { for ev in store.handle("same-window", cmd) { engine.store_said(ev) } }
+        _ => { for ev in store.handle(page, cmd) { engine.store_said(ev) } }
       }
       _ => ()
     }
@@ -653,18 +653,16 @@ test "sync v1 local workspace is ready after the shell and local commit, while e
   assert(id == "document_fixture" && note.pending[0].members_rev == 0L)
 
   engine.online = true
-  let mut creating = false
-  for output in engine.take_out() {
-    match output {
-      SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::CreateSyncWorkspace("Offline work", creation_id))) => {
-        assert(request_scope.owner == replica_owner && request_scope.ws == space.id && request_scope.server_ws == "")
-        assert(request_scope.generation == "fixture-generation" && creation_id == space.id)
-        creating = true
-      }
-      _ => ()
-    }
+  assert_fixture_workspace_creation(engine, space)
+  let command = ApiCmd::CreateSyncWorkspace("Offline work", space.id)
+  for refusal in [(404, "{\"code\":\"not_found\"}"), (204, ""), (200, "{}")] {
+    for event in decode_answer(command, refusal.0, refusal.1) { assert(engine.remote_said(event)) }
+    assert(!space.binding && space.server_id == "" && note.kept() && engine.storage_status(space.id).ready)
+    assert(engine.next_wake_at() > engine.now)
+    for output in engine.take_out() { assert(!(output is SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::CreateSyncWorkspace(_, _))))) }
+    engine.now = space.retry_at
+    assert_fixture_workspace_creation(engine, space)
   }
-  assert(creating)
   let workspace = "{\"workspace\":{\"id\":\"ws_new\",\"name\":\"Offline work\",\"role\":\"owner\",\"sync_mode\":\"sync_v1\"}}"
   for event in decode_answer(ApiCmd::CreateSyncWorkspace("Offline work", space.id), 201, workspace) {
     assert(engine.remote_said(event))
@@ -755,6 +753,21 @@ test "sync v1 local workspace is ready after the shell and local commit, while e
   panic("the published document did not reopen from its original local object")
 }
 
+fn assert_fixture_workspace_creation(engine : Sync, space : WorkspaceReplica) -> Unit {
+  let mut creating = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::CreateSyncWorkspace("Offline work", creation_id))) => {
+        assert(request_scope.owner == replica_owner && request_scope.ws == space.id && request_scope.server_ws == "")
+        assert(request_scope.generation == "fixture-generation" && creation_id == space.id)
+        creating = true
+      }
+      _ => ()
+    }
+  }
+  assert(creating)
+}
+
 fn genesis_fixture_rpc(engine : Sync, expected_scope : SyncScope, rpc : SyncRpc) -> (Int, String) {
   for output in engine.take_out() {
     match output {
@@ -817,4 +830,32 @@ fn saved_invites(events : Array[SyncOut]) -> Array[String] {
     if event is SyncOut::Event(ApiEvent::InviteSaved(invite)) { invites.push(invite) }
   }
   invites
+}
+
+test "sync invite reconciles a concurrent save by exact link and keeps the different invite private" {
+  let store = MockStore::new()
+  let first = Sync::new(replica_owner)
+  let second = Sync::new(replica_owner)
+  for device in [first, second] {
+    device.ready = true
+    device.unlocked = "fixture-generation"
+    device.online = false
+    assert(device.workspace_command(ApiCmd::AcceptInvite("invite-fixture-same")))
+  }
+  assert(second.workspace_command(ApiCmd::AcceptInvite("invite-fixture-different")))
+  apply_local_outputs(first, store, page="left")
+  assert(saved_invites(first.take_out()) == ["invite-fixture-same"])
+  apply_local_outputs(second, store, page="right")
+  apply_local_outputs(second, store, page="right")
+  assert(saved_invites(second.take_out()) == ["invite-fixture-same"])
+  let control = must(second.find_object(account_space_id, account_control_id))
+  assert(control.pending.length() == 1 && control.has_queued_invite("{\"secret\":\"invite-fixture-same\"}"))
+  assert(control.local_events.length() == 0)
+  for key in second.docs.keys() {
+    if second.docs.get(key) is Some(entry) && entry.conflict {
+      assert(entry.pending.length() == 1 && entry.has_queued_invite("{\"secret\":\"invite-fixture-different\"}"))
+      return
+    }
+  }
+  panic("the other invitation was not preserved")
 }

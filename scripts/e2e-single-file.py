@@ -1493,9 +1493,13 @@ def scale_browser(top, work, env, workspace, workspace_name, manifest, corpus):
                 if not current or current.get("path") != path:
                     fail(f"the offline edit changed the document identity or position: {path}")
                 before = corpus[path]
-                # The heading itself is edited and serialized with LF. The
-                # following source block still contains every original CRLF byte.
-                exact = before.replace(("# " + title + "\r\n\r\n").encode(), ("# " + edited + "\n\n").encode(), 1)
+                # Apart from its new title, the heading keeps its original CRLF
+                # boundaries and the rest of the document keeps every byte.
+                exact = before.replace(
+                    ("# " + title + "\r\n\r\n").encode(),
+                    ("# " + edited + "\r\n\r\n").encode(),
+                    1,
+                )
                 if read_sync_body(client, current) != exact:
                     fail(f"tab edit lost original unedited source or media: {path}")
                 edited_bytes += len(exact)

@@ -3,6 +3,7 @@
 import "json"
 
 let account_control_id : String = "account:control"
+let invite_accept_kind : String = "workspace.invites.accept"
 
 struct AccountCall {
   ws : String
@@ -38,7 +39,7 @@ fn Sync::queue_workspace_intent(self : Sync, ws : String, kind : String, args : 
     }
     return
   }
-  if kind == "workspace.invites.accept" {
+  if kind == invite_accept_kind {
     let e = match self.find_object(r.id, account_control_id) {
       Some(e) => e
       None => match self.account_control_entry(r) { Some(e) => e; None => return }
@@ -53,15 +54,20 @@ fn Sync::queue_workspace_intent(self : Sync, ws : String, kind : String, args : 
   self.touch(e)
 }
 
+fn Entry::has_queued_invite(self : Entry, args : String) -> Bool {
+  for pending in self.pending {
+    if pending.kind == invite_accept_kind && pending.args == args { return true }
+  }
+  false
+}
+
 fn Sync::queue_invite_acceptance(self : Sync, r : WorkspaceReplica, e : Entry, args : String) -> Unit {
-  let kind = "workspace.invites.accept"
-  let invite = match account_pending_cmd(kind, "", args) {
+  let invite = match account_pending_cmd(invite_accept_kind, "", args) {
     Some(ApiCmd::AcceptInvite(invite)) => invite
     _ => return
   }
   let event = ApiEvent::InviteSaved(invite)
-  for pending in e.pending {
-    if pending.kind != kind || pending.args != args { continue }
+  if e.has_queued_invite(args) {
     if e.kept() {
       self.out.push(SyncOut::Event(event))
     } else {
@@ -73,9 +79,34 @@ fn Sync::queue_invite_acceptance(self : Sync, r : WorkspaceReplica, e : Entry, a
     }
     return
   }
-  self.queue_intent(r, e, kind, args, confirm=true)
+  self.queue_intent(r, e, invite_accept_kind, args, confirm=true)
   e.local_events.push(event)
   self.touch(e)
+}
+
+fn Sync::accept_saved_invites(self : Sync, local : Entry, current : Entry) -> Bool {
+  if local.ws != account_space_id || local.object_id != account_control_id ||
+  !current.body_present || local.local_events.length() == 0 { return false }
+  let remaining_events : Array[ApiEvent] = []
+  for event in local.local_events {
+    if event is ApiEvent::InviteSaved(invite) {
+      if current.has_queued_invite("{\"secret\":\{q(invite)}}") {
+        self.out.push(SyncOut::Event(event))
+      }
+    } else {
+      remaining_events.push(event)
+    }
+  }
+  local.local_events = remaining_events
+  let remaining : Array[SyncIntent] = []
+  for pending in local.pending {
+    if pending.kind != invite_accept_kind || !current.has_queued_invite(pending.args) {
+      remaining.push(pending)
+    }
+  }
+  let all_saved = local.pending.length() > 0 && remaining.length() == 0
+  local.pending = remaining
+  all_saved
 }
 
 fn Sync::account_control_entry(self : Sync, r : WorkspaceReplica) -> Option[Entry] {
@@ -319,7 +350,7 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
   if !applied {
     let parsed = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
     let message = s(parsed, "message")
-    e.stuck = if message == "" { "The pending request could not be confirmed (HTTP {status})." } else { message }
+    e.stuck = if message == "" { "The pending request could not be confirmed (HTTP \{status})." } else { message }
     // A definitive rejection may be dismissed without replaying it.
     if status >= 400 && status < 500 && s(parsed, "code") != "outcome_unknown" && s(parsed, "code") != "account_changed" {
       intent.issued = false

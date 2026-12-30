@@ -72,21 +72,29 @@ test "account snapshot distinguishes verified empty lists from missing or denied
   assert(snapshot.at == 7L)
 }
 
-test "account snapshot strips secrets and cannot replay a sign-in or mode selection" {
+test "account snapshot strips invitation secrets and does not select a workspace mode" {
   let invite = must(account_snapshot(ApiCmd::ListInvites("ws_remote"), 200,
     "{\"invites\":[{\"id\":\"inv_fixture\",\"role\":\"member\",\"secret\":\"fixture-invite-secret\"}]}", 12L))
   assert(!invite.encode().contains("fixture-invite-secret"))
-  let profile = must(account_snapshot(ApiCmd::Me, 200,
-    "{\"user\":{\"id\":\"usr_fixture\",\"name\":\"Lin\",\"access_token\":\"fixture-access\"},\"scopes\":[\"admin\"]}", 13L))
-  assert(must(profile.profile()).id == "usr_fixture")
-  assert(profile.event("") is None)
-  assert(!profile.encode().contains("fixture-access") && !profile.encode().contains("scopes"))
   let spaces = must(account_snapshot(ApiCmd::ListWorkspaces, 200,
     "{\"workspaces\":[{\"id\":\"ws_remote\",\"name\":\"Share\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}", 14L))
   match spaces.event("") {
     Some(ApiEvent::Workspaces(list)) => assert(list[0].id == "ws_remote")
     _ => panic("cached summaries may display workspaces without selecting their mode")
   }
+}
+
+test "account snapshots leave identity and provider requests on their original routes" {
+  let device = Sync::new(owner_of("https://kozo.example", "usr_fixture"))
+  device.unlocked = "generation_a"
+  device.ready = true
+  assert(!device.workspace_command(ApiCmd::Me))
+  assert(!device.workspace_command(ApiCmd::Providers))
+  let legacy = match json::parse("{\"kind\":\"auth.me\",\"payload\":\"{}\",\"at\":23}") {
+    Ok(value) => value
+    Err(_) => panic("invalid old account summary fixture")
+  }
+  assert(account_snapshot_of(legacy) is None)
 }
 
 test "account pending operations survive a device restart without online confirmation" {
@@ -170,19 +178,32 @@ fn next_account_test_request(device : Sync, store : MockStore) -> Option[(SyncSc
 test "account invitation remains private until the original owner confirms and joins through the scoped route" {
   let owner = owner_of("https://kozo.example", "usr_fixture")
   let store = MockStore::new()
-  let device = Sync::new(owner)
-  device.unlocked = "generation_a"
-  device.ready = true
-  device.uuids = ["112233445566778899aabbccddeeff00"]
+  let initial = Sync::new(owner)
+  initial.unlocked = "generation_a"
+  initial.ready = true
   let invite = "synthetic-invitation"
-  assert(device.workspace_command(ApiCmd::AcceptInvite(invite)))
+  assert(initial.workspace_command(ApiCmd::AcceptInvite(invite)))
+  assert(next_account_test_request(initial, store) is None)
+  let saved = initial.action_items("")
+  let device = Sync::new(owner)
+  device.unlocked = "generation_b"
+  device.online = false
+  device.uuids = ["112233445566778899aabbccddeeff00"]
+  for reply in store.handle("new-session", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, workspaces, records, folders) => device.book(workspaces, records, folders)
+      _ => ()
+    }
+  }
   assert(next_account_test_request(device, store) is None)
   let pending = device.action_items("")
   assert(pending.length() == 1 && pending[0].actions.contains(SyncAction::Confirm))
+  assert(saved.length() == 1 && saved[0].id == pending[0].id)
   assert(!pending[0].reason.contains(invite))
+  device.online = true
   device.action("", pending[0].id, SyncAction::Confirm)
   let (request_scope, request, route) = must(next_account_test_request(device, store))
-  assert(request_scope.owner == owner && request_scope.generation == "generation_a" &&
+  assert(request_scope.owner == owner && request_scope.generation == "generation_b" &&
     request_scope.ws == "" && request_scope.server_ws == "")
   assert(route.method == "POST" && route.path == "/api/v1/invites/accept")
   assert(route.body == "{\"secret\":\{q(invite)}}")

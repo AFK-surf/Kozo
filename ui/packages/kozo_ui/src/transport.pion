@@ -8,17 +8,46 @@ import "kozo_core"
 import "signals"
 import "ui"
 
+struct TransportRequest {
+  command : kozo_core::ApiCmd
+  session_epoch : Option[Int]
+}
+
 ///| Commands sent and not yet answered, by request id, and where their events go.
 pub struct Transport {
-  pending : Map[Int, kozo_core::ApiCmd]
+  pending : Map[Int, TransportRequest]
   mut next : Int
   mut emit : Option[(kozo_core::ApiEvent) -> Unit]
   mut workspace : String
   mut subscription : Option[kozo_core::SyncScope]
   mut scope_live : (kozo_core::SyncScope) -> Bool
+  mut session_epoch : () -> Int
   ///| What the host itself says among the answers (`{ host, value }`: a native app signed in in its login page, an
   ///| invite link it was opened with). The web page says none.
   pub mut host_said : Option[(String, String) -> Unit]
+}
+
+fn Transport::remember(self : Transport, cmd : kozo_core::ApiCmd) -> Unit {
+  let session_epoch = match cmd {
+    kozo_core::ApiCmd::Me | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(_)) =>
+    Some((self.session_epoch)())
+    _ => None
+  }
+  self.pending.set(self.next, TransportRequest::{ command: cmd, session_epoch })
+}
+
+fn Transport::pending_command(self : Transport, id : Int) -> Option[kozo_core::ApiCmd] {
+  match self.pending.get(id) {
+    Some(request) =>
+    match request.session_epoch {
+      Some(epoch) if epoch != (self.session_epoch)() => {
+        self.pending.remove(id)
+        None
+      }
+      _ => Some(request.command)
+    }
+    None => None
+  }
 }
 
 fn scope_fields(frozen : kozo_core::SyncScope) -> String {
@@ -51,13 +80,13 @@ pub fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo
     }
     kozo_core::ApiCmd::Local(l) => {
       self.next += 1
-      self.pending.set(self.next, cmd)
+      self.remember(cmd)
       hostapi::app_tell("kozo.store", l.encode(self.next))
     }
     _ => {
       self.next += 1
       let id = self.next
-      self.pending.set(id, cmd)
+      self.remember(cmd)
       let r = cmd.route()
       let ownership = match cmd.request_scope() {
         Some(frozen) => "," + scope_fields(frozen)
@@ -165,7 +194,7 @@ fn Transport::poll_answers(self : Transport, said : String) -> Unit {
     // The device's own store: an answer, or what another page did to it.
     match a.get_i64("store") {
       Some(id) => {
-        match self.pending.get(id.to_int()) {
+        match self.pending_command(id.to_int()) {
           Some(kozo_core::ApiCmd::Local(l)) if self.store_matches(l, a) => {
             self.pending.remove(id.to_int())
             match kozo_core::decode_store(l, a) {
@@ -188,7 +217,7 @@ fn Transport::poll_answers(self : Transport, said : String) -> Unit {
     }
     let cmd = match (a.get_i64("id"), a.get_str("upload"), a.get_str("import")) {
       (Some(id), _, _) =>
-      match self.pending.get(id.to_int()) {
+      match self.pending_command(id.to_int()) {
         Some(c) if self.answer_matches(c, a) => {
           self.pending.remove(id.to_int())
           c
@@ -238,6 +267,7 @@ fn document_picker_context(app : App, uid : Int) -> String {
 }
 
 pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
+  self.session_epoch = fn() { app.session_epoch.v }
   self.scope_live = fn(frozen : kozo_core::SyncScope) -> Bool {
     frozen.owner == app.sync.v.owner && frozen.generation == app.sync.v.generation()
   }
@@ -303,8 +333,8 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
       }
       for id in self.pending.keys() {
         match self.pending.get(id) {
-          Some(c) =>
-          match command_scope(c) {
+          Some(request) =>
+          match command_scope(request.command) {
             Some(frozen) if !(self.scope_live)(frozen) => self.pending.remove(id)
             _ => ()
           }
@@ -323,5 +353,5 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
 
 ///| A transport with nothing sent yet.
 pub fn Transport::new() -> Transport {
-  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "", subscription: None, scope_live: fn(_) { false }, host_said: None }
+  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "", subscription: None, scope_live: fn(_) { false }, session_epoch: fn() { 0 }, host_said: None }
 }
