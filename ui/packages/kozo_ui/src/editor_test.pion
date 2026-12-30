@@ -225,6 +225,21 @@ test "paragraphs are set apart by a paragraph space, plainly more than the space
   t.dispose()
 }
 
+test "a multiline quote leaves space after its rule and keeps the column's right edge" {
+  let (t, app) = writing("Paragraph\n\n> Some quote\n> line 2\n")
+  let rects = field_rects(app, ["Paragraph", "Some quote\nline 2"])
+  let (left, _, width, _) = rects[0]
+  let (x, y, w, h) = rects[1]
+  // A 2.5pt rule followed by 20pt of clear paper.
+  debug_assert((x - left - 22.5).abs() < 1.0, "quote inset: \{x - left}")
+  debug_assert((x + w - left - width).abs() < 1.0, "quote ends at the column edge")
+  t.tap(x + 1.0, y + h * 0.75)
+  t.frames(2)
+  debug_assert(focused_block(app) == 1 && app.doc.caret.offset == "Some quote\n".length(), "caret at the start of line 2")
+  lg::assert_apple_ui(t, label="kozo_blockquote")
+  t.dispose()
+}
+
 test "⌘K in a block with nothing selected opens the palette" {
   let (t, app) = writing("Words\n")
   t.key(ui::key_of_char('k'), mods=ui::mod_cmd)

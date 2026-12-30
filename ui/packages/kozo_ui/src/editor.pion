@@ -1145,16 +1145,16 @@ fn quote_block(
   shape : Int,
 ) -> view::View {
   let id = b.untracked().id
-  slot.row(true)
+  slot.row(true).gap(20.0)
   slot.padding(fn() {
     let p = col_pad()
     (p, space_before_shape(f_sig.get(), pane.prev_kind(id), shape), p, 0.0)
   })
   slot.box(fn(bar : view::View) -> Unit {
-    bar.width(2.5).radius(1.25).fills_across(true).ground(fn() { paper_of(app.theme.get()).rule })
+    bar.width(2.5).shrink(0.0).radius(1.25).fills_across(true).ground(fn() { paper_of(app.theme.get()).rule })
   })
   slot.box(fn(w : view::View) -> Unit {
-    w.grow(1.0).min_width(0.0).padding((20.0, 0.0, 0.0, 0.0))
+    w.grow(1.0).min_width(0.0)
     doc_words_in(w, app, pane, f_sig, b, pane.key(id), shape, soft=true)
   })
 }
