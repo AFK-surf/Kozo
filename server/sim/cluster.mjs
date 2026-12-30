@@ -111,7 +111,7 @@ class Users {
     for (let n = 0; n < workspaces; ++n) {
       const owner = this.pick(this.accounts);
       const r = await this.control((at) => this.sure(owner, 'POST', '/workspaces', { name: `Workspace ${n}` }, { expect: [200], ...at }));
-      const ws = { n, id: r.json.workspace.id, owner, members: new Map([[owner, true]]), changes: 0, moves: [], assets: new Map() };
+      const ws = { n, id: r.json.workspace.id, owner, members: new Map([[owner, true]]), asked: new Map(), changes: 0, moves: [], assets: new Map() };
       this.workspaces.push(ws);
       for (const account of this.accounts) if (account !== owner) while (!ws.members.get(account)) await this.invite(ws, account);
     }
@@ -124,6 +124,7 @@ class Users {
       if (!made.outcome) return;
       const accept = async (who) => {
         ++ws.changes;
+        ws.asked.set(who, this.now);
         const r = await this.call(who, 'POST', '/invites/accept', { secret: made.json.secret }, { expect: [200, 404], ...at });
         ++ws.changes;
         // Refused, someone is what they were: a member still, perhaps, whose removal nobody saw the end of.
@@ -157,8 +158,9 @@ class Users {
       ++ws.changes;
       if (r.outcome === undefined) return;
       ws.members.set(account, false);
-      const seen = await this.call(account, 'GET', `/workspaces/${ws.id}`, undefined, { expect: [404] });
-      this.world.log(`a member that left sees ${seen.status}`);
+      const seen = await this.call(account, 'GET', `/workspaces/${ws.id}`, undefined, { expect: [200, 404] });
+      // Unless they are asked in again before a slow answer comes.
+      this.problemIf(seen.status === 200 && !(ws.asked.get(account) >= r.to), `a member that left at ${r.to} sees ${ws.id} at ${seen.from}`);
     });
   }
 
@@ -329,8 +331,8 @@ class Users {
     if (r.status !== 200) return;
     const entries = r.json.trash.map((t) => `.trash/${t.name}.md`);
     for (const entry of entries) this.problemIf(this.truth.versions(ws.id, entry, r.from, r.to).every((t) => t === null), `the trash of ${ws.id} has ${entry} at ${r.from}`);
-    // A file comes to the trash before the note of where it was does, and may go while the list is made.
-    for (const { name, original_path: origin } of r.json.trash) this.problemIf(!origin && !this.truth.busy(ws.id, r, (o) => /^(DELETE|POST \/trash)/.test(o.what)) && r.from > this.world.calmAt(), `nobody knows where ${name} came from`);
+    // It may go while the list is made.
+    for (const { name, original_path: origin } of r.json.trash) this.problemIf(!origin && !this.truth.busy(ws.id, r, (o) => /^POST \/trash/.test(o.what)) && r.from > this.world.calmAt(), `nobody knows where ${name} came from`);
     if (!entries.length) return;
     const { name, original_path: origin } = this.pick(r.json.trash), entry = `.trash/${name}.md`;
     if (this.below(4) === 0) {
@@ -388,6 +390,9 @@ class Users {
 
   // ---- shares
 
+  /** Whether a request that may take a document elsewhere is about the one at `path`. */
+  takes(op, path) { return Boolean(op.path) && (path === op.path || path.startsWith(`${op.path}/`)); }
+
   /** Where the document of a share is after the moves until now; undefined when nobody can say. */
   shared(share) {
     let { path } = share;
@@ -396,6 +401,8 @@ class Users {
     for (const m of moves) {
       if (!covers(m, path)) continue;
       if (m.ok !== true || m.from <= share.to || this.truth.contended(share.ws.id, m.op)) return undefined;
+      // Made while another replica wrote the list of shares it may not be in there, and then stays behind.
+      if (!this.world.sticky && this.truth.busy(share.ws.id, share, (o) => o.shares && o.ip !== share.ip)) return undefined;
       // The link of a document that is in the trash waits for it where it was.
       const there = this.truth.versions(share.ws.id, path, m.from, m.to);
       if (!there[0]) { if (there.length > 1) return undefined; continue; }
@@ -413,7 +420,10 @@ class Users {
     const path = this.shared(share);
     if (r.status === 200) {
       this.problemIf(was, `the share ${share.token} was open at ${r.from}, after it was revoked at ${share.revokedAt}`);
-      if (path && path === before) this.problemIf(!this.truth.versions(share.ws.id, path, r.from, r.to).includes(r.body.toString()), `the share ${share.token} of ${path} showed ${JSON.stringify(r.body.toString().slice(0, 200))} at ${r.from}`);
+      // While a move, or a write that renames, has not been answered the link may be that of the new document already.
+      const { ws } = share, text = r.body.toString(), shows = (at) => this.truth.versions(ws.id, at, r.from, r.to).includes(text);
+      const moving = path && this.truth.busy(ws.id, r, (o) => o.shares && this.takes(o, path));
+      if (path && path === before) this.problemIf(!shows(path) && !(moving && [...this.truth.of(ws.id).paths.keys()].some(shows)), `the share ${share.token} of ${path} showed ${JSON.stringify(text.slice(0, 200))} at ${r.from}`);
     }
     if (r.status === 404 && path && path === before && !share.touched) this.problemIf(!this.truth.versions(share.ws.id, path, r.from, r.to).includes(null) && !share.ws.moves.some((m) => m.op.to >= r.from), `the share of ${path} was answered 404 at ${r.from}`);
     return r;
@@ -441,7 +451,7 @@ class Users {
       // The shares of a workspace are one object: the last of two replicas that write it wins, and may bring the share
       // back into the list, but its link only if it was about this very document.
       const path = this.shared(share), rival = (which) => !this.world.sticky && this.truth.busy(ws.id, r.op, (o) => o.shares && o.ip !== r.ip && which(o));
-      if (rival((o) => o.path && (!path || path === o.path || path.startsWith(`${o.path}/`)))) return;
+      if (rival((o) => o.path && (!path || this.takes(o, path)))) return;
       Object.assign(share, { revoked: true, revokedAt: this.now, relisted: rival(() => true) });
       await this.open(share);
     }
