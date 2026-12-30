@@ -1,0 +1,202 @@
+# Every night: Kozo's native server on `main` in a deterministic simulation with faults (server/sim/README.md), each run
+# with seeds that no other ran. A seed that fails, or a run that does not end, opens (or comments on) the "simulation
+# failing" issue with the seeds and how to repeat them. By hand, on any branch:
+# `gh workflow run simulation.yml --ref BRANCH -f first=8 -f count=1`.
+#
+# A search, not CI: never on pushes or pull requests (their CI is ci.yml alone, AGENTS.md §1.7). One job on one L4ES
+# runner runs as many seeds as fit in its hour, and the schedule starts it anew through the night in Asia: other
+# repositories need those runners too. The report runs on GitHub's own machines, so that it also tells of an L4ES that
+# is broken.
+name: simulation
+
+on:
+  workflow_dispatch:
+    inputs:
+      first:
+        description: First seed (default, the hour's)
+        type: string
+      count:
+        description: Seeds at most
+        type: string
+        default: "1000"
+  schedule:
+    - cron: "37 14-22 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulation-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  OTP_VERSION: "29.1.2"
+  GLEAM_VERSION: "1.19.2"
+  REBAR3_VERSION: "3.27.3"
+
+jobs:
+  simulate:
+    if: github.repository == 'AFK-surf/Kozo'
+    runs-on: l4es-amd64
+    timeout-minutes: 60
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          otp-version: ${{ env.OTP_VERSION }}
+          gleam-version: ${{ env.GLEAM_VERSION }}
+          rebar3-version: ${{ env.REBAR3_VERSION }}
+          version-type: strict
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+
+      - name: Build the module
+        working-directory: server
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld libsctp1
+          export BEAMC_CACHE_DIR="$RUNNER_TEMP/beamc"
+          ../scripts/fetch-beamc.sh --simulation
+          gleam export erlang-shipment < /dev/null
+          BEAMC="$BEAMC_CACHE_DIR/bin/beamc" sim/link.sh build/sim/kozo.wasm
+
+      - name: Simulate
+        working-directory: server
+        env:
+          FIRST: ${{ inputs.first }}
+          COUNT: ${{ inputs.count || '1000' }}
+        run: |
+          set -o pipefail
+          first=${FIRST:-$(date -u +%Y%m%d%H)0000}
+          # A run takes up to 0.6 GB.
+          jobs=$(awk -v cpus="$(nproc)" '/^MemAvailable/ { n = int($2 / 700000); print n < 1 ? 1 : n < cpus ? n : cpus }' /proc/meminfo)
+          echo "$jobs at once, on $(nproc) CPUs"
+          free -m
+          s=0
+          # One runner can be six times slower than another: what does not fit in the time is left out.
+          UNTIL=$((JOB_START_EPOCH + 40 * 60)) sim/sweep.sh build/sim/kozo.wasm \
+            "$first" $((first + COUNT - 1)) "$jobs" build/sim/out | tee build/sim/said.txt || s=1
+          ran=$( (grep -lE '^seed [0-9]+ (ok|FAIL)' build/sim/out/*.txt || true) | wc -l)
+          {
+            echo "$ran seeds from $first of \`$GITHUB_SHA\`"
+            echo '```'
+            grep -v "^seed [0-9]* ok" build/sim/said.txt || echo "all passed"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "$ran seeds ran"
+          # The slowest runner seen does more than that.
+          ((ran >= (COUNT < 20 ? COUNT : 20))) || s=1
+          exit $s
+
+      # The same seed and the same module must repeat a run, or a seed that fails is of no use.
+      - name: Repeat the first seed
+        working-directory: server
+        run: |
+          # One that was left out stopped at a moment of real time.
+          file=$(grep -lE '^seed [0-9]+ (ok|FAIL)' build/sim/out/*.txt | sort | head -1)
+          seed=$(basename "$file" .txt)
+          sim/sweep.sh build/sim/kozo.wasm "$seed" "$seed" 1 build/sim/again
+          # All but the real time that the run took.
+          for d in out again; do sed '/^seed/s/([0-9]* ms)//' "build/sim/$d/$seed.txt" > "build/sim/$d.run"; done
+          if ! cmp build/sim/out.run build/sim/again.run; then
+            echo "::error::seed $seed did not repeat"
+            mv build/sim/again.run "build/sim/out/$seed.again"
+            mv "$file" "build/sim/out/$seed.first"
+            exit 1
+          fi
+
+      # What passed is not needed to look into a failure.
+      - name: Keep what failed
+        if: failure() || cancelled()
+        working-directory: server/build/sim
+        run: |
+          for f in out/*.txt; do
+            if grep -q "^seed [0-9]* ok" "$f"; then rm "$f"; fi
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure() || cancelled()
+        with:
+          name: failed
+          path: server/build/sim/out
+          retention-days: 30
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure() || cancelled()
+        with:
+          name: module
+          path: server/build/sim/kozo.wasm
+          retention-days: 30
+
+      - name: Report duration
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job simulate duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 3300 ]; then
+            echo "::warning title=CI duration > 60s::simulate took ${ELAPSED}s, near its hour (a search, not CI)"
+          fi
+
+  report-failure:
+    needs: simulate
+    # A job cut at its timeout-minutes ends cancelled, not failed.
+    if: always() && github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main' && needs.simulate.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Record job start
+        run: echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: failed
+          path: out
+
+      - name: Open or comment on the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RESULT: ${{ needs.simulate.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="simulation failing"
+          {
+            printf 'Run: %s (%s), commit `%s`\n\n' "$RUN_URL" "$RESULT" "$GITHUB_SHA"
+            printf 'To repeat a seed: check out the commit, `cd server`, `gh run download %s -n module -D build/sim`, ' "$GITHUB_RUN_ID"
+            printf 'then `LOG=1 node sim/cluster.mjs build/sim/kozo.wasm SEED`. '
+            printf 'Another build of the module can run the seed differently. The events of each failed seed are in the artifacts of the run.\n\n```\n'
+            failed=$(grep -l "^seed [0-9]* FAIL" out/*.txt 2>/dev/null || true)
+            echo "$(wc -w <<< "$failed") failed seeds, the first 20 of them (with none, the first seed did not repeat, or the run did not end: see it):"
+            for f in $(head -20 <<< "$failed"); do
+              grep -m1 -A8 "^seed" "$f" | sed '/^[0-9]/,$d' | cut -c1-300
+            done
+            printf '```\n'
+          } > body.md
+          number=$(gh issue list --state open --search "in:title \"$title\"" --json number,title \
+            --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [[ -n "$number" ]]; then
+            gh issue comment "$number" --body-file body.md
+          else
+            gh issue create --title "$title" --body-file body.md --assignee losfair
+          fi
+
+      - name: Report duration
+        if: always()
+        run: |
+          ELAPSED=$(( $(date +%s) - JOB_START_EPOCH ))
+          echo "Job report-failure duration: ${ELAPSED}s"
+          if [ "$ELAPSED" -gt 60 ]; then
+            echo "::warning title=CI duration > 60s::report-failure took ${ELAPSED}s"
+          fi

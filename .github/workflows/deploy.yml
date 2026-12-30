@@ -17,6 +17,8 @@ on:
       - "docs/**"
       - "android/**"
       - "ios/**"
+      - "server/sim/**"
+      - ".github/workflows/simulation.yml"
       - "LICENSE"
       - "README.md"
       - "DESIGN.md"

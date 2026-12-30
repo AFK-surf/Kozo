@@ -9,6 +9,7 @@ RELEASE = ".github/workflows/release.yml"
 DEPLOY = ".github/workflows/deploy.yml"
 TESTFLIGHT = ".github/workflows/ios-testflight.yml"
 ANDROID_CACHES = ".github/workflows/android-caches.yml"
+SIMULATION = ".github/workflows/simulation.yml"
 LANES = "scripts/ci-lanes.sh"
 LINTER = "scripts/ci-policy/pion-check-ci-policy.sh"
 BEAMC = "scripts/fetch-beamc.sh"
@@ -21,7 +22,7 @@ IOS = "ui/packages/kozo_ios/pion.toml"
 AGENTS = "AGENTS.md"
 OPS = "server/src/kozo/ops.gleam"
 SERVICE = "server/src/kozo/doc/service.gleam"
-FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
+FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, SIMULATION, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
 # The only server modules that may walk a whole workspace (`service.scan_all`): its
 # definition, the index's build/reconciliation, and the whole-workspace export.
 SCAN_ALLOWED = {SERVICE, "server/src/kozo/index/reconcile.gleam", "server/src/kozo/media/transfer.gleam"}
@@ -73,8 +74,8 @@ def check(files):
 
     ci, lanes = files[CI], files[LANES]
     workflows = [f for f in files if f.startswith(".github/workflows/")]
-    need(sorted(workflows) == [ANDROID_CACHES, CI, DEPLOY, TESTFLIGHT, RELEASE],
-         f"the workflows must be {CI}, {RELEASE}, {DEPLOY}, {TESTFLIGHT} and {ANDROID_CACHES}, found {workflows}")
+    need(sorted(workflows) == [ANDROID_CACHES, CI, DEPLOY, TESTFLIGHT, RELEASE, SIMULATION],
+         f"the workflows must be {CI}, {RELEASE}, {DEPLOY}, {TESTFLIGHT}, {ANDROID_CACHES} and {SIMULATION}, found {workflows}")
     # The release workflow never runs for a branch or a pull request: PR CI is ci.yml alone.
     release_on = files[RELEASE].split("\non:\n", 1)[-1].split("\n\n", 1)[0]
     need(re.findall(r"^  ([\w-]+):", release_on, re.M) == ["push", "workflow_dispatch"]
@@ -106,6 +107,24 @@ def check(files):
     need("cancel-in-progress: false" in deploy, f"{DEPLOY}: never cancel a deployment in progress")
     need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
     need("cargo" not in deploy, f"{DEPLOY}: beamc is never built from source")
+    # The nightly simulation (server/sim) is no CI either: by schedule and by hand alone, one job on one runner within an
+    # hour, and a report of its failure on main. What it needs of beamc is a release of its own, used for nothing else.
+    sim = files[SIMULATION]
+    sim_on = sim.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
+    need(re.findall(r"^  ([\w-]+):", sim_on, re.M) == ["workflow_dispatch", "schedule"],
+         f"{SIMULATION} must trigger only on a schedule and workflow_dispatch")
+    need(re.findall(r"^  ([\w-]+):\s*$", sim.split("\njobs:\n", 1)[-1], re.M) == ["simulate", "report-failure"]
+         and "    if: github.repository == 'AFK-surf/Kozo'\n" in sim and "strategy:" not in sim
+         and "    if: always() && github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main' && needs.simulate.result != 'success'\n" in sim
+         and re.findall(r"timeout-minutes: *(\S+)", sim) == ["60", "5"],
+         f"{SIMULATION}: one job `simulate` of 60 minutes, AFK-surf/Kozo only, and `report-failure` for main")
+    need("secrets." not in sim and "\npermissions:\n  contents: read\n\n" in sim
+         and sim.count(": write") == 1 and "      issues: write\n" in sim,
+         f"{SIMULATION}: no secrets, and `issues: write` on the report alone")
+    need("cargo" not in sim, f"{SIMULATION}: beamc is never built from source")
+    for name, text in files.items():
+        need(name in (SIMULATION, BEAMC, AGENTS) or "fetch-beamc.sh --simulation" not in text,
+             f"{name}: the simulation's beamc is {SIMULATION}'s alone")
     # TestFlight uploads run by hand alone (never a pull request or a branch push), from AFK-surf/Kozo alone, in its
     # `ios-testflight` environment (the signing secrets'), one at a time and never cancelled midway.
     # release.yml android's caches (Gradle, the pinned NDK): a tag saves nothing another tag reads and an unread cache
@@ -273,8 +292,9 @@ def check(files):
         found = set(re.findall(pattern, files[name]))
         need(found == {pins.get(pin)}, f"{name}: {pin} is {sorted(found)}, AGENTS.md says {pins.get(pin)}")
 
-    pinned(CI, r'OTP_VERSION: "([^"]+)"', "otp")
-    pinned(CI, r'GLEAM_VERSION: "([^"]+)"', "gleam")
+    for name in (CI, SIMULATION):
+        pinned(name, r'OTP_VERSION: "([^"]+)"', "otp")
+        pinned(name, r'GLEAM_VERSION: "([^"]+)"', "gleam")
     pinned(BEAMC, r"^VERSION=(\S+)".replace("^", "(?m)^"), "beamc")
     pinned(BUILD, r"/beamc-(v[\d.]+\d)", "beamc")
     pinned(PION, r"PION_REV=(\w+)", "pion")
@@ -413,6 +433,14 @@ def self_test(files):
         ("testflight in another environment", TESTFLIGHT, "    environment: ios-testflight\n", "    environment: production\n"),
         ("testflight cancelled midway", TESTFLIGHT, "cancel-in-progress: false", "cancel-in-progress: true"),
         ("second testflight job", TESTFLIGHT, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("simulation on pull requests", SIMULATION, "  workflow_dispatch:\n", "  pull_request:\n  workflow_dispatch:\n"),
+        ("simulation on branch pushes", SIMULATION, "  schedule:\n", "  push:\n    branches: [main]\n  schedule:\n"),
+        ("simulation in shards", SIMULATION, "    timeout-minutes: 60\n", "    timeout-minutes: 60\n    strategy:\n      matrix: {a: [1]}\n"),
+        ("simulation timeout raised", SIMULATION, "timeout-minutes: 60", "timeout-minutes: 90"),
+        ("second simulation job", SIMULATION, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
+        ("simulation may write contents", SIMULATION, "      actions: read\n", "      contents: write\n"),
+        ("simulation's OTP drifts", SIMULATION, 'OTP_VERSION: "', 'OTP_VERSION: "9'),
+        ("a release with the simulation's beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          scripts/fetch-beamc.sh --simulation\n"),
         ("a workflow beside them", TESTFLIGHT, None, None),
         ("search scans the storage", OPS, "use idx <- arg(ready_index(ctx, ws))",
          "use _ <- docs(service.scan_all(ws))\n        use idx <- arg(ready_index(ctx, ws))"),
