@@ -1293,6 +1293,22 @@ fn copy_pieces(
   }
 }
 
+/// `work` on each of the files, and those that were there for it: another
+/// replica may have moved or deleted one since the folder was listed.
+fn still_there(
+  files: List(String),
+  work: fn(String) -> Result(a, DocError),
+) -> Result(List(String), DocError) {
+  list.try_fold(files, [], fn(done, f) {
+    case work(f) {
+      Ok(_) -> Ok([f, ..done])
+      Error(NotFound) -> Ok(done)
+      Error(e) -> Error(e)
+    }
+  })
+  |> result.map(list.reverse)
+}
+
 /// Remove folders deepest first; one that is gone already, or that something
 /// was put in meanwhile, is left as it is.
 fn remove_dirs(ws: Workspace, dirs: List(String)) -> Nil {
@@ -1337,14 +1353,14 @@ pub fn move_folder(
               fn(d) { io(ws.storage.mkdir_p(d)) },
             ),
           )
+          use files <- result.try(
+            still_there(files, fn(f) { copy_file(ws, f, rebase(f, from, dest)) }),
+          )
           use _ <- result.try(case files {
             // A directory that held nothing (an editor's): the folder stays one.
             [] ->
               io(ws.storage.write_atomic(path.join(dest, folder_marker), <<>>))
-            _ ->
-              list.try_each(files, fn(f) {
-                copy_file(ws, f, rebase(f, from, dest))
-              })
+            _ -> Ok(Nil)
           })
           // Every copy is there: shares follow now, before any original
           // goes, so a removal failing halfway never leaves a link on a
@@ -1425,7 +1441,7 @@ pub fn delete_folder(
       ))
     True, _, [_, ..], _ -> Error(NotEmpty(at, list.length(others)))
     True, _, [], _ -> {
-      use _ <- result.try(list.try_each(docs, trash_file(ws, _)))
+      use docs <- result.try(still_there(docs, trash_file(ws, _)))
       clear()
       ws.notify(event.FolderDeleted(at, actor, ws.now_ms()))
       announce(ws, "folder.deleted", actor)
