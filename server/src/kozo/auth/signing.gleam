@@ -15,6 +15,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/option.{None, Some}
 import gleam/result
@@ -33,17 +34,26 @@ pub opaque type Keyring {
 /// another replica: from finding no key to having written one.
 const settle_ms = 2000
 
+/// A key this young may still be replaced: `settle_ms`, and what the storage's
+/// clock and this one may differ by (some 7 s).
+const fresh_ms = 10_000
+
 /// Before the first load, where replicas may start together on a new storage:
 /// each finds no key and writes its own, and the last one stays.  Waiting for
-/// that one, all of them use the same.
+/// that one, all of them use the same, also a replica that finds the key of
+/// one of them while another has yet to write.
 pub fn settle(c: Control) -> Result(Nil, StorageError) {
-  use found <- result.try(read_file(c))
-  case found {
-    Some(_) -> Ok(Nil)
-    None -> {
+  case control.storage(c).stat(key_path) {
+    Ok(found) ->
+      case int.absolute_value(id.now_ms() - found.mtime_ms) > fresh_ms {
+        True -> Ok(Nil)
+        False -> Ok(process.sleep(settle_ms))
+      }
+    Error(port.NotFound) -> {
       use _ <- result.map(load_or_create(c))
       process.sleep(settle_ms)
     }
+    Error(e) -> Error(e)
   }
 }
 
