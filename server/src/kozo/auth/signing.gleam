@@ -9,6 +9,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/option.{None, Some}
 import gleam/result
@@ -27,19 +28,27 @@ pub opaque type Keyring {
 /// another replica: from finding no key to having written one.
 const settle_ms = 2000
 
+/// A key this young may still be replaced: `settle_ms` and clock skew.
+const fresh_ms = 10_000
+
 /// On ordinary storage without conditional writes, let competing first
 /// writes settle before the server loads its key. Supported storage elects
 /// one key in load_or_create.
 pub fn settle(c: Control) -> Result(Nil, StorageError) {
-  case control.storage(c).publication {
+  let storage = control.storage(c)
+  case storage.publication {
     port.PublicationUnsupported -> {
-      use found <- result.try(control.read(c, key_path, key_decoder()))
-      case found {
-        Some(_) -> Ok(Nil)
-        None -> {
+      case storage.stat(key_path) {
+        Ok(found) ->
+          case int.absolute_value(id.now_ms() - found.mtime_ms) > fresh_ms {
+            True -> Ok(Nil)
+            False -> Ok(process.sleep(settle_ms))
+          }
+        Error(port.NotFound) -> {
           use _ <- result.map(load_or_create(c))
           process.sleep(settle_ms)
         }
+        Error(error) -> Error(error)
       }
     }
     _ -> Ok(Nil)

@@ -29,6 +29,7 @@ import kozo/share/store as share_store
 import kozo/sim as simulate
 import kozo/storage/port.{type Storage, IoError}
 import kozo/store/control
+import kozo/store/id
 import kozo/store/model
 import kozo/support
 import kozo/workspace/workspace
@@ -179,6 +180,19 @@ pub fn a_trashed_document_goes_back_to_its_folder_or_stays_test() {
   trouble(tree, False)
   let assert Ok(back) = service.trash_restore(ws, gone.name, "u")
   assert back.path == "notes/plan.md"
+}
+
+pub fn nothing_is_in_the_trash_without_where_it_was_test() {
+  let #(tree, ws) = docs(string.ends_with(_, ".path"))
+  mem_storage.plant(tree, "notes/plan.md", "text\n")
+  trouble(tree, True)
+  let assert Error(service.Storage(_)) =
+    service.delete(ws, "notes/plan.md", "u")
+  trouble(tree, False)
+  assert service.trash_list(ws) == Ok([])
+  let assert Ok(_) = service.delete(ws, "notes/plan.md", "u")
+  let assert Ok([listed]) = service.trash_list(ws)
+  assert listed.original_path == Some("notes/plan.md")
 }
 
 pub fn a_folder_is_not_gone_because_the_storage_is_test() {
@@ -426,6 +440,40 @@ pub fn replicas_that_start_together_use_one_key_test() {
   let assert Ok(b) = process.receive(keys, 5000)
   let assert Ok(c) = process.receive(keys, 5000)
   assert a == b && b == c
+}
+
+pub fn a_replica_that_finds_a_new_key_waits_for_the_last_one_test() {
+  let #(_, storage) = mem_storage.new()
+  let #(_, peer_storage) = mem_storage.new()
+  let peer =
+    port.Storage(..peer_storage, publication: port.PublicationUnsupported)
+  let assert Ok(last) = signing.load_or_create(control.new(peer))
+  let assert Ok(late_write) = peer.read_all(signing.key_path)
+  let checked = process.new_subject()
+  let dated =
+    port.Storage(
+      ..storage,
+      publication: port.PublicationUnsupported,
+      stat: fn(p) {
+        use s <- result.map(storage.stat(p))
+        process.send(checked, Nil)
+        port.Stat(..s, mtime_ms: id.now_ms())
+      },
+    )
+  let c = control.new(dated)
+  let assert Ok(first) = signing.load_or_create(c)
+  assert signing.kid(first) != signing.kid(last)
+  let keys = process.new_subject()
+  process.spawn(fn() {
+    let assert Ok(Nil) = signing.settle(c)
+    let assert Ok(ring) = signing.load_or_create(c)
+    process.send(keys, signing.kid(ring))
+  })
+  let assert Ok(Nil) = process.receive(checked, 1000)
+  assert process.receive(keys, 200) == Error(Nil)
+  // Complete the other replica's legacy PUT after the first key was seen.
+  let assert Ok(Nil) = storage.write_atomic(signing.key_path, late_write)
+  assert process.receive(keys, 5000) == Ok(signing.kid(last))
 }
 
 pub fn a_provider_that_hangs_up_is_an_error_test() {
