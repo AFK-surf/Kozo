@@ -2,12 +2,15 @@
 //// last-owner rule, deletion, the user's workspace index, and the
 //// `workspaces/<id>/` sandbox of each workspace's storage.
 
+import gleam/bit_array
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/http.{Get, Post}
 import gleam/http/request
 import gleam/json
 import gleam/list
 import gleam/option.{Some}
+import gleam/result
 import gleam/string
 import kozo/auth/context
 import kozo/auth/problem.{Conflict, Forbidden, Invalid, Missing}
@@ -16,7 +19,9 @@ import kozo/auth/users
 import kozo/http/router
 import kozo/sim as simulate
 import kozo/storage/port
+import kozo/store/control
 import kozo/store/model
+import kozo/store/workspace_record
 import kozo/support
 import kozo/workspace/access
 import kozo/workspace/workspace
@@ -114,11 +119,11 @@ pub fn cross_tenant_isolation_and_roles_test() {
   let assert Ok(lin_user) = users.get(services.control, user_id(lin))
   assert !list.contains(lin_user.workspace_ids, ws)
 
-  // The owner deletes: the record goes, the files stay for the operator.
+  // The owner deletes: the registration retires and the files stay.
   let assert Ok(Nil) = workspace.delete(kai, ws)
   let assert Error(Missing(_)) = workspace.get(kai, ws)
-  assert { services.storage }.read_all(model.workspace_path(ws))
-    == Error(port.NotFound)
+  assert workspace_record.read(services.control, ws)
+    == Ok(Some(workspace_record.Retired))
   assert { services.storage }.read_all("workspaces/" <> ws <> "/hello.md")
     == Ok(<<"hi">>)
   let assert Ok(kai_user) = users.get(services.control, user_id(kai))
@@ -128,6 +133,52 @@ pub fn cross_tenant_isolation_and_roles_test() {
 fn first_of(l: List(#(model.Workspace, model.Role))) -> String {
   let assert [#(w, _), ..] = l
   w.id
+}
+
+pub fn a_concurrent_ordinary_rejoin_keeps_the_workspace_in_the_index_test() {
+  let services = support.services()
+  let owner = support.ctx(services, support.sign_in(services, 1, "owner"))
+  let member = support.ctx(services, support.sign_in(services, 2, "member"))
+  let ws = first(owner)
+  let member_id = user_id(member)
+  let assert Ok(#(_, first_token)) =
+    workspace.create_invite(owner, ws, model.Member, 600)
+  let assert Ok(_) = workspace.accept_invite(member, first_token)
+  let assert Ok(#(_, new_token)) =
+    workspace.create_invite(owner, ws, model.Member, 600)
+  let storage = services.storage
+  let assert Ok(member_path) = model.user_path(member_id)
+  let publishing = process.new_subject()
+  let paused_storage =
+    port.Storage(..storage, publish: fn(path, expected, bytes) {
+      let keeping_workspace =
+        bit_array.to_string(bytes)
+        |> result.map(string.contains(_, ws))
+        |> result.unwrap(False)
+      case path == member_path && !keeping_workspace {
+        True -> {
+          let resume = process.new_subject()
+          process.send(publishing, resume)
+          let assert Ok(_) = process.receive(resume, 1000)
+          Nil
+        }
+        False -> Nil
+      }
+      storage.publish(path, expected, bytes)
+    })
+  let owner = context.AuthContext(..owner, store: control.new(paused_storage))
+  let removed = process.new_subject()
+  process.spawn(fn() {
+    process.send(removed, workspace.remove_member(owner, ws, member_id))
+  })
+  let assert Ok(resume) = process.receive(publishing, 1000)
+  let assert Error(Missing(_)) = workspace.get(member, ws)
+  let assert Ok(_) = workspace.accept_invite(member, new_token)
+  process.send(resume, Nil)
+  let assert Ok(Ok(Nil)) = process.receive(removed, 1000)
+  let assert Ok(#(_, model.Member)) = workspace.get(member, ws)
+  let assert Ok(user) = users.get(services.control, member_id)
+  assert list.contains(user.workspace_ids, ws)
 }
 
 pub fn workspaces_survive_a_restart_test() {

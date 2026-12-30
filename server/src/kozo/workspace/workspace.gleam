@@ -162,6 +162,46 @@ fn index_add(
   |> result.replace(Nil)
 }
 
+/// Clean ordinary discovery after the ACL commits. A rejoin can have
+/// pre-indexed the user while the removal was still in progress.
+fn index_remove(c: Control, user_id: String, ws_id: String) -> Nil {
+  let updated =
+    users.update(c, user_id, fn(user) {
+      let departed = case access.read_plain(c, ws_id) {
+        Ok(ws) -> !result.is_ok(access.membership(ws, user_id))
+        Error(Missing(_)) -> True
+        Error(_) -> False
+      }
+      case departed {
+        True ->
+          Ok(
+            model.User(
+              ..user,
+              workspace_ids: list.filter(user.workspace_ids, fn(w) {
+                w != ws_id
+              }),
+            ),
+          )
+        False -> Ok(user)
+      }
+    })
+  case
+    result.map(updated, fn(user) { list.contains(user.workspace_ids, ws_id) })
+  {
+    Ok(False) -> {
+      let _ = {
+        use #(ws, _) <- result.try(access.read_with_mode(c, ws_id))
+        case access.membership(ws, user_id) {
+          Ok(_) -> index_add(c, user_id, ws_id)
+          Error(_) -> Ok(Nil)
+        }
+      }
+      Nil
+    }
+    _ -> Nil
+  }
+}
+
 fn check_name(name: String) -> Result(String, Problem) {
   let name = string.trim(name)
   case string.length(name) {
@@ -445,19 +485,22 @@ pub fn rename_guarded(
   )
 }
 
-/// Owners only.  The record goes; the files under `workspaces/<id>/` stay
-/// in the storage for the operator to recover or remove.
+/// Owners only. The access record is retired and the files under
+/// `workspaces/<id>/` stay for the operator to recover or remove.
 pub fn delete(ctx: AuthContext, ws_id: String) -> Result(Nil, Problem) {
-  use _ <- result.map(
+  use previous_members <- result.map(
     change(
       ctx,
       ws_id,
       model.Owner,
       Guarded(None, "delete", []),
-      fn(_, _) { Ok(#(Remove, Nil)) },
-      fn(_, _) { Ok(Nil) },
+      fn(ws, _) { Ok(#(Remove, ws.members)) },
+      fn(_, _) { Ok([]) },
     ),
   )
+  list.each(previous_members, fn(member) {
+    index_remove(ctx.store, member.user_id, ws_id)
+  })
   control.audit(
     ctx.store,
     tokens.event("workspace.delete", actor(ctx), [
@@ -686,6 +729,10 @@ pub fn remove_member_guarded(
       fn(_, _) { Ok(Nil) },
     ),
   )
+  case guard {
+    None -> index_remove(ctx.store, target_id, ws_id)
+    Some(_) -> Nil
+  }
   control.audit(
     ctx.store,
     tokens.event("member.remove", user.id, [
@@ -844,12 +891,19 @@ pub fn accept_invite_with_mode(
       }
     }),
   )
-  use #(ws, role, mode, joined) <- result.map(case result {
+  use #(ws, role, mode, joined) <- result.try(case result {
     Applied(#(ws, role, joined), mode) -> Ok(#(ws, role, mode, joined))
     Published(_) ->
       get_with_mode(ctx, ws_id)
       |> result.map(fn(found) { #(found.0, found.1, found.2, False) })
   })
+  case mode {
+    "files" -> {
+      let _ = index_add(ctx.store, user.id, ws_id)
+      Nil
+    }
+    _ -> Nil
+  }
   case joined {
     True ->
       control.audit(
@@ -861,7 +915,7 @@ pub fn accept_invite_with_mode(
       )
     False -> Nil
   }
-  #(ws, role, mode)
+  Ok(#(ws, role, mode))
 }
 
 pub fn revoke_invite(
