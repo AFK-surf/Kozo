@@ -268,6 +268,66 @@ test "a synchronized delete acknowledgement cannot dismiss the same-name replace
   t.dispose()
 }
 
+test "restoring an offline folder brings back its expandable tree and original draft" {
+  let (app, _) = mock_app(signed_in=false, open="")
+  let t = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(25)
+  app.enter_guest()
+  t.frames(25)
+  app.new_workspace("Offline desk")
+  t.frames(30)
+  let ws = app.workspace.untracked()
+  let folder = "Waypoints"
+  app.send(kozo_core::ApiCmd::CreateFolder(ws, folder, 0))
+  let markdown = "# Field note\r\n\r\nWind and paper.\r\n"
+  let child = app.sync.v.make(ws, folder, "Field note", markdown)
+  app.keep()
+  t.frames(35)
+  let path = child.path
+  let child_target = (child.object_id, child.generation)
+  let folder_target = app.sync.v.target_at(ws, folder)
+  debug_assert(folder_target is Some(_) && child.object_id != "" && child.kept(), "the nonempty folder is kept offline")
+
+  app.drawer.set(true)
+  app.folder_sheet(SheetKind::DeleteFolder, folder)
+  t.frames(40)
+  t.click(view::Role::Button, label="Move to trash")
+  t.frames(40)
+  debug_assert(app.tree.index_of_key("f:Waypoints") < 0, "the folder left the tree")
+  t.click(view::Role::Button, label="Trash")
+  t.frames(30)
+  debug_assert(app.trash.untracked().length() == 1 && app.trash.untracked()[0].original_path == folder, "the whole folder is one Trash item")
+  t.click(view::Role::Button, label="Restore")
+  t.frames(40)
+  debug_assert(app.tree.index_of_key("d:Waypoints") < 0, "a restored folder must not appear as a document")
+  debug_assert(app.tree.index_of_key("f:Waypoints") >= 0 && app.sync.v.target_at(ws, folder) == folder_target, "the restored row is the original folder")
+  debug_assert(app.trash.untracked().length() == 0, "the visible Trash list refreshed after restore")
+
+  t.click(view::Role::Button, label="Trash")
+  t.frames(30)
+  if app.tree.node(folder).expanded {
+    t.click(view::Role::Button, label="Close folder " + folder)
+    t.frames(20)
+  }
+  t.click(view::Role::Button, label="Open folder " + folder)
+  t.frames(30)
+  debug_assert(app.tree.node(folder).expanded && app.tree.index_of_key("d:" + path) >= 0, "the restored folder can expand to its child")
+  t.click(view::Role::Button, label="Field note")
+  t.frames(30)
+  debug_assert(app.open_path() == path && app.doc.to_markdown() == markdown && app.sync.v.target_at(ws, path) == Some(child_target), "the original child opens with the same stable target and Markdown bytes")
+
+  app.trash_doc()
+  t.frames(30)
+  t.click(view::Role::Button, label="Trash")
+  t.frames(30)
+  debug_assert(app.trash.untracked().length() == 1 && app.trash.untracked()[0].name == child_target.0, "a document is still trashed on its own")
+  t.click(view::Role::Button, label="Restore")
+  t.frames(35)
+  debug_assert(app.trash.untracked().length() == 0 && app.tree.index_of_key("d:" + path) >= 0 && app.sync.v.target_at(ws, path) == Some(child_target), "single-document restore still updates both views")
+  lg::assert_apple_ui(t, label="kozo_restore_offline_folder")
+  t.dispose()
+}
+
 test "a deep document opened from a search opens its folders on the way" {
   let (t, app, _) = drawer_tester(1440.0, 900.0)
   app.open_doc("t03/f01/f02/f03/note-07.md")

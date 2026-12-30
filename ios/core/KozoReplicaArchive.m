@@ -482,11 +482,16 @@ static long long page_bound(NSDictionary *q, NSString *key) {
       if (size < 0) fail(@"invalid_archive_size");
       if (items.count && size > maxBytes) break;
       if (includeContent) {
-        NSString *file = [self original:q hash:source_name(raw) ext:ext_of(path)];
-        NSData *data = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:NULL];
-        NSString *text = KozoUTF8(data);
-        if (!text || data.length != (unsigned long long)size) fail(@"missing_archive");
-        row[@"content"] = text;
+        NSString *hash = source_name(raw);
+        NSString *file = [self original:q hash:hash ext:ext_of(path)];
+        NSInputStream *input = [NSInputStream inputStreamWithFileAtPath:file];
+        [input open];
+        @try {
+          if (!input || input.streamStatus == NSStreamStatusError) fail(@"missing_archive");
+          row[@"content"] = [self readText:q pull:^NSData * { return stream_frame(input); } size:size hash:hash][@"text"];
+        } @finally {
+          [input close];
+        }
       }
       add_archive_ids(row, opID);
       [items addObject:row];

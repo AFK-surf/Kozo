@@ -345,7 +345,7 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       e.parent_id = change.parent
       e.trashed = false
       self.queue_intent(r, e, "restore", "")
-      e.local_events.push(ApiEvent::DocRestored(e.meta()))
+      e.local_events.push(ApiEvent::WorkspaceChanged(r.id))
       if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
     }
     LocalEdit::Purge(tree_rev) => {

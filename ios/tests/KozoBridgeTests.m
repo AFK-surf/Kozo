@@ -868,7 +868,27 @@ static void replica_files(void) {
       request[@"max_bytes"] = @0;
       CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"invalid_archive_page"],
             @"zero byte budget rejected");
-      request[@"max_bytes"] = @1;
+      NSString *stagedPath = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"originals/%@/%@/%@.md",
+          [KozoLocalStore name:LIN], [KozoLocalStore name:@"ws_1"], [KozoLocalStore name:@"中文"]]];
+      NSData *stagedBytes = [NSData dataWithContentsOfFile:stagedPath];
+      NSData *substitution = [@"文中" dataUsingEncoding:NSUTF8StringEncoding];
+      CHECK(stagedBytes.length == substitution.length && ![stagedBytes isEqual:substitution],
+            @"replacement has the same UTF-8 length");
+      request[@"metadata"] = @NO;
+      request[@"limit"] = @3;
+      request[@"max_bytes"] = @1024;
+      @try {
+        CHECK([substitution writeToFile:stagedPath atomically:YES], @"replace the staged second entry");
+        id damaged = KozoJsonParse([replica answer:request store:store]);
+        CHECK(!KozoBool(damaged, @"ok") && [KozoStr(damaged, @"error") isEqual:@"hash_mismatch"] && !damaged[@"items"],
+              @"same-length replacement must reject the entire page");
+      } @finally {
+        [stagedBytes writeToFile:stagedPath atomically:YES];
+      }
+      id verified = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoList(verified, @"items").count == 3 &&
+            [KozoStr(KozoList(verified, @"items").firstObject, @"content") isEqual:body], @"retry returns the verified page");
+
       request[@"op"] = @"asset_send";
       request[@"sha256"] = nestedAsset[@"hash"];
       request[@"ext"] = @"zip";

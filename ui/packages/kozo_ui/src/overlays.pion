@@ -3546,7 +3546,14 @@ fn DeleteFolderBody(parent : view::View, app~ : App, loc~ : String = "") -> view
     body.gap(10.0)
     caption(
       body,
-      fn() { "\{app.folder_target.get()} and the folders in it go. Its documents go to the trash: restore any of them from there, back to its folder." },
+      fn() {
+        let folder = app.folder_target.get()
+        if app.local_workspace() {
+          "The folder \{folder} and its contents will move to Trash, where you can restore them together."
+        } else {
+          "\{folder} and the folders in it go. Its documents go to the trash: restore any of them from there, back to its folder."
+        }
+      },
       size=13.0,
       weight=450,
       alpha=0.75,
