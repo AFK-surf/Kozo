@@ -46,6 +46,7 @@ import kozo/doc/path
 import kozo/doc/service.{type Workspace}
 import kozo/index/index.{type Index}
 import kozo/index/redis
+import kozo/storage/port
 
 pub type Outcome {
   Outcome(
@@ -512,9 +513,10 @@ fn finish(
 }
 
 /// The document as it is in the storage: `None` when it is gone.  One that
-/// is not text (or too large) is still listed, by its name.  A storage that
-/// fails ends the pass: kept by its name alone, the document would look
-/// indexed (same size and time) to every later pass.
+/// is not text (or too large, or not for us to read) is still listed, by its
+/// name.  A storage that does not answer ends the pass: kept by its name
+/// alone, the document would look indexed (same size and time) to every
+/// later pass.
 fn read(
   ws: Workspace,
   entry: service.Entry,
@@ -522,7 +524,10 @@ fn read(
   case service.get(ws, entry.path) {
     Ok(doc) -> Ok(Some(doc))
     Error(service.NotFound) -> Ok(None)
-    Error(service.Storage(e)) -> Error(Failed("storage: " <> string.inspect(e)))
+    Error(service.Storage(port.ConnectionFailed(_) as e))
+    | Error(service.Storage(port.IoError(_) as e))
+    | Error(service.Storage(port.HostKeyMismatch(..) as e)) ->
+      Error(Failed("storage: " <> string.inspect(e)))
     Error(_) ->
       Ok(
         Some(

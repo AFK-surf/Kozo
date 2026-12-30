@@ -416,6 +416,17 @@ pub fn the_index_waits_for_a_storage_in_trouble_test() {
   trouble(tree, False)
   let assert Ok(_) = reconcile.run(idx, files)
   assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "plan.md"))
+  // One that the storage never lets us read is listed by its name.
+  let closed =
+    service.Workspace(
+      ..files,
+      storage: port.Storage(..files.storage, read_all: fn(_) {
+        Error(port.PermissionDenied)
+      }),
+    )
+  mem_storage.plant(tree, "workspaces/" <> ws.id <> "/closed.md", "# No\n")
+  let assert Ok(_) = reconcile.run(idx, closed)
+  assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "closed.md"))
   // Nor is the workspace taken for one that is gone.
   reconcile.sweep(idx, fn(_) { Error(Nil) })
   assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "plan.md"))
