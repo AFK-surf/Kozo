@@ -391,7 +391,7 @@ fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
   } else {
     json::Json::Null
   }
-  if path == "" || (!has_body && object_id == "") { return None }
+  if path == "" || (!has_body && object_id == "" && !(sync_created && reserved is Some(_))) { return None }
   let kind = h.get_str("entry_kind").unwrap_or("doc")
   let (local_body, base_body, anchor) = if has_body {
     let local = match b.get_str("local_body") { Some(body) => body; None => return None }

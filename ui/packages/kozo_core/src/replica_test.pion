@@ -1136,3 +1136,141 @@ test "sync delete confirmation ignores a late ACK for an entry and workspace ado
   }
   assert(kept == 1 && note.local_events.length() == 0 && note.kept() && note.local_body == "Newer version\r\n")
 }
+
+test "sync new documents reuse a moved path without comparing against an old draft tombstone" {
+  let device = Sync::new(replica_owner)
+  let heads : Map[String, Int] = Map::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["second_fixture", "first_fixture"]
+  let ws = "ws_demo"
+  device.configure_workspace(ws, ws, "sync_v1")
+  must(device.replicas.get(ws)).token = "device_fixture"
+  let first = device.make(ws, "", "", "First\r\n")
+  keep_fixture_sync_commit(device, heads)
+  assert(device.workspace_command(ApiCmd::MoveDoc(ws, "untitled.md", "first.md", 8)))
+  keep_fixture_sync_commit(device, heads)
+  let old_key = replica_owner + "/" + reserved_key(ws, "draft/untitled.md")
+  assert(!heads.contains(old_key))
+  // An upgraded device may still hold this tombstone from a previous client.
+  heads.set(old_key, 10116)
+  let second = device.make(ws, "", "", "Second\r\n")
+  keep_fixture_sync_commit(device, heads)
+  assert(first.object_id == "first_fixture" && first.path == "first.md" && first.kept_body == "First\r\n")
+  assert(second.object_id == "second_fixture" && second.path == "untitled.md" && second.kept_body == "Second\r\n")
+  assert(second.pending[0].generation == 1)
+  assert(heads.get(old_key) == Some(10116))
+}
+
+fn keep_fixture_sync_commit(device : Sync, heads : Map[String, Int]) -> Unit {
+  let (id, puts, dels) = workspace_commit_out(device.take_out())
+  for p in puts {
+    let actual = heads.get(p.key).unwrap_or(0)
+    assert(actual == p.seq)
+  }
+  for d in dels {
+    let actual = heads.get(d.key).unwrap_or(0)
+    if actual != d.seq { panic("a delete precondition disagrees with an existing draft tombstone") }
+  }
+  let seqs : Array[Int] = []
+  let mut seq = 0
+  for k in heads.keys() {
+    let n = heads.get(k).unwrap_or(0)
+    if n > seq { seq = n }
+  }
+  for p in puts {
+    seq += 1
+    heads.set(p.key, seq)
+    seqs.push(seq)
+  }
+  for d in dels {
+    seq += 1
+    heads.set(d.key, seq)
+  }
+  device.store_said(LocalEvent::Kept(id, seqs))
+}
+
+test "sync new documents wait for UUIDs without writing path keys or losing input" {
+  let device = Sync::new(replica_owner)
+  let heads : Map[String, Int] = Map::new()
+  let ws = "ws_demo"
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let r = must(device.replicas.get(ws))
+  r.token = "device_fixture"
+  r.selected = true
+  let first = device.make(ws, "", "", "")
+  let second = device.make(ws, "", "", "第二页\n")
+  device.edited(first, "第一页\r\n", "")
+  assert(first.path == "untitled.md" && second.path != first.path)
+  assert(first.generation == 1 && first.pending[0].generation == 1)
+  assert(!first.kept() && !second.kept() && first.object_id == "" && second.object_id == "")
+  let mut uuid = 0
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "uuid", _))) => uuid = id
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(id, puts, dels)))) => {
+        assert(dels.length() == 0 && puts.length() == 1 && puts[0].key == replica_owner + "/" + reserved_key(ws, "space"))
+        heads.set(puts[0].key, 1)
+        device.store_said(LocalEvent::Kept(id, [1]))
+      }
+      _ => ()
+    }
+  }
+  assert(uuid > 0 && !first.kept() && !second.kept() && device.unkept())
+  test_host_reply(device, uuid, "uuid", "{\"ok\":true,\"ids\":[\"one_fixture\",\"two_fixture\"]}")
+  keep_fixture_sync_commit(device, heads)
+  assert(first.kept() && first.object_id != "" && first.kept_body == "第一页\r\n")
+  assert(second.kept() && second.object_id != first.object_id && second.kept_body == "第二页\n")
+  assert(first.pending[0].generation == 1 && second.pending[0].generation == 1)
+  assert(!heads.contains(replica_owner + "/" + reserved_key(ws, "draft/" + first.path)))
+  assert(!heads.contains(replica_owner + "/" + reserved_key(ws, "draft/" + second.path)))
+}
+
+test "sync new documents migrate an older persisted draft using its exact revision" {
+  let device = Sync::new(replica_owner)
+  let ws = "ws_demo"
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["migrated_fixture"]
+  device.configure_workspace(ws, ws, "sync_v1")
+  let r = must(device.replicas.get(ws))
+  r.token = "device_fixture"
+  r.selected = true
+  let old = new_entry(1, ws, "untitled.md")
+  old.sync_created = true
+  old.pending_create = true
+  old.local_body = "原稿\r\n"
+  old.seq = 32
+  device.queue_intent(r, old, "doc.create", "")
+  let draft = old.stored(replica_owner)
+  device.book(true, [StoredDoc::{ ..draft, body: "" }], [])
+  let head = must(device.find(ws, old.path))
+  assert(!head.body_present && head.seq == 32)
+  let mut loading = false
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => {
+        assert(key == draft.key && seq == draft.seq)
+        loading = true
+      }
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(id, puts, dels)))) => {
+        assert(dels.length() == 0 && puts.length() == 1 && puts[0].key == replica_owner + "/" + reserved_key(ws, "space"))
+        device.store_said(LocalEvent::Kept(id, [33]))
+      }
+      _ => ()
+    }
+  }
+  assert(loading)
+  device.store_said(LocalEvent::At(draft.key, draft.seq, Some(draft)))
+  let (_, puts, dels) = workspace_commit_out(device.take_out())
+  assert(dels.length() == 1 && dels[0].key == draft.key && dels[0].seq == 32)
+  assert(dels[0].to == replica_owner + "/" + reserved_key(ws, "object/migrated_fixture"))
+  let stored = must(entry_of(replica_owner, 0, puts[0]))
+  assert(stored.object_id == "migrated_fixture" && stored.generation == 1)
+  assert(stored.local_body == "原稿\r\n" && stored.pending[0].text == stored.local_body)
+  assert(stored.pending[0].generation == 1)
+}

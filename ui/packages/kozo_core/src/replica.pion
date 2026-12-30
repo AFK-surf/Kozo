@@ -970,7 +970,7 @@ fn Sync::drive_replicas(self : Sync) -> Unit {
 }
 
 fn Sync::assign_object(self : Sync, e : Entry) -> Unit {
-  if e.object_id != "" { return }
+  if e.object_id != "" || !e.body_present || !self.lives(e) { return }
   let id = self.next_uuid()
   if id == "" { return }
   let old = e.key()
@@ -978,9 +978,15 @@ fn Sync::assign_object(self : Sync, e : Entry) -> Unit {
   self.docs.remove(old)
   e.object_id = id
   e.generation = 1
+  for i in 0..<e.pending.length() {
+    let intent = e.pending[i]
+    if intent.generation == 0 && !intent.issued {
+      e.pending[i] = SyncIntent::{ ..intent, generation: 1 }
+    }
+  }
   self.docs.set(e.key(), e)
   self.index_local(e, e.path)
-  self.rekeyed(e, old, seq)
+  if seq > 0 { self.rekeyed(e, old, seq) } else { self.touch(e) }
 }
 
 fn Sync::drive_replica(self : Sync, ws : String) -> Unit {
@@ -1007,7 +1013,8 @@ fn Sync::drive_replica(self : Sync, ws : String) -> Unit {
   }
   for key in self.active.keys() {
     match self.active.get(key) {
-      Some(e) if e.ws == ws && e.object_id == "" && e.sync_created && e.pending_create && e.dirty && e.kept() => self.assign_object(e)
+      Some(e) if e.ws == ws && e.object_id == "" && e.sync_created && e.pending_create && e.dirty =>
+      self.assign_object(e)
       _ => ()
     }
   }

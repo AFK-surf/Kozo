@@ -453,13 +453,14 @@ pub fn Sync::make(self : Sync, ws : String, folder : String, title : String, bod
       e.draft_members = r.members_rev
       e.parent_id = self.parent_id(ws, folder)
       e.sync_created = true
+      e.generation = 1
+      e.object_id = self.next_uuid()
     }
     None => ()
   }
   e.updated_at = self.now
   self.place(e, wanted)
   if e.sync_created {
-    self.assign_object(e)
     self.index_local(e, e.path)
     match self.replicas.get(ws) {
       Some(r) => self.queue_intent(r, e, "doc.create", "")
@@ -1301,6 +1302,8 @@ fn Sync::commit(self : Sync) -> Unit {
   let marks : Array[Mark] = []
   for e in self.touched {
     if !allow_replica && self.is_sync(e.ws) { waiting.push(e); continue }
+    // A pending UUID keeps a new document in memory. Its first write uses the stable key.
+    if e.sync_created && e.object_id == "" { waiting.push(e); continue }
     if !e.body_present { continue }
     puts.push(e.stored(self.owner))
     marks.push(Mark::{ entry: e, key: e.key(), n: e.n, body: e.local_body, rev: e.base_rev, local_events: e.local_events.copy(), seq: e.seq })
