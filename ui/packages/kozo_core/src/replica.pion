@@ -150,6 +150,7 @@ struct WorkspaceReplica {
   mut confirmation_ready : Bool
   mut selected : Bool
   account_summaries : Map[String, AccountSnapshot]
+  mut workspace_list_denied : Bool
   mut replacement : String
   mut shares : Array[BoundShare]
   mut shares_known : Bool
@@ -190,7 +191,7 @@ struct WorkspaceReplica {
 
 fn new_replica(id : String, server_id : String, name : String) -> WorkspaceReplica {
   WorkspaceReplica::{
-    id, server_id, name, token: "", cursor: None, members_rev: 0L, members_expanded_rev: 0L, revision: 0L, availability: availability_empty(), kept_availability: availability_empty(), available_inventory: None, asset_repairs_pending: false, local_only: false, owner_genesis_verified: false, confirmation_ready: false, selected: true, account_summaries: Map::new(), replacement: "", shares: [], shares_known: false, local_events: [], consumed: 0L, frozen: None, batch_id: 0L, batch_seq: 0, batch_changed: false, reason: "", paused: false,
+    id, server_id, name, token: "", cursor: None, members_rev: 0L, members_expanded_rev: 0L, revision: 0L, availability: availability_empty(), kept_availability: availability_empty(), available_inventory: None, asset_repairs_pending: false, local_only: false, owner_genesis_verified: false, confirmation_ready: false, selected: true, account_summaries: Map::new(), workspace_list_denied: false, replacement: "", shares: [], shares_known: false, local_events: [], consumed: 0L, frozen: None, batch_id: 0L, batch_seq: 0, batch_changed: false, reason: "", paused: false,
     synced_at: 0L, seq: 0, changed: true, stored: false, flight: 0, binding: false, upload: None, imports: Map::new(), preparing_import: "", request: SyncRpc::Snapshot, pull: true, queried: false,
     retry_at: 0L, next_probe: 0L, snapshot: None, snapshot_checkpoint: None, snapshot_page_token: "", through: None, fragment_at: None, pending_commits: [], page: "", fetched: [], reading: None, stage: None, staged_through: None,
   }
@@ -225,7 +226,7 @@ fn WorkspaceReplica::stored_record(self : WorkspaceReplica, owner : String) -> S
     }
   }
   let body = "{\"availability\":\{self.availability.encode()},\"account\":[\{summaries.join(",")}],\"shares\":[\{shares.join(",")}],\"shares_known\":\{self.shares_known},\"name\":\{q(self.name)},\"server_id\":\{q(self.server_id)},\"replica\":\{q(self.token)}," +
-  "\"cursor\":\{cursor_json(self.cursor)},\"snapshot_checkpoint\":\{cursor_json(self.snapshot_checkpoint)}," +
+  "\"cursor\":\{cursor_json(self.cursor)},\"snapshot_checkpoint\":\{cursor_json(self.snapshot_checkpoint)},\"workspace_list_denied\":\{self.workspace_list_denied}," +
   "\"snapshot_page_token\":\{q(self.snapshot_page_token)},\"members_rev\":\{self.members_rev},\"members_expanded_rev\":\{self.members_expanded_rev},\"workspace_revision\":\{self.revision},\"local_only\":\{self.local_only},\"owner_genesis_verified\":\{self.owner_genesis_verified},\"selected\":\{self.selected},\"replacement\":\{q(self.replacement)},\"consumed\":\{self.consumed}," +
   "\"batch_id\":\{self.batch_id},\"reason\":\{q(self.reason)},\"paused\":\{self.paused},\"synced_at\":\{self.synced_at}}"
   StoredDoc::{
@@ -263,6 +264,7 @@ fn replica_from_record(id : String, record : StoredDoc) -> Option[WorkspaceRepli
   replica.available_inventory = replica.availability.total
   replica.local_only = b(v, "local_only")
   replica.owner_genesis_verified = b(v, "owner_genesis_verified")
+  replica.workspace_list_denied = b(v, "workspace_list_denied")
   replica.selected = v.get_bool("selected").unwrap_or(true)
   for value in items(v, "account") {
     match account_snapshot_of(value) {
@@ -475,6 +477,7 @@ pub fn Sync::lock(self : Sync) -> Unit {
   }
   self.stable_reads.clear()
   self.local_edits.clear()
+  self.offline_workspace_fallback = None
   self.media_urls.clear()
   self.media_requested.clear()
   self.guests.clear()
@@ -593,7 +596,7 @@ pub fn Sync::target_at(self : Sync, ws : String, path : String) -> Option[(Strin
 
 pub fn Sync::target_path(self : Sync, ws : String, object_id : String, generation : Int) -> Option[String] {
   match self.find_object(ws, object_id) {
-    Some(e) if e.generation == generation && !e.trashed => Some(e.path)
+    Some(e) if e.generation == generation && !self.trashed_on_device(e) => Some(e.path)
     _ => None
   }
 }
@@ -659,7 +662,14 @@ fn Sync::replica_record(self : Sync, r : StoredDoc) -> Bool {
             }
           }
         }
-        None => self.sync_read_failed(r.key, "invalid_replica"),
+        None => {
+          if ws == account_space_id && !self.replicas.contains(ws) {
+            let unavailable = new_replica(ws, "", "")
+            unavailable.seq = r.seq
+            self.replicas.set(ws, unavailable)
+          }
+          self.sync_read_failed(r.key, "invalid_replica")
+        }
       }
     }
   } else if kind.starts_with("batch/") {
@@ -752,9 +762,6 @@ fn Sync::sync_read(self : Sync, key : String, record : Option[StoredDoc]) -> Uni
       let edits = self.local_edits.get(key).unwrap_or([])
       self.stable_reads.remove(key)
       self.local_edits.remove(key)
-      let view = self.view_reads.get(key)
-      self.view_reads.remove(key)
-      match view { Some(read) => self.continue_view_read(read); None => () }
       match reserved_record(self.owner, key) {
         Some((ws, slug)) if slug.starts_with("object/") || slug.starts_with("draft/") => {
           let entry = self.docs.get(reserved_key(ws, slug))
@@ -816,10 +823,7 @@ fn Sync::sync_read_failed(self : Sync, key : String, reason : String) -> Unit {
         self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, "", n, reason)))
       }
       self.stable_reads.remove(key)
-      if self.view_reads.contains(key) {
-        self.view_reads.remove(key)
-        self.out.push(SyncOut::Say("The operation needs a document that could not be read."))
-      }
+      self.archive_read_failed(key)
       if self.local_edits.contains(key) {
         self.local_edits.remove(key)
         self.out.push(SyncOut::Say("The local document could not be read."))
@@ -1355,7 +1359,7 @@ fn Sync::touch_batch_entry(self : Sync, r : WorkspaceReplica, id : String) -> Un
 pub fn Sync::remote_said(self : Sync, ev : ApiEvent) -> Bool {
   match ev {
     ApiEvent::Local(LocalEvent::Doc(key, record)) if reserved_record(self.owner, key) is Some(_) => {
-      self.sync_read(key, record)
+      self.store_said(LocalEvent::Doc(key, record))
       true
     }
     ApiEvent::WorkspaceMode(ws, mode) => {
@@ -2205,6 +2209,7 @@ fn Sync::apply_remote(self : Sync, r : WorkspaceReplica, read : ReplicaRead) -> 
               if e.open { self.out.push(SyncOut::Text(e)) }
             }
             self.index_local(e, from)
+            if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
           }
           Some(e) if e.pending_create && e.content_rev > 0L => { e.pending_create = false; self.touch(e) }
           _ => ()

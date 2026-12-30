@@ -149,15 +149,7 @@ pub fn main() -> Unit {
       "signed_in" => app.start()
       // An invite link opened while running: review on the current unlocked account. Opened before any server
       // was chosen, its server is the one (the bridge chose it): asked how to sign in there.
-      "invite" => {
-        let chosen = hostapi::app_said("kozo.origin")
-        if app.origin == "" && chosen != "" {
-          app.pending_invite.v = value
-          app.connect(chosen)
-        } else {
-          app.receive_invite(value)
-        }
-      }
+      "invite" => app.receive_host_invite(hostapi::app_said("kozo.origin"), hostapi::app_said("kozo.invite"), value)
       // An invite of another server than the one in use: its secret stays on the device, never sent here.
       "invite_elsewhere" => app.notice.set("This invite is for \{value}: change server to accept it.")
       _ => app.host_said(name, value~)

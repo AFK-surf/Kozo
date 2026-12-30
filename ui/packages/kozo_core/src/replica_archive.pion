@@ -15,9 +15,20 @@ enum ArchiveRead {
   Zip(String, ArchiveScope)
 }
 
+///| The host replies independently. Hold this bounded page until every
+///| exact version arrives, then release its bodies in the original order.
+struct ArchiveColdPage {
+  pending : Map[String, (Int, Int64)]
+  rows : Map[String, StoredDoc]
+  mut left : Int
+  mut after : Int
+}
+
 ///| The working tree's record versions are selected once. A cold body goes
 ///| directly from the exact-version read to the search or ZIP output page.
 struct WorkspaceRead {
+  owner : String
+  generation : String
   ws : String
   kind : ArchiveRead
   entries : Array[(String, Int, Int, String)]
@@ -26,12 +37,13 @@ struct WorkspaceRead {
   mut original_index : Int
   mut zip_pending : Array[String]
   mut zip_bytes : Int64
+  mut cold : Option[ArchiveColdPage]
   mut index : Int
   mut part : Int
 }
 
-fn is_archive_live(entry : Entry) -> Bool {
-  !entry.conflict && !entry.trashed
+fn Sync::is_archive_live(self : Sync, entry : Entry) -> Bool {
+  !entry.conflict && !self.trashed_on_device(entry)
 }
 
 fn archive_backup_format(selection : ArchiveScope) -> Bool {
@@ -46,15 +58,15 @@ fn is_private_archive_draft(entry : Entry) -> Bool {
   if entry.body_present { entry.local_body != entry.base_body } else { entry.dirty }
 }
 
-fn archive_entry_in_scope(entry : Entry, kind : ArchiveRead) -> Bool {
+fn Sync::archive_entry_in_scope(self : Sync, entry : Entry, kind : ArchiveRead) -> Bool {
   match kind {
-    ArchiveRead::Search(_) => replica_search_document(entry)
+    ArchiveRead::Search(_) => self.replica_search_document(entry)
     ArchiveRead::Zip(_, ArchiveScope::Document(id, generation)) =>
     entry.object_id == id && entry.generation == generation &&
-    entry.entry_kind == "doc" && is_archive_live(entry)
+    entry.entry_kind == "doc" && self.is_archive_live(entry)
     ArchiveRead::Zip(_, ArchiveScope::Recovery(id, generation)) =>
     entry.object_id == id && entry.generation == generation && entry.entry_kind == "doc" && entry.conflict
-    ArchiveRead::Zip(_, ArchiveScope::Library) => is_archive_live(entry) && (entry.entry_kind == "doc" || entry.entry_kind == "folder")
+    ArchiveRead::Zip(_, ArchiveScope::Library) => self.is_archive_live(entry) && (entry.entry_kind == "doc" || entry.entry_kind == "folder")
     ArchiveRead::Zip(_, ArchiveScope::PrivateDrafts) => is_private_archive_draft(entry)
     ArchiveRead::Zip(_, ArchiveScope::Backup) => entry.entry_kind == "doc" || entry.entry_kind == "folder" || entry.entry_kind == "workspace_control" ||
     entry.entry_kind == "asset" && entry.asset_meta is Some(a) && !(a.state is ReplicaAssetState::Removed)
@@ -69,7 +81,7 @@ fn Sync::workspace_read(self : Sync, ws : String, kind : ArchiveRead) -> Workspa
   for key in keys {
     match self.docs.get(key) {
       Some(e) if e.ws == ws && (e.object_id != "" || e.sync_created) &&
-      archive_entry_in_scope(e, kind) => {
+      self.archive_entry_in_scope(e, kind) => {
         let pin = (key, e.seq, e.n, e.path)
         match kind {
           ArchiveRead::Search(search) => {
@@ -85,8 +97,8 @@ fn Sync::workspace_read(self : Sync, ws : String, kind : ArchiveRead) -> Workspa
   }
   let selected = if title_hits.length() > 0 { title_hits.extend(entries); title_hits } else { entries }
   WorkspaceRead::{
-    ws, kind, entries: selected, seen_media: Map::new(), originals: [], original_index: 0,
-    zip_pending: [], zip_bytes: 0L, index: 0, part: 0,
+    owner: self.owner, generation: self.unlocked, ws, kind, entries: selected, seen_media: Map::new(), originals: [], original_index: 0,
+    zip_pending: [], zip_bytes: 0L, cold: None, index: 0, part: 0,
   }
 }
 
@@ -160,9 +172,78 @@ fn Sync::begin_archive_export(self : Sync, ws : String, manifest : String, selec
   self.continue_view_read(read)
 }
 
+fn Sync::current_view_read(self : Sync, read : WorkspaceRead) -> Bool {
+  if self.owner != read.owner || self.unlocked != read.generation { return false }
+  match read.kind {
+    ArchiveRead::Zip(_, selection) => self.check_archive_export(read.ws, selection)
+    ArchiveRead::Search(_) => true
+  }
+}
+
+fn Sync::view_entry(self : Sync, read : WorkspaceRead, index : Int) -> Option[Entry] {
+  let (key, seq, edit, path) = read.entries[index]
+  match self.docs.get(key) {
+    Some(e) if e.seq == seq && e.n == edit && e.path == path &&
+    (read.kind is ArchiveRead::Search(_) || self.archive_entry_in_scope(e, read.kind)) => Some(e)
+    _ => None
+  }
+}
+
+fn Sync::stop_archive_read(self : Sync, read : WorkspaceRead) -> Unit {
+  if read.cold is Some(page) && page.left > 0 {
+    for key in page.pending.keys() { self.view_reads.remove(key) }
+  }
+  read.cold = None
+  read.zip_pending = []
+  read.zip_bytes = 0L
+}
+
+fn Sync::begin_archive_cold_page(self : Sync, read : WorkspaceRead, first : Entry) -> Unit {
+  let full = read.owner + "/" + read.entries[read.index].0
+  if self.view_reads.contains(full) {
+    self.out.push(SyncOut::Say("Another archive is reading this document."))
+    self.stop_archive_read(read)
+    return
+  }
+  let page = ArchiveColdPage::{ pending: Map::new(), rows: Map::new(), left: 0, after: read.index }
+  let mut bytes = 0L
+  for i in read.index..<read.entries.length() {
+    if page.left == archive_export_page_limit { break }
+    let (key, seq, _, _) = read.entries[i]
+    let full = read.owner + "/" + key
+    let entry = if i == read.index { first } else {
+      match self.view_entry(read, i) {
+        Some(e) if !e.body_present && e.entry_kind != "asset" && e.kept() && seq > 0 && !self.view_reads.contains(full) => e
+        _ => break
+      }
+    }
+    let bound = match entry.stored_read_bytes {
+      Some((version, size)) if version == seq && size <= replica_stage_body_budget => size
+      _ => 0L
+    }
+    if i != read.index && (bound == 0L || bytes + bound > replica_stage_body_budget) { break }
+    page.pending.set(full, (i, bound))
+    page.left += 1
+    page.after = i + 1
+    bytes += bound
+    self.view_reads.set(full, read)
+    if self.stable_read_seq.get(full) != Some(seq) &&
+    !(self.search_read is Some(search) && self.expected_view_read(search, full, seq)) {
+      self.local_command(read.ws, LocalCmd::GetAt(full, seq))
+    }
+    if bound == 0L { break }
+  }
+  read.cold = Some(page)
+}
+
 fn Sync::continue_view_read(self : Sync, read : WorkspaceRead) -> Unit {
-  if read.kind is ArchiveRead::Zip(manifest, selection) {
-    if !self.check_archive_export(read.ws, selection) || self.flush_archive_entries(read, manifest, false) { return }
+  if !self.current_view_read(read) {
+    self.stop_archive_read(read)
+    return
+  }
+  if read.cold is Some(page) && page.left > 0 { return }
+  if read.kind is ArchiveRead::Zip(manifest, _) {
+    if self.flush_archive_entries(read, manifest, false) { return }
     while read.original_index < read.originals.length() {
       let (hash, size) = read.originals[read.original_index]
       read.original_index += 1
@@ -172,36 +253,52 @@ fn Sync::continue_view_read(self : Sync, read : WorkspaceRead) -> Unit {
   }
   while read.index < read.entries.length() {
     if read.kind is ArchiveRead::Search(search) && search.hits.length() == search_hit_page { break }
-    let (key, seq, edit, path) = read.entries[read.index]
-    let entry = match self.docs.get(key) {
-      Some(e) if e.seq == seq && e.n == edit && e.path == path && archive_entry_in_scope(e, read.kind) => e
-      _ => {
+    let (key, seq, _, _) = read.entries[read.index]
+    let before = match self.view_entry(read, read.index) {
+      Some(e) => e
+      None => {
         self.out.push(SyncOut::Say("The workspace changed. Run this operation again."))
+        self.stop_archive_read(read)
         return
       }
     }
-    if (read.kind is ArchiveRead::Zip(_, _) && !entry.kept()) || seq <= 0 && !entry.body_present {
+    if read.kind is ArchiveRead::Search(_) && !self.replica_search_document(before) {
+      read.index += 1
+      continue
+    }
+    if (read.kind is ArchiveRead::Zip(_, _) && !before.kept()) || seq <= 0 && !before.body_present {
       self.out.push(SyncOut::Say("Wait for local saves before reading this workspace."))
+      self.stop_archive_read(read)
       return
     }
-    if !entry.body_present && entry.entry_kind != "asset" {
-      let full = self.owner + "/" + key
-      match read.kind {
-        ArchiveRead::Search(_) => {
-          self.search_read = Some(read)
-          if self.view_reads.get(full) is Some(zip) && self.expected_view_read(zip, full, seq) { return }
-        }
-        ArchiveRead::Zip(_, _) => {
-          if self.view_reads.contains(full) {
-            self.out.push(SyncOut::Say("Another archive is reading this document."))
-            return
-          }
-          self.view_reads.set(full, read)
-          if self.search_read is Some(search) && self.expected_view_read(search, full, seq) { return }
-        }
+    let full = read.owner + "/" + key
+    let stored = match read.cold {
+      Some(page) => {
+        let row = page.rows.get(full)
+        page.rows.remove(full)
+        if read.index + 1 == page.after { read.cold = None }
+        row
       }
-      self.local_command(read.ws, LocalCmd::GetAt(full, seq))
-      return
+      None => None
+    }
+    let entry = match stored {
+      Some(row) =>
+      match self.view_body(read, before, Some(row)) {
+        Some(e) => e
+        None => { self.stop_archive_read(read); return }
+      }
+      None if !before.body_present && before.entry_kind != "asset" => {
+        if read.kind is ArchiveRead::Search(_) {
+          self.search_read = Some(read)
+          if !self.archive_read_pending(full, seq) && self.stable_read_seq.get(full) != Some(seq) {
+            self.local_command(read.ws, LocalCmd::GetAt(full, seq))
+          }
+        } else {
+          self.begin_archive_cold_page(read, before)
+        }
+        return
+      }
+      None => before
     }
     read.index += 1
     if self.consume_archive_entry(read, entry) { return }
@@ -220,51 +317,93 @@ fn Sync::continue_view_read(self : Sync, read : WorkspaceRead) -> Unit {
   }
 }
 
-fn Sync::archive_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
-  let searching = self.search_read
+fn Sync::archive_read_pending(self : Sync, key : String, seq : Int) -> Bool {
   match self.view_reads.get(key) {
-    Some(read) if self.expected_view_read(read, key, seq) => {
-      self.view_reads.remove(key)
-      self.consume_view_body(read, key, seq, record)
-    }
-    _ => ()
+    Some(read) if read.cold is Some(page) && !page.rows.contains(key) && page.pending.get(key) is Some((index, _)) =>
+    read.entries[index].1 == seq
+    _ => false
   }
-  match searching {
+}
+
+fn Sync::archive_read_failed(self : Sync, key : String) -> Unit {
+  if self.view_reads.get(key) is Some(read) && read.cold is Some(page) && !page.rows.contains(key) {
+    self.stop_archive_read(read)
+    self.out.push(SyncOut::Say("The operation needs a document that could not be read."))
+  }
+}
+
+fn Sync::archive_zip_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  if self.view_reads.get(key) is Some(read) && read.cold is Some(page) &&
+  page.pending.get(key) is Some((index, bound)) && read.entries[index].1 == seq &&
+  !page.rows.contains(key) {
+    if !self.current_view_read(read) {
+      self.stop_archive_read(read)
+      return
+    }
+    if self.view_entry(read, index) is None {
+      self.out.push(SyncOut::Say("The workspace changed. Run this operation again."))
+      self.stop_archive_read(read)
+      return
+    }
+    match record {
+      Some(row) if row.key == key && row.seq == seq && row.body != "" &&
+      (bound == 0L || stored_read_wire_bytes(row.key, row.head, row.body.length().to_int64()) <= bound) => {
+        page.rows.set(key, row)
+        page.left -= 1
+        if page.left == 0 {
+          for key in page.pending.keys() { self.view_reads.remove(key) }
+          self.continue_view_read(read)
+        }
+      }
+      _ => self.archive_read_failed(key)
+    }
+  }
+}
+
+fn Sync::archive_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  match self.search_read {
     Some(read) if self.expected_view_read(read, key, seq) => {
       self.search_read = None
-      self.consume_view_body(read, key, seq, record)
+      if self.current_view_read(read) {
+        match self.view_entry(read, read.index) {
+          Some(before) if !self.replica_search_document(before) => {
+            read.index += 1
+            self.continue_view_read(read)
+          }
+          Some(before) =>
+          if self.view_body(read, before, record) is Some(body) {
+            read.index += 1
+            ignore(self.consume_archive_entry(read, body))
+            self.continue_view_read(read)
+          }
+          None => self.out.push(SyncOut::Say("The workspace changed. Run this operation again."))
+        }
+      }
     }
     _ => ()
   }
+  self.archive_zip_at(key, seq, record)
 }
 
 fn Sync::expected_view_read(self : Sync, read : WorkspaceRead, key : String, seq : Int) -> Bool {
   if read.index >= read.entries.length() { return false }
   let (expected, version, _, _) = read.entries[read.index]
-  seq == version && key == self.owner + "/" + expected
+  seq == version && key == read.owner + "/" + expected
 }
 
-fn Sync::consume_view_body(self : Sync, read : WorkspaceRead, key : String, version : Int, record : Option[StoredDoc]) -> Unit {
-  if read.kind is ArchiveRead::Zip(_, selection) && !self.check_archive_export(read.ws, selection) { return }
-  let (expected, _, edit, path) = read.entries[read.index]
-  let before = match self.docs.get(expected) {
-    Some(e) if e.seq == version && e.n == edit && e.path == path && archive_entry_in_scope(e, read.kind) => e
-    _ => { self.out.push(SyncOut::Say("The workspace changed. Run this operation again.")); return }
-  }
+fn Sync::view_body(self : Sync, read : WorkspaceRead, before : Entry, record : Option[StoredDoc]) -> Option[Entry] {
   let body = match record {
-    Some(row) if row.key == key && row.seq == version =>
-    match entry_of(self.owner, before.id, row) {
-      Some(entry) if entry.body_present => entry
-      _ => { self.out.push(SyncOut::Say("A local record could not be read: " + before.path)); return }
+    Some(row) if row.key == read.owner + "/" + before.key() && row.seq == before.seq =>
+    match entry_of(read.owner, before.id, row) {
+      Some(entry) if entry.body_present && entry.path == before.path && entry.generation == before.generation => entry
+      _ => { self.out.push(SyncOut::Say("A local record could not be read: " + before.path)); return None }
     }
-    _ => { self.out.push(SyncOut::Say("A local record changed or is missing: " + before.path)); return }
+    _ => { self.out.push(SyncOut::Say("A local record changed or is missing: " + before.path)); return None }
   }
-  body.path = path
-  if before.search_terms is None && replica_search_document(before) {
+  if before.search_terms is None && self.replica_search_document(before) {
     before.search_terms = Some(replica_search_terms(body.local_body))
   }
-  read.index += 1
-  if !self.consume_archive_entry(read, body) { self.continue_view_read(read) }
+  Some(body)
 }
 
 fn Sync::consume_archive_entry(self : Sync, read : WorkspaceRead, entry : Entry) -> Bool {
@@ -415,13 +554,13 @@ fn archive_backup_state(replica : WorkspaceReplica) -> String {
   "\"consumed\":\{replica.consumed},\"frozen\":\{frozen},\"imports\":[\{imports.join(",")}]}"
 }
 
-fn archive_backup_record(entry : Entry) -> String {
+fn archive_backup_record(entry : Entry, trash : Bool) -> String {
   let pending : Array[String] = []
   for intent in entry.pending { pending.push(archive_backup_intent(intent)) }
   let assets : Array[String] = []
   for asset in entry.media { assets.push(q(asset.src())) }
   let control = entry.entry_kind == "workspace_control"
-  "{\"path\":\{q(entry.path)},\"kind\":\{q(entry.entry_kind)},\"title\":\{q(entry.title)},\"trashed\":\{entry.trashed},\"private\":\{entry.conflict || control}," +
+  "{\"path\":\{q(entry.path)},\"kind\":\{q(entry.entry_kind)},\"title\":\{q(entry.title)},\"trashed\":\{trash},\"private\":\{entry.conflict || control}," +
   "\"base_body\":\{q(if control { "" } else { entry.base_body })},\"local_body\":\{q(if control { "" } else { entry.local_body })}," +
   "\"pending\":[\{pending.join(",")}],\"assets\":[\{assets.join(",")}]}"
 }
@@ -449,9 +588,9 @@ fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, sele
   let backup = selection is ArchiveScope::Backup
   let recovery = selection is ArchiveScope::Recovery(_, _)
   if backup {
-    entries.push(archive_text("kozo-backup/records/\{read.index}.json", archive_backup_record(entry)))
+    entries.push(archive_text("kozo-backup/records/\{read.index}.json", archive_backup_record(entry, self.trashed_on_device(entry))))
   }
-  if recovery || (is_archive_live(entry) && entry.entry_kind != "workspace_control") {
+  if recovery || (self.is_archive_live(entry) && entry.entry_kind != "workspace_control") {
     let path = if recovery { base_of(entry.path) } else { entry.path }
     if archive_backup_path(path) || archive_trash_path(path) || !archive_path_valid(path) {
       self.out.push(SyncOut::Say("This path is reserved in the archive: " + path))

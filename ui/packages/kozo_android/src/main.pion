@@ -63,7 +63,8 @@ pub fn main() -> Unit {
       // The login screen came back with a session: who it is.
       "signed_in" => app.start()
       // Review on the current unlocked account, or when its device book opens.
-      "invite" => app.receive_invite(value)
+      "invite" => app.receive_host_invite(hostapi::app_said("kozo.origin"), hostapi::app_said("kozo.invite"), value)
+      "invite_elsewhere" => app.notice.set("This invite is for \{value}: change server to accept it.")
       _ => app.host_said(name, value~)
     }
   })

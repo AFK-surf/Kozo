@@ -238,6 +238,8 @@ fn workspace_switcher_list(parent : view::View, host : view::View, app : App) ->
   ))
 }
 
+let sidebar_top_h : Double = 48.0
+
 ///| Shared four-layer AFFiNE-style sidebar content:
 ///|   1. 48 pt compact top bar (Workspace Switcher + Collapse + New Document)
 ///|   2. 32 pt Quick Search bar (with ⌘K badge / clear button)
@@ -249,7 +251,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
     // ① 48 pt compact top bar
     body.box(fn(top : view::View) -> Unit {
       top
-      .height(48.0)
+      .height(sidebar_top_h)
       .shrink(0.0)
       .padding((8.0, 0.0, 6.0, 0.0))
       .row(true)
@@ -312,7 +314,14 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
               trigger_body(r, fn() { disc.hovered() }, fn() { disc.pressed() }, fn() { r.focused() && disc.focus_shown() })
             },
             fn() { "Workspaces" },
-            fn(c : view::View) -> Unit { workspace_switcher_list(c, host, app) },
+            fn(c : view::View) -> Unit {
+              let available = fn() { Some(c.window_h() - sidebar_top_h - 4.0 * lg::overlay_text_inset) }
+              c.max_height(available)
+              let list = c.scrolls(view::Scroll::list(), fn(inner : view::View) {
+                workspace_switcher_list(inner, host, app)
+              }, fill=false, fades=false)
+              list.max_height(available)
+            },
             placement=headless::Placement::BelowStart,
             width=260.0,
           ))
@@ -2238,8 +2247,8 @@ fn trash_removal_review(
   unlock : String,
   targets : Array[kozo_core::SyncPurgeTarget],
 ) -> Unit {
-  let shown_in = app.sheet_gen.v
-  let live = fn() { shown_in == app.sheet_gen.v && ws == app.workspace.untracked() && unlock == app.sync.v.generation() }
+  let shown_in = app.sheet_gen.untracked()
+  let live = fn() { shown_in == app.sheet_gen.untracked() && ws == app.workspace.untracked() && unlock == app.sync.v.generation() }
   let statuses = signals::computed(fn(_) {
     ignore(app.sync_view_rev.get())
     let labels : Array[String] = []
@@ -2301,10 +2310,10 @@ fn PublishedHistoryBody(parent : view::View, app~ : App, loc~ : String = "") -> 
   parent.box(loc=loc, fn(body : view::View) {
     body.gap(10.0)
     let (ws, object, generation) = app.history_object.v
-    let shown_in = app.sheet_gen.v
+    let shown_in = app.sheet_gen.untracked()
     let unlock = app.sync.v.generation()
     let still_here = fn() {
-      shown_in == app.sheet_gen.v && unlock == app.sync.v.generation() && ws == app.workspace.untracked()
+      shown_in == app.sheet_gen.untracked() && unlock == app.sync.v.generation() && ws == app.workspace.untracked()
     }
     let status = signals::computed(fn(_) {
       ignore(app.history_rev.get())
@@ -2491,110 +2500,111 @@ fn audience_review(
 
 fn SyncAttentionBody(parent : view::View, app~ : App, history~ : Bool = false, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(body : view::View) -> Unit {
-    body.gap(12.0)
-    let rows = signals::computed(fn(_) {
-      ignore(app.sync_view_rev.get())
-      let (ws, object, _) = app.history_object.v
-      if history { app.sync.v.history(ws, object) } else { app.attention_items(app.workspace.get()) }
-    })
-    body.show(fn() { if history { rows.get().length() > 0 } else { rows.get().length() == 0 } }, fn(heading : view::View) {
-      caption(heading, fn() { if history { "Recovery copies" } else { "No items need attention." } }, weight=450)
-    }, at_once=true)
-    body.each(fn() { rows.get() }, fn(item : kozo_core::SyncActionItem) {
-      kozo_core::url_encode(item.ws) + "/" + item.id
-    }, fn(row : view::View, item : signals::Signal[kozo_core::SyncActionItem]) {
-      let shown_in = app.sheet_gen.v
-      let generation = app.sync.v.generation()
-      let open = signals::signal(false)
-      row.gap(8.0).says(fn() {
-        let current = item.get()
-        let name = if current.path == "" { current.reason }
-        else if current.ws == "" { current.path }
-        else { kozo_core::base_of(current.path) }
-        Some(view::said(view::Role::Group, label=name))
-      })
-      row.show(fn() { item.get().path != "" }, fn(title : view::View) {
-        caption(title, fn() { item.get().path }, size=14.0)
-      }, at_once=true)
-      caption(row, fn() { item.get().reason }, weight=450)
-      row.pick(fn() {
+    body.pick(fn() { app.sheet_gen.get() }, fn(body : view::View, shown_in : Int) {
+      body.gap(12.0)
+      let rows = signals::computed(fn(_) {
         ignore(app.sync_view_rev.get())
-        let current = item.get()
-        let targets : Array[(String, String, Option[String], Array[String])] = []
-        let members : Array[(String, String)] = []
-        let added : Array[(String, String)] = []
-        for target in app.sync.v.audience_targets(current.ws, current.id) {
-          targets.push((target.path, target.change, target.body, target.attachments))
-        }
-        if targets.length() == 0 { return (targets, (false, false, members, added)) }
-        let roster = app.sync.v.audience_roster(current.ws, current.id)
-        for member in roster.current { members.push((member.name, member.role)) }
-        for member in roster.added { added.push((member.name, member.role)) }
-        (targets, (roster.known, roster.changes_known, members, added))
-      }, fn(details : view::View, review : (Array[(String, String, Option[String], Array[String])], (Bool, Bool, Array[(String, String)], Array[(String, String)]))) {
-        let (targets, roster) = review
-        if targets.length() > 0 {
-          details.gap(10.0)
-          details.box(fn(audience : view::View) { audience_review_roster(audience, roster) })
-          details.box(fn(drafts : view::View) { audience_review(drafts, targets) })
-        }
+        let (ws, object, _) = app.history_object.v
+        if history { app.sync.v.history(ws, object) } else { app.attention_items(app.workspace.get()) }
+      })
+      body.show(fn() { if history { rows.get().length() > 0 } else { rows.get().length() == 0 } }, fn(heading : view::View) {
+        caption(heading, fn() { if history { "Recovery copies" } else { "No items need attention." } }, weight=450)
       }, at_once=true)
-      let choose = fn(action : kozo_core::SyncAction) {
-        if shown_in == app.sheet_gen.v && generation == app.sync.v.generation() {
-          let target = item.untracked()
-          app.sync_action(target.ws, target.id, action)
+      body.each(fn() { rows.get() }, fn(item : kozo_core::SyncActionItem) {
+        kozo_core::url_encode(item.ws) + "/" + item.id
+      }, fn(row : view::View, item : signals::Signal[kozo_core::SyncActionItem]) {
+        let generation = app.sync.v.generation()
+        let open = signals::signal(false)
+        row.gap(8.0).says(fn() {
+          let current = item.get()
+          let name = if current.path == "" { current.reason }
+          else if current.ws == "" { current.path }
+          else { kozo_core::base_of(current.path) }
+          Some(view::said(view::Role::Group, label=name))
+        })
+        row.show(fn() { item.get().path != "" }, fn(title : view::View) {
+          caption(title, fn() { item.get().path }, size=14.0)
+        }, at_once=true)
+        caption(row, fn() { item.get().reason }, weight=450)
+        row.pick(fn() {
+          ignore(app.sync_view_rev.get())
+          let current = item.get()
+          let targets : Array[(String, String, Option[String], Array[String])] = []
+          let members : Array[(String, String)] = []
+          let added : Array[(String, String)] = []
+          for target in app.sync.v.audience_targets(current.ws, current.id) {
+            targets.push((target.path, target.change, target.body, target.attachments))
+          }
+          if targets.length() == 0 { return (targets, (false, false, members, added)) }
+          let roster = app.sync.v.audience_roster(current.ws, current.id)
+          for member in roster.current { members.push((member.name, member.role)) }
+          for member in roster.added { added.push((member.name, member.role)) }
+          (targets, (roster.known, roster.changes_known, members, added))
+        }, fn(details : view::View, review : (Array[(String, String, Option[String], Array[String])], (Bool, Bool, Array[(String, String)], Array[(String, String)]))) {
+          let (targets, roster) = review
+          if targets.length() > 0 {
+            details.gap(10.0)
+            details.box(fn(audience : view::View) { audience_review_roster(audience, roster) })
+            details.box(fn(drafts : view::View) { audience_review(drafts, targets) })
+          }
+        }, at_once=true)
+        let choose = fn(action : kozo_core::SyncAction) {
+          if shown_in == app.sheet_gen.untracked() && generation == app.sync.v.generation() {
+            let target = item.untracked()
+            app.sync_action(target.ws, target.id, action)
+          }
         }
-      }
-      let has = fn(action : kozo_core::SyncAction) { item.get().actions.contains(action) }
-      row.show(fn() { has(kozo_core::SyncAction::Compare) }, fn(recover : view::View) {
-        recover.gap(8.0)
-        <lg::Button in={recover} flat height={lg::button_h} label_by=>{if open.get() { "Hide comparison" } else { "Compare versions" }}
-          on_press=>{
-            open.toggle()
-            if open.get() && !item.untracked().comparison_loaded { choose(kozo_core::SyncAction::Compare) }
-          } />
-        recover.show(fn() { open.get() }, fn(comparison : view::View) {
-          comparison.gap(8.0)
-          comparison.pick(fn() { item.get().comparison_loaded }, fn(words : view::View, loaded : Bool) {
-            if loaded {
-              caption(words, fn() { "Original version" })
-              caption(words, fn() { history_text(item.get().base_body) }, weight=450)
-              caption(words, fn() { "Your recovery copy" })
-              caption(words, fn() { history_text(item.get().local_body) }, weight=450)
-            } else {
-              caption(words, fn() { "Loading the saved version…" }, weight=450)
-            }
+        let has = fn(action : kozo_core::SyncAction) { item.get().actions.contains(action) }
+        row.show(fn() { has(kozo_core::SyncAction::Compare) }, fn(recover : view::View) {
+          recover.gap(8.0)
+          <lg::Button in={recover} flat height={lg::button_h} label_by=>{if open.get() { "Hide comparison" } else { "Compare versions" }}
+            on_press=>{
+              open.toggle()
+              if open.get() && !item.untracked().comparison_loaded { choose(kozo_core::SyncAction::Compare) }
+            } />
+          recover.show(fn() { open.get() }, fn(comparison : view::View) {
+            comparison.gap(8.0)
+            comparison.pick(fn() { item.get().comparison_loaded }, fn(words : view::View, loaded : Bool) {
+              if loaded {
+                caption(words, fn() { "Original version" })
+                caption(words, fn() { history_text(item.get().base_body) }, weight=450)
+                caption(words, fn() { "Your recovery copy" })
+                caption(words, fn() { history_text(item.get().local_body) }, weight=450)
+              } else {
+                caption(words, fn() { "Loading the saved version…" }, weight=450)
+              }
+            }, at_once=true)
           }, at_once=true)
         }, at_once=true)
+        row.show(fn() { has(kozo_core::SyncAction::KeepCopy) }, fn(copy : view::View) {
+          <lg::Button in={copy} flat height={lg::button_h} label="Keep a copy" on_press=>{ choose(kozo_core::SyncAction::KeepCopy) } />
+        }, at_once=true)
+        row.box(fn(actions : view::View) {
+          actions.row(true).gap(8.0)
+          actions.show(fn() { has(kozo_core::SyncAction::Confirm) }, fn(confirm : view::View) {
+            <lg::Button in={confirm} flat prominent height={lg::button_h}
+              label_by=>{if app.offline.get() { "Connect to confirm" } else { "Confirm and send" }}
+              disabled_by=>{app.offline.get()} on_press=>{ choose(kozo_core::SyncAction::Confirm) } />
+          }, at_once=true)
+          actions.show(fn() { has(kozo_core::SyncAction::Retry) }, fn(retry : view::View) {
+            <lg::Button in={retry} flat height={lg::button_h} label="Retry" on_press=>{ choose(kozo_core::SyncAction::Retry) } />
+          }, at_once=true)
+          actions.show(fn() { has(kozo_core::SyncAction::Cancel) }, fn(cancel : view::View) {
+            <lg::Button in={cancel} flat height={lg::button_h} label="Cancel request" on_press=>{ choose(kozo_core::SyncAction::Cancel) } />
+          }, at_once=true)
+        })
+        row.box(fn(actions : view::View) {
+          actions.row(true).gap(6.0)
+          actions.show(fn() { has(kozo_core::SyncAction::Export) }, fn(markdown : view::View) {
+            <lg::Button in={markdown} flat height={lg::button_h} label="Export Markdown" on_press=>{ choose(kozo_core::SyncAction::Export) } />
+          }, at_once=true)
+          actions.show(fn() { has(kozo_core::SyncAction::ExportArchive) }, fn(zip : view::View) {
+            <lg::Button in={zip} flat height={lg::button_h}
+              label_by=>{if item.get().ws == "" { "Export private drafts ZIP" } else { "Export recovery ZIP" }}
+              on_press=>{ choose(kozo_core::SyncAction::ExportArchive) } />
+          }, at_once=true)
+        })
       }, at_once=true)
-      row.show(fn() { has(kozo_core::SyncAction::KeepCopy) }, fn(copy : view::View) {
-        <lg::Button in={copy} flat height={lg::button_h} label="Keep a copy" on_press=>{ choose(kozo_core::SyncAction::KeepCopy) } />
-      }, at_once=true)
-      row.box(fn(actions : view::View) {
-        actions.row(true).gap(8.0)
-        actions.show(fn() { has(kozo_core::SyncAction::Confirm) }, fn(confirm : view::View) {
-          <lg::Button in={confirm} flat prominent height={lg::button_h}
-            label_by=>{if app.offline.get() { "Connect to confirm" } else { "Confirm and send" }}
-            disabled_by=>{app.offline.get()} on_press=>{ choose(kozo_core::SyncAction::Confirm) } />
-        }, at_once=true)
-        actions.show(fn() { has(kozo_core::SyncAction::Retry) }, fn(retry : view::View) {
-          <lg::Button in={retry} flat height={lg::button_h} label="Retry" on_press=>{ choose(kozo_core::SyncAction::Retry) } />
-        }, at_once=true)
-        actions.show(fn() { has(kozo_core::SyncAction::Cancel) }, fn(cancel : view::View) {
-          <lg::Button in={cancel} flat height={lg::button_h} label="Cancel request" on_press=>{ choose(kozo_core::SyncAction::Cancel) } />
-        }, at_once=true)
-      })
-      row.box(fn(actions : view::View) {
-        actions.row(true).gap(6.0)
-        actions.show(fn() { has(kozo_core::SyncAction::Export) }, fn(markdown : view::View) {
-          <lg::Button in={markdown} flat height={lg::button_h} label="Export Markdown" on_press=>{ choose(kozo_core::SyncAction::Export) } />
-        }, at_once=true)
-        actions.show(fn() { has(kozo_core::SyncAction::ExportArchive) }, fn(zip : view::View) {
-          <lg::Button in={zip} flat height={lg::button_h}
-            label_by=>{if item.get().ws == "" { "Export private drafts ZIP" } else { "Export recovery ZIP" }}
-            on_press=>{ choose(kozo_core::SyncAction::ExportArchive) } />
-        }, at_once=true)
-      })
     }, at_once=true)
   })
 }

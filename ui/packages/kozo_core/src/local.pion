@@ -162,6 +162,7 @@ pub struct Entry {
   mut archive_waiting : String
   mut search_terms : Option[ReplicaSearchTerms]
   mut offline_body_bytes : Option[Int64]
+  mut stored_read_bytes : Option[(Int, Int64)]
   mut media : Array[ReplicaAsset]
   mut asset_meta : Option[ReplicaAssetMeta]
   mut next_intent : Int64
@@ -271,6 +272,7 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     archive_waiting: "",
     search_terms: None,
     offline_body_bytes: None,
+    stored_read_bytes: None,
     media: [],
     asset_meta: None,
     next_intent: 0L,
@@ -335,14 +337,6 @@ fn decode_stored_text(value : Option[json::Json], local : Option[String]) -> Opt
 ///| The record the host keeps for it.
 pub fn Entry::stored(self : Entry, owner : String) -> StoredDoc {
   let waiting = if self.pending.length() > 0 && self.pending[0].kind == "import.wait" { self.pending[0].operation_id } else { "" }
-  let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_title\":\{q(self.base_title)},\"base_rev\":\{q(self.base_rev)}," +
-  "\"dirty\":\{self.dirty},\"pending_create\":\{self.pending_create},\"local_updated_at\":\{self.updated_at}," +
-  "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}," +
-  "\"object_id\":\{q(self.object_id)},\"generation\":\{self.generation},\"parent_id\":\{q(self.parent_id)}," +
-  "\"published_path\":\{q(self.published_path)},\"published_parent\":\{q(self.published_parent)},\"published_trashed\":\{self.published_trashed}," +
-  "\"location_rev\":\{self.location_rev},\"content_rev\":\{self.content_rev},\"share_rev\":\{self.share_rev},\"share_expanded_rev\":\{self.share_expanded_rev},\"tree_rev\":\{self.tree_rev}," +
-  "\"draft_members\":\{self.draft_members},\"draft_share\":\{self.draft_share},\"entry_kind\":\{q(self.entry_kind)},\"trashed\":\{self.trashed}," +
-  "\"offline_body_bytes\":\{availability_bytes_json(self.offline_body_bytes)},\"search_terms\":\{replica_search_head(self)},\"archive_waiting\":\{q(waiting)},\"asset_meta\":\{asset_meta_json(self.asset_meta)},\"revocation_batch\":\{self.revocation_batch},\"revocation_digest\":\{q(self.revocation_digest)},\"sync_created\":\{self.sync_created},\"next_intent\":\{self.next_intent},\"recovery_reason\":\{q(self.recovery_reason)},\"sync_block\":\{q(if self.object_id == "" { "" } else { self.stuck })}}"
   let anchor = if self.entry_kind == "doc" && (self.object_id != "" || self.sync_created) { Some(self.local_body) } else { None }
   let pending = StringBuilder::new()
   for i in 0..<self.pending.length() {
@@ -355,7 +349,22 @@ pub fn Entry::stored(self : Entry, owner : String) -> StoredDoc {
     media.write_string(self.media[i].encode())
   }
   let body = "{\"base_body\":\{encode_stored_text(self.base_body, anchor)},\"local_body\":\{q(self.local_body)},\"sent\":\{str_array(self.sent)},\"pending\":[\{pending.to_string()}],\"media\":[\{media.to_string()}]}"
+  let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_title\":\{q(self.base_title)},\"base_rev\":\{q(self.base_rev)}," +
+  "\"dirty\":\{self.dirty},\"pending_create\":\{self.pending_create},\"local_updated_at\":\{self.updated_at}," +
+  "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}," +
+  "\"object_id\":\{q(self.object_id)},\"generation\":\{self.generation},\"parent_id\":\{q(self.parent_id)}," +
+  "\"published_path\":\{q(self.published_path)},\"published_parent\":\{q(self.published_parent)},\"published_trashed\":\{self.published_trashed}," +
+  "\"location_rev\":\{self.location_rev},\"content_rev\":\{self.content_rev},\"share_rev\":\{self.share_rev},\"share_expanded_rev\":\{self.share_expanded_rev},\"tree_rev\":\{self.tree_rev}," +
+  "\"draft_members\":\{self.draft_members},\"draft_share\":\{self.draft_share},\"entry_kind\":\{q(self.entry_kind)},\"trashed\":\{self.trashed}," +
+  "\"offline_body_bytes\":\{availability_bytes_json(self.offline_body_bytes)},\"search_terms\":\{replica_search_head(self)},\"archive_waiting\":\{q(waiting)},\"asset_meta\":\{asset_meta_json(self.asset_meta)},\"revocation_batch\":\{self.revocation_batch},\"revocation_digest\":\{q(self.revocation_digest)},\"sync_created\":\{self.sync_created},\"next_intent\":\{self.next_intent},\"recovery_reason\":\{q(self.recovery_reason)},\"sync_block\":\{q(if self.object_id == "" { "" } else { self.stuck })}" +
+  (if anchor is Some(_) { ",\"stored_body_bytes\":\{body.length()}" } else { "" }) + "}"
   StoredDoc::{ key: "\{owner}/\{self.key()}", seq: self.seq, dirty: self.dirty, updated: self.updated_at, head, body }
+}
+
+// The host quotes the stored JSON strings again. Each UTF-8 byte can cost
+// at most six bytes in JSON, and the scoped reply repeats owner and workspace.
+fn stored_read_wire_bytes(key : String, head : String, body_bytes : Int64) -> Int64 {
+  6L * (2L * key.length().to_int64() + head.length().to_int64() + body_bytes) + 256L
 }
 
 ///| The document a record of `owner` is, or `None` where it is not one (another owner's, or unreadable).
@@ -412,6 +421,11 @@ fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
   e.archive_waiting = s(h, "archive_waiting")
   e.search_terms = replica_search_from_head(h)
   e.offline_body_bytes = availability_body_bytes(h)
+  if reserved is Some(_) && kind == "doc" &&
+  h.get_i64("stored_body_bytes") is Some(size) && size > 0L && size <= replica_stage_body_budget &&
+  (!has_body || size == r.body.length().to_int64()) {
+    e.stored_read_bytes = Some((r.seq, stored_read_wire_bytes(r.key, r.head, size)))
+  }
   e.asset_meta = replica_asset_meta_of(obj(h, "asset_meta").unwrap_or(json::Json::Null))
   e.next_intent = n64(h, "next_intent")
   e.revocation_batch = n64(h, "revocation_batch")

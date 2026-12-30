@@ -154,3 +154,55 @@ test "replica search and document ZIP can await the same cold version independen
   engine.store_said(LocalEvent::At(row.key, row.seq, Some(row)))
   assert(engine.take_out().length() == 0)
 }
+
+test "replica search hides stable descendants after offline folder delete and cold restart, including reused paths" {
+  let engine = new_archive_test_sync()
+  let (root, nested, old) = archive_fixture_old_subtree(engine)
+  let waiting = archive_fixture_entry(engine, "notes/inner/waiting.md", "b_old", "doc", "needle")
+  waiting.parent_id = nested.object_id
+  let saved = archive_fixture_cold(engine, waiting)
+  let source : Map[String, StoredDoc] = Map::new()
+  source.set(saved.key, saved)
+  let query = "needle"
+  engine.lost()
+  assert(engine.workspace_command(ApiCmd::Search(archive_ws, query)))
+  let initial = engine.take_out()
+  assert(initial.length() == 1)
+  match initial[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => assert(key == saved.key && seq == saved.seq)
+    _ => panic("the old cold child is searched before its folder is deleted")
+  }
+  assert(engine.workspace_command(ApiCmd::DeleteFolder(archive_ws, root.path, true)))
+  assert(root.trashed && !old.trashed && engine.trashed_on_device(old))
+  ignore(engine.take_out())
+  engine.store_said(LocalEvent::At(saved.key, saved.seq, Some(saved)))
+  let (late_reads, late_hits) = search_test_step(engine, source, query)
+  assert(late_reads == 0 && late_hits.length() == 0)
+
+  assert(engine.workspace_command(ApiCmd::Search(archive_ws, query)))
+  let (offline_reads, offline_hits) = search_test_step(engine, source, query)
+  assert(offline_reads == 0 && offline_hits.length() == 0)
+  assert(engine.workspace_command(ApiCmd::CreateFolder(archive_ws, root.path, 4)))
+  let replacement = must(engine.find(archive_ws, root.path))
+  assert(replacement.object_id != root.object_id)
+  let current = archive_fixture_entry(engine, "notes/new.md", "fresh", "doc", "needle")
+  current.parent_id = replacement.object_id
+  ignore(engine.take_out())
+
+  let heads : Array[StoredDoc] = []
+  for entry in [root, nested, replacement, old, current] {
+    let row = entry.stored(archive_owner)
+    source.set(row.key, row)
+    heads.push(if entry.entry_kind == "doc" { StoredDoc::{ ..row, body: "" } } else { row })
+  }
+  heads.push(StoredDoc::{ ..saved, body: "" })
+  let reopened = new_archive_test_sync()
+  reopened.lost()
+  reopened.read_local_view(archive_ws, 2)
+  assert(reopened.take_out().length() == 1)
+  reopened.store_said(LocalEvent::WorkspaceBook(archive_owner, archive_ws, true, heads))
+  ignore(reopened.take_out())
+  assert(reopened.workspace_command(ApiCmd::Search(archive_ws, query)))
+  let (cold_reads, cold_hits) = search_test_step(reopened, source, query)
+  assert(cold_reads == 1 && cold_hits.length() == 1 && cold_hits[0].doc.path == current.path)
+}

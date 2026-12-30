@@ -94,7 +94,7 @@ fn Sync::local_docs(self : Sync, ws : String) -> Array[DocMeta] {
   let docs : Array[DocMeta] = []
   for key in self.docs.keys() {
     match self.docs.get(key) {
-      Some(e) if e.ws == ws && e.object_id != "" && !e.trashed && !e.conflict && e.entry_kind == "doc" => docs.push(e.meta())
+      Some(e) if e.ws == ws && e.object_id != "" && !e.conflict && e.entry_kind == "doc" && !self.trashed_on_device(e) => docs.push(e.meta())
       _ => ()
     }
   }
@@ -143,8 +143,24 @@ fn Sync::local_open(self : Sync, ws : String, path : String, id : Int) -> Unit {
 fn Sync::index_local(self : Sync, e : Entry, previous : String) -> Unit {
   let old = inner_key(e.ws, previous)
   if self.stable_paths.get(old) == Some(e.key()) { self.stable_paths.remove(old) }
-  if (e.object_id != "" || e.sync_created) && !e.object_id.contains(":") && !e.trashed && !e.conflict {
+  if (e.object_id != "" || e.sync_created) && !e.object_id.contains(":") && !e.conflict && !self.trashed_on_device(e) {
     self.stable_paths.set(inner_key(e.ws, e.path), e.key())
+  }
+}
+
+///| True for a local tombstone and for a child hidden by a trashed folder.
+pub fn Sync::trashed_on_device(self : Sync, entry : Entry) -> Bool {
+  entry.trashed || (entry.parent_id != "" && self.project_path(entry, []) is None)
+}
+
+///| A repeated confirmation can offer the same unkept delete to storage.
+pub fn Sync::retry_local_delete(self : Sync, ws : String, object_id : String, generation : Int) -> Bool {
+  match self.find_object(ws, object_id) {
+    Some(e) if e.generation == generation && e.trashed && !e.kept() && self.has_intent(e, "delete") => {
+      self.offer()
+      true
+    }
+    _ => false
   }
 }
 
@@ -288,9 +304,19 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       self.out.push(SyncOut::Renamed(e, from, to))
     }
     LocalEdit::Delete(recursive) => {
+      if e.entry_kind == "folder" && !recursive {
+        let children = inner_key(r.id, from + "/")
+        for key in self.stable_paths.keys() {
+          if key.starts_with(children) {
+            self.out.push(SyncOut::Event(ApiEvent::Failed("folder.delete", "The folder is not empty.")))
+            return
+          }
+        }
+      }
       e.trashed = true
       self.queue_intent(r, e, "delete", if recursive { "true" } else { "false" })
-      e.local_events.push(ApiEvent::WorkspaceChanged(r.id))
+      e.local_events.push(if e.entry_kind == "folder" { ApiEvent::FolderDeleted(r.id, from) } else { ApiEvent::DocTrashed(r.id, from) })
+      if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
     }
     LocalEdit::Restore => {
       let destination = match folder {
@@ -320,6 +346,7 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       e.trashed = false
       self.queue_intent(r, e, "restore", "")
       e.local_events.push(ApiEvent::DocRestored(e.meta()))
+      if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
     }
     LocalEdit::Purge(tree_rev) => {
       self.queue_purge_entry(r, e, tree_rev)

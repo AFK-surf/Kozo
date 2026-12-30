@@ -102,6 +102,7 @@ pub struct Sync {
   restore_picks : Map[String, Int]
   account_calls : Map[Int, AccountCall]
   account_first : Map[String, Bool]
+  mut offline_workspace_fallback : Option[Array[Workspace]]
   history_state : HistoryState
   mut available_bytes : Option[Int64]
   book_counts : Map[String, ReplicaAvailability]
@@ -167,6 +168,7 @@ pub fn Sync::new(owner : String) -> Sync {
     restore_picks: Map::new(),
     account_calls: Map::new(),
     account_first: Map::new(),
+    offline_workspace_fallback: None,
     history_state: new_history_state(),
     available_bytes: None,
     book_counts: Map::new(),
@@ -331,8 +333,10 @@ pub fn Sync::waits(self : Sync) -> Bool {
 ///| The documents of `folder` the server does not list (made here, not there yet).
 pub fn Sync::made_in(self : Sync, ws : String) -> Array[DocMeta] {
   let out : Array[DocMeta] = []
+  let synchronized = self.is_sync(ws)
   for e in self.all() {
-    if e.ws == ws && e.pending_create {
+    if e.ws == ws && e.pending_create &&
+    (!synchronized || (e.entry_kind == "doc" && !e.conflict && !self.trashed_on_device(e))) {
       out.push(e.meta())
     }
   }
@@ -1452,8 +1456,14 @@ pub fn Sync::store_said(self : Sync, ev : LocalEvent) -> Unit {
     }
     LocalEvent::Gone(key, to, seq) => self.other_page_gone(key, to, seq)
     LocalEvent::HostReply(k, op, reply) => self.sync_host_reply(k, op, reply)
-    LocalEvent::ReadFailed(key, reason) => self.sync_read_failed(key, reason)
-    LocalEvent::Doc(key, record) => self.sync_read(key, record)
+    LocalEvent::ReadFailed(key, reason) => {
+      self.sync_read_failed(key, reason)
+      self.finish_offline_workspace_list(key)
+    }
+    LocalEvent::Doc(key, record) => {
+      self.sync_read(key, record)
+      self.finish_offline_workspace_list(key)
+    }
     LocalEvent::WorkspaceChanged(owner, ws, seq) => if owner == self.owner { self.read_local_view(ws, seq) }
     LocalEvent::WorkspaceBook(owner, ws, ok, records) => if owner == self.owner { self.local_view_book(ws, ok, records) }
     LocalEvent::At(key, seq, record) => {

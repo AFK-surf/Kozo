@@ -547,25 +547,37 @@ public final class KozoCore {
     }
 
     /** An invite link the app was opened with ({@link ServerUrl#invite}). */
-    public void invited(String secret) {
+    public void invited(String server, String secret) {
         synchronized (lock) {
-            invite = secret;
+            String chosen = client.origin();
+            if (!server.isEmpty() && !chosen.isEmpty() && !server.equals(chosen)) {
+                answers.add(Json.object("host", "invite_elsewhere", "value", server));
+            } else {
+                if (!server.isEmpty() && chosen.isEmpty()) useServer(server);
+                invite = secret;
+                answers.add(Json.object("host", "invite", "value", secret));
+            }
         }
-        answer(Json.object("host", "invite", "value", secret));
+        platform.wake();
     }
 
     /** The server chosen: everything of the one before (its cookies, a token) let go of. */
     public void useServer(String origin) {
         String o = origin.isEmpty() ? "" : ServerUrl.origin(origin);
         if (o == null) return;
-        if (!o.equals(client.origin())) {
-            access.changed();
-            events.stop();
-            jar.clear();
-            useToken("");
+        synchronized (lock) {
+            if (!o.equals(client.origin())) {
+                invite = "";
+                answers.removeIf(answer -> answer.startsWith("{\"host\":\"invite\",") ||
+                        answer.startsWith("{\"host\":\"invite_elsewhere\","));
+                access.changed();
+                events.stop();
+                jar.clear();
+                useToken("");
+            }
+            client.setOrigin(o);
+            platform.keepOrigin(o);
         }
-        client.setOrigin(o);
-        platform.keepOrigin(o);
     }
 
     void useToken(String t) {

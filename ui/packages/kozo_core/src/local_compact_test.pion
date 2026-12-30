@@ -66,7 +66,7 @@ test "stored text compaction preserves a 131054-byte one-character edit and back
   let intent = items(fields, "pending")[0]
   assert(s(must(obj(intent, "text")), "ref") == "local_body")
   assert(intent_of(intent) is None)
-  let backup = compact_json(archive_backup_record(decoded))
+  let backup = compact_json(archive_backup_record(decoded, engine.trashed_on_device(decoded)))
   assert(backup.get_str("local_body") == Some(current) && backup.get_str("base_body") == Some(baseline))
   assert(items(backup, "pending")[0].get_str("text") == Some(current))
   let compact_bytes = stored_json(record).length()

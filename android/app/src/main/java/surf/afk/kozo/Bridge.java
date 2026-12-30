@@ -113,12 +113,7 @@ public final class Bridge {
 
     static void invited(String server, String secret) {
         KozoCore c = core;
-        if (c == null) return;
-        if (!server.isEmpty() && c.client().origin().isEmpty()) {
-            // opened with an invite before any server was chosen: that server, and the program told at its start
-            c.useServer(server);
-        }
-        c.invited(secret);
+        if (c != null) c.invited(server, secret);
     }
 
     /** Copies the bundled fonts out of the APK once (a later build's fonts replace them): their folder, or "". */

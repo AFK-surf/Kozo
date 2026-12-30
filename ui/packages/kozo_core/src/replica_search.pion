@@ -10,12 +10,16 @@ let search_filter_digits : Int = 512
 let search_hit_page : Int = 50
 let search_hex : String = "0123456789abcdef"
 
-fn replica_search_document(e : Entry) -> Bool {
+fn search_index_document(e : Entry) -> Bool {
   e.entry_kind == "doc" && !e.conflict && !e.trashed && (e.object_id != "" || e.sync_created)
 }
 
+fn Sync::replica_search_document(self : Sync, entry : Entry) -> Bool {
+  search_index_document(entry) && !self.trashed_on_device(entry)
+}
+
 fn replica_search_head(e : Entry) -> String {
-  if !replica_search_document(e) { return "null" }
+  if !search_index_document(e) { return "null" }
   if e.body_present {
     e.search_terms = Some(replica_search_terms(e.local_body))
   }
@@ -243,7 +247,7 @@ let search_lower_ranges : Array[(Int, Int, Int, Int)] = [
 struct ReplicaSearch {
   query : String
   words : Array[String]
-  hits : Array[(Bool, SearchHit)]
+  hits : Array[(Bool, String, SearchHit)]
 }
 
 pub fn Sync::cancel_search(self : Sync) -> Unit {
@@ -300,7 +304,7 @@ fn ReplicaSearch::add(self : ReplicaSearch, e : Entry) -> Unit {
   if search_all_words(self.words, title) {
     let exact = e.local_body.index_of(trim(self.query))
     let at = if exact >= 0 { exact } else if first >= 0 { first } else { 0 }
-    self.hits.push((title_hit, SearchHit::{ doc: e.meta(), snippet: snippet(e.local_body, at), count }))
+    self.hits.push((title_hit, e.key(), SearchHit::{ doc: e.meta(), snippet: snippet(e.local_body, at), count }))
   }
 }
 
@@ -309,19 +313,22 @@ fn Sync::finish_replica_search(self : Sync, search : ReplicaSearch) -> Unit {
   // Stable path order breaks equal ranks, regardless of asynchronous reads.
   let hits = search.hits
   for i in 1..<hits.length() {
-    let (title, hit) = hits[i]
+    let (title, key, hit) = hits[i]
     let mut j = i
     while j > 0 {
-      let (prior_title, prior) = hits[j - 1]
+      let (prior_title, _, prior) = hits[j - 1]
       if (prior_title && !title) || prior_title == title &&
       (prior.count > hit.count || prior.count == hit.count && compare_paths(prior.doc.path, hit.doc.path) <= 0) { break }
       hits[j] = hits[j - 1]
       j -= 1
     }
-    hits[j] = (title, hit)
+    hits[j] = (title, key, hit)
   }
   let page : Array[SearchHit] = []
-  for hit in hits { page.push(hit.1) }
+  for item in hits {
+    let (_, key, hit) = item
+    if self.docs.get(key) is Some(entry) && self.replica_search_document(entry) { page.push(hit) }
+  }
   self.out.push(SyncOut::Event(ApiEvent::Found(search.query, page)))
 }
 

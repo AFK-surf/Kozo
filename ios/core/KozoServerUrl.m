@@ -55,8 +55,8 @@
   if ([t.lowercaseString hasPrefix:@"kozo://"]) {
     // kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=<secret>
     NSString *s = [self query:t key:@"server"];
-    server = s ? [self origin:[self decode:s]] : nil;
-    if (!server) server = @"";
+    server = s.length ? [self origin:[self decode:s]] : @"";
+    if (!server) return nil;
   } else {
     // (the host ends at the first '/' after "://", or at the query: as ServerUrl.java's indexOf("://") + 3)
     NSRange sep = [t rangeOfString:@"://"];

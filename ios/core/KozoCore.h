@@ -73,8 +73,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// The login screen came back from the server's sign-in with its cookies (name, value, path each).
 - (void)signedIn:(NSArray<NSArray<NSString *> *> *)cookies;
-/// An invite link the app was opened with (KozoServerUrl invite:).
-- (void)invited:(NSString *)secret;
 /// A link the system opened the app with: its invite taken, its server chosen where none was yet. NO: not Kozo's, or
 /// an invite of another server than the one in use (its secret is never sent to this one; said as `invite_elsewhere`).
 - (BOOL)openLink:(NSString *)link;

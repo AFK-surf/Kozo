@@ -859,3 +859,217 @@ test "sync invite reconciles a concurrent save by exact link and keeps the diffe
   }
   panic("the other invitation was not preserved")
 }
+
+test "workspace list waits for the first valid online list before selecting a workspace" {
+  let device = Sync::new(replica_owner)
+  device.ready = true
+  device.online = true
+  device.unlocked = "fixture-generation"
+  let account = must(device.account_replica(""))
+  let cached = "{\"workspaces\":[{\"id\":\"ws_old\",\"name\":\"Former workspace\",\"role\":\"owner\",\"sync_mode\":\"sync_v1\"}]}"
+  account.account_summaries.set("workspace.list", must(account_snapshot(ApiCmd::ListWorkspaces, 200, cached, 100L)))
+  let first = request_fixture_workspace_list(device)
+  assert(device.replicas.get("ws_old") is None)
+
+  let live = "{\"workspaces\":[{\"id\":\"ws_joined\",\"name\":\"From the deep link\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}"
+  assert(device.remote_said(ApiEvent::AccountReply(first, 200, live)))
+  let selected = fixture_listed_workspaces(device.take_out())
+  assert(selected.length() == 1 && selected[0].id == "ws_joined" && device.is_sync("ws_joined"))
+  assert(!must(device.replicas.get("ws_joined")).selected)
+
+  let unavailable = request_fixture_workspace_list(device)
+  assert(device.remote_said(ApiEvent::AccountReply(unavailable, 503, "{\"code\":\"unavailable\"}")))
+  let failure = device.take_out()
+  assert(fixture_listed_workspaces(failure).length() == 0)
+  let mut offline = false
+  for output in failure {
+    if output is SyncOut::Event(ApiEvent::Offline(ApiCmd::ListWorkspaces)) { offline = true }
+  }
+  assert(offline)
+  let changed = request_fixture_workspace_list(device)
+  assert(device.remote_said(ApiEvent::AccountReply(changed, 409, "{\"code\":\"account_changed\"}")))
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::Unauthenticated) { return }
+  }
+  panic("the previous account was not locked")
+}
+
+test "workspace list uses the authorized offline modes without reopening a denied workspace" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  let account = must(device.account_replica(""))
+  let cached = "{\"workspaces\":[{\"id\":\"ws_sync\",\"name\":\"Known sync\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}," +
+  "{\"id\":\"ws_lost\",\"name\":\"Revoked space\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}," +
+  "{\"id\":\"ws_bound\",\"name\":\"Known binding\",\"role\":\"owner\",\"sync_mode\":\"files\"}]}"
+  account.account_summaries.set("workspace.list", must(account_snapshot(ApiCmd::ListWorkspaces, 200, cached, 100L)))
+  device.configure_workspace("local_bound", "ws_bound", "sync_v1")
+  device.configure_workspace("ws_lost", "ws_lost", "sync_v1")
+  let lost = must(device.replicas.get("ws_lost"))
+  lost.reason = "workspace_access_lost"
+  let local = new_replica("local_private", "", "Private workspace")
+  local.token = "private_replica"
+  local.local_only = true
+  device.replicas.set(local.id, local)
+  apply_local_outputs(device, store)
+  assert(device.kept_workspace_list())
+  let legacy = [Workspace::{ id: "legacy_old_path", name: "Old session list", role: "owner", created_at: 0L }]
+  device.open_offline_workspaces(legacy)
+  let authorized = fixture_listed_workspaces(device.take_out())
+  assert(authorized.length() == 3 && authorized[0].id == "ws_sync" && authorized[1].id == "local_bound" && authorized[2].id == "local_private")
+  assert(device.is_sync("ws_sync") && !must(device.replicas.get("ws_sync")).selected)
+  assert(must(device.replicas.get("local_bound")).server_id == "ws_bound" && lost.reason == "workspace_access_lost")
+
+  device.online = true
+  let request = request_fixture_workspace_list(device)
+  assert(device.remote_said(ApiEvent::AccountReply(request, 403, "{\"code\":\"permission_denied\"}")))
+  assert(!device.kept_workspace_list())
+  apply_local_outputs(device, store)
+  assert(device.kept_workspace_list() && !account.account_summaries.contains("workspace.list"))
+
+  let reopened = Sync::new(replica_owner)
+  reopened.online = false
+  reopened.unlocked = "fixture-generation"
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    if event is LocalEvent::Book(_, works, records, folders) { reopened.book(works, records, folders) }
+  }
+  assert(reopened.kept_workspace_list())
+  reopened.open_offline_workspaces(legacy)
+  let permitted = fixture_listed_workspaces(reopened.take_out())
+  assert(permitted.length() == 1 && permitted[0].id == "local_private")
+}
+
+fn request_fixture_workspace_list(device : Sync) -> Int {
+  assert(device.workspace_command(ApiCmd::ListWorkspaces) && device.workspace_command(ApiCmd::ListWorkspaces))
+  let mut request = 0
+  for output in device.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(frozen, ApiCmd::AccountCall(number, ApiCmd::ListWorkspaces, _))) => {
+        assert(request == 0 && frozen.owner == replica_owner && frozen.generation == "fixture-generation")
+        request = number
+      }
+      SyncOut::Event(ApiEvent::Workspaces(_)) => panic("the cached workspace list escaped before the server replied")
+      _ => ()
+    }
+  }
+  assert(request > 0)
+  request
+}
+
+fn fixture_listed_workspaces(outputs : Array[SyncOut]) -> Array[Workspace] {
+  for output in outputs {
+    if output is SyncOut::Event(ApiEvent::Workspaces(workspaces)) { return workspaces }
+  }
+  []
+}
+
+test "workspace list waits for a cold account body and never falls back after that read fails" {
+  let account = new_replica(account_space_id, "", "")
+  account.token = "account_fixture"
+  account.seq = 7
+  account.workspace_list_denied = true
+  let record = account.stored_record(replica_owner)
+  let head = StoredDoc::{ ..record, body: "" }
+  account.workspace_list_denied = false
+  let payload = "{\"workspaces\":[{\"id\":\"ws_saved\",\"name\":\"Authorized offline\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}"
+  account.account_summaries.set("workspace.list", must(account_snapshot(ApiCmd::ListWorkspaces, 200, payload, 100L)))
+  let allowed = account.stored_record(replica_owner)
+  let legacy = [Workspace::{ id: "ws_old", name: "Old list", role: "owner", created_at: 0L }]
+  for mode in ["authorized", "denied", "read_failed"] {
+    let reopened = Sync::new(replica_owner)
+    reopened.online = false
+    reopened.unlocked = "fixture-generation"
+    reopened.book(true, [head], [])
+    reopened.open_offline_workspaces(legacy)
+    let mut reading = false
+    for output in reopened.take_out() {
+      match output {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetDoc(key)))) if key == record.key => reading = true
+        SyncOut::Event(ApiEvent::Workspaces(_)) => panic("the stale session list escaped before the account record was read")
+        _ => ()
+      }
+    }
+    assert(reading)
+    if mode == "read_failed" {
+      reopened.store_said(LocalEvent::ReadFailed(record.key, "local_read_failed"))
+    } else {
+      let loaded = if mode == "authorized" { allowed } else { record }
+      assert(reopened.remote_said(ApiEvent::Local(LocalEvent::Doc(record.key, Some(loaded)))))
+    }
+    let mut listed = false
+    for output in reopened.take_out() {
+      if output is SyncOut::Event(ApiEvent::Workspaces(rows)) {
+        assert(!listed)
+        if mode == "authorized" {
+          assert(rows.length() == 1 && rows[0].id == "ws_saved" && reopened.is_sync("ws_saved"))
+        } else {
+          assert(rows.length() == 0)
+        }
+        listed = true
+      }
+    }
+    assert(listed)
+  }
+}
+
+test "sync delete confirms the exact local trash event once and retries with the open subtree draft intact" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["doc_fixture", "folder_fixture"]
+  let ws = "ws_demo"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let space = must(device.replicas.get(ws))
+  space.token = "device_fixture"
+  assert(device.workspace_command(ApiCmd::CreateFolder(ws, "work", 4)))
+  apply_local_outputs(device, store)
+  let folder = must(device.find(ws, "work"))
+  let note = device.make(ws, "work", "Draft", "Original\r\n")
+  note.open = true
+  apply_local_outputs(device, store)
+
+  assert(device.workspace_command(ApiCmd::DeleteFolder(ws, "work", false)))
+  ignore(device.take_out())
+  assert(!device.trashed_on_device(folder) && !device.trashed_on_device(note))
+  device.edited(note, "Original\r\nSecond line\r\n", "Draft")
+  assert(device.workspace_command(ApiCmd::DeleteFolder(ws, "work", true)))
+  assert(device.trashed_on_device(folder) && device.trashed_on_device(note) && device.find(ws, note.path) is None)
+  assert(device.target_path(ws, note.object_id, note.generation) is None)
+  assert(device.made_in(ws).length() == 0)
+  assert(!note.trashed)
+  let offered = device.take_out()
+  for output in offered {
+    assert(!(output is SyncOut::Event(ApiEvent::FolderDeleted(_, _)) || output is SyncOut::Event(ApiEvent::DocTrashed(_, _))))
+  }
+  let before_retry = workspace_commit_out(offered)
+  device.store_said(LocalEvent::NotKept(before_retry.0, "quota"))
+  for output in device.take_out() { assert(!(output is SyncOut::Event(ApiEvent::FolderDeleted(_, _)))) }
+  assert(note.local_body == "Original\r\nSecond line\r\n")
+  assert(device.retry_local_delete(ws, folder.object_id, folder.generation))
+  apply_local_outputs(device, store)
+  let mut committed = 0
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::FolderDeleted("ws_demo", "work")) { committed += 1 }
+    assert(!(output is SyncOut::Event(ApiEvent::DocTrashed(_, _)) || output is SyncOut::Event(ApiEvent::WorkspaceChanged(_))))
+  }
+  assert(committed == 1 && note.kept() && folder.kept())
+  let stored_note = must(store.doc(replica_owner + "/" + note.key()))
+  assert(must(entry_of(replica_owner, 0, stored_note)).local_body == "Original\r\nSecond line\r\n")
+  assert(!device.retry_local_delete(ws, folder.object_id, folder.generation))
+
+  assert(device.workspace_command(ApiCmd::RestoreDoc(ws, folder.object_id)))
+  apply_local_outputs(device, store)
+  assert(!device.trashed_on_device(note) && must(device.find(ws, "work/draft.md")).object_id == note.object_id)
+  assert(device.made_in(ws).length() == 1)
+  assert(device.workspace_command(ApiCmd::TrashDoc(ws, "work/draft.md")))
+  apply_local_outputs(device, store)
+  let mut direct = 0
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::DocTrashed("ws_demo", "work/draft.md")) { direct += 1 }
+  }
+  assert(direct == 1 && note.kept() && note.trashed)
+}

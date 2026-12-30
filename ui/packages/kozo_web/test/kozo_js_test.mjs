@@ -353,14 +353,17 @@ const build = '1'.repeat(64);
 const hash = (text) => createHash('sha256').update(text).digest('hex');
 const paths = ['/', '/host.js', '/kozo.js', '/kozo_web.wasm', '/fonts/kozo-fonts.css', '/fonts/a.woff2'];
 const manifest = { build, files: paths.map((path) => ({ path, sha256: hash('build:' + path) })) };
-let network = (path) => new Response(path === '/offline-shell.json' ? JSON.stringify(manifest) : 'build:' + path);
-function workerOf() {
+const shellFiles = (id) => (path) => new Response(path === '/offline-shell.json' ?
+  JSON.stringify({ ...manifest, build: id }) : 'build:' + path,
+  path === '/' ? { headers: { 'Content-Type': 'text/html; charset=utf-8' } } : undefined);
+let network = shellFiles(build);
+function workerOf(fetched = (path) => network(path), windows = async () => []) {
   const on = {};
   const ctx = {
     self: { addEventListener: (name, fn) => { on[name] = fn; }, location: { href: origin + '/sw.js', origin },
-      clients: { matchAll: async () => [] } },
+      clients: { matchAll: windows } },
     caches: browserCache, indexedDB: shellDB, IDBKeyRange, Response, URL, AbortController, setTimeout, clearTimeout, crypto: webcrypto, console,
-    fetch: async (r) => network(new URL(typeof r === 'string' ? r : r.url).pathname),
+    fetch: async (r) => fetched(new URL(typeof r === 'string' ? r : r.url).pathname),
   };
   ctx.importScripts = (name) => vm.runInContext(sourceOf(name), ctx);
   vm.createContext(ctx);
@@ -403,6 +406,62 @@ function workerOf() {
   network = () => new Response(null, { status: 503 });
   check('gateway failure falls back to the last complete build', await restarted.get('/', { mode: 'navigate' }), 'build:/');
   check('unknown local-media route is handled without network', await restarted.get('/_kozo_local_media/unknown'), 404);
+}
+
+{
+  const original = 'kozo-shell-' + build;
+  shellDB.data.get('shell').delete(original + ':/');
+  shellDB.data.get('shell').delete(original + ':/fonts/a.woff2');
+  check('a published shell with a missing root or font is fetched and verified again',
+    [(await workerOf(shellFiles(build)).prepare(build)).ready, shellDB.data.get('shell').has(original + ':/'),
+      shellDB.data.get('shell').has(original + ':/fonts/a.woff2')], [true, true, true]);
+  const build2 = '3'.repeat(64);
+  const files = shellFiles(build2);
+  let stalled;
+  const reachedFont = new Promise((resolve) => { stalled = resolve; });
+  let finish;
+  const interrupted = new Promise((resolve) => { finish = resolve; });
+  let offline = false;
+  const old = workerOf(async (path) => {
+    if (offline) throw new Error('offline');
+    if (path === '/fonts/a.woff2') {
+      stalled();
+      await interrupted;
+      return new Response(null, { status: 503 });
+    }
+    return files(path);
+  });
+  const attempted = old.prepare(build2);
+  await reachedFont;
+  check('a second worker can publish the complete set while an older fetch is pending',
+    (await workerOf(files).prepare(build2)).ready);
+  finish();
+  const failed = await attempted;
+  offline = true;
+  check('a late failed preparation cannot delete the currently published set',
+    [failed.error, await old.get('/w/ws_1/a.md', { mode: 'navigate' })], ['shell_unavailable', 'build:/']);
+  check('the failed cleanup left the exact file set under its pointer',
+    [...shellDB.data.get('shell').keys()].filter((key) => key.startsWith('kozo-shell-' + build2 + ':')).length, paths.length);
+
+  let aboutToPublish;
+  const wroteFiles = new Promise((resolve) => { aboutToPublish = resolve; });
+  let publish;
+  const waitForPublication = new Promise((resolve) => { publish = resolve; });
+  const late = '4'.repeat(64);
+  const newer = '5'.repeat(64);
+  const candidate = workerOf(shellFiles(late), async () => {
+    aboutToPublish();
+    await waitForPublication;
+    return [];
+  }).prepare(late);
+  await wroteFiles;
+  check('a concurrent complete build can publish and reclaim another candidate',
+    (await workerOf(shellFiles(newer)).prepare(newer)).ready);
+  publish();
+  const stale = await candidate;
+  check('a candidate removed before publication cannot replace the complete pointer',
+    [stale.error, shellDB.data.get('meta').get('offline-shell')?.value,
+      shellDB.data.get('shell').has('kozo-shell-' + newer + ':/')], ['shell_incomplete', 'kozo-shell-' + newer, true]);
 }
 
 if (failed) process.exit(1);

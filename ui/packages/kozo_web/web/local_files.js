@@ -5,6 +5,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
   const { asked, transact, blockSize } = D;
   const picked = new Map();
   const downloads = new Map();
+  const exports = new Map();
   const digestOK = (hash) => /^[a-f0-9]{64}$/.test(hash || '');
   const extensionOK = (ext) => /^[a-z0-9]{1,12}$/.test(ext || '');
   const sizeOK = (size) => Number.isSafeInteger(size) && size >= 0;
@@ -77,9 +78,42 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     for (const [url, context] of downloads) {
       if (context.owner === owner && (!ws || context.ws === ws)) release(url);
     }
+    for (const job of exports.values()) {
+      if (job.owner === owner && (!ws || job.ws === ws)) finishExport(job);
+    }
   };
 
   const scratchKey = (blob) => 'scratch:' + blob;
+  const exportMarker = (key) => 'export-stage:' + key;
+  const startExport = async ({ owner, ws, page, generation }, key) => {
+    const job = { key, owner, ws, page, generation };
+    const locks = globalThis.navigator?.locks;
+    if (locks) {
+      const held = new Promise((release) => { job.release = release; });
+      await new Promise((resolve, reject) => {
+        locks.request(exportMarker(key), () => { resolve(); return held; }).catch(reject);
+      });
+    }
+    exports.set(key, job);
+    return job;
+  };
+  const dropExport = ({ key, page, generation }) => transact(['archives'], 'readwrite', async (archives) => {
+    const [marker, header] = await Promise.all([
+      asked(archives.get(exportMarker(key))), asked(archives.get(key)),
+    ]);
+    if (!marker || marker.archive !== key || marker.page !== page || marker.generation !== generation ||
+        header?.type !== 'export' || header.page !== page || header.generation !== generation) return;
+    archives.delete(D.below(key + ':'));
+    archives.delete(key);
+    archives.delete(marker.key);
+  });
+  const finishExport = (job) => {
+    if (exports.get(job.key) !== job) return;
+    exports.delete(job.key);
+    // A cleanup error must never replay a download. The orphan remains eligible
+    // for the same exact cleanup on the next launch.
+    return dropExport(job).catch(() => {}).finally(() => job.release?.());
+  };
   const dropBlob = (blob) => transact(['chunks', 'archives'], 'readwrite', async (chunks, archives) => {
     chunks.delete(D.below(blob + ':'));
     archives.delete(scratchKey(blob));
@@ -95,6 +129,13 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
         archives.delete(key);
       }
     });
+    const abandoned = await transact(['archives'], 'readonly', (archives) =>
+      asked(archives.getAll(D.below('export-stage:'))));
+    for (const marker of abandoned) {
+      await navigator.locks.request(marker.key, { ifAvailable: true }, (held) => {
+        if (held) return dropExport({ ...marker, key: marker.archive });
+      });
+    }
   });
   // A resumed download only trusts blocks already referenced by the saved
   // progress record. Rebuild the digest one block at a time before appending.
@@ -595,16 +636,29 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     }
     return { items: [item], next: index + 1 < archive.count ? String(index + 1) : '' };
   });
-  const zipBegin = scoped(async (c) => {
+  const zipBegin = scoped(async (c, signal) => {
     const records = c.records === true;
     const manifest = (records ? 'zip:' : 'export:') + crypto.randomUUID();
     const key = archiveKey({ ...c, manifest });
+    if (!records) {
+      const job = await startExport(c, key);
+      try {
+        await transact(['archives', 'access'], 'readwrite', async (archives, access) => {
+          await lock(access, c);
+          signal.throwIfAborted();
+          archives.put({ key, type: 'export', count: 0, page: c.page, generation: c.generation,
+            backup: c.backup === true, name: c.name || 'Kozo.zip' });
+          archives.put({ key: exportMarker(key), archive: key, page: c.page, generation: c.generation });
+        });
+        signal.throwIfAborted();
+        return { manifest };
+      } catch (error) {
+        await finishExport(job);
+        throw error;
+      }
+    }
     return transact(['archives', 'access', 'meta'], 'readwrite', async (archives, access, meta) => {
       await lock(access, c);
-      if (!records) {
-        archives.put({ key, type: 'export', count: 0, backup: c.backup === true, name: c.name || 'Kozo.zip' });
-        return { manifest };
-      }
       const workspace_version = (await asked(meta.get(D.workspaceVersion(c.owner, c.ws))))?.value || 0;
       // Stages superseded in this window or invalidated by a visible change
       // cannot publish. This removes only their unpublished records.
@@ -636,6 +690,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
         return { next_part: c.part + 1 };
       }
       if (archive?.type !== 'export' || c.part > archive.count || !Array.isArray(c.entries)) throw fail('invalid_archive_part');
+      const job = exports.get(key);
+      if (!job || archive.page !== c.page || archive.generation !== c.generation) throw fail('locked');
       for (const entry of c.entries) {
         const hash = originalHash(entry.path);
         if (reservedPath(entry.path) && (!archive.backup || !backupMetadata(entry.path) && !hash)) {
@@ -654,11 +710,17 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
         const old = await asked(archives.get(part));
         if (!old || JSON.stringify(old.entries) !== JSON.stringify(c.entries)) throw fail('archive_part_conflict');
       } else {
-        if (archive.output) throw fail('archive_complete');
+        if (job.saving) throw fail('archive_complete');
         archives.put({ key: part, entries: c.entries });
         archives.put({ ...archive, count: archive.count + 1 });
       }
       return { next_part: c.part + 1 };
+    }).catch(async (error) => {
+      if (error.name === 'QuotaExceededError') {
+        const job = exports.get(key);
+        if (job?.page === c.page && job.generation === c.generation) await finishExport(job);
+      }
+      throw error;
     });
   });
   const zipDiscard = scoped(async (c) => {
@@ -711,10 +773,13 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
   };
   const zipSave = staging(async (c, signal) => {
     const key = archiveKey(c);
-    const archive = await getArchive(c, 'export');
-    if (c.parts !== archive.count) throw fail('missing_archive_part');
-    let output = archive.output;
-    if (!output) {
+    const job = exports.get(key);
+    if (!job || job.page !== c.page || job.generation !== c.generation) throw fail('locked');
+    if (job.saving) throw fail('archive_complete');
+    job.saving = true;
+    try {
+      const archive = await getArchive(c, 'export');
+      if (c.parts !== archive.count) throw fail('missing_archive_part');
       const paths = pathSet();
       const missing = [];
       let hasManifest = false;
@@ -750,36 +815,27 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
           }
         }
         await writer.close();
-        const staged = stage.finish();
-        output = await transact(['archives', 'access'], 'readwrite', async (archives, access) => {
-          await lock(access, c);
-          const current = await asked(archives.get(key));
-          if (!current || current.count !== archive.count) throw fail('archive_changed');
-          if (current.output) return current.output;
-          archives.put({ ...archive, output: staged });
-          archives.delete(scratchKey(staged.blob));
-          return staged;
-        });
-        if (output.blob !== staged.blob) await stage.discard();
-      } catch (error) {
-        await stage.discard();
-        throw error;
+        const output = stage.finish();
+        // The download retains the immutable Blob handles independently of IDB.
+        // No completed copy is kept alongside the user's saved file.
+        const blocks = [];
+        for (let index = 0; index * blockSize < output.size; index++) {
+          signal.throwIfAborted();
+          await verify(c);
+          blocks.push(await D.block(output.blob, index));
+        }
+        await verify(c);
+        signal.throwIfAborted();
+        const file = new Blob(blocks, { type: 'application/zip' });
+        if (file.size !== output.size) throw fail('length_mismatch');
+        deliver(c, file, archive.name);
+      } finally {
+        await stage.discard().catch(() => {});
       }
+      return {};
+    } finally {
+      await finishExport(job);
     }
-    // Browser downloads can bypass their page's service worker. IDB returns
-    // immutable Blob handles; the combined Blob uses those without loading the
-    // whole archive into JS or going through a URL that could reach the network.
-    const blocks = [];
-    for (let index = 0; index * blockSize < output.size; index++) {
-      signal.throwIfAborted();
-      await verify(c);
-      blocks.push(await D.block(output.blob, index));
-    }
-    await verify(c);
-    const file = new Blob(blocks, { type: 'application/zip' });
-    if (file.size !== output.size) throw fail('length_mismatch');
-    deliver(c, file, archive.name);
-    return {};
   });
   const release = (url) => {
     URL.revokeObjectURL(url);

@@ -129,6 +129,11 @@ fn Sync::account_scope(self : Sync, r : WorkspaceReplica) -> SyncScope {
 }
 
 fn Sync::read_account(self : Sync, cmd : ApiCmd, ws : String) -> Unit {
+  if cmd is ApiCmd::ListWorkspaces {
+    if self.online { self.request_workspace_access() }
+    else { self.open_offline_workspaces([]) }
+    return
+  }
   let r = match self.account_replica(ws) { Some(r) => r; None => return }
   let cached = r.account_summaries.get(cmd.name())
   match cached {
@@ -157,10 +162,15 @@ fn Sync::send_account(
   self.out.push(SyncOut::Send(ApiCmd::Scoped(self.account_scope(r), ApiCmd::AccountCall(k, cmd, route))))
 }
 
-fn Sync::request_workspace_access(self : Sync) -> Unit {
+fn Sync::workspace_list_in_flight(self : Sync) -> Bool {
   for key in self.account_calls.keys() {
-    if self.account_calls.get(key) is Some(call) && call.cmd is ApiCmd::ListWorkspaces { return }
+    if self.account_calls.get(key) is Some(call) && call.cmd is ApiCmd::ListWorkspaces { return true }
   }
+  false
+}
+
+fn Sync::request_workspace_access(self : Sync) -> Unit {
+  if self.workspace_list_in_flight() { return }
   match self.account_replica("") {
     Some(r) => self.send_account(r, ApiCmd::ListWorkspaces, ApiCmd::ListWorkspaces.route(), 0L, false)
     None => ()
@@ -180,7 +190,7 @@ fn Sync::workspace_access_reply(self : Sync, r : WorkspaceReplica, status : Int,
   if status == 404 || status == 403 {
     if r.reason == "workspace_missing_from_list" {
       self.deny_workspace_access(r)
-      self.publish_verified_list()
+      if !self.workspace_list_in_flight() { ignore(self.publish_verified_list()) }
     }
     return
   }
@@ -195,17 +205,108 @@ fn Sync::workspace_access_reply(self : Sync, r : WorkspaceReplica, status : Int,
   r.retry_at = 0L
   r.queried = false
   r.changed = true
-  self.publish_verified_list()
+  if !self.workspace_list_in_flight() { ignore(self.publish_verified_list()) }
 }
 
-fn Sync::publish_verified_list(self : Sync) -> Unit {
+///| The authenticated book has loaded. An older session list only supplies
+///| a fallback when the account has no authorized workspace list or denial.
+pub fn Sync::open_offline_workspaces(self : Sync, legacy : Array[Workspace]) -> Unit {
+  if !self.ready || self.unlocked == "" || self.owner.ends_with("/local") { return }
   match self.replicas.get(account_space_id) {
-    Some(account) if account.account_summaries.get("workspace.list") is Some(summary) =>
-    match summary.event("") {
-      Some(event) => self.emit_account_event(account, event)
-      None => ()
+    Some(account) if account.seq > 0 && account.token == "" =>
+    if account.reason == "" {
+      self.offline_workspace_fallback = Some(legacy)
+    } else {
+      self.emit_offline_workspace_list([])
     }
-    _ => ()
+    _ => self.emit_offline_workspace_list(legacy)
+  }
+}
+
+fn Sync::finish_offline_workspace_list(self : Sync, key : String) -> Unit {
+  if reserved_record(self.owner, key) != Some((account_space_id, "space")) { return }
+  let fallback = self.offline_workspace_fallback
+  self.offline_workspace_fallback = None
+  if self.online || self.unlocked == "" { return }
+  match fallback {
+    Some(legacy) =>
+    match self.replicas.get(account_space_id) {
+      Some(account) if account.stored && account.token != "" => self.emit_offline_workspace_list(legacy)
+      _ => self.emit_offline_workspace_list([])
+    }
+    None => ()
+  }
+}
+
+fn Sync::emit_offline_workspace_list(self : Sync, legacy : Array[Workspace]) -> Unit {
+  if !self.publish_verified_list() {
+    ignore(self.remote_said(ApiEvent::Workspaces(legacy)))
+    if legacy.length() == 0 {
+      self.out.push(SyncOut::Event(ApiEvent::Failed("workspace.list", "The last authorized workspace list is unavailable on this device.")))
+    }
+  }
+}
+
+pub fn Sync::kept_workspace_list(self : Sync) -> Bool {
+  if self.unlocked == "" { return false }
+  match self.replicas.get(account_space_id) {
+    Some(account) => account.stored && !account.changed &&
+    (account.workspace_list_denied || account.account_summaries.contains("workspace.list"))
+    None => false
+  }
+}
+
+fn Sync::publish_verified_list(self : Sync) -> Bool {
+  match self.replicas.get(account_space_id) {
+    Some(account) if account.workspace_list_denied =>
+    self.remote_said(ApiEvent::Workspaces([]))
+    Some(account) if account.account_summaries.get("workspace.list") is Some(summary) =>
+    self.project_workspace_list(summary, false)
+    _ => false
+  }
+}
+
+fn Sync::project_workspace_list(self : Sync, summary : AccountSnapshot, live : Bool) -> Bool {
+  for event in decode_answer(ApiCmd::ListWorkspaces, 200, summary.payload) {
+    match event {
+      ApiEvent::WorkspaceMode(server, mode) =>
+      if live || (mode != "files" && sync_id(server) && self.local_replica(server) is None) {
+        ignore(self.remote_said(event))
+      }
+      ApiEvent::Workspaces(workspaces) => {
+        if live { self.confirm_workspace_access(workspaces) }
+        return self.remote_said(event)
+      }
+      _ => ()
+    }
+  }
+  false
+}
+
+fn Sync::workspace_list_reply(self : Sync, account : WorkspaceReplica, status : Int, body : String) -> Unit {
+  if status == 409 {
+    let v = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
+    if s(v, "code") == "account_changed" {
+      self.out.push(SyncOut::Event(ApiEvent::Unauthenticated))
+      return
+    }
+  }
+  if status == 403 {
+    account.workspace_list_denied = true
+    account.account_summaries.remove("workspace.list")
+    account.changed = true
+    ignore(self.publish_verified_list())
+    self.out.push(SyncOut::Event(ApiEvent::Failed("workspace.list", "The account can no longer read the workspace list.")))
+    return
+  }
+  match account_snapshot(ApiCmd::ListWorkspaces, status, body, self.now) {
+    Some(summary) => {
+      account.workspace_list_denied = false
+      account.account_summaries.set("workspace.list", summary)
+      account.changed = true
+      ignore(self.project_workspace_list(summary, true))
+    }
+    None => self.out.push(SyncOut::Event(ApiEvent::Offline(ApiCmd::ListWorkspaces)))
   }
 }
 
@@ -277,6 +378,10 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
   }
   if r.reason == "workspace_access_lost" { return }
   if call.intent == 0L {
+    if call.cmd is ApiCmd::ListWorkspaces {
+      self.workspace_list_reply(r, status, body)
+      return
+    }
     if status == 403 {
       r.account_summaries.remove(call.cmd.name())
       r.changed = true
@@ -299,7 +404,6 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
           }
         } else {
           for event in decode_answer(call.cmd, status, body) {
-            if event is ApiEvent::Workspaces(workspaces) { self.confirm_workspace_access(workspaces) }
             self.emit_account_event(r, event)
           }
         }

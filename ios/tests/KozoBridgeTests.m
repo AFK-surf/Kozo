@@ -1151,7 +1151,7 @@ int main(void) {
       KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:@"" token:@"" cookies:@""];
       [core tell:@"kozo.link" arg:@"kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=s%2B3"];
       NSString *a = await_answer(core, @"\"host\":\"invite\"");
-      CHECK([a containsString:@"\"value\":\"s+3\""] && [[core said:@"kozo.invite"] isEqualToString:@"s+3"], @"%@", a);
+      CHECK([a containsString:@"\"value\":\"s+3\""] && [[core said:@"kozo.invite"] isEqualToString:@"s+3"], @"first invite delivered");
       CHECK([[core said:@"kozo.origin"] isEqualToString:@"https://kozo.example.com"] && [p.origin isEqualToString:@"https://kozo.example.com"], @"server chosen");
       [core tell:@"kozo.invite_taken" arg:@""];
       CHECK([core said:@"kozo.invite"].length == 0, @"taken");
@@ -1159,7 +1159,7 @@ int main(void) {
             @"a server already chosen stays");
       CHECK([[core said:@"kozo.invite"] isEqualToString:@""], @"another server's invite secret is not taken for this one");
       NSString *b = await_answer(core, @"invite_elsewhere");
-      CHECK([b containsString:@"\"value\":\"https://other.example\""] && ![b containsString:@"x2"], @"said, without its secret: %@", b);
+      CHECK([b containsString:@"\"value\":\"https://other.example\""] && ![b containsString:@"x2"], @"foreign signal contains only its server");
       CHECK([core openLink:@"kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=x3"] && [[core said:@"kozo.invite"] isEqualToString:@"x3"],
             @"the same server's invite is taken");
       CHECK([core openLink:@"kozo://invite?invite=x4"] && [[core said:@"kozo.invite"] isEqualToString:@"x4"], @"one naming no server: this one's");
@@ -1167,6 +1167,20 @@ int main(void) {
       CHECK([[core said:@"kozo.invite"] isEqualToString:@"x4"], @"an older acknowledgement leaves the new invite available");
       [core tell:@"kozo.invite_taken" arg:@"x4"];
       CHECK([core said:@"kozo.invite"].length == 0, @"a matching acknowledgement consumes the current invite");
+      [core tell:@"kozo.server" arg:@"https://KOZO.example.com/"];
+      CHECK([[core said:@"kozo.origin"] isEqualToString:@"https://kozo.example.com"], @"same normalized server");
+      CHECK([core openLink:@"kozo://invite?invite=same"], @"originless invite uses chosen server");
+      [core tell:@"kozo.server" arg:@"https://kozo.example.com"];
+      CHECK([[core said:@"kozo.invite"] isEqualToString:@"same"], @"same server preserves pending invite");
+      CHECK(![core openLink:@"https://extra.example/?invite=private"], @"other server cannot replace pending invite");
+      CHECK(![core openLink:@"kozo://invite?server=https%3A%2F%2Fextra.example%2Fpath&invite=value"],
+            @"an invalid explicit origin cannot be treated as the current server");
+      [core host:@"resume"];
+      [core tell:@"kozo.server" arg:@"https://other.example"];
+      CHECK([core said:@"kozo.invite"].length == 0, @"switch clears temporary invite");
+      NSArray *replies = KozoJsonParse([core said:@"kozo.answers"]);
+      CHECK(replies.count == 1 && [KozoStr(replies.firstObject, @"host") isEqualToString:@"resume"],
+            @"switch drops queued invite signals and preserves unrelated replies");
       CHECK(![core openLink:@"https://example.com/page"] && ![core openLink:@"mailto:lin@example.com"], @"not Kozo's");
       [core close];
     });

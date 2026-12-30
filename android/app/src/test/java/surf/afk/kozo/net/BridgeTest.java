@@ -525,15 +525,46 @@ public final class BridgeTest {
         test("core: taking an earlier invite cannot clear a newer invite", () -> {
             KozoCore core = new KozoCore(new FakePlatform(), "", "", "");
             try {
-                core.invited("invite-a");
-                core.invited("invite-b");
+                core.invited("", "invite-a");
+                core.invited("", "invite-b");
                 core.tell("kozo.invite_taken", "invite-a");
                 check(core.said("kozo.invite").equals("invite-b"), "new invite remains available");
                 core.tell("kozo.invite_taken", "invite-b");
                 check(core.said("kozo.invite").isEmpty(), "matching invite is consumed");
-                core.invited("invite-c");
+                core.invited("", "invite-c");
                 core.tell("kozo.invite_taken", "");
                 check(core.said("kozo.invite").isEmpty(), "legacy acknowledgement still consumes");
+            } finally {
+                core.close();
+            }
+        });
+
+        test("core: invite origin follows the selected server", () -> {
+            FakePlatform platform = new FakePlatform();
+            KozoCore core = new KozoCore(platform, "", "", "");
+            try {
+                core.invited("https://first.example", "first-choice");
+                check(core.said("kozo.origin").equals("https://first.example"), "first invite chooses the server");
+                core.useServer("https://FIRST.example/");
+                check(core.said("kozo.invite").equals("first-choice"), "same server keeps the current invite");
+
+                check(ServerUrl.invite("kozo://invite?server=https%3A%2F%2Fsecond.example%2Fpath&invite=value") == null,
+                        "an invalid explicit origin cannot be treated as the current server");
+                core.invited("https://second.example", "foreign-value");
+                String replies = core.said("kozo.answers");
+                check(replies.contains("\"invite_elsewhere\"") && replies.contains("https://second.example") &&
+                        !replies.contains("foreign-value"), "foreign reply carries only its server");
+                check(core.said("kozo.invite").equals("first-choice"), "foreign invite keeps the current invite");
+
+                core.invited("https://first.example", "pending-old");
+                core.invited("https://third.example", "undelivered");
+                core.host("resume");
+                core.useServer("https://second.example");
+                check(core.said("kozo.invite").isEmpty(), "switch clears the temporary slot");
+                check(core.said("kozo.answers").equals("[{\"host\":\"resume\",\"value\":\"\"}]"),
+                        "switch drops queued invites and preserves other replies");
+                core.invited("", "current-server");
+                check(core.said("kozo.invite").equals("current-server"), "originless invite stays on the chosen server");
             } finally {
                 core.close();
             }

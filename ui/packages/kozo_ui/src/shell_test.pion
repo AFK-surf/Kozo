@@ -147,7 +147,8 @@ test "signing in opens the writing app; signing out goes back to the sign-in pag
 }
 
 test "invite review remains open when the first workspace arrives" {
-  let (t, app) = tester(390.0, 844.0)
+  let r = rig()
+  let (t, app) = (r.t, r.app)
   let spaces = app.workspaces.untracked()
   debug_assert(spaces.length() > 0, "the account has a workspace to arrive in the later list")
   app.workspaces.set([])
@@ -157,12 +158,24 @@ test "invite review remains open when the first workspace arrives" {
   debug_assert(app.workspace.untracked() == "" && app.sheet.untracked() == SheetKind::NeedsAttention, "an empty list has the same account review")
   let before = app.attention_items("")
   debug_assert(before.length() == 1 && before[0].actions.contains(kozo_core::SyncAction::Confirm), "awaiting confirmation without joining")
+  let review_generation = app.sheet_gen.untracked()
   app.on_event(kozo_core::ApiEvent::Workspaces(spaces))
   t.frames(20)
   debug_assert(app.workspace.untracked() != "" && app.sheet.untracked() == SheetKind::NeedsAttention, "the review survives its first workspace selection")
+  debug_assert(app.sheet_gen.untracked() == review_generation, "the first selection keeps the same open review")
   let after = app.attention_items(app.workspace.untracked())
   debug_assert(after.length() == 1 && after[0].id == before[0].id, "still the original waiting invite")
   lg::assert_apple_ui(t, label="kozo_invite_review_after_workspace_list", allow_large_overlay=true)
+  r.hold.v = true
+  t.click(view::Role::Button, label="Confirm and send")
+  t.frames(25)
+  let mut sent = 0
+  for item in r.queue {
+    if item.0 is kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::AcceptInvite(_), _)) {
+      sent += 1
+    }
+  }
+  debug_assert(sent == 1, "the displayed confirmation sent the original invite once")
   t.dispose()
 }
 
@@ -197,6 +210,24 @@ test "offline account details keep independent server response times" {
   ]))
   let updated = match app.account_snapshot() { Some(snapshot) => snapshot; None => panic("account snapshot missing") }
   debug_assert(updated.profile_at == two && updated.providers_at == two + 120000L && updated.provider_labels == ["Later sign-in"], "a later provider response changes only its own details")
+  t.dispose()
+}
+
+test "a native invitation follows its own server and ignores an older queued delivery" {
+  let (app, _) = mock_app(origin="", signed_in=false, choose_server=true)
+  let t = sign_in_tester(app, 390.0, 844.0)
+  app.receive_host_invite("https://first.example", "first-invite", "first-invite")
+  t.frames(20)
+  debug_assert(app.origin == "https://first.example" && app.pending_invite.v == "first-invite", "the host can choose the first server and keep its invitation")
+  app.change_server()
+  app.connect("https://second.example")
+  app.receive_host_invite("https://first.example", "first-invite", "first-invite")
+  app.receive_host_invite("https://second.example", "", "first-invite")
+  debug_assert(app.pending_invite.v == "", "a server address and old deliveries carry no invitation to the new server")
+  app.receive_host_invite("https://second.example", "new-invite", "new-invite")
+  app.receive_host_invite("https://second.example", "new-invite", "older-invite")
+  debug_assert(app.pending_invite.v == "new-invite", "the host's newer same-server invitation wins")
+  lg::assert_apple_ui(t, label="kozo_invite_server_scope")
   t.dispose()
 }
 

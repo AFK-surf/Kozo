@@ -65,8 +65,8 @@ public final class ServerUrl {
         if (t.toLowerCase(Locale.ROOT).startsWith("kozo://")) {
             // kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=<secret>
             String s = query(t, "server");
-            server = s == null ? "" : origin(decode(s));
-            if (server == null) server = "";
+            server = s == null || s.isEmpty() ? "" : origin(decode(s));
+            if (server == null) return null;
         } else {
             int q = t.indexOf('?');
             int slash = t.indexOf('/', t.indexOf("://") + 3);

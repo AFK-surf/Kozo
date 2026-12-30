@@ -21,9 +21,7 @@ const { asked, transact } = D;
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 
-const current = async () => {
-  const published = await transact(['meta'], 'readonly', async (meta) => (await asked(meta.get(pointer)))?.value).catch(() => undefined);
-  if (published?.startsWith(SETS)) return published;
+const legacyCurrent = async () => {
   // These caches are kept readable while installations upgrade to IndexedDB.
   const cache = await caches.open(CURRENT);
   const name = await (await cache.match('set'))?.text();
@@ -34,21 +32,32 @@ const route = async (id) => {
   return transact(['shell'], 'readonly', async (shell) => (await asked(shell.get(routeKey(id))))?.name).catch(() => undefined);
 };
 const isAppPage = (path) => path === '/' || path.startsWith('/w/');
+const shellResponse = (data) => new Response(data.bytes, { headers: data.type ? { 'Content-Type': data.type } : {} });
 const fromSet = async (name, url) => {
   if (name?.startsWith(SETS)) {
     const { pathname, search } = new URL(url);
     if (search) return;
     const data = await transact(['shell'], 'readonly', (shell) => asked(shell.get(shellKey(name, pathname))));
-    if (data) return new Response(data.bytes, { headers: data.type ? { 'Content-Type': data.type } : {} });
+    if (data) return shellResponse(data);
   } else if (name?.startsWith(LEGACY_SETS)) {
     return (await caches.open(name)).match(url);
   }
 };
 const fromKept = async (event) => {
-  const name = await current();
-  const response = await fromSet(name, rootURL);
   const id = event.resultingClientId || event.clientId;
-  if (response && id) await transact(['shell'], 'readwrite', (shell) => asked(shell.put({ key: routeKey(id), name })), 'relaxed');
+  const { name, root } = await transact(['meta', 'shell'], id ? 'readwrite' : 'readonly', async (meta, shell) => {
+    const name = (await asked(meta.get(pointer)))?.value;
+    if (!name?.startsWith(SETS)) return {};
+    const root = await asked(shell.get(shellKey(name, '/')));
+    if (root && id) shell.put({ key: routeKey(id), name, bound: Date.now() });
+    return { name, root };
+  }, 'relaxed').catch(() => ({}));
+  if (name) return root && shellResponse(root);
+  const legacy = await legacyCurrent();
+  const response = await fromSet(legacy, rootURL);
+  if (response && id) await transact(['shell'], 'readwrite', (shell) => asked(shell.put({
+    key: routeKey(id), name: legacy, bound: Date.now(),
+  })), 'relaxed');
   return response;
 };
 const opened = async (event) => {
@@ -101,12 +110,29 @@ const readManifest = async (response, build) => {
       ![...paths].some((p) => p.startsWith('/fonts/') && p.endsWith('.woff2'))) throw new Error('shell_manifest');
   return files;
 };
-const removeSet = (name) => transact(['shell'], 'readwrite', (shell) => asked(shell.delete(D.below(name + ':'))));
+const completeSet = async (shell, name, paths) => {
+  if (!Array.isArray(paths) || !paths.includes('/')) return false;
+  const [keys, root] = await Promise.all([
+    asked(shell.getAllKeys(D.below(name + ':'))),
+    asked(shell.get(shellKey(name, '/'))),
+  ]);
+  const kept = new Set(keys);
+  return keys.length === paths.length && paths.every((path) => kept.has(shellKey(name, path))) &&
+    root?.bytes?.byteLength > 0 && /^text\/html(?:;|$)/i.test(root.type || '');
+};
+const removeSet = (name) => transact(['meta', 'shell'], 'readwrite', async (meta, shell) => {
+  if ((await asked(meta.get(pointer)))?.value === name) return;
+  const routes = await asked(shell.getAll(D.below('page:')));
+  if (!routes.some((row) => row.name === name)) shell.delete(D.below(name + ':'));
+});
 const prepare = async (build) => {
   if (!/^[a-f0-9]{64}$/.test(build || '')) return false;
   const name = SETS + build;
-  const previous = await current();
-  if (previous === name) return true;
+  const ready = await transact(['meta', 'shell'], 'readonly', async (meta, shell) => {
+    const published = await asked(meta.get(pointer));
+    return published?.value === name && completeSet(shell, name, published.paths);
+  });
+  if (ready) return true;
   const init = { cache: 'reload', credentials: 'same-origin', redirect: 'error' };
   const files = await readManifest(await fetch(manifestURL, init), build);
   try {
@@ -120,23 +146,25 @@ const prepare = async (build) => {
       const type = response.headers.get('Content-Type');
       await transact(['shell'], 'readwrite', (shell) => asked(shell.put({ key: shellKey(name, path), bytes, type })));
     }
-    await transact(['meta'], 'readwrite', (meta) => asked(meta.put({ key: pointer, value: name })));
+    const paths = files.map(({ path }) => path);
+    const windows = new Set((await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).map((c) => routeKey(c.id)));
+    await transact(['meta', 'shell'], 'readwrite', async (meta, shell) => {
+      if (!await completeSet(shell, name, paths)) throw new Error('shell_incomplete');
+      const routes = await asked(shell.getAll(D.below('page:')));
+      const keep = new Set([name]);
+      for (const row of routes) {
+        // A navigation may have pinned its shell before its new window can be listed.
+        if (windows.has(row.key) || Date.now() - row.bound <= WARMUP) keep.add(row.name);
+        else shell.delete(row.key);
+      }
+      const staged = await asked(shell.getAllKeys(D.below(SETS)));
+      for (const key of staged) if (!keep.has(key.slice(0, key.indexOf(':')))) shell.delete(key);
+      meta.put({ key: pointer, value: name, paths });
+    });
   } catch (error) {
     await removeSet(name).catch(() => {});
     throw error;
   }
-  // A loaded offline page keeps the build selected for its navigation.
-  const windows = new Set((await self.clients.matchAll({ type: 'window', includeUncontrolled: true })).map((c) => routeKey(c.id)));
-  await transact(['shell'], 'readwrite', async (shell) => {
-    const routes = await asked(shell.getAll(D.below('page:')));
-    const keep = new Set([name]);
-    for (const row of routes) {
-      if (windows.has(row.key)) keep.add(row.name);
-      else shell.delete(row.key);
-    }
-    const staged = await asked(shell.getAllKeys(D.below(SETS)));
-    for (const key of staged) if (!keep.has(key.slice(0, key.indexOf(':')))) shell.delete(key);
-  }).catch(() => { /* a complete set remains published */ });
   return true;
 };
 let preparation = Promise.resolve();
@@ -294,7 +322,10 @@ self.addEventListener('message', (event) => {
   if (!port) return;
   let work;
   if (data.build) {
-    work = preparation.then(() => prepare(data.build)).then((ready) => {
+    work = preparation.then(() => {
+      const locks = globalThis.navigator?.locks;
+      return locks ? locks.request('kozo:prepare-shell', () => prepare(data.build)) : prepare(data.build);
+    }).then((ready) => {
       if (ready) source?.postMessage({ shell_ready: data.build });
       return { ready };
     });

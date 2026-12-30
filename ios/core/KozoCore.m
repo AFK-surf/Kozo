@@ -451,41 +451,45 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
   [self answer:KozoJsonString(@{@"host" : @"signed_in", @"value" : @""})];
 }
 
-- (void)invited:(NSString *)secret {
-  @synchronized(_lock) {
-    _invite = [secret copy];
-  }
-  [self answer:KozoJsonString(@{@"host" : @"invite", @"value" : secret})];
-}
-
 - (BOOL)openLink:(NSString *)link {
   NSArray<NSString *> *invite = [KozoServerUrl inviteIn:link];
   if (!invite) return NO;
-  NSString *chosen = _client.origin;
-  if (invite[0].length && chosen.length && ![invite[0] isEqualToString:chosen]) {
-    // an invite of another server than the one in use: its secret is never sent to this one
-    [self answer:KozoJsonString(@{@"host" : @"invite_elsewhere", @"value" : invite[0]})];
-    return NO;
+  BOOL accepted;
+  @synchronized(_lock) {
+    NSString *chosen = _client.origin;
+    NSString *server = invite[0];
+    accepted = !server.length || !chosen.length || [server isEqualToString:chosen];
+    if (accepted) {
+      if (server.length && !chosen.length) [self useServer:server];
+      _invite = [invite[1] copy];
+    }
+    // The host field comes first so a server change can drop queued invite signals without decoding other replies.
+    NSString *kind = accepted ? @"invite" : @"invite_elsewhere";
+    NSString *value = KozoJsonString(accepted ? _invite : server);
+    [_answers addObject:[NSString stringWithFormat:@"{\"host\":\"%@\",\"value\":%@}", kind, value]];
   }
-  if (invite[0].length && !chosen.length) {
-    // opened with an invite before any server was chosen: that server (the program reads it as it is told)
-    [self useServer:invite[0]];
-  }
-  [self invited:invite[1]];
-  return YES;
+  [_platform wake];
+  return accepted;
 }
 
 - (void)useServer:(NSString *)origin {
   NSString *o = origin.length ? [KozoServerUrl origin:origin] : @"";
   if (!o) return;
-  if (![o isEqualToString:_client.origin]) {
-    [_replica changed];
-    [_events stop];
-    [_jar clear];
-    [self useToken:@""];
+  @synchronized(_lock) {
+    if (![o isEqualToString:_client.origin]) {
+      _invite = @"";
+      NSIndexSet *queued = [_answers indexesOfObjectsPassingTest:^BOOL(NSString *answer, NSUInteger index, BOOL *stop) {
+        return [answer hasPrefix:@"{\"host\":\"invite\","] || [answer hasPrefix:@"{\"host\":\"invite_elsewhere\","];
+      }];
+      [_answers removeObjectsAtIndexes:queued];
+      [_replica changed];
+      [_events stop];
+      [_jar clear];
+      [self useToken:@""];
+    }
+    [_client setOrigin:o];
+    [_platform keepOrigin:o];
   }
-  [_client setOrigin:o];
-  [_platform keepOrigin:o];
 }
 
 - (void)useToken:(NSString *)t {

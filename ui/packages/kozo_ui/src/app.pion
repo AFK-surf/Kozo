@@ -160,7 +160,7 @@ pub struct App {
   doc_menu_target : signals::Ref[Option[(String, String, Int)]]
   pub sheet : signals::Signal[SheetKind]
   ///| Monotonic generation bumped on every sheet open/switch/close so stale async responses cannot hijack a later sheet.
-  pub sheet_gen : signals::Ref[Int]
+  pub sheet_gen : signals::Signal[Int]
   ///| Monotonic client request sequence for `CreateFolder` / `MoveFolder` / `MoveDoc`.
   action_seq : signals::Ref[Int]
   ///| Request number issued by the currently open sheet (`0` if none).
@@ -281,6 +281,7 @@ pub struct App {
   snap_known : signals::Ref[Bool]
   session_epoch : signals::Ref[Int]
   providers_at : signals::Ref[Int64]
+  resuming_workspace : signals::Ref[String]
   ///| The first `auth.me` found no server.
   no_server : signals::Ref[Bool]
   ///| What waits for words to be on the server (moving, trashing, signing out), frozen to its originating workspace/doc.
@@ -383,7 +384,7 @@ pub fn App::new(
     doc_menu: signals::signal(false),
     doc_menu_target: signals::ref_new(None),
     sheet: signals::signal(SheetKind::NoSheet),
-    sheet_gen: signals::ref_new(0),
+    sheet_gen: signals::signal(0),
     action_seq: signals::ref_new(0),
     active_sheet_req: signals::ref_new(0),
     picker_create_ctx: signals::ref_new(None),
@@ -466,6 +467,7 @@ pub fn App::new(
     snap_known: signals::ref_new(false),
     session_epoch: signals::ref_new(0),
     providers_at: signals::ref_new(0L),
+    resuming_workspace: signals::ref_new(""),
     no_server: signals::ref_new(false),
     after_save: signals::ref_new(None),
     move_target: signals::ref_new(None),
@@ -896,7 +898,7 @@ fn App::request_trash_removal(self : App, ws : String, targets : Array[kozo_core
 }
 
 fn App::confirm_trash_removal(self : App, shown_in : Int) -> Unit {
-  if shown_in != self.sheet_gen.v || self.offline.untracked() { return }
+  if shown_in != self.sheet_gen.untracked() || self.offline.untracked() { return }
   match self.trash_review.v {
     Some((ws, unlock, targets)) if ws == self.workspace.untracked() && unlock == self.sync.v.generation() => {
       self.keep()
@@ -958,6 +960,7 @@ pub fn App::start(self : App) -> Unit {
     return
   }
   self.session_epoch.v += 1
+  self.resuming_workspace.v = ""
   self.snap.set(None)
   self.snap_known.v = false
   self.no_server.v = false
@@ -970,12 +973,12 @@ pub fn App::start(self : App) -> Unit {
 }
 
 ///| The server the person typed (an address, or an invite link to it): used from now on, and asked how to sign in.
-pub fn App::connect(self : App, input : String) -> Unit {
+pub fn App::connect(self : App, input : String, opened_invite~ : String = "") -> Unit {
   match kozo_core::server_origin(input) {
     Err(why) => self.sign_in_error.set(why)
     Ok(origin) => {
-      let invite = kozo_core::invite_of_link(input)
-      if invite != "" {
+      let invite = if opened_invite != "" { opened_invite } else { kozo_core::invite_of_link(input) }
+      if origin != self.origin || invite != "" {
         self.pending_invite.v = invite
       }
       if origin != self.origin {
@@ -1296,7 +1299,7 @@ fn doc_name_input_of(path : String) -> String {
 
 ///| Opens, switches, or closes the active sheet, bumping `sheet_gen` so stale async replies cannot affect a later sheet.
 pub fn App::set_sheet(self : App, kind : SheetKind) -> Unit {
-  self.sheet_gen.v = self.sheet_gen.v + 1
+  self.sheet_gen.set(self.sheet_gen.untracked() + 1)
   self.trash_review.v = None
   self.active_sheet_req.v = 0
   self.picker_create_ctx.v = None
@@ -1365,7 +1368,7 @@ pub fn App::doc_action_ws_matches(self : App) -> Bool {
   }
 }
 
-pub fn App::close_overlays(self : App) -> Unit {
+pub fn App::close_overlays(self : App, keep_sheet~ : Bool = false) -> Unit {
   self.palette.set(false)
   if self.window_w.untracked() < sidebar_min_w {
     self.drawer.set(false)
@@ -1375,7 +1378,7 @@ pub fn App::close_overlays(self : App) -> Unit {
   self.set_sharing(false)
   self.set_document_menu(false)
   self.folder_ws.v = ""
-  self.set_sheet(SheetKind::NoSheet)
+  if !keep_sheet { self.set_sheet(SheetKind::NoSheet) }
 }
 
 ///| Captures a frozen move/rename target for `path` (whether open in a pane or chosen from the sidebar tree).
@@ -1994,6 +1997,11 @@ fn App::turn(self : App) -> Unit {
   if self.sync_state_pending.v {
     self.sync_state_pending.v = false
     self.sync_view_rev.set(self.sync_view_rev.untracked() + 1)
+    match self.account_snapshot() {
+      Some(snapshot) if snapshot.workspaces.length() > 0 && self.sync.v.kept_workspace_list() =>
+      self.persist_session(snapshot)
+      _ => ()
+    }
   }
   self.saved_then()
 }
@@ -2469,13 +2477,8 @@ fn App::in_reach(self : App) -> Unit {
   self.capture()
   self.sync.v.back()
   self.turn()
+  self.resuming_workspace.v = self.workspace.untracked()
   self.send(kozo_core::ApiCmd::ListWorkspaces)
-  let ws = self.workspace.untracked()
-  if ws != "" {
-    self.send(kozo_core::ApiCmd::ListMembers(ws))
-    self.send(kozo_core::ApiCmd::Subscribe(ws))
-    self.catch_up()
-  }
 }
 
 ///| Someone is signed in (or was, and there is no server to ask): their `sync`, and nothing of anyone before them.
@@ -2511,7 +2514,6 @@ fn App::start_offline(self : App) -> Unit {
     if !snap.ended {
       ignore(self.is_person(snap.user, snap.scopes))
       self.sync.v.lost()
-      self.workspaces.set(snap.workspaces)
       self.sign_in_error.set("")
       self.trying.set(false)
       self.auth.set(AuthState::SignedIn)
@@ -2546,8 +2548,11 @@ fn App::verified_providers(self : App, snapshot : kozo_core::SessionSnap) -> koz
 }
 
 fn App::persist_session(self : App, snapshot : kozo_core::SessionSnap) -> Unit {
-  self.snap.set(Some(snapshot))
-  self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), snapshot.encode())))
+  let kept = if snapshot.workspaces.length() > 0 && self.sync.v.kept_workspace_list() {
+    kozo_core::SessionSnap::{ ..snapshot, workspaces: [] }
+  } else { snapshot }
+  self.snap.set(Some(kept))
+  self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), kept.encode())))
 }
 
 fn App::record_profile(self : App, user : kozo_core::User, scopes : Array[String]) -> Unit {
@@ -2571,9 +2576,9 @@ fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
         Some(snapshot) if snapshot.user.id == u.id => Some(snapshot)
         _ => None
       }
-      let (profile_at, provider_labels, providers_at) = match previous {
-        Some(snapshot) => (snapshot.profile_at, snapshot.provider_labels, snapshot.providers_at)
-        None => (0L, [], 0L)
+      let (profile_at, provider_labels, providers_at, legacy_workspaces) = match previous {
+        Some(snapshot) => (snapshot.profile_at, snapshot.provider_labels, snapshot.providers_at, snapshot.workspaces)
+        None => (0L, [], 0L, [])
       }
       let snap = kozo_core::SessionSnap::{
         user: u,
@@ -2581,7 +2586,7 @@ fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
         provider_labels,
         providers_at,
         scopes: self.scopes.untracked(),
-        workspaces: self.workspaces.untracked(),
+        workspaces: legacy_workspaces,
         workspace: self.workspace.untracked(),
         path: self.open_path(),
         ended,
@@ -2599,6 +2604,16 @@ pub fn App::receive_invite(self : App, secret : String) -> Unit {
   }
 }
 
+///| The native host can select the initial server and queue an invitation before the UI starts.
+pub fn App::receive_host_invite(self : App, origin : String, current : String, delivered : String) -> Unit {
+  if delivered == "" || delivered != current { return }
+  if self.origin == "" && origin != "" {
+    self.connect(origin, opened_invite=delivered)
+  } else if origin == self.origin && origin != "" {
+    self.receive_invite(delivered)
+  }
+}
+
 fn App::review_pending_invite(self : App) -> Unit {
   let invite = self.pending_invite.v
   if invite == "" || self.auth.untracked() != AuthState::SignedIn ||
@@ -2609,23 +2624,23 @@ fn App::review_pending_invite(self : App) -> Unit {
 ///| What the device has of the person is known: their workspaces, from the server or as last known.
 fn App::book_open(self : App) -> Unit {
   if self.offline.untracked() {
-    self.enter_workspaces()
+    self.open_offline_workspaces()
     self.review_pending_invite()
     return
   }
   self.sync.v.back()
   self.review_pending_invite()
+  self.resuming_workspace.v = self.workspace.untracked()
   self.send(kozo_core::ApiCmd::ListWorkspaces)
-  // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
-  let ws = self.workspace.get()
-  if ws != "" {
-    self.load_folder("")
-    self.send(kozo_core::ApiCmd::ListMembers(ws))
-    self.send(kozo_core::ApiCmd::Subscribe(ws))
-    self.flush()
-  }
   // Ready before its sheet is opened (which asks again), so the sheet never grows as it comes up.
   self.send(kozo_core::ApiCmd::ListTokens)
+}
+
+fn App::open_offline_workspaces(self : App) -> Unit {
+  if self.auth.untracked() != AuthState::SignedIn || !self.sync.v.ready { return }
+  let legacy = match self.account_snapshot() { Some(snapshot) => snapshot.workspaces; None => [] }
+  self.resuming_workspace.v = ""
+  self.sync.v.open_offline_workspaces(legacy)
 }
 
 ///| No workspace open yet: the URL's workspace if given, else the one they were last in, else the first.
@@ -3000,7 +3015,7 @@ pub fn App::create_folder_in_picker(self : App) -> Unit {
     return
   }
   let req_n = self.next_action_seq()
-  self.picker_create_ctx.v = Some((self.sheet_gen.v, ws, req_n, false))
+  self.picker_create_ctx.v = Some((self.sheet_gen.untracked(), ws, req_n, false))
   self.send(kozo_core::ApiCmd::CreateFolder(ws, if parent == "" { name } else { parent + "/" + name }, req_n))
 }
 
@@ -3076,6 +3091,11 @@ fn App::move_folder_at(self : App, ws : String, from : String, to : String) -> U
 ///| The folder the sheet is for, deleted: its documents to the trash (each restored from there to its folder).
 pub fn App::delete_folder(self : App) -> Unit {
   let ws = self.workspace.untracked()
+  if self.sheet.untracked() == SheetKind::DeleteFolder && self.folder_ws.v == ws &&
+  self.sheet_object.v is Some((id, generation)) && self.sync.v.retry_local_delete(ws, id, generation) {
+    self.turn()
+    return
+  }
   if !self.folder_action_matches() {
     self.set_sheet(SheetKind::NoSheet)
     return
@@ -3247,9 +3267,10 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   if id == self.workspace.get() {
     return
   }
-  // (its words are on the device and on their way: they go on being sent from any workspace)
+  // A pending account review remains the same dialog when its first workspace appears.
+  let keep_review = self.workspace.untracked() == "" && self.sheet.untracked() == SheetKind::NeedsAttention
   self.flush()
-  self.close_overlays()
+  self.close_overlays(keep_sheet=keep_review)
   self.show_trash.set(false)
   self.after_save.v = None
   self.upload_targets.clear()
@@ -3399,11 +3420,11 @@ fn App::take_local_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
 }
 
 fn App::refresh_after_local_trash(self : App, ws : String) -> Unit {
-  // A path can already belong to another object. Close only panes whose
-  // stable entry is marked trashed by the core.
+  // A path can already belong to another object. The core checks the
+  // stable document and any deleted ancestor in the device view.
   for pane in [self.left, self.right] {
     match pane.entry.v {
-      Some(e) if e.trashed => self.close_pane_doc(pane)
+      Some(e) if self.sync.v.trashed_on_device(e) => self.close_pane_doc(pane)
       _ => ()
     }
   }
@@ -3555,11 +3576,16 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::WorkspaceMode(_, _) | kozo_core::ApiEvent::WorkspaceSyncReply(_, _, _, _, _) | kozo_core::ApiEvent::SyncWorkspaceCreated(_, _, _) | kozo_core::ApiEvent::MediaStageReply(_, _, _, _) | kozo_core::ApiEvent::AccountReply(_, _, _) => ()
     kozo_core::ApiEvent::Workspaces(list) => {
-      let reviewing_account = self.workspace.untracked() == "" && self.sheet.untracked() == SheetKind::NeedsAttention
+      let resume = self.resuming_workspace.v
+      self.resuming_workspace.v = ""
       self.workspaces.set(list)
       self.enter_workspaces()
-      if reviewing_account && self.sheet.untracked() == SheetKind::NoSheet {
-        self.open_sheet(SheetKind::NeedsAttention)
+      if resume != "" && self.workspace.untracked() == resume && !self.offline.untracked() && self.current_workspace() is Some(_) {
+        self.load_folder("")
+        self.send(kozo_core::ApiCmd::ListMembers(resume))
+        self.send(kozo_core::ApiCmd::Subscribe(resume))
+        if !self.sync.v.is_sync(resume) { self.catch_up() }
+        self.flush()
       }
       self.keep_session()
     }
@@ -3639,7 +3665,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.drawer.set(true)
       } else if self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::MoveFolder {
         match self.picker_create_ctx.v {
-          Some((gen, pws, req_n, user_changed)) if n == req_n && req_n > 0 && gen == self.sheet_gen.v && pws == ws && !user_changed => {
+          Some((gen, pws, req_n, user_changed)) if n == req_n && req_n > 0 && gen == self.sheet_gen.untracked() && pws == ws && !user_changed => {
             self.picker_create_ctx.v = None
             self.set_move_destination(f.path)
             self.move_new_folder_open.set(false)
@@ -4200,6 +4226,7 @@ fn App::without_server(self : App, cmd : kozo_core::ApiCmd) -> Unit {
       self.no_server.v = true
       self.start_offline()
     }
+    kozo_core::ApiCmd::ListWorkspaces => self.open_offline_workspaces()
     kozo_core::ApiCmd::OpenDoc(ws, path, n) =>
     if ws == self.workspace.get() {
       for pane in [self.left, self.right] {

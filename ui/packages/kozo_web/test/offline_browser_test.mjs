@@ -155,6 +155,17 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
     });
   };
   const ask = (page, op, args = {}) => page.evaluate((a) => window.kozoStore(a), { op, ...args });
+  const archiveStage = (page, scope, manifest) => page.evaluate((c) => {
+    const { importKey, transact, asked, below } = KozoDisk;
+    const key = importKey(c);
+    return transact(['archives', 'chunks'], 'readonly', async (archives, chunks) => {
+      const [header, parts, marker, blocks] = await Promise.all([
+        asked(archives.get(key)), asked(archives.count(below(key + ':'))),
+        asked(archives.get('export-stage:' + key)), asked(chunks.count()),
+      ]);
+      return { present: Boolean(header), parts, leased: Boolean(marker), blocks };
+    });
+  }, { ...scope, manifest });
   const range = (page, url, range) => page.evaluate(async ({ url, range }) => {
     const r = await fetch(url, { headers: { Range: range } });
     return { status: r.status, range: r.headers.get('Content-Range'), bytes: [...new Uint8Array(await r.arrayBuffer())] };
@@ -397,12 +408,68 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
     const entry = [{ path: 'docs/A.markdown', text: oldBody }, { path: 'assets', kind: 'folder' }, { path: fileName, asset }];
     assert.equal((await ask(a, 'zip_add', { ...ca, manifest: archive.manifest, part: 0, entries: entry })).next_part, 1);
     assert.equal((await ask(a, 'zip_add', { ...ca, manifest: archive.manifest, part: 0, entries: entry })).next_part, 1);
+    assert.equal((await ask(a, 'zip_add', { ...ca, manifest: archive.manifest, part: 0,
+      entries: [{ path: 'wrong.md', text: 'different' }] })).error, 'archive_part_conflict');
+    const anotherExport = await ask(b, 'zip_begin', { ...cb, name: 'other-page.zip' });
+    const otherEntry = [{ path: 'other.md', text: 'other page' }];
+    assert.equal((await ask(b, 'zip_add', { ...cb, manifest: anotherExport.manifest, part: 0, entries: otherEntry })).next_part, 1);
+    assert.equal((await ask(a, 'zip_save', { ...ca, manifest: anotherExport.manifest, parts: 1 })).error, 'locked');
+    const beforeSave = await archiveStage(a, ca, archive.manifest);
+    assert.deepEqual(beforeSave, { present: true, parts: 1, leased: true, blocks: beforeSave.blocks });
     const savedDownload = a.waitForEvent('download', { timeout: 15000 });
     const saved = await ask(a, 'zip_save', { ...ca, manifest: archive.manifest, parts: 1 });
     assert.equal(saved.ok, true, JSON.stringify(saved));
     const downloaded = await savedDownload;
+    assert.deepEqual(await archiveStage(a, ca, archive.manifest),
+      { present: false, parts: 0, leased: false, blocks: beforeSave.blocks });
+    assert.equal((await ask(a, 'zip_save', { ...ca, manifest: archive.manifest, parts: 1 })).error, 'locked');
+    const stillOpen = { present: true, parts: 1, leased: true, blocks: beforeSave.blocks };
+    assert.deepEqual(await archiveStage(b, cb, anotherExport.manifest), stillOpen);
     const savedPath = join(dir, 'from-kozo.zip');
     await downloaded.saveAs(savedPath);
+
+    const retryCleanup = await ask(a, 'zip_begin', { ...ca, name: 'retry-cleanup.zip' });
+    assert.equal((await ask(a, 'zip_add', { ...ca, manifest: retryCleanup.manifest, part: 0, entries: otherEntry })).ok, true);
+    await a.evaluate((c) => {
+      const marker = 'export-stage:' + KozoDisk.importKey(c);
+      const original = IDBObjectStore.prototype.delete;
+      IDBObjectStore.prototype.delete = function (key) {
+        if (key === marker && this.name === 'archives') {
+          IDBObjectStore.prototype.delete = original;
+          throw new DOMException('injected archive cleanup failure', 'QuotaExceededError');
+        }
+        return original.call(this, key);
+      };
+    }, { ...ca, manifest: retryCleanup.manifest });
+    const deliveredBeforeCleanup = a.waitForEvent('download', { timeout: 15000 });
+    assert.equal((await ask(a, 'zip_save', { ...ca, manifest: retryCleanup.manifest, parts: 1 })).ok, true);
+    await (await deliveredBeforeCleanup).saveAs(join(dir, 'retry-cleanup.zip'));
+    assert.deepEqual(await archiveStage(a, ca, retryCleanup.manifest), stillOpen);
+    assert.equal((await ask(a, 'zip_save', { ...ca, manifest: retryCleanup.manifest, parts: 1 })).error, 'locked');
+
+    const interruptedPage = await ctx.newPage();
+    await initialize(interruptedPage);
+    const stopped = { owner, ws, generation: (await ask(interruptedPage, 'unlock', { owner })).generation };
+    const interruptedExport = await ask(interruptedPage, 'zip_begin', stopped);
+    assert.equal((await ask(interruptedPage, 'zip_add', { ...stopped, manifest: interruptedExport.manifest,
+      part: 0, entries: otherEntry })).next_part, 1);
+    await interruptedPage.close();
+    const cleaner = await ctx.newPage();
+    await initialize(cleaner);
+    const cleanup = await cleaner.evaluate(async ({ owner, ws, manifests }) => {
+      const { importKey, transact, asked } = KozoDisk;
+      const keys = manifests.map((manifest) => importKey({ owner, ws, manifest }));
+      for (let i = 0; i < 100; i++) {
+        const rows = await transact(['archives'], 'readonly', (archives) => Promise.all(keys.flatMap((key) =>
+          [key, key + ':0', 'export-stage:' + key].map((row) => asked(archives.get(row))))));
+        if (!rows.some(Boolean)) return true;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return false;
+    }, { owner, ws, manifests: [interruptedExport.manifest, retryCleanup.manifest] });
+    assert.equal(cleanup, true);
+    assert.deepEqual(await archiveStage(b, cb, anotherExport.manifest), stillOpen);
+    await cleaner.close();
     const zipFile = await pick(a, ca, savedPath);
     assert.deepEqual([zipFile.uid, zipFile.object_id, zipFile.object_generation], [51, 'd1', 73]);
     const zipResult = await ask(a, 'zip_stage', { ...ca, source: zipFile.source });
@@ -583,6 +650,8 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
     ] })).ok, true);
     assert.equal((await ask(a, 'zip_save', { ...restoreScope, manifest: wrongSize.manifest, parts: 1 })).error,
       'invalid_archive_original');
+    const failedExport = await archiveStage(a, restoreScope, wrongSize.manifest);
+    assert.deepEqual(failedExport, { present: false, parts: 0, leased: false, blocks: failedExport.blocks });
     const reexport = await ask(a, 'zip_begin', { ...restoreScope, backup: true, name: 'recovery-backup.zip' });
     assert.equal((await ask(a, 'zip_add', { ...restoreScope, manifest: reexport.manifest, part: 0,
       entries: [markerEntry, originalEntry] })).ok, true);

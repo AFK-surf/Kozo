@@ -39,6 +39,8 @@ fn Rig::back(self : Rig) -> Unit {
 
 test "started with no server in reach: the last document, its drawer, words written, a new document, then all of it sent" {
   let a = essay_rig()
+  let known = match a.app.account_snapshot() { Some(snapshot) => snapshot; None => panic("fixture session missing") }
+  debug_assert(a.app.sync.v.kept_workspace_list() && known.workspaces.length() == 0, "current workspace list is only kept in the account replica")
   a.app.open_doc("ideas.md")
   a.t.frames(20)
   a.app.open_doc(essay)
@@ -84,6 +86,33 @@ test "started with no server in reach: the last document, its drawer, words writ
   debug_assert(b.body_on_server("ws_personal", "cloud-notes.md").contains("Cloud notes"), "the new one, named by its words")
   debug_assert(b.app.save.untracked() == SaveState::Saved, "saved")
   b.t.dispose()
+}
+
+test "offline legacy workspace list stays available until the authorized list is kept" {
+  let server = kozo_core::MockServer::new()
+  let (user, scopes) = match server.handle(kozo_core::ApiCmd::Me)[0] {
+    kozo_core::ApiEvent::SignedIn(user, scopes) => (user, scopes)
+    _ => panic("fixture account missing")
+  }
+  let legacy = kozo_core::Workspace::{ id: "ws_personal", name: "Legacy personal workspace", role: "owner", created_at: 0L }
+  let snap = kozo_core::SessionSnap::{
+    user, scopes, profile_at: 0L, provider_labels: [], providers_at: 0L,
+    workspaces: [legacy], workspace: legacy.id, path: "", ended: false,
+  }
+  let here = kozo_core::url_encode("https://kozo.example")
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::KeepSession(here, snap.encode())))
+  server.net = false
+  let r = rig(server~, first="")
+  debug_assert(r.app.workspaces.untracked() == [legacy] && r.app.workspace.untracked() == legacy.id, "legacy list loads after unlock")
+  r.app.keep_session()
+  let before = match r.app.account_snapshot() { Some(snapshot) => snapshot; None => panic("legacy session missing") }
+  debug_assert(before.workspaces == [legacy] && !r.app.sync.v.kept_workspace_list(), "fallback is retained without a durable replacement")
+  r.back()
+  let after = match r.app.account_snapshot() { Some(snapshot) => snapshot; None => panic("updated session missing") }
+  debug_assert(after.workspaces.length() == 0 && r.app.sync.v.kept_workspace_list(), "legacy copy falls away after the authorized list is kept")
+  debug_assert(r.app.workspaces.untracked().length() == 2 && r.app.workspaces.untracked()[0].name != legacy.name, "only the authorized list is displayed")
+  lg::assert_apple_ui(r.t, label="kozo_offline_legacy_workspace_list")
+  r.t.dispose()
 }
 
 test "back in reach, someone changed another paragraph meanwhile: both are there, on the page and on the server" {
