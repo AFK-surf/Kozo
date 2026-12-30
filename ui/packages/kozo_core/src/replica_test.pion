@@ -1171,7 +1171,7 @@ fn keep_fixture_sync_commit(device : Sync, heads : Map[String, Int]) -> Unit {
   }
   for d in dels {
     let actual = heads.get(d.key).unwrap_or(0)
-    if actual != d.seq { panic("a delete precondition disagrees with an existing draft tombstone") }
+    if actual != d.seq { panic("stale delete for \{d.key}: expected \{d.seq}, found \{actual}") }
   }
   let seqs : Array[Int] = []
   let mut seq = 0
@@ -1273,4 +1273,84 @@ test "sync new documents migrate an older persisted draft using its exact revisi
   assert(stored.object_id == "migrated_fixture" && stored.generation == 1)
   assert(stored.local_body == "原稿\r\n" && stored.pending[0].text == stored.local_body)
   assert(stored.pending[0].generation == 1)
+}
+
+test "sync stale receipt cleanup does not block another window's Markdown commit" {
+  let writer = Sync::new(replica_owner)
+  let device = Sync::new(replica_owner)
+  let ws = "ws_demo"
+  let base = SyncCursor::{ epoch: "fixture_epoch", seq: 40L, commit_id: "c40" }
+  let cursor = SyncCursor::{ ..base, seq: 41L, commit_id: "c41" }
+  let batch = SyncBatch::{
+    number: 1L, base, operations: "[]", digest: "", object_id: "", text: "", intent: 0L, consumed: 0L,
+    receipt: Some(cursor), outcome: "committed", kind: "doc.write", op_id: "fixture_op",
+    args: "", result_token: "", reason: "", cancel: false,
+  }
+  for engine in [writer, device] {
+    engine.ready = true
+    engine.online = false
+    engine.unlocked = "fixture-generation"
+    engine.configure_workspace(ws, ws, "sync_v1")
+    let r = must(engine.replicas.get(ws))
+    r.token = "device_fixture"
+    r.seq = 50
+    r.batch_id = 1L
+    r.batch_seq = 51
+    r.frozen = Some(batch)
+    r.cursor = Some(base)
+    engine.apply_remote(r, ReplicaRead::{
+      cursor, members_rev: 1L, members_expanded_rev: 1L, revision: 41L, inventory: None,
+      rows: [], at: 0, receipt: Some(batch), final_page: true,
+    })
+  }
+
+  let space_key = replica_owner + "/" + reserved_key(ws, "space")
+  let batch_key = replica_owner + "/" + reserved_key(ws, "batch/1")
+  let unrelated = new_entry(1, ws, "retired.md")
+  unrelated.object_id = "retired_fixture"
+  unrelated.generation = 1
+  unrelated.seq = 52
+  let other_record = unrelated.stored(replica_owner)
+  let heads : Map[String, Int] = Map::new()
+  heads.set(space_key, 50)
+  heads.set(batch_key, 51)
+  heads.set(other_record.key, 52)
+  // The other window records the same receipt first. The successful delete leaves a tombstone.
+  keep_fixture_sync_commit(writer, heads)
+  let current_space = must(writer.replicas.get(ws)).stored_record(replica_owner)
+  let tombstone = must(heads.get(batch_key))
+  assert(tombstone > 51)
+  device.uuids = ["unpublished_fixture"]
+  let note = device.make(ws, "", "New words", "仍需保存\r\n")
+  device.dels.push(LocalDel::{ key: other_record.key, to: "", seq: other_record.seq })
+
+  let (attempt, puts, dels) = workspace_commit_out(device.take_out())
+  assert(puts.length() == 2 && dels.length() == 2)
+  assert(puts[0].key == space_key && puts[0].seq == 50)
+  assert(dels[0].key == batch_key && dels[0].seq == 51)
+  assert(dels[1].key == other_record.key && dels[1].seq == heads.get(other_record.key).unwrap_or(0))
+  let clash = must_json("{\"ok\":false,\"clash\":[" +
+    "{\"key\":\{q(space_key)},\"seq\":\{current_space.seq},\"body\":\{q(current_space.body)}}," +
+    "{\"key\":\{q(batch_key)},\"seq\":\{tombstone},\"head\":\"\",\"body\":\"\",\"dirty\":false,\"updated\":0}]}")
+  device.store_said(must(decode_store(LocalCmd::Commit(attempt, puts, dels), clash)))
+  assert(!note.kept())
+  // The fixed view omits the tombstone, as the three stores do.
+  for _ in 0..<2 {
+    let mut rereading = false
+    for out in device.take_out() {
+      match out {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::ReadWorkspace(_, requested)))) => rereading = requested == ws
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(_, _, _)))) => panic("retried before loading the local workspace")
+        _ => ()
+      }
+    }
+    assert(rereading)
+    device.store_said(LocalEvent::WorkspaceBook(replica_owner, ws, true, [current_space, other_record]))
+  }
+  assert(!note.kept())
+  keep_fixture_sync_commit(device, heads)
+  assert(note.kept() && note.kept_body == "仍需保存\r\n")
+  assert(heads.get(batch_key) == Some(tombstone))
+  assert(heads.get(other_record.key).unwrap_or(0) > other_record.seq)
+  assert(must(device.replicas.get(ws)).consumed == batch.number)
 }

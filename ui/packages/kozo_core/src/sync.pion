@@ -1440,19 +1440,26 @@ pub fn Sync::store_said(self : Sync, ev : LocalEvent) -> Unit {
       let marks = self.marks.get(k).unwrap_or([])
       let dels = self.dropped.get(k).unwrap_or([])
       self.settled(k)
+      let sync_conflicts : Map[String, Int] = Map::new()
       for r in theirs {
         match reserved_record(self.owner, r.key) {
-          Some((ws, _)) => self.read_local_view(ws, r.seq)
+          Some((ws, _)) => {
+            sync_conflicts.set(r.key, r.seq)
+            self.read_local_view(ws, r.seq)
+          }
           None => self.other_page(r, refused=true)
         }
       }
-      // None of the commit was written: all of it again, made on what is there now.
+      // None of the commit was written. Retry against the refreshed view.
       for m in marks {
         if !m.entry.kept() && self.lives(m.entry) {
           self.touch(m.entry, changed=false)
         }
       }
-      self.dels.extend(dels)
+      for d in dels {
+        // This precondition belonged to a version the host has superseded.
+        if sync_conflicts.get(d.key).unwrap_or(d.seq) == d.seq { self.dels.push(d) }
+      }
     }
     LocalEvent::Changed(r) =>
     match reserved_record(self.owner, r.key) {
