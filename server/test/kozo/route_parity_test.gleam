@@ -31,9 +31,29 @@ const allowed_infra = [
   // raw media bytes, streamed: upload and Range download
   "PUT /api/v1/workspaces/{workspace_id}/assets",
   "GET /api/v1/workspaces/{workspace_id}/assets/{hash}",
+  "PUT /api/v1/workspaces/{workspace_id}/stages/{upload_id}/parts/{offset}",
+  "GET /api/v1/workspaces/{workspace_id}/sync/content/{object_id}/{sha256}",
+  "GET /api/v1/workspaces/{workspace_id}/export/snapshots/{export_id}",
   // server-sent events
   "GET /api/v1/workspaces/{workspace_id}/events",
 ]
+
+pub fn synchronized_account_creation_has_its_own_routes_test() {
+  let assert OpRoute(ordinary, _) =
+    router.route(Post, segments("/api/v1/workspaces"))
+  let assert OpRoute(synchronized, _) =
+    router.route(Post, segments("/api/v1/sync/workspaces"))
+  assert ordinary.name == "workspace.create"
+  assert synchronized.name == "workspace.create_sync"
+  assert ops.tool_name(synchronized) == "workspace_create_sync"
+  let assert OpRoute(ordinary, _) =
+    router.route(Post, segments("/api/v1/tokens"))
+  let assert OpRoute(synchronized, _) =
+    router.route(Post, segments("/api/v1/sync/tokens"))
+  assert ordinary.name == "token.create"
+  assert synchronized.name == "token.create_sync"
+  assert ops.tool_name(synchronized) == "token_create_sync"
+}
 
 fn segments(path: String) -> List(String) {
   string.split(path, "/") |> list.drop(1)
@@ -144,6 +164,38 @@ pub fn mcp_initialize_and_call_test() {
     ).0
     == 202
   assert mcp.handle("{", anon()).0 == 400
+}
+
+pub fn snapshot_declares_document_history_mode_test() {
+  let assert OpRoute(snapshot, _) =
+    router.route(Post, segments("/api/v1/workspaces/ws_example/sync/snapshot"))
+  let params = ops.params_schema(snapshot.params) |> json.to_string
+  let assert Ok(["object_id", "generation"]) =
+    json.parse(
+      params,
+      decode.at(
+        ["properties", "history", "required"],
+        decode.list(decode.string),
+      ),
+    )
+  let assert Ok("integer") =
+    json.parse(
+      params,
+      decode.at(
+        ["properties", "history", "properties", "before", "type"],
+        decode.string,
+      ),
+    )
+  let assert Ok([_, history]) =
+    json.parse(
+      json.to_string(snapshot.returns),
+      decode.at(["oneOf"], decode.list(decode.dynamic)),
+    )
+  let assert Ok("document_history") =
+    decode.run(
+      history,
+      decode.at(["properties", "kind", "const"], decode.string),
+    )
 }
 
 /// The same operation through REST and through MCP gives the same answer.

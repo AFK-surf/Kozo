@@ -1,0 +1,1356 @@
+import "json"
+
+let replica_owner : String = "https%3A%2F%2Fkozo.example/usr_demo"
+
+fn test_host_reply(engine : Sync, id : Int, op : String, reply : String) -> Unit {
+  match json::parse(reply) {
+    Ok(v) => engine.store_said(LocalEvent::HostReply(id, op, v))
+    Err(_) => panic("fixture reply is not JSON")
+  }
+}
+
+fn apply_local_outputs(engine : Sync, store : MockStore, page~ : String = "same-window") -> Unit {
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(cmd)) =>
+      match cmd {
+        LocalCmd::Host(_, _, _) => ()
+        _ => { for ev in store.handle(page, cmd) { engine.store_said(ev) } }
+      }
+      _ => ()
+    }
+  }
+}
+
+test "sync v1 digest uses the same compact UTF-8 operations as the server" {
+  let command = write_digest_command("d7", 1, 9L, "周六\n", 2L, 7L)
+  assert(digest_operations("op_a1", command) == "[[\"op_a1\",[],[\"doc.write\",[\"d7\",1],9,[\"inline\",\"周六\\n\"],[2,7]]]]")
+}
+
+test "sync v1 declines incomplete or nonmonotone local receipts" {
+  let record = StoredDoc::{ key: replica_owner + "/" + reserved_key("ws_demo", "space"), seq: 3, dirty: true, updated: 0L, head: "{}", body: "{}" }
+  let command = LocalCmd::Commit(42, [record], [])
+  for answer in ["{\"ok\":true,\"seqs\":[]}", "{\"ok\":true,\"seqs\":[0]}", "{\"ok\":true,\"seqs\":[3]}"] {
+    match json::parse(answer) {
+      Ok(v) => assert(decode_store(command, v) is Some(LocalEvent::NotKept(42, _)))
+      _ => panic("fixture reply is not JSON")
+    }
+  }
+}
+
+test "sync v1 cold move reads the existing Markdown before any put and retains it through restart" {
+  let store = MockStore::new()
+  let entry = new_entry(1, "ws_demo", "A.md")
+  entry.object_id = "d7"
+  entry.generation = 1
+  entry.title = "A"
+  entry.local_body = "# 一页\r\n\r\n未知内容\n"
+  entry.base_body = entry.local_body
+  ignore(store.handle("seed", LocalCmd::Commit(1, [entry.stored(replica_owner)], [])))
+  let engine = Sync::new(replica_owner)
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => engine.book(works, records, folders); _ => () }
+  }
+  let start = must(engine.find_object("ws_demo", "d7"))
+  assert(!start.body_present)
+  assert(engine.has("ws_demo", "A.md"))
+  assert(engine.workspace_command(ApiCmd::MoveDoc("ws_demo", "A.md", "B.md", 42)))
+  apply_local_outputs(engine, store)
+  apply_local_outputs(engine, store)
+  let restored = Sync::new(replica_owner)
+  restored.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => restored.book(works, records, folders); _ => () }
+  }
+  let result = must(restored.find_object("ws_demo", "d7"))
+  assert(result.path == "B.md")
+  assert(result.local_body == entry.local_body)
+  assert(result.pending.length() == 1)
+  assert(result.pending[0].kind == "move")
+}
+
+test "sync v1 workspace creation uses the dedicated route and leaves path writes disabled" {
+  let route = ApiCmd::CreateSyncWorkspace("Drafts", "local_1").route()
+  assert(route.path == "/api/v1/sync/workspaces")
+  assert(route.body == "{\"name\":\"Drafts\",\"creation_id\":\"local_1\"}")
+  let engine = Sync::new(replica_owner)
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  engine.configure_workspace("ws_demo", "ws_demo", "files")
+  assert(engine.is_sync("ws_demo"))
+  assert(engine.workspace_command(ApiCmd::WriteDoc("ws_demo", "A.md", "私稿", "", 17, false)))
+  for out in engine.take_out() {
+    assert(!(out is SyncOut::Send(ApiCmd::WriteDoc(_, _, _, _, _, _))))
+  }
+}
+
+test "sync v1 uses each commit's identity when the write reply is lost and the old path is reused" {
+  let engine = Sync::new(replica_owner)
+  let store = MockStore::new()
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  let c40 = SyncCursor::{ epoch: "e1", seq: 40L, commit_id: "c40" }
+  r.cursor = Some(c40)
+  r.members_rev = 2L
+  let document = new_entry(1, r.id, "A.md")
+  document.object_id = "d7"
+  document.generation = 1
+  document.base_body = "Friday\n"
+  document.local_body = "Saturday\nLocal paragraph\n"
+  document.content_rev = 40L
+  document.share_rev = 7L
+  engine.docs.set(document.key(), document)
+  engine.index_local(document, document.path)
+
+  document.local_body = "Saturday\n"
+  engine.queue_text(r, document)
+  let original = document.pending[0].number
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  r.frozen = Some(SyncBatch::{
+    number: 1L, base: c40, operations: "[]", digest, object_id: "d7", text: document.local_body,
+    intent: original, consumed: 0L, receipt: None, outcome: "", kind: "doc.write", op_id: "op_a1", args: "", result_token: "", reason: "", cancel: false,
+  })
+  r.batch_id = 1L
+  document.local_body = "Saturday\nLocal paragraph\n"
+  engine.queue_text(r, document)
+  engine.touch(document)
+  let ref40 = c40.encode()
+  let ref43 = "{\"epoch\":\"e1\",\"seq\":43,\"commit_id\":\"c43\"}"
+  let ref44 = "{\"epoch\":\"e1\",\"seq\":44,\"commit_id\":\"c44\"}"
+
+  engine.replica_answer(r, SyncRpc::Status, 200, "{\"status\":\"committed\",\"receipt\":{" +
+    "\"replica_id\":\"device_a\",\"batch_id\":1,\"digest\":\{q(digest)},\"cursor\":\{ref43}}}")
+  assert(r.cursor == Some(c40))
+  assert(r.consumed == 0L)
+
+  // The server's two empty commits bridge the old position and the receipt.
+  for seq in [41, 42] {
+    let cursor = SyncCursor::{ epoch: "e1", seq: seq.to_int64(), commit_id: "c\{seq}" }
+    let parent = if seq == 41 { "c40" } else { "c41" }
+    let body = "{\"status\":\"ok\",\"through\":\{ref44},\"cursor\":\{cursor.encode()},\"commits\":[{" +
+    "\"cursor\":\{cursor.encode()},\"parent_commit_id\":\{q(parent)},\"changes\":[]}],\"next_page_token\":\"after-\{seq}\"}"
+    engine.replica_answer(r, SyncRpc::Pull, 200, body)
+    let read = r.pending_commits[0]
+    arr_remove(r.pending_commits, 0)
+    engine.apply_remote(r, read)
+    assert(r.consumed == 0L)
+  }
+  let own = must(r.frozen)
+  let c43 = must(own.receipt)
+  let first = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"parent_id\":\"archive\"," +
+    "\"path\":\"Archive/A.md\",\"generation\":1,\"content_rev\":43,\"location_rev\":41,\"share_rev\":7}")))
+  first.text = Some("Saturday\n")
+  let reused = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d9\",\"path\":\"A.md\"," +
+    "\"generation\":1,\"content_rev\":42,\"location_rev\":42}")))
+  reused.text = Some("Friday\n")
+  engine.apply_remote(r, ReplicaRead::{ cursor: c43, members_rev: 2L, members_expanded_rev: 2L, revision: 0L, inventory: None, rows: [first, reused], at: 2, receipt: Some(own), final_page: true })
+  assert(must(engine.find("ws_demo", "A.md")).object_id == "d9")
+  assert(must(engine.find("ws_demo", "Archive/A.md")).object_id == "d7")
+  assert(document.local_body == "Saturday\nLocal paragraph\n")
+  assert(r.consumed == 1L)
+  assert(document.pending.length() == 1)
+  assert(document.pending[0].content_rev == 43L)
+
+  let later = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"parent_id\":\"archive\"," +
+    "\"path\":\"Archive/A.md\",\"generation\":1,\"content_rev\":44,\"location_rev\":41,\"share_rev\":7}")))
+  later.text = Some("New heading\nSaturday\n")
+  let c44 = must(cursor_of(must_json(ref44)))
+  engine.apply_remote(r, ReplicaRead::{ cursor: c44, members_rev: 2L, members_expanded_rev: 2L, revision: 0L, inventory: None, rows: [later], at: 1, receipt: None, final_page: true })
+  assert(document.local_body == "New heading\nSaturday\nLocal paragraph\n")
+  assert(must(engine.find("ws_demo", "A.md")).local_body == "Friday\n")
+  assert(r.cursor == Some(c44))
+  assert(ref40.contains("c40"))
+  apply_local_outputs(engine, store)
+}
+
+fn must_json(text : String) -> json::Json {
+  match json::parse(text) { Ok(v) => v; Err(_) => panic("fixture is not JSON") }
+}
+
+test "sync v1 retries the entire workspace transaction after a failed local save" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "fixture-replica"
+  r.cursor = Some(SyncCursor::{ epoch: "e1", seq: 44L, commit_id: "c44" })
+  r.consumed = 1L
+  let entry = new_entry(1, "ws_demo", "A.md")
+  entry.object_id = "d7"
+  entry.generation = 1
+  entry.local_body = "Local text\r\n"
+  engine.docs.set(entry.key(), entry)
+  engine.touch(entry)
+  engine.dels.push(LocalDel::{ key: replica_owner + "/" + reserved_key("ws_demo", "batch/1"), to: "", seq: 0 })
+  let first = workspace_commit_out(engine.take_out())
+  engine.store_said(LocalEvent::NotKept(first.0, "quota"))
+  for output in engine.take_out() { assert(output is SyncOut::StateChanged) }
+  assert(!entry.kept())
+  engine.offer()
+  let second = workspace_commit_out(engine.take_out())
+  assert(first.1 == second.1)
+  assert(second.1.length() == 2)
+  assert(first.2.length() == 1 && second.2.length() == 1)
+  assert(first.2[0].key == second.2[0].key)
+  assert(first.2[0].seq == second.2[0].seq)
+  engine.store_said(LocalEvent::Kept(second.0, [100]))
+  assert(!entry.kept())
+  for output in engine.take_out() { assert(output is SyncOut::StateChanged) }
+}
+
+fn workspace_commit_out(events : Array[SyncOut]) -> (Int, Array[StoredDoc], Array[LocalDel]) {
+  for ev in events {
+    match ev {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(n, p, d)))) => return (n, p, d)
+      _ => ()
+    }
+  }
+  panic("no workspace transaction")
+}
+
+test "sync v1 recovers uncommitted text and originals without applying them to a restored generation" {
+  let engine = Sync::new(replica_owner)
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.members_rev = 4L
+  let old = new_entry(1, "ws_demo", "A.md")
+  old.object_id = "d7"
+  old.generation = 1
+  old.base_body = "Original\n"
+  old.local_body = "Private edit\r\n"
+  old.draft_members = 4L
+  old.media.push(ReplicaAsset::{
+    hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ext: "png", size: 9L,
+    upload_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sealed: false, published: false,
+  })
+  engine.docs.set(old.key(), old)
+  engine.queue_text(r, old)
+  let reappeared = new_entry(2, "ws_demo", "A.md")
+  reappeared.object_id = "d7"
+  reappeared.generation = 2
+  reappeared.local_body = "Restored on another device\n"
+  reappeared.seq = 8
+  engine.adopt_replica_entry(old, reappeared)
+  assert(old.local_body == reappeared.local_body)
+  assert(old.pending.length() == 0)
+  let recoveries = engine.action_items(r.id)
+  assert(recoveries.length() == 1)
+  assert(recoveries[0].local_body == "Private edit\r\n")
+  let recovered = must(engine.find_object(r.id, recoveries[0].id))
+  assert(recovered.pending.length() == 1 && recovered.media.length() == 1)
+}
+
+test "sync v1 isolates an ordered edit move edit and its original when a remote edit conflicts" {
+  let store = MockStore::new()
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "fixture-replica"
+  r.selected = true
+  r.cursor = Some(SyncCursor::{ epoch: "e1", seq: 40L, commit_id: "c40" })
+  r.members_rev = 2L
+  let e = engine.entry(r.id, "A.md")
+  e.object_id = "d7"
+  e.generation = 1
+  e.content_rev = 40L
+  e.base_body = "Before\r\n"
+  e.published_path = "A.md"
+  e.local_body = "Local A\r\n"
+  engine.docs.set(e.key(), e)
+  engine.index_local(e, e.path)
+  engine.queue_text(r, e)
+  assert(engine.workspace_command(ApiCmd::MoveDoc(r.id, "A.md", "B.md", 1)))
+  e.local_body = "Local B\r\n"
+  engine.queue_text(r, e)
+  e.media.push(ReplicaAsset::{
+    hash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", ext: "png", size: 9L,
+    upload_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", sealed: false, published: false,
+  })
+  engine.touch(e)
+  apply_local_outputs(engine, store)
+  assert(e.pending.length() == 3)
+  let remote = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"path\":\"A.md\"," +
+    "\"generation\":1,\"content_rev\":41,\"location_rev\":31}")))
+  remote.text = Some("Remote\r\n")
+  let c41 = SyncCursor::{ epoch: "e1", seq: 41L, commit_id: "c41" }
+  engine.apply_remote(r, ReplicaRead::{ cursor: c41, members_rev: 2L, members_expanded_rev: 2L, revision: 0L, inventory: None, rows: [remote], at: 1, receipt: None, final_page: true })
+  assert(e.pending.length() == 0 && e.media.length() == 0 && !e.dirty)
+  assert(e.path == "A.md" && e.local_body == "Remote\r\n")
+  apply_local_outputs(engine, store)
+  let reopened = Sync::new(replica_owner)
+  reopened.unlocked = "new-generation"
+  reopened.online = false
+  for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    match ev { LocalEvent::Book(_, ok, rows, folders) => reopened.book(ok, rows, folders); _ => () }
+  }
+  let recovery_id = "recovery:d7:c41"
+  let recovery_key = replica_owner + "/" + reserved_key(r.id, "object/" + recovery_id)
+  for ev in store.handle("same-window", LocalCmd::GetDoc(recovery_key)) { reopened.store_said(ev) }
+  let recovery = must(reopened.find_object(r.id, recovery_id))
+  assert(recovery.conflict && recovery.local_body == "Local B\r\n" && recovery.base_body == "Before\r\n")
+  assert(recovery.pending.length() == 3 && recovery.pending[0].text == "Local A\r\n")
+  assert(recovery.pending[1].kind == "move" && recovery.pending[2].text == "Local B\r\n")
+  assert(recovery.media.length() == 1)
+  assert(must(reopened.find_object(r.id, "d7")).pending.length() == 0)
+}
+
+test "sync v1 verifies inline UTF-8 as one scoped page and releases the kept cold body" {
+  let engine = Sync::new(replica_owner)
+  let store = MockStore::new()
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "fixture-replica"
+  r.changed = false
+  r.stored = true
+  let c = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let page = "{\"status\":\"ok\",\"snapshot\":" + c.encode() +
+  ",\"members_rev\":0,\"workspace_revision\":1,\"inventory\":{\"documents\":1,\"folders\":0,\"assets\":0,\"bytes\":3},\"entries\":[{\"kind\":\"doc\",\"path\":\"a.md\"," +
+  "\"object_id\":\"d7\",\"generation\":1,\"content_rev\":1,\"body\":{\"text\":\"abc\",\"size\":3,\"sha256\":" + q(digest) + "}}]}"
+  engine.replica_answer(r, SyncRpc::Snapshot, 200, page)
+  let request = r.flight
+  assert(request > 0 && r.cursor is None && engine.find_object(r.id, "d7") is None)
+  let mut checked = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "sha256", args))) if id == request => {
+        assert(args.contains("\"items\":[{\"text\":\"abc\""))
+        assert(args.contains(digest))
+        checked += 1
+      }
+      _ => ()
+    }
+  }
+  assert(checked == 1)
+  let reply = "{\"owner\":" + q(replica_owner) + ",\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\""
+  test_host_reply(engine, request, "sha256", reply + ",\"ok\":false}")
+  assert(r.cursor is None && r.reason == "inline_body_verification_failed" && engine.find_object(r.id, "d7") is None)
+  r.reason = ""
+  engine.replica_answer(r, SyncRpc::Snapshot, 200, page)
+  test_host_reply(engine, r.flight, "sha256", reply + ",\"ok\":true}")
+  apply_local_outputs(engine, store)
+  let e = must(engine.find_object(r.id, "d7"))
+  assert(e.kept() && !e.body_present && r.kept_availability.complete())
+  assert(engine.workspace_command(ApiCmd::OpenDoc(r.id, "a.md", 77)))
+  apply_local_outputs(engine, store)
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Event(ApiEvent::SyncDocOpened(opened, 77)) => {
+        assert(opened.local_body == "abc")
+        return
+      }
+      _ => ()
+    }
+  }
+  panic("verified document was not opened from the local store")
+}
+
+test "sync v1 streams fragmented commits, keeping exact local bytes until the atomic archive receipt" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  r.seq = 10
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  let c2 = SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "c2" }
+  let c3 = SyncCursor::{ epoch: "e1", seq: 3L, commit_id: "c3" }
+  r.cursor = Some(c1)
+  let local = engine.entry(r.id, "local.md")
+  local.object_id = "d7"
+  local.generation = 1
+  local.local_body = "local\r\n"
+  local.base_body = "base\r\n"
+  local.dirty = true
+  local.open = true
+  local.seq = 9
+  local.kept_n = local.n
+  local.kept_body = local.local_body
+  local.kept_body_known = true
+  engine.docs.set(local.key(), local)
+  engine.queue_text(r, local)
+  let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  let first = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"large-doc\",\"path\":\"fresh.md\",\"generation\":1," +
+    "\"content_rev\":2,\"body\":{\"size\":3,\"sha256\":" + q(digest) + "}}")))
+  first.text = Some("abc")
+  let first_page = ReplicaRead::{ cursor: c2, members_rev: 0L, members_expanded_rev: 0L, revision: 1L, inventory: None, rows: [first], at: 0, receipt: None, final_page: false }
+  r.reading = Some(first_page)
+  engine.fetch_next(r)
+  let reply_scope = "{\"owner\":" + q(replica_owner) + ",\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\",\"ok\":true"
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_begin", args))) => {
+        assert(args.contains("\"records\":true"))
+        test_host_reply(engine, id, "zip_begin", reply_scope + ",\"manifest\":\"zip:fixture\",\"workspace_version\":11}")
+      }
+      _ => ()
+    }
+  }
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+        assert(args.contains("fresh.md") && args.contains("abc"))
+        test_host_reply(engine, id, "zip_add", reply_scope + ",\"next_part\":1}")
+      }
+      _ => ()
+    }
+  }
+  assert(first.text is None && r.reading is None && r.cursor == Some(c1))
+  assert(engine.find_object(r.id, "large-doc") is None)
+  let last = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"path\":\"local.md\",\"generation\":1,\"content_rev\":2}")))
+  last.text = Some("remote\r\n")
+  r.reading = Some(ReplicaRead::{ ..first_page, rows: [last], at: 0, final_page: true })
+  r.pending_commits = [ReplicaRead::{ ..first_page, cursor: c3, rows: [], at: 0, final_page: true }]
+  engine.fetch_next(r)
+  let k = engine.stage_commit
+  assert(k > 0 && r.cursor == Some(c1) && local.local_body == "local\r\n")
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(n, puts, _, "zip:fixture", 1, 11)))) => {
+        assert(n == k)
+        let mut recovered = false
+        for row in puts {
+          if row.key.contains("recovery") && row.body.contains("local\\r\\n") { recovered = true }
+          assert(!row.key.contains("large-doc"))
+        }
+        assert(recovered)
+      }
+      _ => ()
+    }
+  }
+  engine.store_said(LocalEvent::NotKept(k, "view_changed"))
+  assert(r.cursor == Some(c1) && r.stage is None && local.local_body == "local\r\n" && local.pending.length() == 1)
+  assert(engine.local_views.contains(r.id))
+}
+
+test "sync v1 wakes at the empty pull deadline without an SSE event" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.now = 1000L
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  r.selected = true
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  r.cursor = Some(c1)
+  let response = "{\"status\":\"ok\",\"through\":\{c1.encode()},\"cursor\":\{c1.encode()},\"commits\":[]}"
+  engine.replica_answer(r, SyncRpc::Pull, 200, response)
+  assert(!r.pull && engine.next_wake_at() == 61000L)
+  engine.now = 60999L
+  let early = engine.take_out()
+  for output in early {
+    assert(!(output is SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Pull, _, _)))))
+  }
+  engine.now = 61000L
+  let mut probes = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Pull, _, data))) => {
+        assert(data.contains("\"after\":1") && data.contains("\"commit_id\":\"c1\""))
+        probes += 1
+      }
+      _ => ()
+    }
+  }
+  assert(probes == 1)
+}
+
+test "sync v1 checks the original batch bytes before resuming a stored operation" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  r.seq = 3
+  let cursor = SyncCursor::{ epoch: "e1", seq: 40L, commit_id: "c40" }
+  r.cursor = Some(cursor)
+  r.batch_id = 1L
+  let operations = digest_operations("op_a1", write_digest_command("d7", 1, 9L, "周六\n", 2L, 7L))
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  let batch = SyncBatch::{
+    number: 1L, base: cursor, operations, digest, object_id: "d7", text: "周六\n", intent: 1L, consumed: 0L,
+    receipt: None, outcome: "", kind: "doc.write", op_id: "op_a1", args: "", result_token: "", reason: "", cancel: false,
+  }
+  let key = replica_owner + "/" + reserved_key(r.id, "batch/1")
+  assert(batch_of(must_json(batch.encode())) is Some(_))
+  assert(batch_of(must_json(batch.encode().replace("\"cancel\":false", "\"cancel\":null"))) is None)
+  assert(engine.replica_record(StoredDoc::{ key, seq: 4, dirty: true, updated: 0L, head: "{}", body: batch.encode() }))
+  let mut checked = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "sha256", args))) => {
+        assert(r.frozen is None && args.contains(q(operations)))
+        test_host_reply(engine, id, "sha256", "{\"ok\":true,\"owner\":" + q(replica_owner) +
+          ",\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\",\"sha256\":" + q(digest) + "}")
+        checked = true
+      }
+      _ => ()
+    }
+  }
+  assert(checked && must(r.frozen).base == cursor && must(r.frozen).operations == operations && !r.queried)
+}
+
+test "sync v1 supersedes a stale Trash purge without creating a document recovery or blocking Restore" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.stored = true
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  r.cursor = Some(c1)
+  let victim = engine.entry(r.id, "draft.md")
+  victim.object_id = "d7"
+  victim.generation = 1
+  victim.tree_rev = 1L
+  victim.local_body = "saved\n"
+  victim.base_body = "saved\n"
+  victim.published_path = "draft.md"
+  victim.trashed = true
+  victim.published_trashed = true
+  engine.docs.set(victim.key(), victim)
+  let target = must(purge_target(victim))
+  engine.queue_intent(r, victim, "purge", "", confirm=true)
+  let c2 = SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "c2" }
+  let replacement = must(remote_object(must_json("{\"kind\":\"doc\",\"object_id\":\"d7\",\"path\":\"draft.md\"," +
+    "\"generation\":2,\"content_rev\":2,\"tree_rev\":2,\"deleted\":true}")))
+  replacement.text = Some("saved\n")
+  engine.apply_remote(r, ReplicaRead::{ cursor: c2, members_rev: 0L, members_expanded_rev: 0L, revision: 0L, inventory: None,
+    rows: [replacement], at: 1, receipt: None, final_page: true })
+  assert(engine.trash_purge_status(r.id, target) is SyncPurgeStatus::Changed)
+  assert(engine.find_object(r.id, "recovery:d7:c2") is None)
+  victim.stuck = "A previous request was rejected."
+  engine.restore_local(r, victim.object_id)
+  assert(victim.stuck == "" && victim.pending.length() == 1 && victim.pending[0].kind == "restore")
+  assert(victim.pending[0].generation == 2 && victim.local_body == "saved\n")
+}
+
+test "sync v1 compares a missing workspace with explicit access and reuses the original batch on regrant" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
+  let r = must(engine.replicas.get("ws_demo"))
+  r.token = "device_a"
+  r.selected = true
+  r.stored = true
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  r.cursor = Some(c1)
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  let batch = SyncBatch::{
+    number: 1L, base: c1, operations: digest_operations("op_a1", write_digest_command("d7", 1, 1L, "local\r\n", 1L, 0L)),
+    intent: 1L, consumed: 0L, kind: "doc.write", receipt: None, outcome: "", op_id: "op_a1", digest, object_id: "d7",
+    text: "local\r\n", args: "", result_token: "", reason: "", cancel: false,
+  }
+  r.frozen = Some(batch)
+  r.batch_id = 1L
+  r.queried = true
+  let allowed = "{\"workspace\":{\"id\":\"ws_demo\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}}"
+  engine.confirm_workspace_access([])
+  assert(r.reason == "workspace_missing_from_list")
+  engine.workspace_access_reply(r, 200, allowed)
+  assert(r.reason == "" && r.cursor == Some(c1))
+  engine.confirm_workspace_access([])
+  engine.workspace_access_reply(r, 404, "{}")
+  assert(r.reason == "workspace_access_lost" && r.frozen is Some(_))
+  engine.confirm_workspace_access([Workspace::{ id: "ws_demo", name: "Recovered permission", role: "member", created_at: 0L }])
+  engine.workspace_access_reply(r, 200, allowed)
+  assert(r.reason == "" && r.server_id == "ws_demo" && r.cursor == Some(c1) && !r.queried)
+  assert(must(r.frozen).encode() == batch.encode())
+  r.changed = false
+  r.stored = true
+  let mut status = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Status, _, args))) => {
+        assert(args.contains(digest) && args.contains(c1.encode()))
+        status = true
+      }
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Push, _, _))) => panic("the original result was still unknown")
+      _ => ()
+    }
+  }
+  assert(status)
+}
+
+test "the authorized roster keeps its newest known revision when an earlier reply arrives last" {
+  let engine = Sync::new(replica_owner)
+  engine.unlocked = "fixture-generation"
+  let r = new_replica("local_roster", "ws_roster", "Roster")
+  engine.replicas.set(r.id, r)
+  let cmd = ApiCmd::ListMembers(r.server_id)
+  engine.send_account(r, cmd, cmd.route(), 0L, false)
+  let earlier = engine.numbers
+  engine.send_account(r, cmd, cmd.route(), 0L, false)
+  let later = engine.numbers
+  engine.now = 1000L
+  engine.account_reply(later, 200, "{\"members_rev\":5,\"members\":[{\"user_id\":\"usr_new\",\"name\":\"Current\",\"role\":\"admin\"}]}")
+  ignore(engine.take_out())
+  engine.now = 1001L
+  engine.account_reply(earlier, 200, "{\"members_rev\":4,\"members\":[{\"user_id\":\"usr_old\",\"name\":\"Former\",\"role\":\"member\"}]}")
+  let summary = must(r.account_summaries.get(cmd.name()))
+  assert(summary.at == 1000L && summary.payload.contains("usr_new") && !summary.payload.contains("usr_old"))
+  for event in engine.take_out() {
+    match event {
+      SyncOut::Event(ApiEvent::Members(ws, members)) => {
+        assert(ws == r.id && members.length() == 1 && members[0].user_id == "usr_new")
+        return
+      }
+      _ => ()
+    }
+  }
+  panic("the current authorized roster was not emitted")
+}
+
+test "sync v1 local workspace is ready after the shell and local commit, while edited words still await sync" {
+  let engine = Sync::new(replica_owner)
+  let store = MockStore::new()
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  engine.uuids = ["operation_fixture", "document_fixture", "device_fixture", "workspace_fixture"]
+  engine.create_offline_workspace("Offline work")
+  let space = must(engine.replicas.get("local_workspace_fixture"))
+  assert(space.server_id == "" && space.cursor is None)
+  assert(engine.storage_status(space.id).preparing)
+  apply_local_outputs(engine, store)
+  assert(!engine.storage_status(space.id).ready)
+  assert(!engine.storage_status(space.id).preparing)
+  engine.set_shell_ready(true)
+  let note = engine.make(space.id, "", "Draft", "Original\r\n")
+  apply_local_outputs(engine, store)
+  let status = engine.storage_status(space.id)
+  assert(status.ready && !status.preparing && !status.unkept && status.pending == 1)
+  assert(note.local_body == "Original\r\n" && note.kept())
+  let id = note.object_id
+  assert(id == "document_fixture" && note.pending[0].members_rev == 0L)
+
+  engine.online = true
+  assert_fixture_workspace_creation(engine, space)
+  let command = ApiCmd::CreateSyncWorkspace("Offline work", space.id)
+  for refusal in [(404, "{\"code\":\"not_found\"}"), (204, ""), (200, "{}")] {
+    for event in decode_answer(command, refusal.0, refusal.1) { assert(engine.remote_said(event)) }
+    assert(!space.binding && space.server_id == "" && note.kept() && engine.storage_status(space.id).ready)
+    assert(engine.next_wake_at() > engine.now)
+    for output in engine.take_out() { assert(!(output is SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::CreateSyncWorkspace(_, _))))) }
+    engine.now = space.retry_at
+    assert_fixture_workspace_creation(engine, space)
+  }
+  let workspace = "{\"workspace\":{\"id\":\"ws_new\",\"name\":\"Offline work\",\"role\":\"owner\",\"sync_mode\":\"sync_v1\"}}"
+  for event in decode_answer(ApiCmd::CreateSyncWorkspace("Offline work", space.id), 201, workspace) {
+    assert(engine.remote_said(event))
+  }
+  assert(space.server_id == "ws_new" && engine.local_workspace_id("ws_new") == space.id)
+  assert(!engine.storage_status(space.id).ready && engine.storage_status(space.id).preparing)
+  apply_local_outputs(engine, store)
+  assert(space.stored)
+
+  let c1 = SyncCursor::{ epoch: "e1", seq: 1L, commit_id: "c1" }
+  let request_scope = SyncScope::{ owner: replica_owner, ws: space.id, generation: "fixture-generation", server_ws: "ws_new" }
+  let before_snapshot = genesis_fixture_rpc(engine, request_scope, SyncRpc::Snapshot)
+  let snapshot = "{\"status\":\"ok\",\"snapshot\":\{c1.encode()},\"members_rev\":1,\"members_expanded_rev\":1,\"workspace_revision\":1," +
+  "\"inventory\":{\"documents\":0,\"folders\":0,\"assets\":0,\"bytes\":0},\"entries\":[]}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Snapshot, before_snapshot.0, 200, snapshot)))
+  assert(space.owner_genesis_verified && space.cursor == Some(c1) && space.changed)
+  assert(note.pending[0].members_rev == 0L)
+  apply_local_outputs(engine, store)
+  assert(space.stored && !space.changed)
+  assert(note.kept() && note.pending[0].members_rev == 1L && note.draft_members == 1L)
+  let catchup = genesis_fixture_rpc(engine, request_scope, SyncRpc::Pull)
+  assert(catchup.1.contains("\"after\":1"))
+  let empty_pull = "{\"status\":\"ok\",\"through\":\{c1.encode()},\"cursor\":\{c1.encode()},\"commits\":[]}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Pull, catchup.0, 200, empty_pull)))
+
+  let operations = "[[\"operation_fixture\",[],[\"doc.create\",\"document_fixture\",[\"\",0],\"draft.md\",[\"inline\",\"Original\\r\\n\"],[1,0]]]]"
+  let mut hash_request = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(request, "sha256", args))) => {
+        assert(args.contains("\"text\":" + q(operations)))
+        hash_request = request
+      }
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Push, _, _))) => panic("push before the batch was hashed and kept")
+      _ => ()
+    }
+  }
+  assert(hash_request > 0)
+  let reply = "{\"owner\":\{q(replica_owner)},\"ws\":\{q(space.id)},\"generation\":\"fixture-generation\",\"ok\":true"
+  let digest = "048b1165aec1d874bf55c807ac02b1ceb694cb6c6af66b9e8f38dc66399ee441"
+  test_host_reply(engine, hash_request, "sha256", reply + ",\"sha256\":\{q(digest)}}")
+  assert(space.batch_changed && space.batch_seq == 0)
+  apply_local_outputs(engine, store)
+  assert(space.batch_seq > 0 && must(space.frozen).object_id == id && note.kept())
+  let push = genesis_fixture_rpc(engine, request_scope, SyncRpc::Push)
+  assert(push.1.contains("\"operations\":" + operations) && push.1.contains(c1.encode()) && push.1.contains(digest))
+
+  let c2 = SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "c2" }
+  let receipt = "{\"status\":\"committed\",\"receipt\":{\"replica_id\":\"device_fixture\",\"batch_id\":1,\"digest\":\{q(digest)},\"cursor\":\{c2.encode()}}}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Push, push.0, 200, receipt)))
+  assert(space.cursor == Some(c1) && space.consumed == 0L && must(space.frozen).receipt == Some(c2))
+  apply_local_outputs(engine, store)
+  let after_push = genesis_fixture_rpc(engine, request_scope, SyncRpc::Pull)
+  let row = "{\"kind\":\"doc\",\"object_id\":\{q(id)},\"generation\":1,\"path\":\"draft.md\",\"parent_id\":null," +
+  "\"location_rev\":2,\"content_rev\":2,\"share_rev\":0,\"share_expanded_rev\":0," +
+  "\"body\":{\"sha256\":\"319efd27df6095a2899023fffeaea06b96f99ceb6fd16023e7c46a3842adbf89\",\"size\":10,\"text\":\{q("Original\r\n")}}}"
+  let publication = "{\"status\":\"ok\",\"through\":\{c2.encode()},\"cursor\":\{c2.encode()},\"commits\":[{\"cursor\":\{c2.encode()}," +
+  "\"parent_commit_id\":\"c1\",\"workspace_revision\":2,\"members_rev\":1,\"members_expanded_rev\":1," +
+  "\"inventory\":{\"documents\":1,\"folders\":0,\"assets\":0,\"bytes\":10},\"changes\":[\{row}]}]}"
+  assert(engine.remote_said(ApiEvent::WorkspaceSyncReply("ws_new", SyncRpc::Pull, after_push.0, 200, publication)))
+  assert(space.cursor == Some(c1))
+  test_host_reply(engine, space.flight, "sha256", reply + "}")
+  apply_local_outputs(engine, store)
+  assert(space.cursor == Some(c2) && space.consumed == 1L && space.frozen is None && space.stored)
+  assert(note.object_id == id && note.pending.length() == 0 && !note.dirty && note.kept())
+
+  let reopened = Sync::new(replica_owner)
+  reopened.online = false
+  reopened.unlocked = "fixture-generation"
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    if event is LocalEvent::Book(_, works, records, folders) { reopened.book(works, records, folders) }
+  }
+  assert(reopened.remote_said(ApiEvent::WorkspaceMode("ws_new", "sync_v1")))
+  assert(reopened.local_workspace_id("ws_new") == space.id && !reopened.replicas.contains("ws_new"))
+  let kept_space = must(reopened.replicas.get(space.id))
+  assert(kept_space.server_id == "ws_new" && kept_space.members_rev == 1L && kept_space.members_expanded_rev == 1L)
+  assert(kept_space.cursor == Some(c2) && kept_space.consumed == 1L)
+  let kept_note = must(reopened.find_object(space.id, id))
+  assert(kept_note.generation == 1 && kept_note.path == "draft.md" && kept_note.kept())
+  assert(reopened.workspace_command(ApiCmd::OpenDoc(space.id, "draft.md", 9)))
+  apply_local_outputs(reopened, store)
+  for event in reopened.take_out() {
+    if event is SyncOut::Event(ApiEvent::SyncDocOpened(entry, 9)) {
+      assert(entry.object_id == id && entry.local_body == "Original\r\n")
+      return
+    }
+  }
+  panic("the published document did not reopen from its original local object")
+}
+
+fn assert_fixture_workspace_creation(engine : Sync, space : WorkspaceReplica) -> Unit {
+  let mut creating = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::CreateSyncWorkspace("Offline work", creation_id))) => {
+        assert(request_scope.owner == replica_owner && request_scope.ws == space.id && request_scope.server_ws == "")
+        assert(request_scope.generation == "fixture-generation" && creation_id == space.id)
+        creating = true
+      }
+      _ => ()
+    }
+  }
+  assert(creating)
+}
+
+fn genesis_fixture_rpc(engine : Sync, expected_scope : SyncScope, rpc : SyncRpc) -> (Int, String) {
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(request_scope, ApiCmd::WorkspaceSync(server, kind, number, args))) if kind == rpc => {
+        assert(request_scope.owner == expected_scope.owner && request_scope.generation == expected_scope.generation)
+        assert(request_scope.ws == expected_scope.ws && request_scope.server_ws == server && server == expected_scope.server_ws)
+        return (number, args)
+      }
+      _ => ()
+    }
+  }
+  panic("the expected sync request was not sent: " + rpc.segment())
+}
+
+test "sync invite carries its original link only after durable acceptance queueing and skips a saved duplicate" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.unlocked = "fixture-generation"
+  device.online = false
+  let first = ApiCmd::AcceptInvite("invite-fixture-a")
+  let second = ApiCmd::AcceptInvite("invite-fixture-b")
+  assert(device.workspace_command(first) && device.workspace_command(first) && device.workspace_command(second))
+  let control = must(device.find_object(account_space_id, account_control_id))
+  assert(control.pending.length() == 2 && control.pending[0].awaiting_confirmation && control.pending[1].awaiting_confirmation)
+
+  store.broken = true
+  apply_local_outputs(device, store)
+  assert(saved_invites(device.take_out()).length() == 0)
+  store.broken = false
+  device.offer()
+  apply_local_outputs(device, store)
+  assert(saved_invites(device.take_out()) == ["invite-fixture-a", "invite-fixture-b"])
+  assert(control.kept())
+
+  let reopened = Sync::new(replica_owner)
+  reopened.unlocked = "fixture-generation"
+  reopened.online = false
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    if event is LocalEvent::Book(_, works, records, folders) {
+      let heads : Array[StoredDoc] = []
+      for record in records {
+        heads.push(if record.key == replica_owner + "/" + control.key() { StoredDoc::{ ..record, body: "" } } else { record })
+      }
+      reopened.book(works, heads, folders)
+    }
+  }
+  let cold = must(reopened.find_object(account_space_id, account_control_id))
+  assert(!cold.body_present)
+  assert(reopened.workspace_command(first))
+  apply_local_outputs(reopened, store)
+  assert(saved_invites(reopened.take_out()) == ["invite-fixture-a"])
+  let loaded = must(reopened.find_object(account_space_id, account_control_id))
+  assert(loaded.pending.length() == 2 && loaded.seq == control.seq)
+}
+
+fn saved_invites(events : Array[SyncOut]) -> Array[String] {
+  let invites : Array[String] = []
+  for event in events {
+    if event is SyncOut::Event(ApiEvent::InviteSaved(invite)) { invites.push(invite) }
+  }
+  invites
+}
+
+test "sync invite reconciles a concurrent save by exact link and keeps the different invite private" {
+  let store = MockStore::new()
+  let first = Sync::new(replica_owner)
+  let second = Sync::new(replica_owner)
+  for device in [first, second] {
+    device.ready = true
+    device.unlocked = "fixture-generation"
+    device.online = false
+    assert(device.workspace_command(ApiCmd::AcceptInvite("invite-fixture-same")))
+  }
+  assert(second.workspace_command(ApiCmd::AcceptInvite("invite-fixture-different")))
+  apply_local_outputs(first, store, page="left")
+  assert(saved_invites(first.take_out()) == ["invite-fixture-same"])
+  apply_local_outputs(second, store, page="right")
+  apply_local_outputs(second, store, page="right")
+  assert(saved_invites(second.take_out()) == ["invite-fixture-same"])
+  let control = must(second.find_object(account_space_id, account_control_id))
+  assert(control.pending.length() == 1 && control.has_queued_invite("{\"secret\":\"invite-fixture-same\"}"))
+  assert(control.local_events.length() == 0)
+  for key in second.docs.keys() {
+    if second.docs.get(key) is Some(entry) && entry.conflict {
+      assert(entry.pending.length() == 1 && entry.has_queued_invite("{\"secret\":\"invite-fixture-different\"}"))
+      return
+    }
+  }
+  panic("the other invitation was not preserved")
+}
+
+test "workspace list waits for the first valid online list before selecting a workspace" {
+  let device = Sync::new(replica_owner)
+  device.ready = true
+  device.online = true
+  device.unlocked = "fixture-generation"
+  let account = must(device.account_replica(""))
+  let cached = "{\"workspaces\":[{\"id\":\"ws_old\",\"name\":\"Former workspace\",\"role\":\"owner\",\"sync_mode\":\"sync_v1\"}]}"
+  account.account_summaries.set("workspace.list", must(account_snapshot(ApiCmd::ListWorkspaces, 200, cached, 100L)))
+  let first = request_fixture_workspace_list(device)
+  assert(device.replicas.get("ws_old") is None)
+
+  let live = "{\"workspaces\":[{\"id\":\"ws_joined\",\"name\":\"From the deep link\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}"
+  assert(device.remote_said(ApiEvent::AccountReply(first, 200, live)))
+  let selected = fixture_listed_workspaces(device.take_out())
+  assert(selected.length() == 1 && selected[0].id == "ws_joined" && device.is_sync("ws_joined"))
+  assert(!must(device.replicas.get("ws_joined")).selected)
+
+  let unavailable = request_fixture_workspace_list(device)
+  assert(device.remote_said(ApiEvent::AccountReply(unavailable, 503, "{\"code\":\"unavailable\"}")))
+  let failure = device.take_out()
+  assert(fixture_listed_workspaces(failure).length() == 0)
+  let mut offline = false
+  for output in failure {
+    if output is SyncOut::Event(ApiEvent::Offline(ApiCmd::ListWorkspaces)) { offline = true }
+  }
+  assert(offline)
+  let changed = request_fixture_workspace_list(device)
+  assert(device.remote_said(ApiEvent::AccountReply(changed, 409, "{\"code\":\"account_changed\"}")))
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::Unauthenticated) { return }
+  }
+  panic("the previous account was not locked")
+}
+
+test "workspace list uses the authorized offline modes without reopening a denied workspace" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  let account = must(device.account_replica(""))
+  let cached = "{\"workspaces\":[{\"id\":\"ws_sync\",\"name\":\"Known sync\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}," +
+  "{\"id\":\"ws_lost\",\"name\":\"Revoked space\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}," +
+  "{\"id\":\"ws_bound\",\"name\":\"Known binding\",\"role\":\"owner\",\"sync_mode\":\"files\"}]}"
+  account.account_summaries.set("workspace.list", must(account_snapshot(ApiCmd::ListWorkspaces, 200, cached, 100L)))
+  device.configure_workspace("local_bound", "ws_bound", "sync_v1")
+  device.configure_workspace("ws_lost", "ws_lost", "sync_v1")
+  let lost = must(device.replicas.get("ws_lost"))
+  lost.reason = "workspace_access_lost"
+  let local = new_replica("local_private", "", "Private workspace")
+  local.token = "private_replica"
+  local.local_only = true
+  device.replicas.set(local.id, local)
+  apply_local_outputs(device, store)
+  assert(device.kept_workspace_list())
+  let legacy = [Workspace::{ id: "legacy_old_path", name: "Old session list", role: "owner", created_at: 0L }]
+  device.open_offline_workspaces(legacy)
+  let authorized = fixture_listed_workspaces(device.take_out())
+  assert(authorized.length() == 3 && authorized[0].id == "ws_sync" && authorized[1].id == "local_bound" && authorized[2].id == "local_private")
+  assert(device.is_sync("ws_sync") && !must(device.replicas.get("ws_sync")).selected)
+  assert(must(device.replicas.get("local_bound")).server_id == "ws_bound" && lost.reason == "workspace_access_lost")
+
+  device.online = true
+  let request = request_fixture_workspace_list(device)
+  assert(device.remote_said(ApiEvent::AccountReply(request, 403, "{\"code\":\"permission_denied\"}")))
+  assert(!device.kept_workspace_list())
+  apply_local_outputs(device, store)
+  assert(device.kept_workspace_list() && !account.account_summaries.contains("workspace.list"))
+
+  let reopened = Sync::new(replica_owner)
+  reopened.online = false
+  reopened.unlocked = "fixture-generation"
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    if event is LocalEvent::Book(_, works, records, folders) { reopened.book(works, records, folders) }
+  }
+  assert(reopened.kept_workspace_list())
+  reopened.open_offline_workspaces(legacy)
+  let permitted = fixture_listed_workspaces(reopened.take_out())
+  assert(permitted.length() == 1 && permitted[0].id == "local_private")
+}
+
+fn request_fixture_workspace_list(device : Sync) -> Int {
+  assert(device.workspace_command(ApiCmd::ListWorkspaces) && device.workspace_command(ApiCmd::ListWorkspaces))
+  let mut request = 0
+  for output in device.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Scoped(frozen, ApiCmd::AccountCall(number, ApiCmd::ListWorkspaces, _))) => {
+        assert(request == 0 && frozen.owner == replica_owner && frozen.generation == "fixture-generation")
+        request = number
+      }
+      SyncOut::Event(ApiEvent::Workspaces(_)) => panic("the cached workspace list escaped before the server replied")
+      _ => ()
+    }
+  }
+  assert(request > 0)
+  request
+}
+
+fn fixture_listed_workspaces(outputs : Array[SyncOut]) -> Array[Workspace] {
+  for output in outputs {
+    if output is SyncOut::Event(ApiEvent::Workspaces(workspaces)) { return workspaces }
+  }
+  []
+}
+
+test "workspace list waits for a cold account body and never falls back after that read fails" {
+  let account = new_replica(account_space_id, "", "")
+  account.token = "account_fixture"
+  account.seq = 7
+  account.workspace_list_denied = true
+  let record = account.stored_record(replica_owner)
+  let head = StoredDoc::{ ..record, body: "" }
+  account.workspace_list_denied = false
+  let payload = "{\"workspaces\":[{\"id\":\"ws_saved\",\"name\":\"Authorized offline\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}"
+  account.account_summaries.set("workspace.list", must(account_snapshot(ApiCmd::ListWorkspaces, 200, payload, 100L)))
+  let allowed = account.stored_record(replica_owner)
+  let legacy = [Workspace::{ id: "ws_old", name: "Old list", role: "owner", created_at: 0L }]
+  for mode in ["authorized", "denied", "read_failed"] {
+    let reopened = Sync::new(replica_owner)
+    reopened.online = false
+    reopened.unlocked = "fixture-generation"
+    reopened.book(true, [head], [])
+    reopened.open_offline_workspaces(legacy)
+    let mut reading = false
+    for output in reopened.take_out() {
+      match output {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetDoc(key)))) if key == record.key => reading = true
+        SyncOut::Event(ApiEvent::Workspaces(_)) => panic("the stale session list escaped before the account record was read")
+        _ => ()
+      }
+    }
+    assert(reading)
+    if mode == "read_failed" {
+      reopened.store_said(LocalEvent::ReadFailed(record.key, "local_read_failed"))
+    } else {
+      let loaded = if mode == "authorized" { allowed } else { record }
+      assert(reopened.remote_said(ApiEvent::Local(LocalEvent::Doc(record.key, Some(loaded)))))
+    }
+    let mut listed = false
+    for output in reopened.take_out() {
+      if output is SyncOut::Event(ApiEvent::Workspaces(rows)) {
+        assert(!listed)
+        if mode == "authorized" {
+          assert(rows.length() == 1 && rows[0].id == "ws_saved" && reopened.is_sync("ws_saved"))
+        } else {
+          assert(rows.length() == 0)
+        }
+        listed = true
+      }
+    }
+    assert(listed)
+  }
+}
+
+test "sync delete confirms the exact local trash event once and retries with the open subtree draft intact" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["doc_fixture", "folder_fixture"]
+  let ws = "ws_demo"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let space = must(device.replicas.get(ws))
+  space.token = "device_fixture"
+  assert(device.workspace_command(ApiCmd::CreateFolder(ws, "work", 4)))
+  apply_local_outputs(device, store)
+  let folder = must(device.find(ws, "work"))
+  let note = device.make(ws, "work", "Draft", "Original\r\n")
+  note.open = true
+  apply_local_outputs(device, store)
+
+  assert(device.workspace_command(ApiCmd::DeleteFolder(ws, "work", false)))
+  ignore(device.take_out())
+  assert(!device.trashed_on_device(folder) && !device.trashed_on_device(note))
+  device.edited(note, "Original\r\nSecond line\r\n", "Draft")
+  assert(device.workspace_command(ApiCmd::DeleteFolder(ws, "work", true)))
+  assert(device.trashed_on_device(folder) && device.trashed_on_device(note) && device.find(ws, note.path) is None)
+  assert(device.target_path(ws, note.object_id, note.generation) is None)
+  assert(device.made_in(ws).length() == 0)
+  assert(!note.trashed)
+  let offered = device.take_out()
+  for output in offered {
+    assert(!(output is SyncOut::Event(ApiEvent::SyncTrashApplied(_, _, _))))
+  }
+  let before_retry = workspace_commit_out(offered)
+  device.store_said(LocalEvent::NotKept(before_retry.0, "quota"))
+  for output in device.take_out() { assert(!(output is SyncOut::Event(ApiEvent::SyncTrashApplied(_, _, _)))) }
+  assert(note.local_body == "Original\r\nSecond line\r\n")
+  assert(device.retry_local_delete(ws, folder.object_id, folder.generation))
+  apply_local_outputs(device, store)
+  let mut committed = 0
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::SyncTrashApplied(local, id, generation)) {
+      assert(local == ws && id == folder.object_id && generation == folder.generation)
+      committed += 1
+    }
+    assert(!(output is SyncOut::Event(ApiEvent::FolderDeleted(_, _)) || output is SyncOut::Event(ApiEvent::DocTrashed(_, _)) ||
+      output is SyncOut::Event(ApiEvent::WorkspaceChanged(_))))
+  }
+  assert(committed == 1 && note.kept() && folder.kept())
+  let stored_note = must(store.doc(replica_owner + "/" + note.key()))
+  assert(must(entry_of(replica_owner, 0, stored_note)).local_body == "Original\r\nSecond line\r\n")
+  assert(!device.retry_local_delete(ws, folder.object_id, folder.generation))
+
+  assert(device.workspace_command(ApiCmd::RestoreDoc(ws, folder.object_id)))
+  apply_local_outputs(device, store)
+  assert(!device.trashed_on_device(note) && must(device.find(ws, "work/draft.md")).object_id == note.object_id)
+  assert(device.made_in(ws).length() == 1)
+  assert(device.workspace_command(ApiCmd::TrashDoc(ws, "work/draft.md")))
+  apply_local_outputs(device, store)
+  let mut direct = 0
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::SyncTrashApplied(local, id, generation)) {
+      assert(local == ws && id == note.object_id && generation == note.generation)
+      direct += 1
+    }
+  }
+  assert(direct == 1 && note.kept() && note.trashed)
+}
+
+test "sync delete confirmation ignores a late ACK for an entry and workspace adopted from another window" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["doc_fixture"]
+  let ws = "ws_demo"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let space = must(device.replicas.get(ws))
+  space.token = "device_fixture"
+  let note = device.make(ws, "", "Draft", "Old version\r\n")
+  apply_local_outputs(device, store)
+  assert(device.workspace_command(ApiCmd::TrashDoc(ws, "draft.md")))
+  space.changed = true
+  space.local_events.push(ApiEvent::WorkspaceUpdated(Workspace::{ id: ws, name: "Old reply", role: "owner", created_at: 1L }))
+  let old = workspace_commit_out(device.take_out())
+
+  let newer = new_replica(ws, ws, "Newer workspace")
+  newer.token = space.token
+  newer.seq = 200
+  assert(device.replica_record(newer.stored_record(replica_owner)))
+  let current = new_entry(0, ws, note.path)
+  current.object_id = note.object_id
+  current.generation = note.generation
+  current.seq = 201
+  current.local_body = "Newer version\r\n"
+  current.base_body = current.local_body
+  assert(device.replica_record(current.stored(replica_owner)))
+  assert(note.local_events.length() == 0 && note.local_body == current.local_body)
+  assert(device.workspace_command(ApiCmd::TrashDoc(ws, "draft.md")))
+  assert(note.local_events.length() == 1)
+
+  let older_receipt : Array[Int] = []
+  for index in 0..<old.1.length() { older_receipt.push(100 + index) }
+  device.store_said(LocalEvent::Kept(old.0, older_receipt))
+  assert(note.local_events.length() == 1 && note.seq == 201 && !note.kept())
+  assert(must(device.replicas.get(ws)).seq == 200)
+  let next = device.take_out()
+  for output in next {
+    assert(!(output is SyncOut::Event(ApiEvent::SyncTrashApplied(_, _, _)) || output is SyncOut::Event(ApiEvent::WorkspaceUpdated(_))))
+  }
+  let new_commit = workspace_commit_out(next)
+  let receipt : Array[Int] = []
+  for index in 0..<new_commit.1.length() { receipt.push(300 + index) }
+  device.store_said(LocalEvent::Kept(new_commit.0, receipt))
+  let mut kept = 0
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::SyncTrashApplied(local, id, generation)) {
+      assert(local == ws && id == note.object_id && generation == note.generation)
+      kept += 1
+    }
+  }
+  assert(kept == 1 && note.local_events.length() == 0 && note.kept() && note.local_body == "Newer version\r\n")
+}
+
+test "sync new documents reuse a moved path without comparing against an old draft tombstone" {
+  let device = Sync::new(replica_owner)
+  let heads : Map[String, Int] = Map::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["second_fixture", "first_fixture"]
+  let ws = "ws_demo"
+  device.configure_workspace(ws, ws, "sync_v1")
+  must(device.replicas.get(ws)).token = "device_fixture"
+  let first = device.make(ws, "", "", "First\r\n")
+  keep_fixture_sync_commit(device, heads)
+  assert(device.workspace_command(ApiCmd::MoveDoc(ws, "untitled.md", "first.md", 8)))
+  keep_fixture_sync_commit(device, heads)
+  let old_key = replica_owner + "/" + reserved_key(ws, "draft/untitled.md")
+  assert(!heads.contains(old_key))
+  // An upgraded device may still hold this tombstone from a previous client.
+  heads.set(old_key, 10116)
+  let second = device.make(ws, "", "", "Second\r\n")
+  keep_fixture_sync_commit(device, heads)
+  assert(first.object_id == "first_fixture" && first.path == "first.md" && first.kept_body == "First\r\n")
+  assert(second.object_id == "second_fixture" && second.path == "untitled.md" && second.kept_body == "Second\r\n")
+  assert(second.pending[0].generation == 1)
+  assert(heads.get(old_key) == Some(10116))
+}
+
+fn keep_fixture_sync_commit(device : Sync, heads : Map[String, Int]) -> Unit {
+  let (id, puts, dels) = workspace_commit_out(device.take_out())
+  for p in puts {
+    let actual = heads.get(p.key).unwrap_or(0)
+    assert(actual == p.seq)
+  }
+  for d in dels {
+    let actual = heads.get(d.key).unwrap_or(0)
+    if actual != d.seq { panic("stale delete for \{d.key}: expected \{d.seq}, found \{actual}") }
+  }
+  let seqs : Array[Int] = []
+  let mut seq = 0
+  for k in heads.keys() {
+    let n = heads.get(k).unwrap_or(0)
+    if n > seq { seq = n }
+  }
+  for p in puts {
+    seq += 1
+    heads.set(p.key, seq)
+    seqs.push(seq)
+  }
+  for d in dels {
+    seq += 1
+    heads.set(d.key, seq)
+  }
+  device.store_said(LocalEvent::Kept(id, seqs))
+}
+
+test "sync new documents wait for UUIDs without writing path keys or losing input" {
+  let device = Sync::new(replica_owner)
+  let heads : Map[String, Int] = Map::new()
+  let ws = "ws_demo"
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let r = must(device.replicas.get(ws))
+  r.token = "device_fixture"
+  r.selected = true
+  let first = device.make(ws, "", "", "")
+  let second = device.make(ws, "", "", "第二页\n")
+  device.edited(first, "第一页\r\n", "")
+  assert(first.path == "untitled.md" && second.path != first.path)
+  assert(first.generation == 1 && first.pending[0].generation == 1)
+  assert(!first.kept() && !second.kept() && first.object_id == "" && second.object_id == "")
+  let mut uuid = 0
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "uuid", _))) => uuid = id
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(id, puts, dels)))) => {
+        assert(dels.length() == 0 && puts.length() == 1 && puts[0].key == replica_owner + "/" + reserved_key(ws, "space"))
+        heads.set(puts[0].key, 1)
+        device.store_said(LocalEvent::Kept(id, [1]))
+      }
+      _ => ()
+    }
+  }
+  assert(uuid > 0 && !first.kept() && !second.kept() && device.unkept())
+  test_host_reply(device, uuid, "uuid", "{\"ok\":true,\"ids\":[\"one_fixture\",\"two_fixture\"]}")
+  keep_fixture_sync_commit(device, heads)
+  assert(first.kept() && first.object_id != "" && first.kept_body == "第一页\r\n")
+  assert(second.kept() && second.object_id != first.object_id && second.kept_body == "第二页\n")
+  assert(first.pending[0].generation == 1 && second.pending[0].generation == 1)
+  assert(!heads.contains(replica_owner + "/" + reserved_key(ws, "draft/" + first.path)))
+  assert(!heads.contains(replica_owner + "/" + reserved_key(ws, "draft/" + second.path)))
+}
+
+test "sync new documents migrate an older persisted draft using its exact revision" {
+  let device = Sync::new(replica_owner)
+  let ws = "ws_demo"
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["migrated_fixture"]
+  device.configure_workspace(ws, ws, "sync_v1")
+  let r = must(device.replicas.get(ws))
+  r.token = "device_fixture"
+  r.selected = true
+  let old = new_entry(1, ws, "untitled.md")
+  old.sync_created = true
+  old.pending_create = true
+  old.local_body = "原稿\r\n"
+  old.seq = 32
+  device.queue_intent(r, old, "doc.create", "")
+  let draft = old.stored(replica_owner)
+  device.book(true, [StoredDoc::{ ..draft, body: "" }], [])
+  let head = must(device.find(ws, old.path))
+  assert(!head.body_present && head.seq == 32)
+  let mut loading = false
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => {
+        assert(key == draft.key && seq == draft.seq)
+        loading = true
+      }
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(id, puts, dels)))) => {
+        assert(dels.length() == 0 && puts.length() == 1 && puts[0].key == replica_owner + "/" + reserved_key(ws, "space"))
+        device.store_said(LocalEvent::Kept(id, [33]))
+      }
+      _ => ()
+    }
+  }
+  assert(loading)
+  device.store_said(LocalEvent::At(draft.key, draft.seq, Some(draft)))
+  let (_, puts, dels) = workspace_commit_out(device.take_out())
+  assert(dels.length() == 1 && dels[0].key == draft.key && dels[0].seq == 32)
+  assert(dels[0].to == replica_owner + "/" + reserved_key(ws, "object/migrated_fixture"))
+  let stored = must(entry_of(replica_owner, 0, puts[0]))
+  assert(stored.object_id == "migrated_fixture" && stored.generation == 1)
+  assert(stored.local_body == "原稿\r\n" && stored.pending[0].text == stored.local_body)
+  assert(stored.pending[0].generation == 1)
+}
+
+test "sync stale receipt cleanup does not block another window's Markdown commit" {
+  let writer = Sync::new(replica_owner)
+  let device = Sync::new(replica_owner)
+  let ws = "ws_demo"
+  let base = SyncCursor::{ epoch: "fixture_epoch", seq: 40L, commit_id: "c40" }
+  let cursor = SyncCursor::{ ..base, seq: 41L, commit_id: "c41" }
+  let batch = SyncBatch::{
+    number: 1L, base, operations: "[]", digest: "", object_id: "", text: "", intent: 0L, consumed: 0L,
+    receipt: Some(cursor), outcome: "committed", kind: "doc.write", op_id: "fixture_op",
+    args: "", result_token: "", reason: "", cancel: false,
+  }
+  for engine in [writer, device] {
+    engine.ready = true
+    engine.online = false
+    engine.unlocked = "fixture-generation"
+    engine.configure_workspace(ws, ws, "sync_v1")
+    let r = must(engine.replicas.get(ws))
+    r.token = "device_fixture"
+    r.seq = 50
+    r.batch_id = 1L
+    r.batch_seq = 51
+    r.frozen = Some(batch)
+    r.cursor = Some(base)
+    engine.apply_remote(r, ReplicaRead::{
+      cursor, members_rev: 1L, members_expanded_rev: 1L, revision: 41L, inventory: None,
+      rows: [], at: 0, receipt: Some(batch), final_page: true,
+    })
+  }
+
+  let space_key = replica_owner + "/" + reserved_key(ws, "space")
+  let batch_key = replica_owner + "/" + reserved_key(ws, "batch/1")
+  let unrelated = new_entry(1, ws, "retired.md")
+  unrelated.object_id = "retired_fixture"
+  unrelated.generation = 1
+  unrelated.seq = 52
+  let other_record = unrelated.stored(replica_owner)
+  let heads : Map[String, Int] = Map::new()
+  heads.set(space_key, 50)
+  heads.set(batch_key, 51)
+  heads.set(other_record.key, 52)
+  // The other window records the same receipt first. The successful delete leaves a tombstone.
+  keep_fixture_sync_commit(writer, heads)
+  let current_space = must(writer.replicas.get(ws)).stored_record(replica_owner)
+  let tombstone = must(heads.get(batch_key))
+  assert(tombstone > 51)
+  device.uuids = ["unpublished_fixture"]
+  let note = device.make(ws, "", "New words", "仍需保存\r\n")
+  device.dels.push(LocalDel::{ key: other_record.key, to: "", seq: other_record.seq })
+
+  let (attempt, puts, dels) = workspace_commit_out(device.take_out())
+  assert(puts.length() == 2 && dels.length() == 2)
+  assert(puts[0].key == space_key && puts[0].seq == 50)
+  assert(dels[0].key == batch_key && dels[0].seq == 51)
+  assert(dels[1].key == other_record.key && dels[1].seq == heads.get(other_record.key).unwrap_or(0))
+  let clash = must_json("{\"ok\":false,\"clash\":[" +
+    "{\"key\":\{q(space_key)},\"seq\":\{current_space.seq},\"body\":\{q(current_space.body)}}," +
+    "{\"key\":\{q(batch_key)},\"seq\":\{tombstone},\"head\":\"\",\"body\":\"\",\"dirty\":false,\"updated\":0}]}")
+  device.store_said(must(decode_store(LocalCmd::Commit(attempt, puts, dels), clash)))
+  assert(!note.kept())
+  // The fixed view omits the tombstone, as the three stores do.
+  for _ in 0..<2 {
+    let mut rereading = false
+    for out in device.take_out() {
+      match out {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::ReadWorkspace(_, requested)))) => rereading = requested == ws
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::Commit(_, _, _)))) => panic("retried before loading the local workspace")
+        _ => ()
+      }
+    }
+    assert(rereading)
+    device.store_said(LocalEvent::WorkspaceBook(replica_owner, ws, true, [current_space, other_record]))
+  }
+  assert(!note.kept())
+  keep_fixture_sync_commit(device, heads)
+  assert(note.kept() && note.kept_body == "仍需保存\r\n")
+  assert(heads.get(batch_key) == Some(tombstone))
+  assert(heads.get(other_record.key).unwrap_or(0) > other_record.seq)
+  assert(must(device.replicas.get(ws)).consumed == batch.number)
+}

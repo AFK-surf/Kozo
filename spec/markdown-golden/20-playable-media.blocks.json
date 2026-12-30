@@ -1,0 +1,29 @@
+{
+  "frontmatter": null,
+  "blocks": [
+    {
+      "type": "video",
+      "alt": "声音",
+      "src": "https://example.com/voice.MP3?rev=2#t=1",
+      "raw": "![声音](https://example.com/voice.MP3?rev=2#t=1)\n\n"
+    },
+    {
+      "type": "video",
+      "alt": "采访",
+      "src": "https://example.com/recording.m4a#t=4",
+      "raw": "![采访](https://example.com/recording.m4a#t=4)\n\n"
+    },
+    {
+      "type": "video",
+      "alt": "片段",
+      "src": "https://example.com/shot.mov?download=clip",
+      "raw": "![片段](https://example.com/shot.mov?download=clip)\n\n"
+    },
+    {
+      "type": "image",
+      "alt": "封面",
+      "src": "https://example.com/cover.png?name=voice.mp3",
+      "raw": "![封面](https://example.com/cover.png?name=voice.mp3)\n"
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import kozo/doc/service
 import kozo/events/hubs
 import kozo/events/relay.{type Relay}
 import kozo/index/index
+import kozo/maintenance/backup
 import kozo/storage/port.{type Storage}
 import kozo/store/control
 
@@ -40,6 +41,7 @@ pub fn build(
   start_redis: fn(control.Control) -> Result(Option(Redis), String),
   say: fn(String) -> Nil,
 ) -> Result(Services, String) {
+  use _ <- result.try(backup.ensure_ready(storage))
   service.set_max_doc_bytes(cfg.max_doc_bytes)
   let c = control.new(storage)
   use keys <- result.try(

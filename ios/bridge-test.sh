@@ -8,7 +8,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUT="$(mktemp -d "${TMPDIR:-/tmp}/kozo-ios-bridge.XXXXXX")"
 trap 'rm -rf "$OUT"' EXIT
+for src in "$HERE"/vendor/minizip/*.c; do
+  xcrun clang -O1 -mmacosx-version-min=13.0 -DNOUNCRYPT -DNOCRYPT -c "$src" -o "$OUT/$(basename "$src" .c).o"
+done
 xcrun clang -fobjc-arc -O1 -Wall -Wextra -Wno-unused-parameter -Werror -mmacosx-version-min=13.0 \
   -I"$HERE/core" "$HERE"/core/*.m "$HERE/tests/KozoBridgeTests.m" \
-  -framework Foundation -framework Security -o "$OUT/kozo-bridge-test"
+  "$OUT"/*.o -framework Foundation -framework Security -lsqlite3 -lz -o "$OUT/kozo-bridge-test"
 "$OUT/kozo-bridge-test"

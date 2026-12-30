@@ -65,6 +65,14 @@ fn breakable(bad: fn(String) -> Bool) -> #(Tree, Storage) {
       delete: fn(p) {
         bool.guard(on(p), Error(IoError("no answer")), fn() { s.delete(p) })
       },
+      read_head: fn(p) {
+        bool.guard(on(p), Error(IoError("no answer")), fn() { s.read_head(p) })
+      },
+      publish: fn(p, expected, bytes) {
+        bool.guard(on(p), Error(IoError("no answer")), fn() {
+          s.publish(p, expected, bytes)
+        })
+      },
     ),
   )
 }
@@ -259,8 +267,11 @@ pub fn valid_credentials_are_never_refused_test() {
   assert ask(Get, me, "cookie", access).status == 200
   assert ask(Post, "/auth/logout", "cookie", refresh).status == 200
   assert ask(Post, "/auth/refresh", "cookie", refresh).status == 401
+  assert ask(Get, me, "cookie", access).status == 401
   let assert Ok([_]) = workspace.list_mine(ctx)
-  assert ask(Delete, "/api/v1/tokens/" <> token.token.id, "cookie", access).status
+  let signed_in = support.sign_in(services, 1, "lin")
+  let new_access = session.access_cookie <> "=" <> signed_in.access
+  assert ask(Delete, "/api/v1/tokens/" <> token.token.id, "cookie", new_access).status
     == 200
   assert ask(Get, me, "authorization", bearer).status == 401
 }
@@ -287,20 +298,20 @@ pub fn shares_outlive_a_storage_in_trouble_test() {
       if_none_match: None,
     ).status
   }
-  let assert Ok(made) = share.create(shares, ws, "ws1", "plan.md", "u")
+  let assert Ok(made) = share.create(shares, ws, "ws_1", "plan.md", "u")
   trouble(tree, True)
   assert open(made.token) == 503
-  let assert Error(share.Store(_)) = share.of_workspace(shares, "ws1")
-  let assert Error(share.Store(_)) = share.revoke(shares, "ws1", made.token)
+  let assert Error(share.Store(_)) = share.of_workspace(shares, "ws_1")
+  let assert Error(share.Store(_)) = share.revoke(shares, "ws_1", made.token)
   let assert Error(share.Store(_)) =
-    share.create(shares, ws, "ws1", "plan.md", "u")
+    share.create(shares, ws, "ws_1", "plan.md", "u")
   let assert Error(_) =
-    share.follow_moves(shares, "ws1")([#("plan.md", "b.md")])
+    share.follow_moves(shares, "ws_1")([#("plan.md", "b.md")])
   trouble(tree, False)
   assert open(made.token) == 200
   // Shared again it is the same share: none was made on the way.
-  assert share.create(shares, ws, "ws1", "plan.md", "u") == Ok(made)
-  assert share.of_workspace(shares, "ws1") == Ok([made])
+  assert share.create(shares, ws, "ws_1", "plan.md", "u") == Ok(made)
+  assert share.of_workspace(shares, "ws_1") == Ok([made])
 }
 
 pub fn a_share_half_changed_is_mended_test() {
@@ -310,18 +321,18 @@ pub fn a_share_half_changed_is_mended_test() {
   let shares = share_store.shares(c)
   let #(files, ws) = docs(fn(_) { False })
   mem_storage.plant(files, "plan.md", "# Plan\n")
-  let assert Ok(made) = share.create(shares, ws, "ws1", "plan.md", "u")
+  let assert Ok(made) = share.create(shares, ws, "ws_1", "plan.md", "u")
   // The link is gone and still listed: it can be revoked again.
   let assert Ok(_) = control.remove(c, model.share_path(made.token))
-  assert share.revoke(shares, "ws1", made.token) == Ok(Nil)
-  assert share.of_workspace(shares, "ws1") == Ok([])
+  assert share.revoke(shares, "ws_1", made.token) == Ok(Nil)
+  assert share.of_workspace(shares, "ws_1") == Ok([])
   // Shared again, one that is listed without its link gives way to a new one.
-  let assert Ok(made) = share.create(shares, ws, "ws1", "plan.md", "u")
+  let assert Ok(made) = share.create(shares, ws, "ws_1", "plan.md", "u")
   let assert Ok(_) = control.remove(c, model.share_path(made.token))
-  let assert Ok(new) = share.create(shares, ws, "ws1", "plan.md", "u")
+  let assert Ok(new) = share.create(shares, ws, "ws_1", "plan.md", "u")
   assert new.token != made.token
   assert shares.get(made.token) == Error(share.NotFound)
-  assert share.of_workspace(shares, "ws1") == Ok([new])
+  assert share.of_workspace(shares, "ws_1") == Ok([new])
 }
 
 /// Another replica wrote the list as it was before the revocation: nothing
@@ -333,19 +344,19 @@ pub fn a_revoked_share_back_in_the_list_stays_revoked_test() {
   let #(files, ws) = docs(fn(_) { False })
   mem_storage.plant(files, "plan.md", "# Plan\n")
   mem_storage.plant(files, "other.md", "# Other\n")
-  let assert Ok(old) = share.create(shares, ws, "ws1", "plan.md", "u")
-  let assert Ok(kept) = share.create(shares, ws, "ws1", "other.md", "u")
-  let list = model.workspace_shares_path("ws1")
+  let assert Ok(old) = share.create(shares, ws, "ws_1", "plan.md", "u")
+  let assert Ok(kept) = share.create(shares, ws, "ws_1", "other.md", "u")
+  let list = model.workspace_shares_path("ws_1")
   let assert Ok(before) = storage.read_all(list)
-  assert share.revoke(shares, "ws1", old.token) == Ok(Nil)
+  assert share.revoke(shares, "ws_1", old.token) == Ok(Nil)
   let assert Ok(_) = storage.write_atomic(list, before)
-  assert share.follow_moves(shares, "ws1")([
+  assert share.follow_moves(shares, "ws_1")([
       #("plan.md", "a/plan.md"),
       #("other.md", "a/other.md"),
     ])
     == Ok(Nil)
   assert shares.get(old.token) == Error(share.NotFound)
-  assert share.of_workspace(shares, "ws1")
+  assert share.of_workspace(shares, "ws_1")
     == Ok([model.Share(..kept, path: "a/other.md")])
 }
 
@@ -356,34 +367,37 @@ pub fn a_move_never_brings_a_revoked_share_back_test() {
   let #(files, ws) = docs(fn(_) { False })
   mem_storage.plant(files, "plan.md", "# Plan\n")
   let assert Ok(made) =
-    share.create(share_store.shares(c), ws, "ws1", "plan.md", "u")
-  // The move has read the list and is about to write the link.
+    share.create(share_store.shares(c), ws, "ws_1", "plan.md", "u")
+  // The move has read the list and is about to publish it.
   let slow =
     share_store.shares(control.new(
-      port.Storage(..storage, write_atomic: fn(p, b) {
-        case p == model.share_path(made.token) {
+      port.Storage(..storage, publish: fn(p, expected, b) {
+        case p == model.workspace_shares_path("ws_1") {
           True -> {
-            process.send(paused, Nil)
-            process.sleep(100)
+            let resume = process.new_subject()
+            process.send(paused, resume)
+            let assert Ok(_) = process.receive(resume, 1000)
+            Nil
           }
           False -> Nil
         }
-        storage.write_atomic(p, b)
+        storage.publish(p, expected, b)
       }),
     ))
   let moved = process.new_subject()
   process.spawn(fn() {
     process.send(
       moved,
-      share.follow_moves(slow, "ws1")([#("plan.md", "other.md")]),
+      share.follow_moves(slow, "ws_1")([#("plan.md", "other.md")]),
     )
   })
-  let assert Ok(_) = process.receive(paused, 1000)
+  let assert Ok(resume) = process.receive(paused, 1000)
   let shares = share_store.shares(c)
-  assert share.revoke(shares, "ws1", made.token) == Ok(Nil)
+  assert share.revoke(shares, "ws_1", made.token) == Ok(Nil)
+  process.send(resume, Nil)
   assert process.receive(moved, 1000) == Ok(Ok(Nil))
   assert shares.get(made.token) == Error(share.NotFound)
-  assert share.of_workspace(shares, "ws1") == Ok([])
+  assert share.of_workspace(shares, "ws_1") == Ok([])
 }
 
 pub fn a_file_is_not_missing_because_the_storage_is_test() {
@@ -407,10 +421,14 @@ pub fn replicas_that_start_together_use_one_key_test() {
     process.spawn(fn() {
       // Each finds no key before any of them has written one.
       let slow =
-        port.Storage(..storage, write_atomic: fn(p, b) {
-          process.sleep(int.random(200))
-          storage.write_atomic(p, b)
-        })
+        port.Storage(
+          ..storage,
+          publication: port.PublicationUnsupported,
+          write_atomic: fn(p, b) {
+            process.sleep(int.random(200))
+            storage.write_atomic(p, b)
+          },
+        )
       let c = control.new(slow)
       let assert Ok(_) = signing.settle(c)
       let assert Ok(ring) = signing.load_or_create(c)
@@ -426,35 +444,36 @@ pub fn replicas_that_start_together_use_one_key_test() {
 
 pub fn a_replica_that_finds_a_new_key_waits_for_the_last_one_test() {
   let #(_, storage) = mem_storage.new()
+  let #(_, peer_storage) = mem_storage.new()
+  let peer =
+    port.Storage(..peer_storage, publication: port.PublicationUnsupported)
+  let assert Ok(last) = signing.load_or_create(control.new(peer))
+  let assert Ok(late_write) = peer.read_all(signing.key_path)
+  let checked = process.new_subject()
   let dated =
-    port.Storage(..storage, stat: fn(p) {
-      use s <- result.map(storage.stat(p))
-      port.Stat(..s, mtime_ms: id.now_ms())
-    })
+    port.Storage(
+      ..storage,
+      publication: port.PublicationUnsupported,
+      stat: fn(p) {
+        use s <- result.map(storage.stat(p))
+        process.send(checked, Nil)
+        port.Stat(..s, mtime_ms: id.now_ms())
+      },
+    )
+  let c = control.new(dated)
+  let assert Ok(first) = signing.load_or_create(c)
+  assert signing.kid(first) != signing.kid(last)
   let keys = process.new_subject()
-  let start = fn(files) {
-    process.spawn(fn() {
-      let c = control.new(files)
-      let assert Ok(_) = signing.settle(c)
-      let assert Ok(ring) = signing.load_or_create(c)
-      process.send(keys, signing.kid(ring))
-    })
-  }
-  // It finds no key, and has written its own only when the others are there.
-  start(
-    port.Storage(..dated, write_atomic: fn(p, b) {
-      process.sleep(600)
-      storage.write_atomic(p, b)
-    }),
-  )
-  process.sleep(100)
-  start(dated)
-  process.sleep(200)
-  start(dated)
-  let assert Ok(a) = process.receive(keys, 5000)
-  let assert Ok(b) = process.receive(keys, 5000)
-  let assert Ok(c) = process.receive(keys, 5000)
-  assert a == b && b == c
+  process.spawn(fn() {
+    let assert Ok(Nil) = signing.settle(c)
+    let assert Ok(ring) = signing.load_or_create(c)
+    process.send(keys, signing.kid(ring))
+  })
+  let assert Ok(Nil) = process.receive(checked, 1000)
+  assert process.receive(keys, 200) == Error(Nil)
+  // Complete the other replica's legacy PUT after the first key was seen.
+  let assert Ok(Nil) = storage.write_atomic(signing.key_path, late_write)
+  assert process.receive(keys, 5000) == Ok(signing.kid(last))
 }
 
 pub fn a_provider_that_hangs_up_is_an_error_test() {

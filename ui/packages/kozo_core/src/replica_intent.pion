@@ -1,0 +1,178 @@
+import "json"
+
+///| One user intent. The field versions and audience are those visible when it was entered.
+struct SyncIntent {
+  number : Int64
+  mut awaiting_confirmation : Bool
+  mut issued : Bool
+  mut operation_id : String
+  mut revision : Int64
+  mut cursor : Option[SyncCursor]
+  kind : String
+  generation : Int
+  parent : String
+  parent_generation : Int
+  name : String
+  members_rev : Int64
+  share_rev : Int64
+  mut location_rev : Int64
+  mut content_rev : Int64
+  mut tree_rev : Int64
+  mut text : String
+  args : String
+}
+
+fn SyncIntent::encode(self : SyncIntent, local~ : Option[String] = None) -> String {
+  "{\"number\":\{self.number},\"kind\":\{q(self.kind)},\"generation\":\{self.generation},\"parent\":\{q(self.parent)}," +
+  "\"parent_generation\":\{self.parent_generation},\"name\":\{q(self.name)},\"members_rev\":\{self.members_rev}," +
+  "\"share_rev\":\{self.share_rev},\"location_rev\":\{self.location_rev},\"content_rev\":\{self.content_rev}," +
+  "\"tree_rev\":\{self.tree_rev},\"text\":\{encode_stored_text(self.text, local)},\"args\":\{q(self.args)}," +
+  "\"confirm\":\{self.awaiting_confirmation},\"issued\":\{self.issued},\"operation_id\":\{q(self.operation_id)}," +
+  "\"revision\":\{self.revision},\"cursor\":\{cursor_json(self.cursor)}}"
+}
+
+fn intent_of(v : json::Json, local~ : Option[String] = None) -> Option[SyncIntent] {
+  let number = n64(v, "number")
+  let kind = s(v, "kind")
+  if number < 1L || kind == "" || v.get_str("args") is None {
+    return None
+  }
+  let text = match decode_stored_text(v.get("text"), local) { Some(value) => value; None => return None }
+  Some(SyncIntent::{
+    number, kind, awaiting_confirmation: b(v, "confirm"), issued: b(v, "issued"), operation_id: s(v, "operation_id"),
+    revision: n64(v, "revision"), cursor: optional_cursor(v, "cursor"), generation: n(v, "generation"), parent: s(v, "parent"), parent_generation: n(v, "parent_generation"),
+    name: s(v, "name"), members_rev: n64(v, "members_rev"), share_rev: n64(v, "share_rev"),
+    location_rev: n64(v, "location_rev"), content_rev: n64(v, "content_rev"), tree_rev: n64(v, "tree_rev"),
+    text, args: s(v, "args"),
+  })
+}
+
+fn Sync::queue_intent(self : Sync, r : WorkspaceReplica, e : Entry, kind : String, args : String, confirm~ : Bool = false) -> Unit {
+  let parent_generation = match self.find_object(e.ws, e.parent_id) {
+    Some(parent) => parent.generation
+    None => if e.parent_id == "" { 0 } else { -1 }
+  }
+  e.next_intent += 1L
+  let intent = SyncIntent::{
+    number: e.next_intent, kind, awaiting_confirmation: confirm, issued: false, operation_id: "", revision: r.revision,
+    cursor: r.cursor, generation: e.generation, parent: e.parent_id, parent_generation, name: base_of(e.path),
+    members_rev: r.members_rev, share_rev: e.share_rev, location_rev: e.location_rev, content_rev: e.content_rev,
+    tree_rev: e.tree_rev, text: e.local_body, args,
+  }
+  e.pending.push(intent)
+  e.dirty = true
+}
+
+fn Sync::queue_text(self : Sync, r : WorkspaceReplica, e : Entry) -> Unit {
+  let len = e.pending.length()
+  if len > 0 {
+    let prev = e.pending[len - 1]
+    let issued = match r.frozen {
+      Some(batch) => batch.object_id == e.object_id && batch.intent == prev.number
+      None => r.flight == -1 && len == 1
+    }
+    if !issued && (prev.kind == "doc.write" || prev.kind == "doc.create") &&
+    prev.members_rev == r.members_rev && prev.share_rev == e.share_rev {
+      arr_remove(e.pending, len - 1)
+      self.queue_intent(r, e, prev.kind, prev.args)
+      return
+    }
+  }
+  self.queue_intent(r, e, if e.pending_create && len == 0 { "doc.create" } else { "doc.write" }, "")
+}
+
+fn Sync::settle_intent(self : Sync, r : WorkspaceReplica, e : Entry, batch : SyncBatch) -> Unit {
+  ignore(self)
+  ignore(r)
+  if e.pending.length() > 0 && e.pending[0].number == batch.intent {
+    arr_remove(e.pending, 0)
+  }
+  e.dirty = e.pending_create || e.pending.length() > 0 || (!e.trashed && e.local_body != e.base_body)
+}
+
+fn Sync::advance_own_preconditions(
+  self : Sync, r : WorkspaceReplica, entry : Entry, old_location : Int64, old_content : Int64, old_tree : Int64,
+) -> Unit {
+  ignore(self)
+  for intent in entry.pending {
+    if intent.generation != entry.generation ||
+    !audience_allows(intent.members_rev, r.members_rev, r.members_expanded_rev) ||
+    !audience_allows(intent.share_rev, entry.share_rev, entry.share_expanded_rev) { continue }
+    if intent.location_rev == old_location && (intent.kind == "move" || intent.kind == "delete") {
+      intent.location_rev = entry.location_rev
+    }
+    if intent.content_rev == old_content && (intent.kind == "doc.write" || intent.kind == "delete") {
+      intent.content_rev = entry.content_rev
+    }
+    if intent.tree_rev == old_tree && intent.kind == "delete" {
+      intent.tree_rev = entry.tree_rev
+    }
+  }
+}
+
+fn Sync::has_intent(self : Sync, e : Entry, kind : String) -> Bool {
+  ignore(self)
+  for op in e.pending {
+    if op.kind == kind { return true }
+  }
+  false
+}
+
+fn rebase_text_intents(entry : Entry, row : RemoteObject, remote : String) -> Bool {
+  if row.content_rev == entry.content_rev { return true }
+  let rebased : Array[(SyncIntent, String)] = []
+  for intent in entry.pending {
+    if intent.kind != "doc.write" || intent.content_rev != entry.content_rev || intent.generation != entry.generation { continue }
+    match merge3(entry.base_body, intent.text, remote) {
+      Merge3::Clean(text) => rebased.push((intent, text))
+      Merge3::Conflict(_, _) => return false
+    }
+  }
+  for pair in rebased {
+    let (intent, text) = pair
+    intent.content_rev = row.content_rev
+    intent.text = text
+  }
+  true
+}
+
+fn Sync::rebuild_projection(self : Sync, ws : String) -> Unit {
+  for key in self.stable_paths.keys() {
+    let (owner_ws, _) = split_inner(key)
+    if owner_ws == ws { self.stable_paths.remove(key) }
+  }
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws && (e.object_id != "" || e.sync_created) && !e.object_id.contains(":") && !e.conflict && !e.trashed =>
+      match self.project_path(e, []) {
+        Some(path) => {
+          let from = e.path
+          e.path = path
+          self.index_local(e, from)
+          if from != path && e.open { self.out.push(SyncOut::Renamed(e, from, path)) }
+        }
+        None => ()
+      }
+      _ => ()
+    }
+  }
+}
+
+fn Sync::project_path(self : Sync, entry : Entry, parents : Array[String]) -> Option[String] {
+  if entry.trashed || parents.contains(entry.object_id) { return None }
+  if entry.parent_id == "" { return Some(entry.path) }
+  match self.find_object(entry.ws, entry.parent_id) {
+    Some(folder) if folder.entry_kind == "folder" => {
+      let next = parents.copy()
+      next.push(entry.object_id)
+      match self.project_path(folder, next) {
+        Some(path) => Some(in_folder(path, base_of(entry.path)))
+        None => None
+      }
+    }
+    // A snapshot can arrive in pages before the parent. The child's committed
+    // display path is usable, and the parent link is never retargeted.
+    None => Some(entry.path)
+    _ => None
+  }
+}

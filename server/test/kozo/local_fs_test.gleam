@@ -11,8 +11,13 @@ import kozo/storage/port.{
 import kozo/support
 import simplifile
 
+@external(erlang, "kozo_localfs_ffi", "open_root")
+fn real_root(path: String) -> Result(String, port.StorageError)
+
 fn fresh() -> #(String, port.Storage) {
-  let base = support.tmp_dir()
+  // macOS temp paths can start at /var, a symlink to /private/var.
+  // Use the jailed root's canonical spelling for absolute-link fixtures.
+  let assert Ok(base) = real_root(support.tmp_dir())
   let root = base <> "/ws/w1"
   let assert Ok(s) = local_fs.open(root)
   #(base, s)
@@ -116,6 +121,36 @@ pub fn symlinks_inside_the_jail_are_followed_test() {
   assert s.read_all("real/a.md") == Ok(<<"via link">>)
 }
 
+pub fn private_paths_reject_aliases_at_every_level_test() {
+  let #(base, s) = fresh()
+  let root = base <> "/ws/w1"
+  let active = "workspaces/w1/.kozo/sync/active"
+  let retired = "workspaces/w1/.kozo/sync/retired"
+  let assert Ok(Nil) = s.mkdir_p(active)
+  let assert Ok(Nil) = s.write_atomic(active <> "/payload", <<"keep">>)
+  support.symlink("active", root <> "/" <> retired)
+  support.symlink("w1", root <> "/workspaces/alias")
+  support.symlink(active, root <> "/user-alias")
+
+  let retired_payload = retired <> "/payload"
+  let assert Error(InvalidPath(_)) = s.list(retired)
+  let assert Error(InvalidPath(_)) = s.stat(retired_payload)
+  let assert Error(InvalidPath(_)) = s.read_all(retired_payload)
+  let assert Error(InvalidPath(_)) =
+    s.write_atomic(retired_payload, <<"replace">>)
+  let assert Error(InvalidPath(_)) = s.delete(retired_payload)
+  let assert Error(InvalidPath(_)) = s.open_temp_write(retired)
+  let assert Error(InvalidPath(_)) = s.read_head(retired_payload)
+  let assert Error(InvalidPath(_)) =
+    s.publish(retired <> "/new", port.Absent, <<"replace">>)
+  let assert Error(InvalidPath(_)) = s.mkdir_p(retired <> "/new")
+  let assert Error(InvalidPath(_)) =
+    s.stat("workspaces/alias/.kozo/sync/active")
+  let assert Error(InvalidPath(_)) = s.read_all("user-alias/payload")
+  assert s.read_all(active <> "/payload") == Ok(<<"keep">>)
+  assert s.stat(active <> "/new") == Error(NotFound)
+}
+
 pub fn delete_and_mkdir_test() {
   let #(_, s) = fresh()
   let assert Ok(Nil) = s.mkdir_p("a/b/c")
@@ -196,4 +231,87 @@ pub fn scoped_storage_test() {
       as prefix
   })
   let _ = base
+}
+
+@external(erlang, "kozo_storage_test_ffi", "prepare")
+fn prepare_publication() -> Nil
+
+@external(erlang, "kozo_storage_test_ffi", "race")
+fn race(root: String) -> #(String, String)
+
+pub fn conditional_head_competes_across_os_processes_test() {
+  prepare_publication()
+  let #(base, s) = fresh()
+  let assert Ok(Nil) = s.publish("head", port.Absent, <<"initial">>)
+  let assert Ok(initial) = s.read_head("head")
+  let outcome = race(base <> "/ws/w1")
+  let assert Ok(winner) = s.read_head("head")
+  let expected = case outcome {
+    #("won", "lost") -> <<"candidate-a">>
+    #("lost", "won") -> <<"candidate-b">>
+    _ -> panic as "a single contender should win"
+  }
+  assert winner.bytes == expected
+  // The losing process cannot make progress using the original version.
+  assert s.publish("head", port.Matching(initial.version), <<"retry">>)
+    == Error(port.PreconditionFailed)
+}
+
+@external(erlang, "kozo_storage_test_ffi", "abandon")
+fn abandon(root: String) -> Nil
+
+pub fn publisher_recovers_after_lock_holder_exits_test() {
+  prepare_publication()
+  let #(base, s) = fresh()
+  abandon(base <> "/ws/w1")
+  assert s.read_head("head") == Error(NotFound)
+  let assert Ok(Nil) = s.publish("head", port.Absent, <<"after restart">>)
+  let assert Ok(record) = s.read_head("head")
+  assert record.bytes == <<"after restart">>
+}
+
+pub fn conditional_reader_finishes_interrupted_rename_test() {
+  prepare_publication()
+  let #(base, s) = fresh()
+  let root = base <> "/ws/w1"
+  let assert Ok(Nil) = s.publish("head", port.Absent, <<"previous">>)
+  // Model the two possible visible states when the writer exits before
+  // confirming the directory sync.
+  support.write_bytes(root <> "/.kozo-publish-pending", <<>>)
+  support.write_bytes(root <> "/.kozo-publish-next", <<"candidate">>)
+  let assert Ok(before) = s.read_head("head")
+  assert before.bytes == <<"previous">>
+  let assert Ok(["head"]) = simplifile.read_directory(root)
+
+  support.write_bytes(root <> "/.kozo-publish-pending", <<>>)
+  support.write_bytes(root <> "/head", <<"published">>)
+  let assert Ok(after_rename) = s.read_head("head")
+  assert after_rename.bytes == <<"published">>
+  let assert Ok(["head"]) = simplifile.read_directory(root)
+  assert s.publish("head", port.Matching(before.version), <<"obsolete">>)
+    == Error(port.PreconditionFailed)
+}
+
+pub fn publication_probe_leaves_workspace_untouched_test() {
+  prepare_publication()
+  let #(_, s) = fresh()
+  let assert Ok(Nil) = port.verify_publication(s, ".kozo/probes/fresh")
+  assert s.read_head(".kozo/probes/fresh/record") == Error(NotFound)
+  let scoped = port.scoped(s, ".kozo")
+  let assert Error(InvalidPath(_)) = scoped.publish("", port.Absent, <<"x">>)
+  let assert Error(InvalidPath(_)) = scoped.read_head("../head")
+}
+
+pub fn listing_rejects_broken_links_and_ancestor_cycles_test() {
+  let #(base, s) = fresh()
+  let root = base <> "/ws/w1"
+  let assert Ok(Nil) = s.mkdir_p("a")
+  let assert Ok(Nil) = s.mkdir_p("b")
+  support.symlink("../b", root <> "/a/link")
+  support.symlink("../a", root <> "/b/link")
+  let assert Ok([Entry("a/link", True, 0, _)]) = s.list("a")
+  let assert Error(InvalidPath(_)) = s.list("a/link")
+
+  support.symlink("missing", root <> "/broken")
+  let assert Error(IoError(_)) = s.list("")
 }

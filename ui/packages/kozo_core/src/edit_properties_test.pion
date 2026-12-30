@@ -1,0 +1,76 @@
+test "document properties preserve BOM CRLF untouched fields and original body bytes" {
+  let old = "\u{feff}---\r\n# comment\r\nid: old-id\r\ntitle: Old\r\nfont: sans\r\ncustom:   keep  \r\ntags:\r\n  - one\r\n  # keep this comment\r\n- two\r\n---\r\n\r\n"
+  let body = "# Heading\r\n\r\n[unknown]: exact  \r\n\r\nLast line without newline"
+  let doc = EditDoc::open(old + body)
+  let blocks = doc.blocks_version
+  let version = doc.version
+  assert(doc.title() == "Old")
+  assert(doc.set_properties(Some(" Chapter: \"Two\" "), None) is Ok(_))
+  let titled = old.replace("title: Old", "title: \"Chapter: \"Two\"\"")
+  assert(doc.to_markdown() == titled + body)
+  assert(doc.title() == "Chapter: \"Two\"")
+  assert(doc.blocks_version == blocks && doc.version == version + 1 && doc.dirty())
+
+  assert(doc.set_properties(None, Some([])) is Ok(_))
+  let cleared = titled.replace("tags:\r\n  - one\r\n  # keep this comment\r\n- two", "tags: []\r\n  # keep this comment")
+  assert(doc.to_markdown() == cleared + body)
+  doc.set_font(FontPreset::Mono)
+  let final = cleared.replace("font: sans", "font: mono") + body
+  assert(doc.to_markdown() == final)
+  let reopened = EditDoc::open(final)
+  assert(reopened.title() == "Chapter: \"Two\"")
+  assert(reopened.font() == Some(FontPreset::Mono))
+  assert(reopened.frontmatter is Some(f) && f.id == Some("old-id") && f.tags.length() == 0)
+}
+
+test "document properties replace multiline flow tags and quote server scalars" {
+  let old = "---\ntitle: Keep\ntags: [\n  previous,\n  other\n]\naliases:\n  - keep verbatim\n---\n\nBody\n"
+  let doc = EditDoc::open(old)
+  let tags = ["日记", "\u{3000}two words  ", "plan: later", "true", "'saved", "x #note"]
+  assert(doc.set_properties(None, Some(tags)) is Ok(_))
+  let expected = "---\ntitle: Keep\ntags: [日记, two words, \"plan: later\", \"true\", \"'saved\", \"x #note\"]\naliases:\n  - keep verbatim\n---\n\nBody\n"
+  assert(doc.to_markdown() == expected)
+  let reopened = EditDoc::open(expected)
+  assert(reopened.frontmatter is Some(f) &&
+    f.tags == ["日记", "two words", "plan: later", "true", "'saved", "x #note"])
+}
+
+test "document properties preserve mixed line endings around a replaced legacy tag list" {
+  let prefix = "\u{feff}---\r\ntitle:  Original\ncustom:   Keep  \r\n\r\n"
+  let body = "\r\n# Body\n\r\nLast line  "
+  let tail = "# top-level comment\r\nowner: \"A:B\" \n---\r\n" + body
+  let doc = EditDoc::open(prefix + "tags:\n  - first\r\n  # old list comment\n\n- second\r\n" + tail)
+  assert(doc.set_properties(None, Some(["replacement"])) is Ok(_))
+  let expected = prefix + "tags: [replacement]\n  # old list comment\n\n" + tail
+  assert(doc.to_markdown() == expected)
+  doc.set_font(FontPreset::Serif)
+  assert(doc.to_markdown() == expected.replace("owner: \"A:B\" \n---\r\n", "owner: \"A:B\" \nfont: serif\r\n---\r\n"))
+}
+
+test "document properties validate atomically and leave omitted fields untouched" {
+  let old = "---\ntitle: Old\nfont: serif\ntags: [kept]\n---\n\nBody\n"
+  let doc = EditDoc::open(old)
+  let version = doc.version
+  assert(doc.set_properties(None, None) is Ok(_))
+  assert(doc.set_properties(Some("one\r\ntwo"), Some([])) is Err(_))
+  assert(doc.set_properties(Some("one\u{2028}two"), None) is Err(_))
+  for tag in ["  ", "\u{3000}\u{00a0}", "a,b", "a[", "a]", "a{", "a}", "a\"b", "a\rb", "a\nb", "a\u{2029}b"] {
+    assert(doc.set_properties(Some("Ignored title"), Some(["valid", tag])) is Err(_))
+  }
+  assert(doc.to_markdown() == old && doc.version == version && !doc.dirty())
+}
+
+test "document properties create frontmatter after a plain BOM and keep it across transfers" {
+  let body = "# Text\r\n\r\nKeep trailing spaces  \r\n"
+  let with_bom = EditDoc::open("\u{feff}" + body)
+  let empty = EditDoc::open("")
+  assert(with_bom.set_properties(Some("true"), Some(["中文"])) is Ok(_))
+  let with_head = "\u{feff}---\r\ntitle: \"true\"\r\ntags: [中文]\r\n---\r\n\r\n" + body
+  assert(with_bom.to_markdown() == with_head)
+  empty.swap_with(with_bom)
+  assert(empty.to_markdown() == with_head && with_bom.to_markdown() == "")
+  with_bom.take_from(empty)
+  assert(with_bom.to_markdown() == with_head && empty.to_markdown() == "")
+  empty.set_font(FontPreset::Sans)
+  assert(empty.to_markdown() == "---\nfont: sans\n---\n")
+}

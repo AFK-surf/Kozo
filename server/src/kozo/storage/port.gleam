@@ -1,12 +1,12 @@
-//// The 9-primitive storage interface (AGENTS.md §1.3).  All workspace I/O
-//// goes through a `Storage`, implemented by `kozo/storage/local_fs`,
-//// `kozo/storage/otp_ssh` and `kozo/storage/s3`.  This interface is frozen.
+//// Workspace file I/O and conditional record publication through one storage.
 ////
 //// Paths are relative to the workspace root, `/`-separated, without `..`,
 //// empty or `.` segments, NUL bytes or a leading `/` (`InvalidPath`
 //// otherwise).  `""` names the root itself (for `list`, `stat`, `mkdir_p`).
 
+import gleam/erlang/process
 import gleam/list
+import gleam/result
 import gleam/string
 
 pub type Entry {
@@ -31,6 +31,38 @@ pub type StorageError {
   ConnectionFailed(String)
   HostKeyMismatch(expected: String, actual: String)
   IoError(String)
+  UnsupportedPublication
+  PreconditionFailed
+  OutcomeUnknown(String)
+}
+
+pub type Publication {
+  ConditionalHead
+  AppendOnly
+  PublicationUnsupported
+}
+
+/// A backend token obtained with the record's bytes, valid for the same path.
+pub opaque type Version {
+  Version(String)
+}
+
+pub fn version(token: String) -> Version {
+  Version(token)
+}
+
+pub fn version_token(version: Version) -> String {
+  let Version(token) = version
+  token
+}
+
+pub type Versioned {
+  Versioned(bytes: BitArray, version: Version)
+}
+
+pub type Expected {
+  Absent
+  Matching(Version)
 }
 
 /// A file being written piece by piece (`open_temp_write`), invisible until
@@ -74,6 +106,17 @@ pub type Storage {
     /// is created if missing), e.g. to hash an upload while it arrives and
     /// `commit` it to its content address.
     open_temp_write: fn(String) -> Result(WriteHandle, StorageError),
+    /// The deployment's supported publication format for a new workspace.
+    publication: Publication,
+    /// Read both the bytes and the version of a single publication record.
+    read_head: fn(String) -> Result(Versioned, StorageError),
+    /// Succeed only if the given condition still holds. Publication paths
+    /// must be written exclusively through this operation. Record bytes must
+    /// identify a unique version on every update to prevent stale matches.
+    /// PreconditionFailed means the condition definitively failed. Return
+    /// OutcomeUnknown if a write could have arrived without a reliable reply.
+    /// Resolve uncertain delivery by reading the authoritative record.
+    publish: fn(String, Expected, BitArray) -> Result(Nil, StorageError),
   )
 }
 
@@ -96,6 +139,12 @@ pub fn scoped(root: Storage, prefix: String) -> Storage {
       False, _ -> Error(InvalidPath("invalid storage prefix: " <> prefix))
       True, True -> next(under(p))
       True, False -> Error(InvalidPath("invalid path: " <> p))
+    }
+  }
+  let record = fn(p: String, next: fn(String) -> Result(a, StorageError)) {
+    case p {
+      "" -> Error(InvalidPath("the workspace root itself"))
+      _ -> checked(p, next)
     }
   }
   let cut = string.length(prefix) + 1
@@ -125,6 +174,12 @@ pub fn scoped(root: Storage, prefix: String) -> Storage {
     delete: fn(p) { checked(p, root.delete) },
     mkdir_p: fn(p) { checked(p, root.mkdir_p) },
     test_connection: root.test_connection,
+    publication: root.publication,
+    read_head: fn(p) { record(p, root.read_head) },
+    publish: fn(p, expected, data) {
+      use full <- record(p)
+      root.publish(full, expected, data)
+    },
     open_temp_write: fn(p) {
       use full <- checked(p)
       case root.open_temp_write(full) {
@@ -144,6 +199,81 @@ pub fn scoped(root: Storage, prefix: String) -> Storage {
       }
     },
   )
+}
+
+/// Before enabling strong sync, exercise the deployment against isolated
+/// records. The caller supplies a fresh prefix unique to this probe.
+pub fn verify_publication(
+  root: Storage,
+  fresh_prefix: String,
+) -> Result(Nil, StorageError) {
+  use _ <- result.try(case root.publication {
+    PublicationUnsupported -> Error(UnsupportedPublication)
+    ConditionalHead | AppendOnly -> Ok(Nil)
+  })
+  let probe = scoped(root, fresh_prefix)
+  use _ <- result.try(probe.mkdir_p(""))
+  use _ <- result.try(probe.publish("record", Absent, <<"original">>))
+  let result = verify_record(probe)
+  let _ = probe.delete("record")
+  let _ = probe.delete("")
+  result
+}
+
+fn verify_record(probe: Storage) -> Result(Nil, StorageError) {
+  use old <- result.try(probe.read_head("record"))
+  use _ <- result.try(probe_bytes(old, <<"original">>))
+  use _ <- result.try(
+    probe_rejected(probe_write(probe, Absent, <<"duplicate">>)),
+  )
+  use _ <- result.try(probe_write(probe, Matching(old.version), <<"updated">>))
+  use updated <- result.try(probe.read_head("record"))
+  use _ <- result.try(probe_bytes(updated, <<"updated">>))
+  use _ <- result.try(
+    probe_rejected(probe_write(probe, Matching(old.version), <<"stale">>)),
+  )
+  use settled <- result.try(probe.read_head("record"))
+  case settled == updated {
+    True -> Ok(Nil)
+    False -> Error(IoError("publication probe did not read a stable record"))
+  }
+}
+
+fn probe_bytes(
+  record: Versioned,
+  expected: BitArray,
+) -> Result(Nil, StorageError) {
+  case record.bytes == expected {
+    True -> Ok(Nil)
+    False -> Error(IoError("publication probe returned unexpected bytes"))
+  }
+}
+
+fn probe_write(
+  probe: Storage,
+  expected: Expected,
+  data: BitArray,
+) -> Result(Nil, StorageError) {
+  case probe.publish("record", expected, data) {
+    Error(OutcomeUnknown(_)) if probe.publication == AppendOnly -> {
+      // R2 can throttle consecutive requests to the same key in one second.
+      // Only the isolated probe writes these bytes. A retry may still reject
+      // an uncertain success, in which case the probe fails for this attempt.
+      process.sleep(1100)
+      probe.publish("record", expected, data)
+    }
+    outcome -> outcome
+  }
+}
+
+fn probe_rejected(
+  result: Result(Nil, StorageError),
+) -> Result(Nil, StorageError) {
+  case result {
+    Error(PreconditionFailed) -> Ok(Nil)
+    Ok(_) -> Error(IoError("storage accepted a write with a false condition"))
+    Error(e) -> Error(e)
+  }
 }
 
 /// The path rules of this module's header, for `scoped` (`kozo/storage/path`

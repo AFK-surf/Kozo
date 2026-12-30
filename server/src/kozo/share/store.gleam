@@ -1,169 +1,272 @@
-//// Share records in the control plane (AGENTS.md §1.1): one entity per token
-//// for the public routes, and one per workspace listing its shares.
+//// Token files locate a workspace. The workspace's live share records
+//// decide whether anything is visible and which document may be read.
 
 import gleam/dict
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
-import kozo/share/share.{type ShareError, type Shares, NotFound, Shares, Store}
-import kozo/storage/port.{type StorageError}
+import kozo/auth/context
+import kozo/auth/problem.{type Problem, Missing}
+import kozo/doc/service
+import kozo/share/share.{
+  type Resolved, type ShareError, type Shares, NotFound, Resolved, Shares, Store,
+}
 import kozo/store/control.{type Control}
 import kozo/store/model.{type Share, Share}
+import kozo/store/share_locator
+import kozo/store/workspace_record
+import kozo/sync/model as sync
+import kozo/sync/state
 
-/// Tokens name files: 32 URL-safe characters and nothing else.
-fn valid(token: String) -> Bool {
-  string.length(token) == 32
-  && list.all(string.to_graphemes(token), string.contains(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
-    _,
-  ))
+/// Read a link's discovery record during migration or public resolution.
+pub fn locator(c: Control, token: String) -> Result(Share, Problem) {
+  share_locator.read(c, token)
 }
 
-fn get(c: Control, token: String) -> Result(Share, ShareError) {
-  case valid(token) {
-    False -> Error(NotFound)
-    True ->
-      case control.read(c, model.share_path(token), model.share_decoder()) {
-        Ok(Some(found)) -> Ok(found)
-        Ok(None) -> Error(NotFound)
-        Error(e) -> Error(failed(e))
-      }
-  }
-}
-
-fn failed(error: StorageError) -> ShareError {
-  Store(string.inspect(error))
-}
-
-/// Change a workspace's shares, one change at a time in this node: its list
-/// and each token's own entity together, so that a move never writes back a
-/// share that was revoked meanwhile.
-fn change(
+/// Used by explicit migration to verify each locator independently.
+pub fn legacy_list(
   c: Control,
   workspace_id: String,
-  work: fn(List(Share)) -> Result(a, ShareError),
+) -> Result(List(Share), Problem) {
+  use _ <- result.try(case model.valid_workspace_id(workspace_id) {
+    True -> Ok(Nil)
+    False -> Error(Missing("no such workspace"))
+  })
+  use found <- result.map(
+    control.read(
+      c,
+      model.workspace_shares_path(workspace_id),
+      model.shares_decoder(),
+    )
+    |> result.map_error(problem.storage_problem),
+  )
+  option.unwrap(found, [])
+}
+
+fn active_legacy(
+  c: Control,
+  workspace_id: String,
+  token: String,
+) -> Result(Share, Problem) {
+  use all <- result.try(legacy_list(c, workspace_id))
+  list.find(all, fn(record) {
+    record.token == token && record.workspace_id == workspace_id
+  })
+  |> result.replace_error(Missing("no such share"))
+}
+
+fn update_list(
+  c: Control,
+  workspace_id: String,
+  change: fn(List(Share)) -> Result(#(List(Share), a), ShareError),
 ) -> Result(a, ShareError) {
   control.update(
     c,
     model.workspace_shares_path(workspace_id),
     model.shares_decoder(),
     model.shares_to_json,
-    failed,
+    fn(error) { Store(string.inspect(error)) },
     fn(current) {
-      use answer <- result.map(work(option.unwrap(current, [])))
-      #(control.Keep, answer)
+      let prior = option.unwrap(current, [])
+      use #(after, answer) <- result.map(change(prior))
+      case after == prior {
+        True -> #(control.Keep, answer)
+        False -> #(control.Put(after), answer)
+      }
     },
   )
 }
 
-fn write_list(
-  c: Control,
-  workspace_id: String,
-  all: List(Share),
-) -> Result(Nil, ShareError) {
-  control.write(
-    c,
-    model.workspace_shares_path(workspace_id),
-    model.shares_to_json(all),
-  )
-  |> result.map_error(failed)
+fn share_error(error: Problem) -> ShareError {
+  case error {
+    Missing(_) -> NotFound
+    _ -> Store(string.inspect(error))
+  }
 }
 
-fn write_token(c: Control, share: Share) -> Result(Nil, ShareError) {
-  control.write(c, model.share_path(share.token), model.share_to_json(share))
-  |> result.map_error(failed)
-}
-
-/// Those of the listed shares whose links work.  A share is over when its own
-/// entity is gone, whatever the list says: a revocation that stopped halfway,
-/// or another replica that wrote the list at the same time, leaves it there.
-/// To write its entity again would bring a revoked link back.
-fn living(c: Control, listed: List(Share)) -> Result(List(Share), ShareError) {
-  list.try_fold(listed, [], fn(live, s) {
-    case get(c, s.token) {
-      Ok(_) -> Ok([s, ..live])
-      Error(NotFound) -> Ok(live)
-      Error(e) -> Error(e)
+fn living(c: Control, records: List(Share)) -> Result(List(Share), ShareError) {
+  list.try_fold(records, [], fn(found, record) {
+    case locator(c, record.token) {
+      Error(Missing(_)) -> Ok(found)
+      Error(error) -> Error(share_error(error))
+      Ok(located) if located.workspace_id == record.workspace_id ->
+        Ok([record, ..found])
+      Ok(_) -> Ok(found)
     }
   })
   |> result.map(list.reverse)
 }
 
+fn add(c: Control, new: Share) -> Result(Share, ShareError) {
+  use listed <- result.try(
+    legacy_list(c, new.workspace_id) |> result.map_error(share_error),
+  )
+  let same_path = fn(share: Share) { share.path == new.path }
+  use existing <- result.try(living(c, list.filter(listed, same_path)))
+  case existing {
+    [existing, ..] -> Ok(existing)
+    [] -> {
+      use _ <- result.try(
+        share_locator.reserve_ordinary(c, new) |> result.map_error(share_error),
+      )
+      use all <- update_list(c, new.workspace_id)
+      let #(same, others) = list.partition(all, same_path)
+      use live <- result.map(living(c, same))
+      case live {
+        [existing, ..] -> #(all, existing)
+        [] -> #([new, ..others], new)
+      }
+    }
+  }
+}
+
 pub fn shares(c: Control) -> Shares {
   Shares(
-    // Listed first: a crash in between leaves a listed share that answers
-    // 404 and can be revoked, never a live link that nobody can see.
-    add: fn(new) {
-      use all <- change(c, new.workspace_id)
-      let #(same, others) = list.partition(all, fn(s) { s.path == new.path })
-      use live <- result.try(living(c, same))
-      case live {
-        // Its entity at the listed path again: a move may have stopped halfway.
-        [existing, ..] -> write_token(c, existing) |> result.replace(existing)
-        [] -> {
-          use _ <- result.try(write_list(c, new.workspace_id, [new, ..others]))
-          write_token(c, new) |> result.replace(new)
-        }
-      }
+    add: add(c, _),
+    get: fn(token) {
+      use record <- result.try(
+        locator(c, token) |> result.map_error(share_error),
+      )
+      active_legacy(c, record.workspace_id, token)
+      |> result.map_error(share_error)
     },
-    get: get(c, _),
-    // The link dies first, then leaves the list.
     remove: fn(workspace_id, token) {
-      use all <- change(c, workspace_id)
-      let is_listed = list.any(all, fn(s) { s.token == token })
-      use is_ours <- result.try(case get(c, token) {
-        Ok(found) -> Ok(found.workspace_id == workspace_id)
-        Error(NotFound) -> Ok(is_listed)
-        Error(e) -> Error(e)
+      use all <- update_list(c, workspace_id)
+      let listed = list.any(all, fn(s) { s.token == token })
+      use belongs <- result.try(case locator(c, token) {
+        Error(Missing(_)) -> Ok(listed)
+        Error(error) -> Error(share_error(error))
+        Ok(record) -> Ok(record.workspace_id == workspace_id)
       })
-      case is_ours {
+      case belongs {
         False -> Error(NotFound)
         True -> {
-          use _ <- result.try(
-            control.remove(c, model.share_path(token))
-            |> result.map_error(failed),
+          use _ <- result.map(
+            share_locator.retire_ordinary(c, workspace_id, token)
+            |> result.map_error(share_error),
           )
-          case is_listed {
-            False -> Ok(Nil)
-            True ->
-              list.filter(all, fn(s) { s.token != token })
-              |> write_list(c, workspace_id, _)
-          }
-        }
-      }
-    },
-    // The links first, then the list: until the list has them, the same move
-    // finds them again.
-    follow: fn(workspace_id, moves) {
-      let to = dict.from_list(moves)
-      use all <- change(c, workspace_id)
-      let #(going, staying) =
-        list.partition(all, fn(s) { dict.has_key(to, s.path) })
-      case going {
-        [] -> Ok(Nil)
-        _ -> {
-          use live <- result.try(living(c, going))
-          let moved =
-            list.map(live, fn(s) {
-              Share(..s, path: dict.get(to, s.path) |> result.unwrap(s.path))
-            })
-          use _ <- result.try(list.try_each(moved, write_token(c, _)))
-          write_list(c, workspace_id, list.append(moved, staying))
+          #(list.filter(all, fn(s) { s.token != token }), Nil)
         }
       }
     },
     of_workspace: fn(workspace_id) {
-      control.read(
-        c,
-        model.workspace_shares_path(workspace_id),
-        model.shares_decoder(),
+      use listed <- result.try(
+        legacy_list(c, workspace_id) |> result.map_error(share_error),
       )
-      |> result.map_error(failed)
-      |> result.map(fn(all) {
-        option.unwrap(all, [])
-        |> list.sort(fn(a, b) { string.compare(a.path, b.path) })
-      })
+      use all <- result.map(living(c, listed))
+      list.sort(all, fn(a, b) { string.compare(a.path, b.path) })
+    },
+    follow: fn(workspace_id, moves) {
+      let targets = dict.from_list(moves)
+      use all <- update_list(c, workspace_id)
+      let #(going, staying) =
+        list.partition(all, fn(s) { dict.has_key(targets, s.path) })
+      use live <- result.map(living(c, going))
+      let moved =
+        list.map(live, fn(s) {
+          Share(..s, path: dict.get(targets, s.path) |> result.unwrap(s.path))
+        })
+      #(list.append(moved, staying), Nil)
     },
   )
+}
+
+/// Resolve the token, document and the storage used to render its media.
+/// In synchronized spaces the callback supplies a read-only workspace over
+/// precisely the View that authorized the share.
+pub fn resolve_public(
+  c: Control,
+  token: String,
+  published: fn(state.View) -> Result(service.Workspace, Problem),
+) -> Result(Resolved, Problem) {
+  use record <- result.try(locator(c, token))
+  let root = control.storage(c)
+  use registration <- result.try(workspace_record.read(c, record.workspace_id))
+  use #(workspace, path, media_authorizer) <- result.try(case registration {
+    None | Some(workspace_record.Retired) -> Error(Missing("no such share"))
+    Some(workspace_record.Ordinary(_)) -> {
+      use share <- result.map(active_legacy(c, record.workspace_id, token))
+      let storage = context.workspace_storage(root, record.workspace_id)
+      #(
+        service.workspace(record.workspace_id, storage, fn(_) { Nil }, fn(_) {
+          Ok(Nil)
+        }),
+        share.path,
+        None,
+      )
+    }
+    Some(workspace_record.Synced(location)) -> {
+      use view <- result.try(state.open_registered(
+        root,
+        record.workspace_id,
+        location,
+      ))
+      use object <- result.try(state.public_object(view, token))
+      use path <- result.try(state.path_of(view, object.id))
+      use workspace <- result.map(published(view))
+      #(
+        workspace,
+        path,
+        Some(media_authorizer(c, record.workspace_id, token, view, object)),
+      )
+    }
+  })
+  use doc <- result.map(
+    service.get(workspace, path)
+    |> result.map_error(fn(error) {
+      case error {
+        service.NotFound -> Missing("no such share")
+        service.Storage(error) -> problem.storage_problem(error)
+        _ -> problem.Unavailable("shared document could not be read")
+      }
+    }),
+  )
+  Resolved(workspace, doc, media_authorizer)
+}
+
+fn media_authorizer(
+  c: Control,
+  workspace_id: String,
+  token: String,
+  pinned: state.View,
+  document: sync.Object,
+) -> fn(String, String) -> Result(fn() -> Result(Nil, Problem), Problem) {
+  let root = control.storage(c)
+  let at = state.cursor(pinned)
+  fn(hash, ext) {
+    use original <- result.map(state.asset(pinned, hash, ext))
+    fn() {
+      use current <- result.try(state.probe(root, workspace_id))
+      use current <- result.try(option.to_result(
+        current,
+        Missing("no such share"),
+      ))
+      use shared <- result.try(state.public_object(current, token))
+      use _ <- result.try(
+        case
+          shared.id == document.id && shared.generation == document.generation
+        {
+          True -> Ok(Nil)
+          False -> Error(Missing("no such share"))
+        },
+      )
+      use _ <- result.try(state.verify_cursor(current, at))
+      use referenced <- result.try(state.document_references_asset(
+        current,
+        shared.id,
+        hash,
+        ext,
+      ))
+      use published <- result.try(state.asset(current, hash, ext))
+      case
+        referenced
+        && published.payload_path == original.payload_path
+        && published.size == original.size
+      {
+        True -> Ok(Nil)
+        False -> Error(Missing("no such shared asset"))
+      }
+    }
+  }
 }

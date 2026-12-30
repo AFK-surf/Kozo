@@ -131,33 +131,15 @@ fn call_tool(
       ])
     Error(failure) -> {
       let #(_, code, message) = ops.failure_status(failure)
-      case ops.failure_details(failure) {
-        None ->
-          json.object([
-            #("content", text_content(code <> ": " <> message)),
-            #("isError", json.bool(True)),
-          ])
-        // What the caller needs to recover (the current file, the edit that
-        // did not match), readable and structured.
-        Some(details) ->
-          json.object([
-            #(
-              "content",
-              text_content(
-                code <> ": " <> message <> "\n" <> json.to_string(details),
-              ),
-            ),
-            #(
-              "structuredContent",
-              json.object([
-                #("code", json.string(code)),
-                #("message", json.string(message)),
-                #("details", details),
-              ]),
-            ),
-            #("isError", json.bool(True)),
-          ])
+      let details = case ops.failure_details(failure) {
+        Some(details) -> "\n" <> json.to_string(details)
+        None -> ""
       }
+      json.object([
+        #("content", text_content(code <> ": " <> message <> details)),
+        #("structuredContent", ops.failure_json(failure)),
+        #("isError", json.bool(True)),
+      ])
     }
   }
 }

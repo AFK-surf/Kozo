@@ -1,0 +1,540 @@
+///| Account operations use the same authenticated device view and pending
+///| operations as documents. Account summaries are presentation data.
+import "json"
+
+struct AccountIntent {
+  workspace : String
+  kind : String
+  args : String
+  confirm : Bool
+}
+
+fn new_account_intent(ws : String, cmd : ApiCmd, args : String, confirm : Bool) -> Option[AccountIntent] {
+  Some(AccountIntent::{ workspace: ws, kind: cmd.name(), args, confirm })
+}
+
+fn account_intent(cmd : ApiCmd) -> Option[AccountIntent] {
+  match cmd {
+    ApiCmd::RenameWorkspace(ws, name) =>
+    new_account_intent(ws, cmd, "{\"name\":\{q(name)}}", false)
+    ApiCmd::DeleteWorkspace(ws) =>
+    new_account_intent(ws, cmd, "{}", true)
+    ApiCmd::UpdateMemberRole(ws, user, role) =>
+    new_account_intent(ws, cmd, "{\"user_id\":\{q(user)},\"role\":\{q(role)}}", true)
+    ApiCmd::RemoveMember(ws, user) =>
+    new_account_intent(ws, cmd, "{\"user_id\":\{q(user)}}", false)
+    ApiCmd::CreateInvite(ws, role) =>
+    new_account_intent(ws, cmd, "{\"role\":\{q(role)}}", true)
+    ApiCmd::RevokeInvite(ws, id) =>
+    new_account_intent(ws, cmd, "{\"invite_id\":\{q(id)}}", false)
+    ApiCmd::AcceptInvite(secret) =>
+    new_account_intent("", cmd, "{\"secret\":\{q(secret)}}", true)
+    ApiCmd::CreateToken(name, scopes) =>
+    new_account_intent("", cmd, "{\"name\":\{q(name)},\"scopes\":\{str_array(scopes)}}", true)
+    ApiCmd::RevokeToken(id) =>
+    new_account_intent("", cmd, "{\"token_id\":\{q(id)}}", false)
+    ApiCmd::RebuildIndex(ws) =>
+    new_account_intent(ws, cmd, "{}", false)
+    _ => None
+  }
+}
+
+fn account_read_scope(cmd : ApiCmd) -> Option[String] {
+  match cmd {
+    ApiCmd::GetWorkspace(ws) | ApiCmd::ListMembers(ws) | ApiCmd::ListInvites(ws) => Some(ws)
+    ApiCmd::ListWorkspaces | ApiCmd::ListTokens | ApiCmd::SystemHealth => Some("")
+    _ => None
+  }
+}
+
+fn Sync::account_command(self : Sync, cmd : ApiCmd) -> Bool {
+  match account_intent(cmd) {
+    Some(intent) => {
+      if intent.workspace != "" && !self.is_sync(intent.workspace) { return false }
+      if self.unlocked == "" || self.owner.ends_with("/local") {
+        self.out.push(SyncOut::Say("Unlock the account to keep changes to access and credentials."))
+        return true
+      }
+      self.queue_workspace_intent(intent.workspace, intent.kind, intent.args, intent.confirm)
+      true
+    }
+    None =>
+    match account_read_scope(cmd) {
+      Some(ws) if self.unlocked != "" && !self.owner.ends_with("/local") &&
+      (ws == "" || self.is_sync(ws)) => {
+        self.read_account(cmd, ws)
+        true
+      }
+      _ => false
+    }
+  }
+}
+
+///| Reconstruct one queued operation for the existing transport. Its
+///| workspace ID is the verified server binding, not a cached display path.
+fn account_pending_cmd(kind : String, server_ws : String, args : String) -> Option[ApiCmd] {
+  let v = match json::parse(args) { Ok(v) => v; Err(_) => return None }
+  let name = s(v, "name")
+  let user = s(v, "user_id")
+  let role = s(v, "role")
+  let invite = s(v, "invite_id")
+  let secret = s(v, "secret")
+  let token = s(v, "token_id")
+  let workspace = server_ws != ""
+  let known_role = role == "owner" || role == "admin" || role == "member"
+  match kind {
+    "index.rebuild" if workspace => Some(ApiCmd::RebuildIndex(server_ws))
+    "workspace.update" if workspace && name != "" => Some(ApiCmd::RenameWorkspace(server_ws, name))
+    "workspace.delete" if workspace => Some(ApiCmd::DeleteWorkspace(server_ws))
+    "workspace.members.update_role" if workspace && user != "" && known_role =>
+    Some(ApiCmd::UpdateMemberRole(server_ws, user, role))
+    "workspace.members.remove" if workspace && user != "" => Some(ApiCmd::RemoveMember(server_ws, user))
+    "workspace.invites.create" if workspace && known_role => Some(ApiCmd::CreateInvite(server_ws, role))
+    "workspace.invites.revoke" if workspace && invite != "" => Some(ApiCmd::RevokeInvite(server_ws, invite))
+    "workspace.invites.accept" if !workspace && secret != "" => Some(ApiCmd::AcceptInvite(secret))
+    "token.create" if !workspace && name != "" => {
+      let scopes = strs(v, "scopes")
+      if scopes.length() == 0 { return None }
+      Some(ApiCmd::CreateToken(name, scopes))
+    }
+    "token.revoke" if !workspace && token != "" => Some(ApiCmd::RevokeToken(token))
+    _ => None
+  }
+}
+
+fn account_write_guard(operation_id : String, revision : Int64, cursor : SyncCursor) -> String {
+  if operation_id == "" || revision < 0L { return "" }
+  "{\"idempotency_key\":\{q(operation_id)},\"if_revision\":\{revision},\"cursor\":\{cursor.encode()}}"
+}
+
+fn account_request_route(cmd : ApiCmd, operation_id : String, guard_json : String) -> Route {
+  let existing = cmd.route()
+  match account_intent(cmd) {
+    Some(intent) if intent.kind == "index.rebuild" => existing
+    Some(intent) if intent.workspace != "" => {
+      if guard_json == "" { return Route::{ method: "", path: "", body: "" } }
+      Route::{
+        method: existing.method, path: existing.path,
+        body: account_body_field(existing.body, "sync", guard_json),
+      }
+    }
+    Some(intent) if intent.kind == "token.create" => {
+      if operation_id == "" { return Route::{ method: "", path: "", body: "" } }
+      Route::{
+        method: existing.method, path: "/api/v1/sync/tokens",
+        body: account_body_field(existing.body, "operation_id", q(operation_id)),
+      }
+    }
+    _ => existing
+  }
+}
+
+fn account_body_field(body : String, key : String, value : String) -> String {
+  let field = q(key) + ":" + value
+  if body == "" || body == "{}" { return "{" + field + "}" }
+  body.slice(0, body.length() - 1) + "," + field + "}"
+}
+
+fn account_token_status_route(operation_id : String) -> Route {
+  Route::{
+    method: "GET", path: "/api/v1/tokens/status?operation_id=" + url_encode(operation_id), body: "",
+  }
+}
+
+fn is_account_intent_kind(kind : String) -> Bool {
+  match kind {
+    "workspace.update" | "workspace.delete" | "workspace.members.update_role" | "workspace.members.remove" |
+    "workspace.invites.create" | "workspace.invites.revoke" | "workspace.invites.accept" |
+    "token.create" | "token.revoke" | "index.rebuild" => true
+    _ => false
+  }
+}
+
+fn account_intent_label(kind : String, args : String) -> String {
+  let v = match json::parse(args) { Ok(v) => v; Err(_) => return "This saved account request could not be read." }
+  match kind {
+    "workspace.update" => "Rename the workspace to " + s(v, "name")
+    "workspace.delete" => "Permanently remove this workspace"
+    "workspace.members.update_role" => "Set " + s(v, "user_id") + " to " + s(v, "role")
+    "workspace.members.remove" => "Remove " + s(v, "user_id") + " from the workspace"
+    "workspace.invites.create" => "Create an invitation for the " + s(v, "role") + " role"
+    "workspace.invites.revoke" => "Revoke invitation " + s(v, "invite_id")
+    "workspace.invites.accept" => "Join using the saved invitation"
+    "token.create" => "Create token " + s(v, "name") + " with scopes " + strs(v, "scopes").join(", ")
+    "token.revoke" => "Revoke token " + s(v, "token_id")
+    "index.rebuild" => "Rebuild the server's search index"
+    _ => "Review this account request"
+  }
+}
+
+enum AccountTokenStatus {
+  Issued(Token, Bool)
+  RetryOriginal
+  Uncertain
+}
+
+fn account_token_status(status : Int, body : String) -> AccountTokenStatus {
+  let v = match json::parse(body) { Ok(v) => v; Err(_) => return AccountTokenStatus::Uncertain }
+  if status == 200 {
+    match obj(v, "token") {
+      Some(value) if s(value, "id") != "" =>
+      AccountTokenStatus::Issued(token_of(value), b(value, "revoked"))
+      _ => AccountTokenStatus::Uncertain
+    }
+  } else if (status == 404 && s(v, "code") == "not_found") ||
+  (status == 504 && s(v, "code") == "outcome_unknown") {
+    // A reservation without the token record still needs the original POST.
+    AccountTokenStatus::RetryOriginal
+  } else {
+    AccountTokenStatus::Uncertain
+  }
+}
+
+///| Keep the intent metadata in a backup. Imported invitations need their
+///| bearer input re-entered before the intent can be sent.
+fn account_backup_args(kind : String, args : String) -> Option[String] {
+  if kind == "workspace.invites.accept" { return None }
+  let server_workspace = if kind.starts_with("token.") { "" } else { "workspace" }
+  match account_pending_cmd(kind, server_workspace, args) {
+    Some(cmd) =>
+    match account_intent(cmd) {
+      Some(intent) => Some(intent.args)
+      None => None
+    }
+    None => None
+  }
+}
+
+pub struct AccountSnapshot {
+  pub kind : String
+  pub at : Int64
+  payload : String
+}
+
+fn AccountSnapshot::encode(self : AccountSnapshot) -> String {
+  "{\"kind\":\{q(self.kind)},\"at\":\{self.at},\"payload\":\{q(self.payload)}}"
+}
+
+fn account_summary_cmd(kind : String, ws : String) -> Option[ApiCmd] {
+  match kind {
+    "workspace.list" => Some(ApiCmd::ListWorkspaces)
+    "workspace.get" => Some(ApiCmd::GetWorkspace(ws))
+    "workspace.members.list" => Some(ApiCmd::ListMembers(ws))
+    "workspace.invites.list" => Some(ApiCmd::ListInvites(ws))
+    "token.list" => Some(ApiCmd::ListTokens)
+    "system.health" => Some(ApiCmd::SystemHealth)
+    _ => None
+  }
+}
+
+fn account_snapshot_of(v : json::Json) -> Option[AccountSnapshot] {
+  let at = match v.get_i64("at") { Some(at) => at; None => return None }
+  let payload = s(v, "payload")
+  match account_summary_cmd(s(v, "kind"), "") {
+    Some(cmd) => account_snapshot(cmd, 200, payload, at, restored=true)
+    None => None
+  }
+}
+
+fn account_snapshot(cmd : ApiCmd, status : Int, body : String, at : Int64, restored~ : Bool = false) -> Option[AccountSnapshot] {
+  if status < 200 || status >= 300 || at < 0L { return None }
+  let v = match json::parse(body) { Ok(v) => v; Err(_) => return None }
+  let kind = cmd.name()
+  let payload = account_snapshot_payload(kind, v, restored)
+  match payload {
+    Some(payload) => Some(AccountSnapshot::{ kind, at, payload })
+    None => None
+  }
+}
+
+fn account_snapshot_payload(kind : String, v : json::Json, restored : Bool) -> Option[String] {
+  match kind {
+    "system.health" =>
+    if s(v, "status") == "ok" { Some("{\"status\":\"ok\"}") } else { None }
+    "workspace.get" =>
+    match obj(v, "workspace") {
+      Some(workspace) if s(workspace, "id") != "" =>
+      Some("{\"workspace\":{" + account_fields(workspace, ["id", "name", "role", "sync_mode"], ["created_at"]).join(",") + "}}")
+      _ => None
+    }
+    "workspace.list" => account_summary_list(
+      v, "workspaces", "id", ["id", "name", "role", "sync_mode"], ["created_at"], "",
+    )
+    "workspace.members.list" => account_members_payload(v, restored)
+    "workspace.invites.list" => account_summary_list(
+      v, "invites", "id", ["id", "workspace_id", "role", "created_by"], ["created_at", "expires_at"], "",
+    )
+    "token.list" => account_summary_list(
+      v, "tokens", "id", ["id", "name", "prefix"], ["created_at", "expires_at"], "scopes",
+    )
+    _ => None
+  }
+}
+
+fn account_members_payload(v : json::Json, restored : Bool) -> Option[String] {
+  let roster = match account_summary_rows(
+    v, "members", "user_id", ["user_id", "name", "email", "avatar_url", "role"], ["joined_at"], "",
+  ) {
+    Some(roster) => roster
+    None => return None
+  }
+  let version = match v.get_i64("members_rev") {
+    Some(version) if version >= 0L => version
+    _ => return Some(account_object(roster))
+  }
+  let current = roster + ",\"members_rev\":" + version.to_string()
+  if !restored { return Some(account_object(current)) }
+  match obj(v, "previous") {
+    Some(previous) =>
+    match account_members_reference(previous, version) {
+      Some(reference) => Some(account_object(current + ",\"previous\":" + reference))
+      None => Some(account_object(current))
+    }
+    None => Some(account_object(current))
+  }
+}
+
+fn account_members_reference(v : json::Json, before : Int64) -> Option[String] {
+  let version = match v.get_i64("members_rev") {
+    Some(version) if version >= 0L && version < before => version
+    _ => return None
+  }
+  match account_summary_rows(v, "members", "user_id", ["user_id", "role"], [], "") {
+    Some(roster) => Some(account_object(roster + ",\"members_rev\":" + version.to_string()))
+    None => None
+  }
+}
+
+///| Keep the prior authorized role projection in the existing summary.
+fn account_members_snapshot(current : AccountSnapshot, previous : Option[AccountSnapshot]) -> AccountSnapshot {
+  if current.kind != "workspace.members.list" { return current }
+  let old = match previous { Some(old) if old.kind == current.kind => old; _ => return current }
+  let former = match json::parse(old.payload) { Ok(value) => value; Err(_) => return current }
+  let present = match json::parse(current.payload) { Ok(value) => value; Err(_) => return current }
+  let old_version = former.get_i64("members_rev").unwrap_or(-1L)
+  let version = match present.get_i64("members_rev") {
+    Some(version) => version
+    None => return if old_version >= 0L { old } else { current }
+  }
+  if old_version > version { return old }
+  let prior = if old_version == version { obj(former, "previous") } else { Some(former) }
+  let reference = match prior {
+    Some(prior) => match account_members_reference(prior, version) { Some(ref) => ref; None => return current }
+    None => return current
+  }
+  let payload = current.payload.slice(0, current.payload.length() - 1) + ",\"previous\":" + reference + "}"
+  AccountSnapshot::{ kind: current.kind, at: current.at, payload }
+}
+
+fn account_summary_list(
+  value : json::Json, list_key : String, identity : String,
+  strings : Array[String], numbers : Array[String], strings_key : String,
+) -> Option[String] {
+  match account_summary_rows(value, list_key, identity, strings, numbers, strings_key) {
+    Some(field) => Some(account_object(field))
+    None => None
+  }
+}
+
+fn account_object(field : String) -> String { "{" + field + "}" }
+
+fn account_fields(value : json::Json, strings : Array[String], numbers : Array[String]) -> Array[String] {
+  let fields : Array[String] = []
+  for key in strings {
+    match value.get_str(key) {
+      Some(text) => fields.push(q(key) + ":" + q(text))
+      None => ()
+    }
+  }
+  for key in numbers {
+    match value.get_i64(key) {
+      Some(number) => fields.push(q(key) + ":" + number.to_string())
+      None => ()
+    }
+  }
+  fields
+}
+
+fn account_summary_rows(
+  value : json::Json, list_key : String, identity : String,
+  strings : Array[String], numbers : Array[String], strings_key : String,
+) -> Option[String] {
+  let rows = match value.get_array(list_key) { Some(rows) => rows; None => return None }
+  let encoded : Array[String] = []
+  for row in rows {
+    if s(row, identity) == "" { return None }
+    let fields = account_fields(row, strings, numbers)
+    if strings_key != "" { fields.push(q(strings_key) + ":" + str_array(strs(row, strings_key))) }
+    encoded.push(account_object(fields.join(",")))
+  }
+  Some(q(list_key) + ":[" + encoded.join(",") + "]")
+}
+
+fn AccountSnapshot::event(self : AccountSnapshot, local_ws : String) -> Option[ApiEvent] {
+  if self.kind == "system.health" { return None }
+  let command = match account_summary_cmd(self.kind, local_ws) {
+    Some(cmd) => cmd
+    None => return None
+  }
+  for event in decode_answer(command, 200, self.payload) {
+    match event {
+      ApiEvent::WorkspaceMode(_, _) | ApiEvent::Failed(_, _) | ApiEvent::Offline(_) => ()
+      _ => return Some(event)
+    }
+  }
+  None
+}
+
+///| Last authorized receipt time for this summary, if the owner is unlocked.
+pub fn Sync::account_snapshot_at(self : Sync, ws : String, kind : String) -> Option[Int64] {
+  if self.unlocked == "" { return None }
+  let id = if ws == "" { account_space_id } else { ws }
+  match self.replicas.get(id) {
+    Some(r) =>
+    match r.account_summaries.get(kind) {
+      Some(summary) if summary.at > 0L => Some(summary.at)
+      _ => None
+    }
+    None => None
+  }
+}
+
+///| The durable local rename overlays the last confirmed display name.
+pub fn Sync::account_workspace_title(self : Sync, ws : String, committed_name : String) -> String {
+  if self.unlocked == "" { return committed_name }
+  let control = match self.find_object(ws, account_control_id) {
+    Some(entry) if entry.kept() => entry
+    _ => return committed_name
+  }
+  let mut name = committed_name
+  for intent in control.pending {
+    if intent.kind == "workspace.update" {
+      match account_pending_cmd(intent.kind, ws, intent.args) {
+        Some(ApiCmd::RenameWorkspace(_, proposed)) =>
+        if trim(proposed) != "" { name = trim(proposed) }
+        _ => ()
+      }
+    }
+  }
+  name
+}
+
+fn is_account_recovery(e : Entry, ws : String) -> Bool {
+  e.ws == ws && e.conflict && e.entry_kind == "workspace_control"
+}
+
+fn account_recovery_item(ws : String, id : String, reason : String, actions : Array[SyncAction]) -> SyncActionItem {
+  SyncActionItem::{
+    id, ws, path: "", reason, local_body: "", base_body: "",
+    actions, comparison_loaded: false,
+  }
+}
+
+fn Sync::account_recovery_items(self : Sync, ws : String) -> Array[SyncActionItem] {
+  let out : Array[SyncActionItem] = []
+  if self.unlocked == "" { return out }
+  let record_ws = if ws == "" { account_space_id } else { ws }
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if is_account_recovery(e, record_ws) => {
+        if !e.body_present {
+          out.push(account_recovery_item(ws, e.object_id, "Load the saved account action.", [SyncAction::Retry]))
+        }
+        for intent in e.pending {
+          let label = account_intent_label(intent.kind, intent.args)
+          let reason = if intent.issued { "Check the original request. " + label } else { "Restore the saved action. " + label }
+          let actions = if intent.issued { [SyncAction::Retry] } else { [SyncAction::Confirm, SyncAction::Cancel] }
+          out.push(account_recovery_item(ws, intent_id(e, intent), reason, actions))
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn Sync::account_recovery_action(self : Sync, ws : String, id : String, choice : SyncAction) -> Bool {
+  let record_ws = if ws == "" { account_space_id } else { ws }
+  for key in self.docs.keys() {
+    let e = match self.docs.get(key) {
+      Some(e) if is_account_recovery(e, record_ws) => e
+      _ => continue
+    }
+    if e.object_id == id || (!e.body_present && id.starts_with("intent:" + e.object_id + ":")) {
+      if self.unlocked != "" && !e.body_present && (choice is SyncAction::Confirm || choice is SyncAction::Retry) {
+        let stored = self.owner + "/" + e.key()
+        if !self.dirty_reads.contains(stored) {
+          self.dirty_reads.set(stored, true)
+          self.local_command(record_ws, LocalCmd::GetDoc(stored))
+        }
+      }
+      return true
+    }
+    for index in 0..<e.pending.length() {
+      let intent = e.pending[index]
+      if intent_id(e, intent) != id { continue }
+      if self.unlocked == "" { return true }
+      match choice {
+        SyncAction::Confirm | SyncAction::Retry =>
+        if self.restore_account_intent(ws, intent) { self.remove_account_recovery(e, index) }
+        SyncAction::Cancel =>
+        if intent.issued {
+          self.out.push(SyncOut::Say("Check the original request's outcome before canceling."))
+        } else {
+          self.remove_account_recovery(e, index)
+        }
+        SyncAction::Compare | SyncAction::KeepCopy | SyncAction::Export | SyncAction::ExportArchive =>
+        self.out.push(SyncOut::Say("Restore the saved account action from this list."))
+      }
+      return true
+    }
+  }
+  false
+}
+
+fn Sync::remove_account_recovery(self : Sync, e : Entry, index : Int) -> Unit {
+  arr_remove(e.pending, index)
+  e.dirty = e.pending.length() > 0
+  self.touch(e)
+}
+
+fn Sync::restore_account_intent(self : Sync, ws : String, intent : SyncIntent) -> Bool {
+  if !self.ready || !self.keeps { return false }
+  if account_pending_cmd(intent.kind, ws, intent.args) is None {
+    let message = if intent.kind == "workspace.invites.accept" {
+      "Enter the original invitation link again to restore this action."
+    } else {
+      "Enter the operation's original details again to restore this action."
+    }
+    self.out.push(SyncOut::Say(message))
+    return false
+  }
+  if intent.issued && intent.operation_id == "" {
+    self.out.push(SyncOut::Say("The original request ID is unavailable. The issued action needs review."))
+    return false
+  }
+  let replica = match self.account_replica(ws) { Some(replica) => replica; None => return false }
+  let record = match self.account_control_entry(replica) { Some(record) => record; None => return false }
+  if intent.operation_id != "" {
+    for existing in record.pending {
+      if existing.operation_id == intent.operation_id { return true }
+    }
+    self.account_first.remove(intent.operation_id)
+  }
+  record.next_intent += 1L
+  record.pending.push(recovered_account_intent(intent, record.next_intent))
+  record.dirty = true
+  self.touch(record)
+  true
+}
+
+fn recovered_account_intent(original : SyncIntent, number : Int64) -> SyncIntent {
+  SyncIntent::{
+    number, kind: original.kind, awaiting_confirmation: original.awaiting_confirmation,
+    issued: original.operation_id != "", operation_id: original.operation_id,
+    revision: original.revision, cursor: original.cursor, generation: original.generation,
+    parent: original.parent, parent_generation: original.parent_generation, name: original.name,
+    members_rev: original.members_rev, share_rev: original.share_rev, location_rev: original.location_rev,
+    content_rev: original.content_rev, tree_rev: original.tree_rev, text: original.text, args: original.args,
+  }
+}

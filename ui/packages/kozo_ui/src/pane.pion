@@ -115,7 +115,12 @@ pub fn Pane::title(self : Pane) -> String {
 
 pub fn Pane::shows(self : Pane, e : kozo_core::Entry) -> Bool {
   match self.entry.v {
-    Some(x) => x.id == e.id
+    Some(x) =>
+    if x.object_id == "" && e.object_id == "" {
+      x.id == e.id
+    } else {
+      x.ws == e.ws && x.object_id == e.object_id
+    }
     None => false
   }
 }

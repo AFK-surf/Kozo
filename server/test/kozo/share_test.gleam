@@ -10,18 +10,31 @@ import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
+import kozo/auth/context
+import kozo/auth/problem
+import kozo/doc/published
 import kozo/doc/service.{type Workspace}
 import kozo/http/mist_adapter
 import kozo/http/transport
 import kozo/media/asset.{Bytes, Reply}
+import kozo/media/stage
 import kozo/media_fixtures as fx
 import kozo/mem_storage.{type Tree}
 import kozo/share/html
 import kozo/share/http as share_http
 import kozo/share/share.{type Shares, Site}
 import kozo/share/store
+import kozo/storage/port
 import kozo/store/control
 import kozo/store/model.{Share}
+import kozo/store/share_locator
+import kozo/store/workspace_record
+import kozo/support
+import kozo/sync/engine
+import kozo/sync/model as sync
+import kozo/sync/state
+import kozo/workspace/access
+import kozo/workspace/workspace as spaces
 import mist
 
 /// The real record store, on a control plane kept in memory.
@@ -45,7 +58,7 @@ fn world() -> World {
       "share-" <> int.to_string(unique()),
       storage,
       fn(_) { Nil },
-      share.follow_moves(shares, "ws1"),
+      share.follow_moves(shares, "ws_1"),
     )
   World(tree:, ws:, shares:)
 }
@@ -61,7 +74,7 @@ fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
         w.shares,
         fn(id) {
           case id {
-            "ws1" -> Ok(w.ws)
+            "ws_1" -> Ok(w.ws)
             _ -> Error(share.NotFound)
           }
         },
@@ -103,8 +116,8 @@ pub fn a_share_is_a_token_for_a_path_test() {
   let w = world()
   mem_storage.plant(w.tree, "Notes/Paper.md", "# Paper\n")
   let assert Ok(made) =
-    share.create(w.shares, w.ws, "ws1", "Notes/Paper.md", "u1")
-  assert made.workspace_id == "ws1" && made.path == "Notes/Paper.md"
+    share.create(w.shares, w.ws, "ws_1", "Notes/Paper.md", "u1")
+  assert made.workspace_id == "ws_1" && made.path == "Notes/Paper.md"
   assert made.created_by == "u1"
   assert string.length(made.token) == 32
   assert list.all(string.to_graphemes(made.token), string.contains(
@@ -113,11 +126,12 @@ pub fn a_share_is_a_token_for_a_path_test() {
   ))
   assert share.new_token() != share.new_token()
   // Sharing again is the same share; sharing nothing is an error.
-  assert share.create(w.shares, w.ws, "ws1", "Notes/Paper.md", "u2") == Ok(made)
+  assert share.create(w.shares, w.ws, "ws_1", "Notes/Paper.md", "u2")
+    == Ok(made)
   let assert Error(share.Doc(service.NotFound)) =
-    share.create(w.shares, w.ws, "ws1", "Notes/Nope.md", "u1")
-  assert share.of_workspace(w.shares, "ws1") == Ok([made])
-  assert share.of_workspace(w.shares, "ws2") == Ok([])
+    share.create(w.shares, w.ws, "ws_1", "Notes/Nope.md", "u1")
+  assert share.of_workspace(w.shares, "ws_1") == Ok([made])
+  assert share.of_workspace(w.shares, "ws_2") == Ok([])
   // Sharing wrote nothing into the document.
   assert w.ws.storage.read_all("Notes/Paper.md") == Ok(<<"# Paper\n":utf8>>)
 
@@ -129,9 +143,9 @@ pub fn a_share_is_a_token_for_a_path_test() {
   assert get(w, "/s/" <> made.token, None).status == 200
 
   // Another workspace cannot revoke it; its own can, and then it is gone.
-  assert share.revoke(w.shares, "ws2", made.token) == Error(share.NotFound)
-  assert share.revoke(w.shares, "ws1", made.token) == Ok(Nil)
-  assert share.revoke(w.shares, "ws1", made.token) == Error(share.NotFound)
+  assert share.revoke(w.shares, "ws_2", made.token) == Error(share.NotFound)
+  assert share.revoke(w.shares, "ws_1", made.token) == Ok(Nil)
+  assert share.revoke(w.shares, "ws_1", made.token) == Error(share.NotFound)
   assert get(w, "/s/" <> made.token, None).status == 404
   assert get(w, "/s/" <> made.token <> ".md", None).status == 404
 }
@@ -167,7 +181,7 @@ pub fn the_page_is_typeset_static_html_test() {
     <> asset.markdown(clip, "")
     <> "\n\n- one\n    - nested\n- [x] done\n\n3. three\n4. four\n\n> quoted\n\n```gleam\nlet x = 1 < 2\n```\n\n---\n\n| a | b |\n|---|---|\n"
   mem_storage.plant(w.tree, "paper.md", source)
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws1", "paper.md", "u")
+  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "paper.md", "u")
   let token = made.token
 
   let reply = get(w, "/s/" <> token, Some("text/html"))
@@ -247,7 +261,7 @@ pub fn the_page_is_typeset_static_html_test() {
   // default font.
   mem_storage.plant(w.tree, "Plain Note.md", "just text\n")
   let assert Ok(plain) =
-    share.create(w.shares, w.ws, "ws1", "Plain Note.md", "u")
+    share.create(w.shares, w.ws, "ws_1", "Plain Note.md", "u")
   let page = text(get(w, "/s/" <> plain.token, None))
   // Named by its own first words: they are its title, not set again above it.
   assert string.contains(page, "<title>just text</title>")
@@ -273,13 +287,14 @@ pub fn the_page_is_typeset_static_html_test() {
     )
   assert again.status == 304 && again.body == Bytes(<<>>)
   // Live: an edit shows at once, under a new etag.
+  let assert Ok(doc) = service.get(w.ws, "paper.md")
   let assert Ok(_) =
-    service.edit(
+    service.write(
       w.ws,
-      "paper.md",
-      [service.Edit("quoted", "changed")],
-      None,
-      "u",
+      path: doc.path,
+      content: string.replace(doc.content, "quoted", "changed"),
+      base_rev: Some(doc.rev),
+      actor: "u",
     )
   let now = get(w, "/s/" <> token, None)
   assert string.contains(text(now), "<p>changed</p>")
@@ -303,7 +318,7 @@ pub fn nothing_in_a_document_becomes_markup_or_script_test() {
     <> "<div onclick=\"alert(19)\">\n<script>alert(20)</script>\n</div>\n\n"
     <> "<!-- --><script>alert(21)</script>\n"
   mem_storage.plant(w.tree, "xss.md", source)
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws1", "xss.md", "u")
+  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "xss.md", "u")
   let page = text(get(w, "/s/" <> made.token, None))
   let has = string.contains(page, _)
 
@@ -398,7 +413,7 @@ pub fn the_markdown_route_is_the_file_test() {
   let w = world()
   let source = "---\nfont: mono\n---\n\n# 原文\n\n<script>x</script>\n"
   mem_storage.plant(w.tree, "raw.md", source)
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws1", "raw.md", "u")
+  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "raw.md", "u")
   let reply = get(w, "/s/" <> made.token <> ".md", None)
   assert reply.status == 200 && text(reply) == source
   assert header(reply, "content-type") == Ok("text/markdown; charset=utf-8")
@@ -425,7 +440,7 @@ pub fn only_assets_the_document_uses_are_served_test() {
     "private.md",
     asset.markdown(other_docs, "") <> "\n",
   )
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws1", "shared.md", "u")
+  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "shared.md", "u")
   let base = "/s/" <> made.token <> "/assets/"
 
   let reply = get(w, base <> used.hash, None)
@@ -483,7 +498,7 @@ pub fn only_assets_the_document_uses_are_served_test() {
 pub fn the_routes_over_http_test() {
   let w = world()
   mem_storage.plant(w.tree, "live.md", "# Live\n\nbody\n")
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws1", "live.md", "u")
+  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "live.md", "u")
   let port_inbox = process.new_subject()
   let assert Ok(_) =
     mist.new(
@@ -536,3 +551,303 @@ fn call(
   headers: List(#(String, String)),
   body: BitArray,
 ) -> #(Int, List(#(String, String)), BitArray)
+
+pub fn a_prepared_share_locator_cannot_authorize_a_public_document_test() {
+  let #(_, storage) = mem_storage.new()
+  let c = control.new(storage)
+  let shares = store.shares(c)
+  let candidate = Share(share.new_token(), "ws_1", "private.md", "usr_1", 0)
+  assert share_locator.reserve_ordinary(c, candidate) == Ok(Nil)
+  assert shares.get(candidate.token) == Error(share.NotFound)
+  let published = Share(..candidate, token: share.new_token())
+  assert shares.add(published) == Ok(published)
+  assert shares.get(published.token) == Ok(published)
+  assert shares.remove(published.workspace_id, published.token) == Ok(Nil)
+  let assert Error(_) = store.locator(c, published.token)
+  let assert Error(_) = shares.add(Share(..published, path: "replacement.md"))
+  assert shares.get(published.token) == Error(share.NotFound)
+}
+
+pub fn synchronized_share_reservation_binds_the_actual_token_to_its_operation_test() {
+  let #(_, storage) = mem_storage.new()
+  let c = control.new(storage)
+  let target = sync.Target("doc_1", 1)
+  let nonce = share.new_token()
+  let assert Ok(token) =
+    share_locator.reserve_sync(
+      c,
+      "namespace",
+      "ws_1",
+      "usr_1",
+      target,
+      "op_1",
+      nonce,
+    )
+  assert token != nonce
+  assert share_locator.reserve_sync(
+      c,
+      "namespace",
+      "ws_1",
+      "usr_1",
+      target,
+      "op_1",
+      nonce,
+    )
+    == Ok(token)
+  let old =
+    share_locator.sync_token(
+      "namespace",
+      "ws_1",
+      "usr_1",
+      target,
+      "op_2",
+      nonce,
+    )
+  let assert Ok(Nil) =
+    share_locator.reserve_ordinary(c, Share(old, "ws_1", "old.md", "usr_1", 0))
+  let assert Error(_) =
+    share_locator.reserve_sync(
+      c,
+      "namespace",
+      "ws_1",
+      "usr_1",
+      target,
+      "op_2",
+      nonce,
+    )
+}
+
+pub fn a_synchronized_share_stays_with_its_object_when_the_path_is_reused_test() {
+  let services = support.services()
+  let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
+  let assert Ok(ws) = spaces.create_sync(ctx, "Shares", "new-shared-space")
+  let root = services.storage
+  let assert Ok(actor) = context.sync_actor(ctx)
+  let current = fn() {
+    let assert Ok(view) = state.current(root, ws.id, actor, model.Member)
+    view
+  }
+  let submit = fn(key, view, operation) {
+    let operations = [operation]
+    engine.push(
+      root,
+      ws.id,
+      actor,
+      sync.Batch(
+        sync.Idempotent(key),
+        engine.digest(operations),
+        state.cursor(view),
+        0,
+        operations,
+      ),
+    )
+  }
+  let first = current()
+  let members = state.members_rev(first)
+  let png = fx.decode(fx.png_37x21)
+  let hash = stage.digest(png)
+  let size = bit_array.byte_size(png)
+  let upload = "0123456789abcdef0123456789abcdef"
+  let visible = sync.Audience(members, 0)
+  let assert Ok(scope) = stage.make(root, ws.id, actor.user_id)
+  let authorize = fn(audience: stage.Audience) {
+    state.check_audience(current(), audience.members_rev, audience.target)
+  }
+  let assert Ok(_) =
+    stage.start(
+      scope,
+      upload,
+      stage.Plan(stage.Asset, hash, size, stage.Audience(members, None)),
+      size,
+      authorize,
+    )
+  let reader = fn(_) { Ok(transport.Chunk(png, transport.no_body())) }
+  let assert Ok(_) = stage.put_part(scope, upload, 0, reader, authorize)
+  let assert Ok(_) = stage.seal(scope, upload, authorize)
+  let assert Ok(sync.Receipt(decision: sync.Accepted(_), ..)) =
+    submit(
+      "publish-original-asset",
+      first,
+      sync.Operation(
+        "asset-publish-1",
+        [],
+        sync.PublishAsset(upload, hash, "png", None, visible),
+      ),
+    )
+  let content = "# Original\n\n![Image](" <> asset.path_of(hash, "png") <> ")"
+  let target = sync.Target("doc_original", 1)
+  let parent = sync.Target("", 0)
+  let assert Ok(sync.Receipt(decision: sync.Accepted(_), ..)) =
+    submit(
+      "create-original",
+      current(),
+      sync.Operation(
+        "doc-create-1",
+        [],
+        sync.CreateDocument(
+          target.id,
+          parent,
+          "paper.md",
+          sync.Inline(<<content:utf8>>),
+          visible,
+        ),
+      ),
+    )
+  let before_share = current()
+  let assert Ok(original) = state.object(before_share, target.id)
+  let nonce = share.new_token()
+  let opening =
+    sync.Operation(
+      "share-original",
+      [],
+      sync.OpenShare(
+        target,
+        nonce,
+        original.content_rev,
+        sync.Audience(members, original.share_rev),
+      ),
+    )
+  let assert Ok(sync.Receipt(
+    decision: sync.Accepted([sync.Outcome(token: Some(token), ..)]),
+    ..,
+  )) = submit("open-link", before_share, opening)
+  assert token != nonce
+  let assert Ok(sync.Receipt(decision: sync.Rejected(_), ..)) =
+    submit(
+      "private-offline-edit",
+      before_share,
+      sync.Operation(
+        "private-edit-1",
+        [],
+        sync.Write(
+          target,
+          original.content_rev,
+          sync.Inline(<<"This private draft must never be shared">>),
+          sync.Audience(members, original.share_rev),
+        ),
+      ),
+    )
+  let before_move = current()
+  let assert Ok(original) = state.object(before_move, target.id)
+  let assert Ok(sync.Receipt(decision: sync.Accepted(_), ..)) =
+    submit(
+      "move-original",
+      before_move,
+      sync.Operation(
+        "doc-move-1",
+        [],
+        sync.Move(
+          target,
+          original.location_rev,
+          parent,
+          "moved.md",
+          sync.Audience(members, original.share_rev),
+        ),
+      ),
+    )
+  let assert Ok(sync.Receipt(decision: sync.Accepted(_), ..)) =
+    submit(
+      "replace-path",
+      current(),
+      sync.Operation(
+        "doc-create-2",
+        [],
+        sync.CreateDocument(
+          "doc_replacement",
+          parent,
+          "paper.md",
+          sync.Inline(<<"# Private replacement">>),
+          sync.Audience(members, 0),
+        ),
+      ),
+    )
+  let resolve = fn(token) {
+    store.resolve_public(ctx.store, token, fn(view) {
+      let original_storage = context.workspace_storage(root, ws.id)
+      Ok(
+        service.workspace(
+          ws.id,
+          published.files(view, original_storage),
+          fn(_) { Nil },
+          fn(_) { Ok(Nil) },
+        ),
+      )
+    })
+  }
+  let assert Ok(share.Resolved(doc: shared, ..)) = resolve(token)
+  assert shared.path == "moved.md"
+  assert shared.content == content
+  let route = share.Asset(token, hash <> ".png")
+  let reply = share.respond_resolved(resolve, site, route, None, None)
+  assert reply.status == 200
+  assert header(reply, "cache-control") == Ok("no-store")
+  let assert asset.Stored(read:, size: pinned_size) = reply.body
+  assert pinned_size == size
+  let assert Ok(first_bytes) = bit_array.slice(png, 0, 8)
+  assert read(0, 8) == Ok(first_bytes)
+
+  let before_revoke = current()
+  let assert Ok(original) = state.object(before_revoke, target.id)
+  let assert Ok(sync.Receipt(decision: sync.Accepted(_), ..)) =
+    submit(
+      "revoke-link",
+      before_revoke,
+      sync.Operation(
+        "share-revoke-1",
+        [],
+        sync.RevokeShare(token, target, original.share_rev),
+      ),
+    )
+  let assert Ok(sync.Receipt(
+    decision: sync.Accepted([sync.Outcome(token: Some(replayed), ..)]),
+    ..,
+  )) = submit("open-link", before_share, opening)
+  assert replayed == token
+  let assert Error(problem.Missing(_)) = resolve(token)
+  assert read(8, size - 8) == Error(port.NotFound)
+  assert share.respond_resolved(resolve, site, route, None, None).status == 404
+}
+
+pub fn missing_synchronized_tree_cannot_restore_an_ordinary_share_test() {
+  let services = support.services()
+  let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
+  let assert Ok(ws) = spaces.create(ctx, "Ordinary source")
+  let storage = context.workspace_storage(services.storage, ws.id)
+  let docs = service.workspace(ws.id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
+  let assert Ok(_) =
+    service.write(
+      docs,
+      path: "paper.md",
+      content: "Original ordinary bytes",
+      base_rev: None,
+      actor: "fixture",
+    )
+  let assert Ok(link) =
+    share.create(store.shares(ctx.store), docs, ws.id, "paper.md", "fixture")
+  let resolve = fn() {
+    store.resolve_public(ctx.store, link.token, fn(_) {
+      panic as "a missing tree cannot be opened"
+    })
+  }
+  let assert Ok(share.Resolved(doc:, ..)) = resolve()
+  assert doc.content == "Original ordinary bytes"
+
+  let assert Ok(#(renamed, _)) = spaces.rename(ctx, ws.id, "Approved source")
+  let location =
+    workspace_record.Location(
+      "0123456789abcdef0123456789abcdef",
+      workspace_record.Head,
+      Some("backup"),
+    )
+  let assert Error(problem.Conflict(_)) =
+    workspace_record.activate(ctx.store, ws.id, Some(ws), location)
+  let assert Ok(_) = resolve()
+
+  // Simulate restoring the activation record without restoring its tree.
+  let assert Ok(_) =
+    workspace_record.activate(ctx.store, ws.id, Some(renamed), location)
+  let assert Error(problem.Unavailable(_)) =
+    access.resolve(ctx, ws.id, model.Member)
+  let assert Error(problem.Unavailable(_)) = resolve()
+  assert storage.read_all("paper.md") == Ok(<<"Original ordinary bytes">>)
+}

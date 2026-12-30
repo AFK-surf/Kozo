@@ -5,6 +5,8 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * A workspace's event stream ({@code GET /api/v1/workspaces/:ws/events}), followed on a thread of its own, one
@@ -29,6 +31,7 @@ public final class Events {
     private Thread thread;
     private volatile KozoClient.Stream open;
     private String following = "";
+    private Object binding;
 
     /** {@code said.onEvent(ws, event, data)} for each event, on the stream's thread. */
     public Events(KozoClient client, Listener said, Runnable resumed) {
@@ -39,11 +42,18 @@ public final class Events {
 
     /** Follows {@code ws} ("" none), letting go of the one followed before. */
     public synchronized void follow(String ws) {
-        if (ws.equals(following) && thread != null && thread.isAlive()) return;
+        follow(ws, null, Collections.emptyMap(), said);
+    }
+
+    synchronized void follow(String ws, Object scope, Map<String, String> headers, Listener listener) {
+        if (ws.equals(following) && scope == binding && thread != null && thread.isAlive()) return;
         stop();
         following = ws;
+        binding = scope;
         if (ws.isEmpty()) return;
-        Thread t = new Thread(() -> run(ws), "kozo-events");
+        Map<String, String> accept = new HashMap<>(headers);
+        accept.put("Accept", "text/event-stream");
+        Thread t = new Thread(() -> run(ws, accept, listener), "kozo-events");
         t.setDaemon(true);
         thread = t;
         t.start();
@@ -51,10 +61,12 @@ public final class Events {
 
     public synchronized void stop() {
         following = "";
+        binding = null;
         Thread t = thread;
         thread = null;
         if (t != null) t.interrupt();
         KozoClient.Stream s = open;
+        open = null;
         if (s != null) s.close();
     }
 
@@ -64,16 +76,19 @@ public final class Events {
         }
     }
 
-    private void run(String ws) {
+    private void run(String ws, Map<String, String> headers, Listener listener) {
         long backoff = 1000;
         boolean before = false;
         String path = "/api/v1/workspaces/" + Paths.encode(ws) + "/events";
         while (current(ws)) {
             boolean heard = false;
-            try (KozoClient.Stream s = client.open(path, Collections.singletonMap("Accept", "text/event-stream"), 0)) {
-                open = s;
+            try (KozoClient.Stream s = client.open(path, headers, 0)) {
+                synchronized (this) {
+                    if (!current(ws)) return;
+                    open = s;
+                }
                 // refused even after the client renewed the session (it said so): nothing to follow
-                if (s.status == 401 || s.status == 403 || s.status == 404) return;
+                if (s.status == 401 || s.status == 403 || s.status == 404 || s.status == 409) return;
                 if (s.status == 200 && s.in != null) {
                     if (before) resumed.run();
                     before = true;
@@ -82,13 +97,15 @@ public final class Events {
                     for (String line; current(ws) && (line = r.readLine()) != null; ) {
                         heard = true;
                         Sse.Event e = sse.line(line);
-                        if (e != null && wanted(e.name)) said.onEvent(ws, e.name, e.data);
+                        if (e != null && wanted(e.name) && current(ws)) listener.onEvent(ws, e.name, e.data);
                     }
                 }
             } catch (IOException e) {
                 // dropped: opened again below
             } finally {
-                open = null;
+                synchronized (this) {
+                    if (current(ws)) open = null;
+                }
             }
             if (heard) backoff = 1000;
             try {

@@ -3,6 +3,7 @@
 //// `.kozo/tokens/<hash>.json`; the secret is shown once, when issued.  The
 //// user's record indexes their tokens.
 
+import gleam/dynamic/decode
 import gleam/int
 import gleam/json
 import gleam/list
@@ -33,12 +34,13 @@ pub fn authenticate(
     |> result.map_error(problem.storage_problem),
   )
   case found {
-    Some(t) if !t.revoked ->
+    Some(t) if !t.revoked -> {
       case t.expires_at == 0 || t.expires_at > id.now_ms() {
         True ->
           users.current(ctx.store, t.user_id) |> result.map(fn(u) { #(u, t) })
         False -> Error(unknown)
       }
+    }
     _ -> Error(unknown)
   }
 }
@@ -51,7 +53,33 @@ pub fn create(
   scopes: List(Scope),
   expires_in_days: Option(Int),
 ) -> Result(Issued, Problem) {
+  issue(ctx, name, scopes, expires_in_days, None)
+}
+
+/// Issuance with an operation ID is resumable. Only the request holding
+/// the original secret can return it.
+pub fn create_once(
+  ctx: AuthContext,
+  name: String,
+  scopes: List(Scope),
+  expires_in_days: Option(Int),
+  op_id: String,
+) -> Result(Issued, Problem) {
+  case op_id {
+    "" -> Error(Invalid("operation_id must not be empty"))
+    _ -> issue(ctx, name, scopes, expires_in_days, Some(op_id))
+  }
+}
+
+fn issue(
+  ctx: AuthContext,
+  name: String,
+  scopes: List(Scope),
+  expires_in_days: Option(Int),
+  op_id: Option(String),
+) -> Result(Issued, Problem) {
   use user <- result.try(context.require_user(ctx))
+  use _ <- result.try(context.revalidate(ctx))
   use _ <- result.try(case ctx.via {
     WebSession(_) -> Ok(Nil)
     PersonalToken(_) ->
@@ -95,44 +123,174 @@ pub fn create(
       expires_at:,
       revoked: False,
     )
-  // Index first: a crash in between leaves an index entry that is skipped,
-  // never a working token the user cannot see or revoke.
+  let digest =
+    json.array(
+      [
+        json.string(name),
+        json.array(
+          list.sort(list.map(token.scopes, model.scope_name), string.compare),
+          json.string,
+        ),
+        json.nullable(expires_in_days, json.int),
+      ],
+      fn(value) { value },
+    )
+    |> json.to_string
+    |> id.sha256_hex
+  use reserved <- result.try(case op_id {
+    None -> Ok(token)
+    Some(op_id) -> reserve(ctx, user.id, op_id, digest, token)
+  })
+  use issued <- result.try(publish(ctx, user.id, reserved))
+  case issued.hash == hash && !issued.revoked {
+    True -> {
+      control.audit(
+        ctx.store,
+        event("token.create", user.id, [
+          #("token_id", json.string(token.id)),
+          #("name", json.string(name)),
+          #(
+            "scopes",
+            json.array(token.scopes, fn(s) { json.string(model.scope_name(s)) }),
+          ),
+        ]),
+      )
+      Ok(Issued(token: issued, secret:))
+    }
+    False ->
+      Error(problem.Conflict(
+        "the secret can only be returned once; look up the token, then revoke and replace it",
+      ))
+  }
+}
+
+type Reservation {
+  Reservation(digest: String, token: Token)
+}
+
+fn reservation_decoder() -> decode.Decoder(Reservation) {
+  use digest <- decode.field("digest", decode.string)
+  use token <- decode.field("token", model.token_decoder())
+  decode.success(Reservation(digest, token))
+}
+
+fn reservation_json(reservation: Reservation) -> json.Json {
+  json.object([
+    #("v", json.int(1)),
+    #("digest", json.string(reservation.digest)),
+    #("token", model.token_to_json(reservation.token)),
+  ])
+}
+
+fn reserve(
+  ctx: AuthContext,
+  user_id: String,
+  op_id: String,
+  digest: String,
+  token: Token,
+) -> Result(Token, Problem) {
+  control.update(
+    ctx.store,
+    model.operation_path(user_id, "token_create", op_id),
+    reservation_decoder(),
+    reservation_json,
+    problem.storage_problem,
+    fn(found) {
+      case found {
+        None -> Ok(#(Put(Reservation(digest, token)), token))
+        Some(r) if r.digest == digest && r.token.user_id == user_id ->
+          Ok(#(Keep, r.token))
+        Some(_) ->
+          Error(problem.Conflict(
+            "operation_id was already used for different parameters",
+          ))
+      }
+    },
+  )
+}
+
+fn publish(
+  ctx: AuthContext,
+  user_id: String,
+  token: Token,
+) -> Result(Token, Problem) {
+  // The index is durable before the token can authenticate. A replay
+  // resumes the same token hash and cannot undo revocation.
   use _ <- result.try(
-    users.update(ctx.store, user.id, fn(u) {
-      Ok(model.User(..u, token_hashes: [hash, ..u.token_hashes]))
+    users.update(ctx.store, user_id, fn(u) {
+      case list.contains(u.token_hashes, token.hash) {
+        True -> Ok(u)
+        False ->
+          Ok(model.User(..u, token_hashes: [token.hash, ..u.token_hashes]))
+      }
     }),
   )
-  use _ <- result.map(
-    control.write(ctx.store, model.token_path(hash), model.token_to_json(token))
+  use _ <- result.try(context.revalidate(ctx))
+  control.update(
+    ctx.store,
+    model.token_path(token.hash),
+    model.token_decoder(),
+    model.token_to_json,
+    problem.storage_problem,
+    fn(found) {
+      case found {
+        None -> Ok(#(Put(token), token))
+        Some(current)
+          if current.hash == token.hash && current.user_id == user_id
+        -> Ok(#(Keep, current))
+        Some(_) -> Error(problem.Unavailable("invalid token record"))
+      }
+    },
+  )
+}
+
+/// Find a previously issued token without exposing its secret.
+pub fn status(ctx: AuthContext, op_id: String) -> Result(Token, Problem) {
+  use user <- result.try(context.require_user(ctx))
+  use _ <- result.try(context.revalidate(ctx))
+  use reservation <- result.try(
+    control.read(
+      ctx.store,
+      model.operation_path(user.id, "token_create", op_id),
+      reservation_decoder(),
+    )
     |> result.map_error(problem.storage_problem),
   )
-  control.audit(
-    ctx.store,
-    event("token.create", user.id, [
-      #("token_id", json.string(token.id)),
-      #("name", json.string(name)),
-      #(
-        "scopes",
-        json.array(token.scopes, fn(s) { json.string(model.scope_name(s)) }),
-      ),
-    ]),
+  use reservation <- result.try(option.to_result(
+    reservation,
+    Missing("no such issuance"),
+  ))
+  use token <- result.try(
+    control.read(
+      ctx.store,
+      model.token_path(reservation.token.hash),
+      model.token_decoder(),
+    )
+    |> result.map_error(problem.storage_problem),
   )
-  Issued(token:, secret:)
+  option.to_result(
+    token,
+    problem.OutcomeUnknown("issuance reserved; retry the original operation"),
+  )
 }
 
 /// `token.list`: the caller's tokens, newest first, without secrets.
 pub fn list_mine(ctx: AuthContext) -> Result(List(Token), Problem) {
   use user <- result.try(context.require_user(ctx))
   use user <- result.try(users.current(ctx.store, user.id))
-  use found <- result.map(
-    list.try_map(user.token_hashes, fn(hash) {
+  list.try_fold(user.token_hashes, [], fn(found, hash) {
+    use token <- result.map(
       control.read(ctx.store, model.token_path(hash), model.token_decoder())
-      |> result.map_error(problem.storage_problem)
-    }),
+      |> result.map_error(problem.storage_problem),
+    )
+    case token {
+      Some(t) if !t.revoked && t.user_id == user.id -> [t, ..found]
+      _ -> found
+    }
+  })
+  |> result.map(
+    list.sort(_, fn(a, b) { int.compare(b.created_at, a.created_at) }),
   )
-  option.values(found)
-  |> list.filter(fn(t) { !t.revoked })
-  |> list.sort(fn(a, b) { int.compare(b.created_at, a.created_at) })
 }
 
 /// `token.revoke`: revoke one of the caller's own tokens at once.
@@ -143,7 +301,7 @@ pub fn revoke(ctx: AuthContext, token_id: String) -> Result(Nil, Problem) {
     list.find(user.token_hashes, fn(h) { model.token_id(h) == token_id })
     |> result.replace_error(Missing("no such token")),
   )
-  use _ <- result.try(
+  use _ <- result.map(
     control.update(
       ctx.store,
       model.token_path(hash),
@@ -151,22 +309,15 @@ pub fn revoke(ctx: AuthContext, token_id: String) -> Result(Nil, Problem) {
       model.token_to_json,
       problem.storage_problem,
       fn(found) {
+        use _ <- result.try(context.revalidate(ctx))
         case found {
-          Some(t) -> Ok(#(Put(Token(..t, revoked: True)), Nil))
-          None -> Ok(#(Keep, Nil))
+          Some(t) if t.user_id == user.id && t.revoked -> Ok(#(Keep, Nil))
+          Some(t) if t.user_id == user.id ->
+            Ok(#(Put(Token(..t, revoked: True)), Nil))
+          _ -> Error(Missing("no such token"))
         }
       },
     ),
-  )
-  use _ <- result.map(
-    users.update(ctx.store, user.id, fn(u) {
-      Ok(
-        model.User(
-          ..u,
-          token_hashes: list.filter(u.token_hashes, fn(h) { h != hash }),
-        ),
-      )
-    }),
   )
   control.audit(
     ctx.store,
@@ -190,6 +341,7 @@ pub fn to_json(t: Token) -> json.Json {
     ),
     #("created_at", json.int(t.created_at)),
     #("expires_at", json.int(t.expires_at)),
+    #("revoked", json.bool(t.revoked)),
   ])
 }
 

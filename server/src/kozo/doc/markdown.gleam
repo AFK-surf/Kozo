@@ -9,6 +9,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kozo/media/sniff
 
 pub type Block {
   Paragraph(text: String)
@@ -469,11 +470,23 @@ fn media(text: String) -> Result(Start, Nil) {
   }
 }
 
-const video_extensions = [".mp4", ".m4v", ".mov", ".webm"]
+pub fn is_playable_media(src: String) -> Bool {
+  let #(original, _) = string.split_once(src, "?") |> result.unwrap(#(src, ""))
+  let #(original, _) =
+    string.split_once(original, "#") |> result.unwrap(#(original, ""))
+  let parts = string.split(original, ".")
+  case parts {
+    [_, _, ..] ->
+      list.last(parts)
+      |> result.try(sniff.of_ext)
+      |> result.map(sniff.is_playable)
+      |> result.unwrap(False)
+    _ -> False
+  }
+}
 
 fn media_block(alt: String, src: String) -> Block {
-  let path = string.lowercase(src)
-  case list.any(video_extensions, string.ends_with(path, _)) {
+  case is_playable_media(src) {
     True -> Video(alt, src)
     False -> Image(alt, src)
   }

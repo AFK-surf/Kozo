@@ -1,3 +1,5 @@
+import "json"
+
 ///| An in-memory server speaking `ApiCmd`/`ApiEvent`: what tests, offscreen shots and a server-less preview run
 ///| against. Deterministic: revisions are content hashes, times are fixed.
 
@@ -7,6 +9,7 @@ pub struct MockServer {
   user : User
   mut providers : Array[Provider]
   tokens : Array[Token]
+  token_operations : Map[String, Token]
   workspaces : Array[Workspace]
   members : Map[String, Array[Member]]
   invites : Map[String, Array[Invite]]
@@ -113,6 +116,7 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
     signed_in,
     user,
     providers: [Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" }],
+    token_operations: Map::new(),
     tokens: [
       Token::{
         id: "tok_01",
@@ -394,7 +398,15 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
     return [ApiEvent::Unauthenticated]
   }
   match cmd {
+    ApiCmd::Scoped(_, inner) => self.answer(inner)
+    ApiCmd::AccountCall(_, original, route) => {
+      let (status, body) = self.mock_account_answer(original, route)
+      decode_answer(cmd, status, body)
+    }
+
     ApiCmd::Providers | ApiCmd::PasswordSignIn(_, _) => []
+    ApiCmd::SystemHealth => [ApiEvent::ServerHealth("mock")]
+    ApiCmd::RebuildIndex(ws) => [ApiEvent::IndexRebuilt(ws, 0, 0)]
     ApiCmd::Me => [ApiEvent::SignedIn(self.user, token_scopes.copy())]
     ApiCmd::SignOut => {
       self.signed_in = false
@@ -428,6 +440,8 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::TokenRevoked(id)]
     }
     ApiCmd::ListWorkspaces => [ApiEvent::Workspaces(self.workspaces.copy())]
+    ApiCmd::CreateSyncWorkspace(_, _) | ApiCmd::WorkspaceSync(_, _, _, _) | ApiCmd::MediaStage(_, _, _, _) | ApiCmd::PrepareImport(_, _, _) =>
+    [ApiEvent::Failed(cmd.name(), "Sync workspace is unavailable on this mock instance.")]
     ApiCmd::CreateWorkspace(name) => {
       if trim(name) == "" {
         return [ApiEvent::Failed(cmd.name(), "`name` is required")]
@@ -438,6 +452,36 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
         Member::{ user_id: self.user.id, name: self.user.name, email: self.user.email, avatar_url: "", role: "owner", joined_at: mock_now },
       ])
       [ApiEvent::WorkspaceCreated(w)]
+    }
+    ApiCmd::GetWorkspace(ws) => {
+      for w in self.workspaces {
+        if w.id == ws { return [ApiEvent::WorkspaceUpdated(w)] }
+      }
+      [ApiEvent::Failed(cmd.name(), "no such workspace")]
+    }
+    ApiCmd::DeleteWorkspace(ws) => {
+      for i in 0..<self.workspaces.length() {
+        if self.workspaces[i].id == ws {
+          arr_remove(self.workspaces, i)
+          return [ApiEvent::WorkspaceDeleted(ws)]
+        }
+      }
+      [ApiEvent::Failed(cmd.name(), "no such workspace")]
+    }
+    ApiCmd::UpdateMemberRole(ws, user, role) => {
+      match self.members.get(ws) {
+        Some(members) => {
+          for i in 0..<members.length() {
+            let m = members[i]
+            if m.user_id == user {
+              members[i] = Member::{ user_id: user, name: m.name, email: m.email, avatar_url: m.avatar_url, role, joined_at: m.joined_at }
+              return [ApiEvent::MemberRoleUpdated(ws, user, role)]
+            }
+          }
+        }
+        None => ()
+      }
+      [ApiEvent::Failed(cmd.name(), "no such member")]
     }
     ApiCmd::RenameWorkspace(ws, name) => {
       for i in 0..<self.workspaces.length() {
@@ -881,4 +925,85 @@ fn snippet(body : String, at : Int) -> String {
     b += 1
   }
   trim(body.slice(a, b))
+}
+
+fn MockServer::mock_account_answer(self : MockServer, cmd : ApiCmd, route : Route) -> (Int, String) {
+  let status_path = "/api/v1/tokens/status?operation_id="
+  if route.method == "GET" && route.path.starts_with(status_path) {
+    let operation = url_decode(route.path.slice(status_path.length(), route.path.length()))
+    let issued = match self.token_operations.get(operation) {
+      Some(token) => token
+      None => return (404, "{\"code\":\"not_found\"}")
+    }
+    let mut revoked = true
+    for token in self.tokens {
+      if token.id == issued.id { revoked = false; break }
+    }
+    return (200, "{\"token\":" + mock_token_json(issued) + ",\"revoked\":\{revoked}}")
+  }
+  if route.method == "POST" && route.path == "/api/v1/sync/tokens" {
+    let op = match json::parse(route.body) { Ok(v) => s(v, "operation_id"); Err(_) => "" }
+    if !sync_id(op) { return (400, "{\"code\":\"invalid_argument\"}") }
+    if self.token_operations.contains(op) { return (409, "{\"code\":\"conflict\"}") }
+    let events = self.answer(cmd)
+    for event in events {
+      if event is ApiEvent::TokenCreated(token, _) { self.token_operations.set(op, token) }
+    }
+    return mock_account_reply(events)
+  }
+  mock_account_reply(self.answer(cmd))
+}
+
+fn mock_account_reply(events : Array[ApiEvent]) -> (Int, String) {
+  for event in events {
+    match event {
+      ApiEvent::ServerHealth(version) => return (200, "{\"status\":\"ok\",\"version\":" + q(version) + "}")
+      ApiEvent::IndexRebuilt(_, docs, folders) => return (200, "{\"docs\":\{docs},\"folders\":\{folders}}")
+      ApiEvent::Workspaces(rows) =>
+      return (200, "{\"workspaces\":[" + mock_json_rows(rows, mock_workspace_json) + "]}")
+      ApiEvent::WorkspaceUpdated(row) | ApiEvent::Joined(row) =>
+      return (200, "{\"workspace\":" + mock_workspace_json(row) + "}")
+      ApiEvent::Members(_, rows) =>
+      return (200, "{\"members\":[" + mock_json_rows(rows, mock_member_json) + "]}")
+      ApiEvent::Invites(_, rows) =>
+      return (200, "{\"invites\":[" + mock_json_rows(rows, mock_invite_json) + "]}")
+      ApiEvent::InviteCreated(row, secret) =>
+      return (200, "{\"invite\":" + mock_invite_json(row) + ",\"secret\":" + q(secret) + "}")
+      ApiEvent::Tokens(rows) =>
+      return (200, "{\"tokens\":[" + mock_json_rows(rows, mock_token_json) + "]}")
+      ApiEvent::TokenCreated(row, secret) =>
+      return (200, "{\"token\":" + mock_token_json(row) + ",\"secret\":" + q(secret) + "}")
+      ApiEvent::MemberRoleUpdated(_, _, role) => return (200, "{\"role\":" + q(role) + "}")
+      ApiEvent::WorkspaceDeleted(_) | ApiEvent::InviteRevoked(_, _) | ApiEvent::TokenRevoked(_) |
+      ApiEvent::MemberRemoved(_, _) => return (200, "{\"ok\":true}")
+      ApiEvent::Failed(_, message) => return (409, "{\"code\":\"conflict\",\"message\":" + q(message) + "}")
+      _ => ()
+    }
+  }
+  (0, "")
+}
+
+fn mock_workspace_json(row : Workspace) -> String {
+  "{\"id\":\{q(row.id)},\"name\":\{q(row.name)},\"role\":\{q(row.role)},\"created_at\":\{row.created_at},\"sync_mode\":\"files\"}"
+}
+
+fn mock_member_json(row : Member) -> String {
+  "{\"user_id\":\{q(row.user_id)},\"name\":\{q(row.name)},\"role\":\{q(row.role)},\"email\":\{q(row.email)}," +
+  "\"avatar_url\":\{q(row.avatar_url)},\"joined_at\":\{row.joined_at}}"
+}
+
+fn mock_invite_json(row : Invite) -> String {
+  "{\"id\":\{q(row.id)},\"workspace_id\":\{q(row.workspace_id)},\"role\":\{q(row.role)},\"created_by\":\{q(row.created_by)}," +
+  "\"created_at\":\{row.created_at},\"expires_at\":\{row.expires_at}}"
+}
+
+fn mock_token_json(row : Token) -> String {
+  "{\"id\":\{q(row.id)},\"name\":\{q(row.name)},\"prefix\":\{q(row.prefix)},\"scopes\":\{str_array(row.scopes)}," +
+  "\"created_at\":\{row.created_at},\"expires_at\":\{row.expires_at}}"
+}
+
+fn mock_json_rows[T](rows : Array[T], encode : (T) -> String) -> String {
+  let serialized : Array[String] = []
+  for row in rows { serialized.push(encode(row)) }
+  serialized.join(",")
 }

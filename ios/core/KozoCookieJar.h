@@ -11,6 +11,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)onChange:(nullable void (^)(void))changed;
 /// Takes one Set-Cookie header of an answer to a request for `requestPath`.
 - (void)take:(nullable NSString *)setCookie requestPath:(NSString *)requestPath now:(int64_t)now;
+- (uint64_t)generation;
+- (void)take:(nullable NSString *)setCookie requestPath:(NSString *)requestPath now:(int64_t)now generation:(uint64_t)generation;
 /// A cookie the app was handed another way (the login screen's), at a path, until the session ends.
 - (void)put:(NSString *)name value:(NSString *)value path:(NSString *)path;
 /// The Cookie header for a request to `path` ("" none): longer paths first, as RFC 6265 5.4.

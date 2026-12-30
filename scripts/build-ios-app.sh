@@ -63,11 +63,12 @@ source "$ROOT/scripts/pion-env.sh"
 export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
 
 # Pion's C runtime at the pinned rev, compiled for iOS below (as scripts/build-android-apk.sh fetches it).
-PION_RT_SRC="$HOME/.cache/kozo/pion-rt-$PION_REV"
+NATIVE_CACHE="${KOZO_NATIVE_CACHE:-$HOME/.cache/kozo}"
+mkdir -p "$NATIVE_CACHE"
+PION_RT_SRC="$NATIVE_CACHE/pion-rt-$PION_REV"
 if [ ! -f "$PION_RT_SRC/runtime/pion_rt.c" ]; then
   step "fetching Pion's runtime source ($PION_REV)"
-  mkdir -p "$HOME/.cache/kozo"
-  tmp="$(mktemp -d "$HOME/.cache/kozo/.pion-rt.XXXXXX")"
+  tmp="$(mktemp -d "$NATIVE_CACHE/.pion-rt.XXXXXX")"
   git -C "$tmp" init -q
   git -C "$tmp" fetch -q --depth 1 --filter=blob:none https://github.com/AFK-surf/pion.git "$PION_REV"
   git -C "$tmp" sparse-checkout set --no-cone /runtime/
@@ -103,7 +104,7 @@ OFL-Inter.txt inter/OFL.txt 5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b3
 OFL-SourceSerif4.txt sourceserif4/OFL.txt 5f94c3fd3a23131a417ab5a0c8452de57e70c3cfb9f604d88241f7065ebf9fd9
 OFL-JetBrainsMono.txt jetbrainsmono/OFL.txt b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d
 "
-FONT_CACHE="$HOME/.cache/kozo/android-fonts-v1"
+FONT_CACHE="$NATIVE_CACHE/android-fonts-v1"
 sha256() { shasum -a 256 "$1" | cut -c1-64; }
 fonts() {
   mkdir -p "$FONT_CACHE" "$WORK/fonts"
@@ -145,6 +146,11 @@ bridge() {
   mkdir -p "$WORK/obj"
   "$CC" -isysroot "$SDK_PATH" -target "$TRIPLE" -std=c11 -O2 -ffunction-sections -fdata-sections \
     -c "$PION_RT_SRC/runtime/pion_rt.c" -o "$WORK/obj/pion_rt.o"
+  local archive_source
+  for archive_source in "$ROOT"/ios/vendor/minizip/*.c; do
+    "$CC" -isysroot "$SDK_PATH" -target "$TRIPLE" -O2 -DNOUNCRYPT -DNOCRYPT \
+      -c "$archive_source" -o "$WORK/obj/$(basename "$archive_source" .c).o"
+  done
   local src pids=()
   for src in "$ROOT"/ios/core/*.m "$ROOT"/ios/app/*.m; do
     "$CC" -isysroot "$SDK_PATH" -target "$TRIPLE" -fobjc-arc -O2 -ffunction-sections -fdata-sections \
@@ -187,7 +193,7 @@ fi
 # Use one shared objc_msgSend stub. With the fast per-selector stubs, Apple's
 # linker can swap two GOT slots for objc_msgSend even on identical inputs.
 "$CC" -isysroot "$SDK_PATH" -target "$TRIPLE" -o "$WORK/Kozo" -Wl,-objc_stubs_small \
-  "$WORK"/obj/*.o "$WORK/libkozo.a" "${LINK_IOS[@]}" -Wl,-dead_strip ${SIM_ENTITLEMENTS[@]+"${SIM_ENTITLEMENTS[@]}"}
+  "$WORK"/obj/*.o "$WORK/libkozo.a" "${LINK_IOS[@]}" -lsqlite3 -Wl,-dead_strip ${SIM_ENTITLEMENTS[@]+"${SIM_ENTITLEMENTS[@]}"}
 xcrun strip -x -o "$APP/Kozo" "$WORK/Kozo"
 cp "$WORK"/fonts/*.ttf "$WORK"/fonts/OFL-*.txt "$APP/fonts/"
 cp "$WORK"/car/* "$APP/"

@@ -5,71 +5,132 @@
 import "hostapi"
 import "json"
 import "kozo_core"
+import "signals"
+import "ui"
+
+struct TransportRequest {
+  command : kozo_core::ApiCmd
+  session_epoch : Option[Int]
+}
 
 ///| Commands sent and not yet answered, by request id, and where their events go.
 pub struct Transport {
-  pending : Map[Int, kozo_core::ApiCmd]
+  pending : Map[Int, TransportRequest]
   mut next : Int
   mut emit : Option[(kozo_core::ApiEvent) -> Unit]
   mut workspace : String
+  mut subscription : Option[kozo_core::SyncScope]
+  mut scope_live : (kozo_core::SyncScope) -> Bool
+  mut session_epoch : () -> Int
   ///| What the host itself says among the answers (`{ host, value }`: a native app signed in in its login page, an
   ///| invite link it was opened with). The web page says none.
   pub mut host_said : Option[(String, String) -> Unit]
 }
 
-fn quote(s : String) -> String {
-  let sb = StringBuilder::new()
-  sb.write_string("\"")
-  for i in 0..<s.length() {
-    let c = s.code_unit_at(i)
-    if c == 34 {
-      sb.write_string("\\\"")
-    } else if c == 92 {
-      sb.write_string("\\\\")
-    } else if c == 10 {
-      sb.write_string("\\n")
-    } else if c == 13 {
-      sb.write_string("\\r")
-    } else if c == 9 {
-      sb.write_string("\\t")
-    } else if c < 32 {
-      sb.write_string(" ")
-    } else {
-      sb.write_byte(c.to_byte())
-    }
+fn Transport::remember(self : Transport, cmd : kozo_core::ApiCmd) -> Unit {
+  let session_epoch = match cmd {
+    kozo_core::ApiCmd::Me | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(_)) =>
+    Some((self.session_epoch)())
+    _ => None
   }
-  sb.write_string("\"")
-  sb.to_string()
+  self.pending.set(self.next, TransportRequest::{ command: cmd, session_epoch })
+}
+
+fn Transport::pending_command(self : Transport, id : Int) -> Option[kozo_core::ApiCmd] {
+  match self.pending.get(id) {
+    Some(request) =>
+    match request.session_epoch {
+      Some(epoch) if epoch != (self.session_epoch)() => {
+        self.pending.remove(id)
+        None
+      }
+      _ => Some(request.command)
+    }
+    None => None
+  }
+}
+
+fn scope_fields(frozen : kozo_core::SyncScope) -> String {
+  "\"owner\":\{kozo_core::q(frozen.owner)},\"ws\":\{kozo_core::q(frozen.ws)},\"generation\":\{kozo_core::q(frozen.generation)},\"server_ws\":\{kozo_core::q(frozen.server_ws)}"
+}
+
+fn command_scope(cmd : kozo_core::ApiCmd) -> Option[kozo_core::SyncScope] {
+  match cmd {
+    kozo_core::ApiCmd::Local(local) => local.request_scope()
+    _ => cmd.request_scope()
+  }
 }
 
 pub fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
+  match command_scope(cmd) {
+    Some(frozen) if !(self.scope_live)(frozen) => return
+    _ => ()
+  }
   self.emit = Some(emit)
   match cmd {
     kozo_core::ApiCmd::Subscribe(ws) => {
+      self.subscription = None
       self.workspace = ws
       hostapi::app_tell("kozo.subscribe", ws)
     }
+    kozo_core::ApiCmd::Scoped(frozen, kozo_core::ApiCmd::Subscribe(_)) => {
+      self.subscription = Some(frozen)
+      self.workspace = frozen.ws
+      hostapi::app_tell("kozo.subscribe", "{" + scope_fields(frozen) + "}")
+    }
     kozo_core::ApiCmd::Local(l) => {
       self.next += 1
-      self.pending.set(self.next, cmd)
+      self.remember(cmd)
       hostapi::app_tell("kozo.store", l.encode(self.next))
     }
     _ => {
       self.next += 1
       let id = self.next
-      self.pending.set(id, cmd)
+      self.remember(cmd)
       let r = cmd.route()
+      let ownership = match cmd.request_scope() {
+        Some(frozen) => "," + scope_fields(frozen)
+        None => ""
+      }
       hostapi::app_tell(
         "kozo.request",
-        "{\"id\":\{id},\"method\":\{quote(r.method)},\"path\":\{quote(r.path)},\"body\":\{quote(r.body)},\"save\":\{cmd.is_download()}}",
+        "{\"id\":\{id},\"method\":\{kozo_core::q(r.method)},\"path\":\{kozo_core::q(r.path)},\"body\":\{kozo_core::q(r.body)},\"save\":\{cmd.is_download()}\{ownership}}",
       )
     }
   }
 }
 
+fn Transport::partition_matches(self : Transport, frozen : kozo_core::SyncScope, answer : json::Json) -> Bool {
+  (self.scope_live)(frozen) &&
+  answer.get_str("owner") == Some(frozen.owner) &&
+  answer.get_str("ws") == Some(frozen.ws) &&
+  answer.get_str("generation") == Some(frozen.generation)
+}
+
+fn Transport::scope_matches(self : Transport, frozen : kozo_core::SyncScope, answer : json::Json) -> Bool {
+  self.partition_matches(frozen, answer) && answer.get_str("server_ws") == Some(frozen.server_ws)
+}
+
+fn Transport::answer_matches(self : Transport, cmd : kozo_core::ApiCmd, answer : json::Json) -> Bool {
+  match cmd.request_scope() {
+    Some(frozen) => self.scope_matches(frozen, answer)
+    None => !(cmd is kozo_core::ApiCmd::Local(_))
+  }
+}
+
+fn Transport::store_matches(self : Transport, local : kozo_core::LocalCmd, answer : json::Json) -> Bool {
+  match local.request_scope() {
+    Some(frozen) => self.partition_matches(frozen, answer)
+    None => true
+  }
+}
+
 ///| What the page has answered since the last frame.
 pub fn Transport::poll(self : Transport) -> Unit {
-  let said = hostapi::app_said("kozo.answers")
+  self.poll_answers(hostapi::app_said("kozo.answers"))
+}
+
+fn Transport::poll_answers(self : Transport, said : String) -> Unit {
   if said == "" || said == "[]" {
     return
   }
@@ -104,7 +165,7 @@ pub fn Transport::poll(self : Transport) -> Unit {
       None => ""
     }
     match a.get_bool("unauthenticated") {
-      Some(true) => {
+      Some(true) if a.get_str("owner") is None && a.get_i64("id") is None => {
         emit(kozo_core::ApiEvent::Unauthenticated)
         continue
       }
@@ -116,13 +177,15 @@ pub fn Transport::poll(self : Transport) -> Unit {
           Some(e) => e
           None => ""
         }
-        match a.get_str("ws") {
-          Some(ev_ws) if ev_ws != "" =>
-          match kozo_core::decode_sse(ev_ws, event, data) {
+        let workspace = match self.subscription {
+          Some(frozen) => if self.scope_matches(frozen, a) { frozen.server_ws } else { "" }
+          None => if a.get_str("owner") is None { a.get_str("ws").unwrap_or("") } else { "" }
+        }
+        if workspace != "" {
+          match kozo_core::decode_sse(workspace, event, data) {
             Some(ev) => emit(ev)
             None => ()
           }
-          _ => ()
         }
         continue
       }
@@ -131,13 +194,13 @@ pub fn Transport::poll(self : Transport) -> Unit {
     // The device's own store: an answer, or what another page did to it.
     match a.get_i64("store") {
       Some(id) => {
-        let asked = self.pending.get(id.to_int())
-        self.pending.remove(id.to_int())
-        match asked {
-          Some(kozo_core::ApiCmd::Local(l)) =>
-          match kozo_core::decode_store(l, a) {
-            Some(ev) => emit(kozo_core::ApiEvent::Local(ev))
-            None => ()
+        match self.pending_command(id.to_int()) {
+          Some(kozo_core::ApiCmd::Local(l)) if self.store_matches(l, a) => {
+            self.pending.remove(id.to_int())
+            match kozo_core::decode_store(l, a) {
+              Some(ev) => emit(kozo_core::ApiEvent::Local(ev))
+              None => ()
+            }
           }
           _ => ()
         }
@@ -154,12 +217,12 @@ pub fn Transport::poll(self : Transport) -> Unit {
     }
     let cmd = match (a.get_i64("id"), a.get_str("upload"), a.get_str("import")) {
       (Some(id), _, _) =>
-      match self.pending.get(id.to_int()) {
-        Some(c) => {
+      match self.pending_command(id.to_int()) {
+        Some(c) if self.answer_matches(c, a) => {
           self.pending.remove(id.to_int())
           c
         }
-        None => continue
+        _ => continue
       }
       (_, Some(name), _) => {
         let u_ws = match a.get_str("ws") {
@@ -189,7 +252,106 @@ pub fn Transport::poll(self : Transport) -> Unit {
   }
 }
 
+///| The chooser echoes this frozen target, including a separate unpublished space for a restore.
+fn picker_context(owner : String, ws : String, generation : String, uid : Int, object_id : String, object_generation : Int, path : String, restore~ : Bool = false) -> String {
+  let recovery = if restore { ",\"restore\":true" } else { "" }
+  "{\"local\":true,\"owner\":\{kozo_core::q(owner)},\"ws\":\{kozo_core::q(ws)},\"generation\":\{kozo_core::q(generation)},\"uid\":\{uid},\"object_id\":\{kozo_core::q(object_id)},\"object_generation\":\{object_generation},\"target_path\":\{kozo_core::q(path)}\{recovery}}"
+}
+
+fn document_picker_context(app : App, uid : Int) -> String {
+  let (object_id, object_generation, path) = match app.active_untracked().entry.v {
+    Some(e) => (e.object_id, e.generation, e.path)
+    None => ("", 0, "")
+  }
+  picker_context(app.sync.v.owner, app.workspace.untracked(), app.sync.v.generation(), uid, object_id, object_generation, path)
+}
+
+pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
+  self.session_epoch = fn() { app.session_epoch.v }
+  self.scope_live = fn(frozen : kozo_core::SyncScope) -> Bool {
+    frozen.owner == app.sync.v.owner && frozen.generation == app.sync.v.generation()
+  }
+  app.pick_media.v = fn() {
+    let ws = app.workspace.untracked()
+    let managed = app.sync.v.is_sync(ws)
+    if managed {
+      if app.sync.v.generation() == "" {
+        app.notice.set("The device copy must be open before adding an attachment.")
+        return
+      }
+      if app.active_untracked().entry.v is None { app.new_doc() }
+      let target = match app.active_untracked().entry.v {
+        Some(e) => app.sync.v.ensure_upload_target(e)
+        None => None
+      }
+      if target is None {
+        app.notice.set("The document is preparing. Try adding the attachment again when it opens.")
+        return
+      }
+    }
+    let uid = app.begin_upload()
+    let context = if managed { document_picker_context(app, uid) } else { "\{ws}\n\{uid}" }
+    hostapi::app_tell("kozo.pick", context)
+  }
+  app.pick_import.v = fn() {
+    let ws = app.workspace.untracked()
+    let context = if app.sync.v.is_sync(ws) { document_picker_context(app, 0) } else { ws }
+    hostapi::app_tell("kozo.pick_import", context)
+  }
+  app.pick_restore.v = fn() {
+    match app.sync.v.prepare_restore() {
+      Some((frozen, uid)) => {
+        let context = picker_context(frozen.owner, frozen.ws, frozen.generation, uid, "", 0, "", restore=true)
+        hostapi::app_tell("kozo.pick_import", context)
+      }
+      None => app.notice.set("Local storage is unavailable. Try restoring the backup again when it opens.")
+    }
+  }
+  // Native and web drag/drop are initiated outside the editor. Give the host a
+  // new frozen uid only when its target, path or authorization changes.
+  let last = signals::ref_new(("", "", "", 0, 0, "", 0))
+  ignore(ui::on_before_frame(fn() {
+    app.flush_media_requests()
+    let pane = app.active_untracked()
+    let ws = app.workspace.untracked()
+    let generation = app.sync.v.generation()
+    let object_generation = match pane.entry.v { Some(e) => e.generation; None => 0 }
+    let context = (app.sync.v.owner, generation, ws, pane.index, pane.doc_gen.v, pane.open_path_untracked(), object_generation)
+    if context == last.v {
+      return
+    }
+    let (old_owner, old_generation, _, _, _, _, _) = last.v
+    last.v = context
+    if old_owner != app.sync.v.owner || old_generation != generation {
+      match self.subscription {
+        Some(frozen) if !(self.scope_live)(frozen) => {
+          self.subscription = None
+          self.workspace = ""
+          hostapi::app_tell("kozo.subscribe", "")
+        }
+        _ => ()
+      }
+      for id in self.pending.keys() {
+        match self.pending.get(id) {
+          Some(request) =>
+          match command_scope(request.command) {
+            Some(frozen) if !(self.scope_live)(frozen) => self.pending.remove(id)
+            _ => ()
+          }
+          None => ()
+        }
+      }
+    }
+    let shown = if app.sync.v.is_sync(ws) && generation != "" {
+      document_picker_context(app, app.begin_upload())
+    } else {
+      ""
+    }
+    hostapi::app_tell("kozo.pick_context", shown)
+  }))
+}
+
 ///| A transport with nothing sent yet.
 pub fn Transport::new() -> Transport {
-  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "", host_said: None }
+  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "", subscription: None, scope_live: fn(_) { false }, session_epoch: fn() { 0 }, host_said: None }
 }

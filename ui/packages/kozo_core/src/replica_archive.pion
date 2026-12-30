@@ -1,0 +1,1370 @@
+import "json"
+
+// Bound the number of records read concurrently for one archive page.
+let archive_page_limit : Int = 64
+
+pub enum ArchiveScope {
+  Document(String, Int)
+  Recovery(String, Int)
+  Library
+  Backup
+  PrivateDrafts
+}
+
+enum ArchiveRead {
+  Search(ReplicaSearch)
+  Zip(String, ArchiveScope)
+}
+
+///| The host replies independently. Hold this bounded page until every
+///| exact version arrives, then release its bodies in the original order.
+struct ArchiveColdPage {
+  pending : Map[String, (Int, Int64)]
+  rows : Map[String, StoredDoc]
+  mut left : Int
+  mut after : Int
+}
+
+///| The working tree's record versions are selected once. A cold body goes
+///| directly from the exact-version read to the search or ZIP output page.
+struct WorkspaceRead {
+  owner : String
+  generation : String
+  ws : String
+  kind : ArchiveRead
+  entries : Array[(String, Int, Int, String)]
+  seen_media : Map[String, Bool]
+  mut originals : Array[(String, Int64)]
+  mut original_index : Int
+  mut zip_pending : Array[String]
+  mut zip_bytes : Int64
+  mut cold : Option[ArchiveColdPage]
+  mut index : Int
+  mut part : Int
+}
+
+fn Sync::is_archive_live(self : Sync, entry : Entry) -> Bool {
+  !entry.conflict && !self.trashed_on_device(entry)
+}
+
+fn archive_backup_format(selection : ArchiveScope) -> Bool {
+  selection is ArchiveScope::Backup || selection is ArchiveScope::PrivateDrafts
+}
+
+fn is_private_archive_draft(entry : Entry) -> Bool {
+  if entry.entry_kind != "doc" { return false }
+  if entry.conflict { return true }
+  if entry.published_path == "" &&
+  (entry.pending_create || entry.archive_waiting != "" || (entry.pending.length() > 0 && entry.pending[0].kind == "import.wait")) { return true }
+  if entry.body_present { entry.local_body != entry.base_body } else { entry.dirty }
+}
+
+fn Sync::archive_entry_in_scope(self : Sync, entry : Entry, kind : ArchiveRead) -> Bool {
+  match kind {
+    ArchiveRead::Search(_) => self.replica_search_document(entry)
+    ArchiveRead::Zip(_, ArchiveScope::Document(id, generation)) =>
+    entry.object_id == id && entry.generation == generation &&
+    entry.entry_kind == "doc" && self.is_archive_live(entry)
+    ArchiveRead::Zip(_, ArchiveScope::Recovery(id, generation)) =>
+    entry.object_id == id && entry.generation == generation && entry.entry_kind == "doc" && entry.conflict
+    ArchiveRead::Zip(_, ArchiveScope::Library) => self.is_archive_live(entry) && (entry.entry_kind == "doc" || entry.entry_kind == "folder")
+    ArchiveRead::Zip(_, ArchiveScope::PrivateDrafts) => is_private_archive_draft(entry)
+    ArchiveRead::Zip(_, ArchiveScope::Backup) => entry.entry_kind == "doc" || entry.entry_kind == "folder" || entry.entry_kind == "workspace_control" ||
+    entry.entry_kind == "asset" && entry.asset_meta is Some(a) && !(a.state is ReplicaAssetState::Removed)
+  }
+}
+
+fn Sync::workspace_read(self : Sync, ws : String, kind : ArchiveRead) -> WorkspaceRead {
+  let entries : Array[(String, Int, Int, String)] = []
+  let title_hits : Array[(String, Int, Int, String)] = []
+  let keys = self.docs.keys()
+  keys.sort()
+  for key in keys {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws && (e.object_id != "" || e.sync_created) &&
+      self.archive_entry_in_scope(e, kind) => {
+        let pin = (key, e.seq, e.n, e.path)
+        match kind {
+          ArchiveRead::Search(search) => {
+            let (candidate, title_hit) = search.candidate(e)
+            if title_hit { title_hits.push(pin) }
+            else if candidate { entries.push(pin) }
+          }
+          ArchiveRead::Zip(_, _) => entries.push(pin)
+        }
+      }
+      _ => ()
+    }
+  }
+  let selected = if title_hits.length() > 0 { title_hits.extend(entries); title_hits } else { entries }
+  WorkspaceRead::{
+    owner: self.owner, generation: self.unlocked, ws, kind, entries: selected, seen_media: Map::new(), originals: [], original_index: 0,
+    zip_pending: [], zip_bytes: 0L, cold: None, index: 0, part: 0,
+  }
+}
+
+pub fn Sync::request_archive_export(self : Sync, ws : String, selection : ArchiveScope) -> Unit {
+  if !self.check_archive_export(ws, selection) { return }
+  let backup = archive_backup_format(selection)
+  self.host("zip_begin", self.scope_args(ws) + ",\"name\":\"Kozo.zip\",\"backup\":\{backup}", SyncHostWait::ZipBegin(ws, selection))
+}
+
+fn Sync::check_archive_export(self : Sync, ws : String, selection : ArchiveScope) -> Bool {
+  if self.unlocked == "" { return false }
+  let replica = match self.replicas.get(ws) { Some(r) => r; None => return false }
+  if selection is ArchiveScope::PrivateDrafts {
+    return !self.owner.ends_with("/local") && replica.private_archive_only()
+  }
+  if replica.private_archive_only() {
+    self.out.push(SyncOut::Say("Export unpublished drafts from Needs attention."))
+    return false
+  }
+  if replica.reason == "workspace_access_unconfirmed" || replica.reason == "workspace_missing_from_list" {
+    self.out.push(SyncOut::Say("Wait while workspace access is checked."))
+    return false
+  }
+  true
+}
+
+pub fn Sync::has_private_archive(self : Sync, ws : String) -> Bool {
+  if self.unlocked == "" || !self.is_sync(ws) { return false }
+  if self.replicas.get(ws) is Some(replica) && replica.imports.keys().length() > 0 { return true }
+  for key in self.docs.keys() {
+    if self.docs.get(key) is Some(entry) && entry.ws == ws && is_private_archive_draft(entry) { return true }
+  }
+  false
+}
+
+fn Sync::begin_archive_export(self : Sync, ws : String, manifest : String, selection : ArchiveScope) -> Unit {
+  if !self.check_archive_export(ws, selection) { return }
+  if manifest == "" {
+    self.out.push(SyncOut::Say("The local archive could not be started."))
+    return
+  }
+  let read = self.workspace_read(ws, ArchiveRead::Zip(manifest, selection))
+  if (selection is ArchiveScope::Document(_, _) || selection is ArchiveScope::Recovery(_, _)) && read.entries.length() != 1 {
+    self.out.push(SyncOut::Say("The selected document is no longer available."))
+    return
+  }
+  if archive_backup_format(selection) {
+    match self.archive_originals(ws) {
+      Some(originals) => read.originals = originals
+      None => {
+        self.out.push(SyncOut::Say("A retained original ZIP has inconsistent backup metadata."))
+        return
+      }
+    }
+    let header = "{\"format\":\"kozo-local-backup\",\"version\":1}"
+    let entries = [archive_text("kozo-backup/manifest.json", header)]
+    if selection is ArchiveScope::Backup {
+      match self.replicas.get(ws) {
+        Some(replica) if replica.frozen is Some(_) || replica.imports.keys().length() > 0 => {
+          if replica.batch_changed || (!replica.stored && replica.frozen is Some(_)) {
+            self.out.push(SyncOut::Say("Wait for the current synchronization receipt to be saved before backing up."))
+            return
+          }
+          entries.push(archive_text("kozo-backup/records/0.json", archive_backup_state(replica)))
+        }
+        _ => ()
+      }
+    }
+    if self.queue_archive_entries(read, manifest, entries) { return }
+  }
+  self.continue_view_read(read)
+}
+
+fn Sync::current_view_read(self : Sync, read : WorkspaceRead) -> Bool {
+  if self.owner != read.owner || self.unlocked != read.generation { return false }
+  match read.kind {
+    ArchiveRead::Zip(_, selection) => self.check_archive_export(read.ws, selection)
+    ArchiveRead::Search(_) => true
+  }
+}
+
+fn Sync::view_entry(self : Sync, read : WorkspaceRead, index : Int) -> Option[Entry] {
+  let (key, seq, edit, path) = read.entries[index]
+  match self.docs.get(key) {
+    Some(e) if e.seq == seq && e.n == edit && e.path == path &&
+    (read.kind is ArchiveRead::Search(_) || self.archive_entry_in_scope(e, read.kind)) => Some(e)
+    _ => None
+  }
+}
+
+fn Sync::stop_archive_read(self : Sync, read : WorkspaceRead) -> Unit {
+  if read.cold is Some(page) && page.left > 0 {
+    for key in page.pending.keys() { self.view_reads.remove(key) }
+  }
+  read.cold = None
+  read.zip_pending = []
+  read.zip_bytes = 0L
+}
+
+fn Sync::begin_archive_cold_page(self : Sync, read : WorkspaceRead, first : Entry) -> Unit {
+  let full = read.owner + "/" + read.entries[read.index].0
+  if self.view_reads.contains(full) {
+    self.out.push(SyncOut::Say("Another archive is reading this document."))
+    self.stop_archive_read(read)
+    return
+  }
+  let page = ArchiveColdPage::{ pending: Map::new(), rows: Map::new(), left: 0, after: read.index }
+  let mut bytes = 0L
+  for i in read.index..<read.entries.length() {
+    if page.left == archive_page_limit { break }
+    let (key, seq, _, _) = read.entries[i]
+    let full = read.owner + "/" + key
+    let entry = if i == read.index { first } else {
+      match self.view_entry(read, i) {
+        Some(e) if !e.body_present && e.entry_kind != "asset" && e.kept() && seq > 0 && !self.view_reads.contains(full) => e
+        _ => break
+      }
+    }
+    let bound = match entry.stored_read_bytes {
+      Some((version, size)) if version == seq && size <= replica_stage_body_budget => size
+      _ => 0L
+    }
+    if i != read.index && (bound == 0L || bytes + bound > replica_stage_body_budget) { break }
+    page.pending.set(full, (i, bound))
+    page.left += 1
+    page.after = i + 1
+    bytes += bound
+    self.view_reads.set(full, read)
+    if self.stable_read_seq.get(full) != Some(seq) &&
+    !(self.search_read is Some(search) && self.expected_view_read(search, full, seq)) {
+      self.local_command(read.ws, LocalCmd::GetAt(full, seq))
+    }
+    if bound == 0L { break }
+  }
+  read.cold = Some(page)
+}
+
+fn Sync::continue_view_read(self : Sync, read : WorkspaceRead) -> Unit {
+  if !self.current_view_read(read) {
+    self.stop_archive_read(read)
+    return
+  }
+  if read.cold is Some(page) && page.left > 0 { return }
+  if read.kind is ArchiveRead::Zip(manifest, _) {
+    if self.flush_archive_entries(read, manifest, false) { return }
+    while read.original_index < read.originals.length() {
+      let (hash, size) = read.originals[read.original_index]
+      read.original_index += 1
+      let original = "{\"path\":\{q(archive_original_path(hash))},\"asset\":{\"hash\":\{q(hash)},\"ext\":\"zip\",\"size\":\{size}}}"
+      if self.queue_archive_entries(read, manifest, [original]) { return }
+    }
+  }
+  while read.index < read.entries.length() {
+    if read.kind is ArchiveRead::Search(search) && search.hits.length() == search_hit_page { break }
+    let (key, seq, _, _) = read.entries[read.index]
+    let before = match self.view_entry(read, read.index) {
+      Some(e) => e
+      None => {
+        self.out.push(SyncOut::Say("The workspace changed. Run this operation again."))
+        self.stop_archive_read(read)
+        return
+      }
+    }
+    if read.kind is ArchiveRead::Search(_) && !self.replica_search_document(before) {
+      read.index += 1
+      continue
+    }
+    if (read.kind is ArchiveRead::Zip(_, _) && !before.kept()) || seq <= 0 && !before.body_present {
+      self.out.push(SyncOut::Say("Wait for local saves before reading this workspace."))
+      self.stop_archive_read(read)
+      return
+    }
+    let full = read.owner + "/" + key
+    let stored = match read.cold {
+      Some(page) => {
+        let row = page.rows.get(full)
+        page.rows.remove(full)
+        if read.index + 1 == page.after { read.cold = None }
+        row
+      }
+      None => None
+    }
+    let entry = match stored {
+      Some(row) =>
+      match self.view_body(read, before, Some(row)) {
+        Some(e) => e
+        None => { self.stop_archive_read(read); return }
+      }
+      None if !before.body_present && before.entry_kind != "asset" => {
+        if read.kind is ArchiveRead::Search(_) {
+          self.search_read = Some(read)
+          if !self.archive_read_pending(full, seq) && self.stable_read_seq.get(full) != Some(seq) {
+            self.local_command(read.ws, LocalCmd::GetAt(full, seq))
+          }
+        } else {
+          self.begin_archive_cold_page(read, before)
+        }
+        return
+      }
+      None => before
+    }
+    read.index += 1
+    if self.consume_archive_entry(read, entry) { return }
+  }
+  match read.kind {
+    ArchiveRead::Search(search) => self.finish_replica_search(search)
+    ArchiveRead::Zip(manifest, selection) => {
+      if selection is ArchiveScope::PrivateDrafts && read.part == 0 && read.zip_pending.length() == 1 {
+        self.out.push(SyncOut::Say("No unpublished drafts or original imports are available on this device."))
+        return
+      }
+      if self.flush_archive_entries(read, manifest, true) { return }
+      let backup = archive_backup_format(selection)
+      self.host("zip_save", self.scope_args(read.ws) + ",\"manifest\":\{q(manifest)},\"parts\":\{read.part},\"backup\":\{backup}", SyncHostWait::ZipSave(read.ws))
+    }
+  }
+}
+
+fn Sync::archive_read_pending(self : Sync, key : String, seq : Int) -> Bool {
+  match self.view_reads.get(key) {
+    Some(read) if read.cold is Some(page) && !page.rows.contains(key) && page.pending.get(key) is Some((index, _)) =>
+    read.entries[index].1 == seq
+    _ => false
+  }
+}
+
+fn Sync::archive_read_failed(self : Sync, key : String) -> Unit {
+  if self.view_reads.get(key) is Some(read) && read.cold is Some(page) && !page.rows.contains(key) {
+    self.stop_archive_read(read)
+    self.out.push(SyncOut::Say("The operation needs a document that could not be read."))
+  }
+}
+
+fn Sync::archive_zip_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  if self.view_reads.get(key) is Some(read) && read.cold is Some(page) &&
+  page.pending.get(key) is Some((index, bound)) && read.entries[index].1 == seq &&
+  !page.rows.contains(key) {
+    if !self.current_view_read(read) {
+      self.stop_archive_read(read)
+      return
+    }
+    if self.view_entry(read, index) is None {
+      self.out.push(SyncOut::Say("The workspace changed. Run this operation again."))
+      self.stop_archive_read(read)
+      return
+    }
+    match record {
+      Some(row) if row.key == key && row.seq == seq && row.body != "" &&
+      (bound == 0L || stored_read_wire_bytes(row.key, row.head, row.body.length().to_int64()) <= bound) => {
+        page.rows.set(key, row)
+        page.left -= 1
+        if page.left == 0 {
+          for key in page.pending.keys() { self.view_reads.remove(key) }
+          self.continue_view_read(read)
+        }
+      }
+      _ => self.archive_read_failed(key)
+    }
+  }
+}
+
+fn Sync::archive_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  match self.search_read {
+    Some(read) if self.expected_view_read(read, key, seq) => {
+      self.search_read = None
+      if self.current_view_read(read) {
+        match self.view_entry(read, read.index) {
+          Some(before) if !self.replica_search_document(before) => {
+            read.index += 1
+            self.continue_view_read(read)
+          }
+          Some(before) =>
+          if self.view_body(read, before, record) is Some(body) {
+            read.index += 1
+            ignore(self.consume_archive_entry(read, body))
+            self.continue_view_read(read)
+          }
+          None => self.out.push(SyncOut::Say("The workspace changed. Run this operation again."))
+        }
+      }
+    }
+    _ => ()
+  }
+  self.archive_zip_at(key, seq, record)
+}
+
+fn Sync::expected_view_read(self : Sync, read : WorkspaceRead, key : String, seq : Int) -> Bool {
+  if read.index >= read.entries.length() { return false }
+  let (expected, version, _, _) = read.entries[read.index]
+  seq == version && key == read.owner + "/" + expected
+}
+
+fn Sync::view_body(self : Sync, read : WorkspaceRead, before : Entry, record : Option[StoredDoc]) -> Option[Entry] {
+  let body = match record {
+    Some(row) if row.key == read.owner + "/" + before.key() && row.seq == before.seq =>
+    match entry_of(read.owner, before.id, row) {
+      Some(entry) if entry.body_present && entry.path == before.path && entry.generation == before.generation => entry
+      _ => { self.out.push(SyncOut::Say("A local record could not be read: " + before.path)); return None }
+    }
+    _ => { self.out.push(SyncOut::Say("A local record changed or is missing: " + before.path)); return None }
+  }
+  if before.search_terms is None && self.replica_search_document(before) {
+    before.search_terms = Some(replica_search_terms(body.local_body))
+  }
+  Some(body)
+}
+
+fn Sync::consume_archive_entry(self : Sync, read : WorkspaceRead, entry : Entry) -> Bool {
+  match read.kind {
+    ArchiveRead::Search(search) => {
+      search.add(entry)
+      false
+    }
+    ArchiveRead::Zip(manifest, ArchiveScope::Backup) if entry.entry_kind == "asset" => {
+      let entries : Array[String] = []
+      self.archive_add_original(read, entry.path, entries)
+      self.queue_archive_entries(read, manifest, entries)
+    }
+    ArchiveRead::Zip(manifest, ArchiveScope::PrivateDrafts) => {
+      if !is_private_archive_draft(entry) { return false }
+      self.export_private_draft(read, manifest, entry)
+    }
+    ArchiveRead::Zip(manifest, selection) => {
+      self.export_entry(read, manifest, selection, entry)
+    }
+  }
+}
+
+fn archive_text(path : String, text : String) -> String {
+  "{\"path\":\{q(path)},\"text\":\{q(text)}}"
+}
+
+fn archive_backup_path(path : String) -> Bool {
+  let root = ascii_lower(path)
+  root == "kozo-backup" || root.starts_with("kozo-backup/")
+}
+
+fn archive_original_path(hash : String) -> String {
+  "kozo-backup/originals/" + hash + ".zip"
+}
+
+fn archive_original_hash(path : String) -> Option[String] {
+  let root = "kozo-backup/originals/"
+  if !path.starts_with(root) || !path.ends_with(".zip") || path.length() != root.length() + 68 { return None }
+  let hash = path.slice(root.length(), root.length() + 64)
+  if is_digest(hash) { Some(hash) } else { None }
+}
+
+fn keep_archive_original(originals : Map[String, Int64], hash : String, size : Int64) -> Bool {
+  if !is_digest(hash) || size < 0L { return false }
+  match originals.get(hash) {
+    Some(previous) => previous == size
+    None => { originals.set(hash, size); true }
+  }
+}
+
+fn Sync::archive_originals(self : Sync, ws : String) -> Option[Array[(String, Int64)]] {
+  let sizes : Map[String, Int64] = Map::new()
+  match self.replicas.get(ws) {
+    Some(replica) => {
+      for id in replica.imports.keys() {
+        match replica.imports.get(id) {
+          Some(pending) if !keep_archive_original(sizes, pending.hash, pending.size) => return None
+          _ => ()
+        }
+      }
+    }
+    None => ()
+  }
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(entry) if entry.ws == ws && entry.entry_kind == "archive_original" => {
+        match (archive_original_hash(entry.path), entry.offline_body_bytes) {
+          (Some(hash), Some(size)) if entry.kept() && entry.conflict && keep_archive_original(sizes, hash, size) => ()
+          _ => return None
+        }
+      }
+      _ => ()
+    }
+  }
+  let hashes = sizes.keys()
+  hashes.sort()
+  let originals : Array[(String, Int64)] = []
+  for hash in hashes {
+    match sizes.get(hash) {
+      Some(size) => originals.push((hash, size))
+      None => return None
+    }
+  }
+  Some(originals)
+}
+
+fn archive_trash_path(path : String) -> Bool {
+  let root = ascii_lower(path)
+  root == ".trash" || root.starts_with(".trash/")
+}
+
+fn archive_media(source : String) -> Option[(String, String)] {
+  let hash = asset_hash(source)
+  let file = base_of(source)
+  if !is_digest(hash) || file.length() <= 65 || file.code_unit_at(64) != 46 { return None }
+  let ext = file.slice(65, file.length())
+  if source != "assets/\{hash.slice(0, 2)}/\{hash}.\{ext}" || !archive_ext(ext) { return None }
+  Some((hash, ext))
+}
+
+fn archive_ext(ext : String) -> Bool {
+  if ext.length() < 1 || ext.length() > 10 { return false }
+  for i in 0..<ext.length() {
+    let c = ext.code_unit_at(i)
+    if !(c >= 97 && c <= 122 || c >= 48 && c <= 57) { return false }
+  }
+  true
+}
+
+fn archive_operation_args(kind : String, args : String) -> String {
+  match kind {
+    "delete" => if args == "true" { "true" } else { "false" }
+    _ => account_backup_args(kind, args).unwrap_or("")
+  }
+}
+
+fn archive_backup_intent(intent : SyncIntent) -> String {
+  let secret_required = intent.kind == "workspace.invites.accept" || intent.kind == "share.create" || intent.kind == "share.revoke"
+  let text = if intent.kind == "doc.create" || intent.kind == "doc.write" { intent.text } else { "" }
+  "{\"kind\":\{q(intent.kind)},\"number\":\{intent.number},\"text\":\{q(text)},\"content_rev\":\{intent.content_rev}," +
+  "\"args\":\{q(archive_operation_args(intent.kind, intent.args))},\"operation_id\":\{q(intent.operation_id)}," +
+  "\"parent\":\{q(intent.parent)},\"parent_generation\":\{intent.parent_generation},\"name\":\{q(intent.name)}," +
+  "\"generation\":\{intent.generation},\"location_rev\":\{intent.location_rev},\"tree_rev\":\{intent.tree_rev}," +
+  "\"members_rev\":\{intent.members_rev},\"share_rev\":\{intent.share_rev},\"revision\":\{intent.revision}," +
+  "\"cursor\":\{cursor_json(intent.cursor)},\"requires_input\":\{secret_required}}"
+}
+
+fn archive_backup_state(replica : WorkspaceReplica) -> String {
+  let frozen = match replica.frozen {
+    Some(batch) =>
+    "{\"batch_id\":\{batch.number},\"base\":\{batch.base.encode()},\"receipt\":\{cursor_json(batch.receipt)}," +
+    "\"digest\":\{q(batch.digest)},\"object_id\":\{q(batch.object_id)},\"op_id\":\{q(batch.op_id)}," +
+    "\"outcome\":\{q(batch.outcome)},\"kind\":\{q(batch.kind)},\"cancel\":\{batch.cancel}}"
+    None => "null"
+  }
+  let imports : Array[String] = []
+  let ids = replica.imports.keys()
+  ids.sort()
+  for id in ids {
+    match replica.imports.get(id) {
+      Some(job) => imports.push("{\"op_id\":\{q(id)},\"upload_id\":\{q(job.upload_id)},\"sha256\":\{q(job.hash)},\"size\":\{job.size}," +
+        "\"members_rev\":\{job.members_rev},\"cancelled\":\{job.cancelled}}")
+      None => ()
+    }
+  }
+  "{\"kind\":\"archive_state\",\"replica_id\":\{q(replica.token)},\"workspace_id\":\{q(replica.server_id)}," +
+  "\"consumed\":\{replica.consumed},\"frozen\":\{frozen},\"imports\":[\{imports.join(",")}]}"
+}
+
+fn archive_backup_record(entry : Entry, trash : Bool) -> String {
+  let pending : Array[String] = []
+  for intent in entry.pending { pending.push(archive_backup_intent(intent)) }
+  let assets : Array[String] = []
+  for asset in entry.media { assets.push(q(asset.src())) }
+  let control = entry.entry_kind == "workspace_control"
+  "{\"path\":\{q(entry.path)},\"kind\":\{q(entry.entry_kind)},\"title\":\{q(entry.title)},\"trashed\":\{trash},\"private\":\{entry.conflict || control}," +
+  "\"base_body\":\{q(if control { "" } else { entry.base_body })},\"local_body\":\{q(if control { "" } else { entry.local_body })}," +
+  "\"pending\":[\{pending.join(",")}],\"assets\":[\{assets.join(",")}]}"
+}
+
+fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : String, entry : Entry) -> Bool {
+  let sources : Array[String] = []
+  let entries : Array[String] = []
+  let seen : Map[String, Bool] = Map::new()
+  for reference in archive_references(entry.local_body) {
+    let path = archive_link_file(reference)
+    if archive_media(path) is Some(_) && !seen.contains(path) {
+      seen.set(path, true)
+      sources.push(q(path))
+      self.archive_add_original(read, path, entries)
+    }
+  }
+  let record = "{\"path\":\{q(entry.path)},\"kind\":\"doc\",\"title\":\{q(entry.title)},\"trashed\":\{entry.trashed}," +
+  "\"private\":true,\"base_body\":\"\",\"local_body\":\{q(entry.local_body)},\"pending\":[],\"assets\":[\{sources.join(",")}]}"
+  entries.push(archive_text("kozo-backup/records/\{read.index}.json", record))
+  self.queue_archive_entries(read, manifest, entries)
+}
+
+fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, selection : ArchiveScope, entry : Entry) -> Bool {
+  let entries : Array[String] = []
+  let backup = selection is ArchiveScope::Backup
+  let recovery = selection is ArchiveScope::Recovery(_, _)
+  if backup {
+    entries.push(archive_text("kozo-backup/records/\{read.index}.json", archive_backup_record(entry, self.trashed_on_device(entry))))
+  }
+  if recovery || (self.is_archive_live(entry) && entry.entry_kind != "workspace_control") {
+    let path = if recovery { base_of(entry.path) } else { entry.path }
+    if archive_backup_path(path) || archive_trash_path(path) || !archive_path_valid(path) {
+      self.out.push(SyncOut::Say("This path is reserved in the archive: " + path))
+      return true
+    }
+    if entry.entry_kind == "doc" {
+      entries.push(archive_text(path, entry.local_body))
+    } else if entry.entry_kind == "folder" {
+      entries.push("{\"path\":\{q(path)},\"kind\":\"folder\"}")
+    }
+  }
+  let references = if entry.entry_kind == "workspace_control" { [] } else { archive_references(entry.local_body) }
+  if backup && entry.entry_kind != "workspace_control" {
+    references.extend(archive_references(entry.base_body))
+    for intent in entry.pending { references.extend(archive_references(intent.text)) }
+  }
+  if recovery || (backup && entry.entry_kind != "workspace_control") {
+    for asset in entry.media { references.push(asset.src()) }
+  }
+  for reference in references {
+    self.archive_add_original(read, archive_link_file(reference), entries)
+  }
+  self.queue_archive_entries(read, manifest, entries)
+}
+
+fn Sync::archive_add_original(self : Sync, read : WorkspaceRead, source : String, entries : Array[String]) -> Unit {
+  if read.seen_media.contains(source) { return }
+  match archive_media(source) {
+    Some((hash, ext)) => {
+      read.seen_media.set(source, true)
+      entries.push("{\"path\":\{q(source)},\"asset\":{\"hash\":\{q(hash)},\"ext\":\{q(ext)}}}")
+    }
+    None => ()
+  }
+}
+
+fn Sync::queue_archive_entries(self : Sync, read : WorkspaceRead, manifest : String, entries : Array[String]) -> Bool {
+  for entry in entries {
+    read.zip_pending.push(entry)
+    read.zip_bytes += archive_encoded_entry_bytes(entry)
+  }
+  self.flush_archive_entries(read, manifest, false)
+}
+
+fn archive_encoded_entry_bytes(entry : String) -> Int64 {
+  // Pion String length is the UTF-8 byte length. Reserve the row's separator.
+  entry.length().to_int64() + 1L
+}
+
+///| A single oversized entry is allowed to fill its own host request.
+fn Sync::flush_archive_entries(self : Sync, read : WorkspaceRead, manifest : String, final : Bool) -> Bool {
+  let pending = read.zip_pending
+  if pending.length() == 0 ||
+  (!final && pending.length() < archive_page_limit && read.zip_bytes < replica_stage_body_budget) {
+    return false
+  }
+  let page : Array[String] = []
+  let mut bytes = 0L
+  for entry in pending {
+    let size = archive_encoded_entry_bytes(entry)
+    if page.length() == archive_page_limit || (page.length() > 0 && bytes + size > replica_stage_body_budget) { break }
+    page.push(entry)
+    bytes += size
+  }
+  let remaining : Array[String] = []
+  for i in page.length()..<pending.length() { remaining.push(pending[i]) }
+  read.zip_pending = remaining
+  read.zip_bytes -= bytes
+  let args = self.scope_args(read.ws) + ",\"manifest\":\{q(manifest)},\"part\":\{read.part},\"entries\":[\{page.join(",")}]"
+  self.host("zip_add", args, SyncHostWait::ZipAdd(read))
+  true
+}
+
+struct ArchiveTarget {
+  name : String
+  path : String
+  kind : String
+  id : String
+}
+
+struct ArchiveImport {
+  ws : String
+  op_id : String
+  restore : Bool
+  members_rev : Int64
+  mut manifest : String
+  mut source_hash : String
+  mut source_size : Int64
+  mut total : Int
+  mut version : Int
+  mut metadata : Bool
+  mut backup : Bool
+  mut converted : Bool
+  mut conflict_paths : String
+  mut cursor : Int
+  mut parts : Int
+  rows : Array[(String, String)]
+  changes : Array[String]
+  imported : Array[String]
+  targets : Map[String, ArchiveTarget]
+  assets : Map[String, String]
+  asset_sizes : Map[String, Int64]
+  originals : Map[String, Int64]
+  staged : Map[String, String]
+}
+
+fn Sync::request_archive_import(self : Sync, ws : String, source : String, restore : Bool) -> Unit {
+  if source == "" || self.unlocked == "" || (restore && self.replicas.contains(ws)) { return }
+  let members_rev = match self.replicas.get(ws) {
+    Some(r) if !restore => r.members_rev
+    None if restore => 0L
+    _ => return
+  }
+  let op_id = self.next_uuid()
+  if op_id == "" {
+    self.out.push(SyncOut::Say("The device is preparing local storage."))
+    return
+  }
+  let job = ArchiveImport::{
+    ws, op_id, restore, members_rev, manifest: "", source_hash: "", source_size: 0L,
+    total: 0, version: 0, metadata: true, backup: false, converted: false, conflict_paths: "", cursor: 0, parts: 0,
+    rows: [], changes: [], imported: [], targets: Map::new(), assets: Map::new(), asset_sizes: Map::new(), originals: Map::new(), staged: Map::new(),
+  }
+  self.host("zip_stage", self.scope_args(ws) + ",\"source\":\{q(source)},\"restore\":\{restore}", SyncHostWait::ZipStage(job))
+}
+
+fn Sync::archive_stage_reply(self : Sync, job : ArchiveImport, v : json::Json) -> Unit {
+  if !self.host_scope(job.ws, v) { return }
+  if !b(v, "ok") {
+    let error = s(v, "error")
+    self.out.push(SyncOut::Say(if error == "backup_restore_required" {
+      "This archive contains private recovery data. Select Restore Backup to open it."
+    } else { "The local archive could not be opened: " + error }))
+    return
+  }
+  let count = v.get_i64("remaining").unwrap_or(-1L)
+  let version = v.get_i64("workspace_version").unwrap_or(-1L)
+  let manifest = s(v, "manifest")
+  if manifest == "" || count < 0L || version < 0L || b(v, "restore") != job.restore || job.restore && version != 0L {
+    self.out.push(SyncOut::Say("The archive could not be tied to this workspace."))
+    return
+  }
+  if !job.restore {
+    let original = obj(v, "source").unwrap_or(json::Json::Null)
+    job.source_hash = s(original, "sha256")
+    job.source_size = original.get_i64("size").unwrap_or(-1L)
+    if !is_digest(job.source_hash) || job.source_size < 0L || s(original, "ext") != "zip" {
+      self.out.push(SyncOut::Say("The original archive could not be retained."))
+      return
+    }
+  }
+  job.total = count.to_int()
+  job.version = version.to_int()
+  job.manifest = manifest
+  self.request_archive_page(job)
+}
+
+fn Sync::request_archive_page(self : Sync, job : ArchiveImport) -> Unit {
+  let after = if job.cursor == 0 { "" } else { job.cursor.to_string() }
+  let args = self.scope_args(job.ws) + ",\"manifest\":\{q(job.manifest)},\"after\":\{q(after)},\"metadata\":\{job.metadata},\"op_id\":\{q(job.op_id)}" +
+  ",\"limit\":\{archive_page_limit},\"max_bytes\":\{replica_stage_body_budget}"
+  self.host("zip_page", args, SyncHostWait::ZipPage(job))
+}
+
+fn archive_path_valid(path : String) -> Bool {
+  if path == "" || path.contains("\\") || path.contains(":") { return false }
+  for segment in path.split("/") {
+    if segment == "" || segment == "." || segment == ".." { return false }
+    for i in 0..<segment.length() {
+      let c = segment.code_unit_at(i)
+      if c < 32 || c == 127 { return false }
+    }
+  }
+  true
+}
+
+fn archive_target_path(name : String, kind : String) -> String {
+  if kind == "doc" && ascii_lower(name).ends_with(".markdown") {
+    return name.slice(0, name.length() - 9) + ".md"
+  }
+  name
+}
+
+fn archive_asset_path(path : String) -> Bool {
+  let low = ascii_lower(path)
+  low == "assets" || low.starts_with("assets/")
+}
+
+fn archive_id_ok(id : String) -> Bool {
+  id.starts_with("obj_") && is_digest(id.slice(4, id.length()))
+}
+
+fn ArchiveImport::target(self : ArchiveImport, name : String, path : String, kind : String, id : String) -> Bool {
+  if !archive_path_valid(path) || !archive_id_ok(id) ||
+  archive_asset_path(path) || archive_backup_path(path) || archive_trash_path(path) { return false }
+  let key = ascii_lower(path)
+  match self.targets.get(key) {
+    Some(previous) => {
+      let same = previous.name == name && previous.path == path && previous.kind == kind && previous.id == id
+      if !same { self.conflict_paths = previous.name + " / " + name }
+      same
+    }
+    None => {
+      self.targets.set(key, ArchiveTarget::{ name, path, kind, id })
+      true
+    }
+  }
+}
+
+fn ArchiveImport::describe(self : ArchiveImport, row : json::Json) -> Bool {
+  let name = s(row, "path")
+  let kind = s(row, "kind")
+  if !archive_path_valid(name) { return false }
+  match kind {
+    "folder" if archive_asset_path(name) => true
+    "doc" | "folder" => {
+      let path = archive_target_path(name, kind)
+      if row.get_str("target_path").unwrap_or(name) != path { return false }
+      if name != path { self.changes.push(name + " → " + path) }
+      let mut expected = folder_of(path)
+      let parents = items(row, "parents")
+      for i in 0..<parents.length() {
+        let parent = parents[parents.length() - 1 - i]
+        if s(parent, "path") != expected || !self.target(expected, expected, "folder", s(parent, "object_id")) {
+          return false
+        }
+        expected = folder_of(expected)
+      }
+      expected == "" && self.target(name, path, kind, s(row, "object_id"))
+    }
+    "asset" =>
+    match obj(row, "asset") {
+      Some(a) => {
+        let hash = s(a, "hash")
+        let ext = s(a, "ext")
+        let size = a.get_i64("size").unwrap_or(-1L)
+        if archive_backup_path(name) || archive_trash_path(name) ||
+        !is_digest(hash) || !archive_ext(ext) || size < 0L { return false }
+        let canonical = "assets/\{hash.slice(0, 2)}/\{hash}.\{ext}"
+        if archive_media(name) is Some(_) && name != canonical { return false }
+        self.assets.set(name, canonical)
+        self.asset_sizes.set(canonical, size)
+        true
+      }
+      None => false
+    }
+    "original" if self.restore => {
+      let hash = archive_original_hash(name)
+      let asset = row.get("asset").unwrap_or(json::Json::Null)
+      let size = asset.get_i64("size").unwrap_or(-1L)
+      hash == Some(s(asset, "hash")) && s(asset, "ext") == "zip" &&
+      keep_archive_original(self.originals, s(asset, "hash"), size)
+    }
+    "backup" if self.restore => {
+      if name == "kozo-backup/manifest.json" {
+        match json::parse(s(row, "content")) {
+          Ok(header) if s(header, "format") == "kozo-local-backup" && n(header, "version") == 1 => {
+            self.backup = true
+            true
+          }
+          _ => false
+        }
+      } else {
+        name.starts_with("kozo-backup/records/") || archive_trash_path(name)
+      }
+    }
+    _ => false
+  }
+}
+
+fn Sync::archive_page_reply(self : Sync, job : ArchiveImport, v : json::Json) -> Unit {
+  if !self.host_scope(job.ws, v) { return }
+  if !b(v, "ok") || v.get("items") is None || v.get_str("next") is None {
+    self.out.push(SyncOut::Say("The archive page could not be read."))
+    return
+  }
+  let page = items(v, "items")
+  let expected = job.cursor + page.length()
+  if expected > job.total || (job.cursor < job.total && page.length() == 0) ||
+  s(v, "next") != (if expected < job.total { expected.to_string() } else { "" }) {
+    self.out.push(SyncOut::Say("The archive returned an incomplete page."))
+    return
+  }
+  let records : Array[StoredDoc] = []
+  for row in page {
+    let path = s(row, "path")
+    let kind = s(row, "kind")
+    if job.metadata {
+      if !job.describe(row) {
+        let invalid = if job.conflict_paths == "" { path } else { job.conflict_paths }
+        self.out.push(SyncOut::Say("The archive contains an unsupported or conflicting entry: " + invalid))
+        return
+      }
+      job.rows.push((path, kind))
+    } else {
+      if job.rows[job.cursor] != (path, kind) || !self.archive_records(job, row, records) {
+        self.out.push(SyncOut::Say("The archive entry changed or is incomplete: " + path))
+        return
+      }
+    }
+    job.cursor += 1
+  }
+  if records.length() == 0 {
+    self.advance_archive_import(job)
+  } else {
+    let serialized : Array[String] = []
+    for record in records { serialized.push(stored_json(record)) }
+    let args = self.scope_args(job.ws) + ",\"manifest\":\{q(job.manifest)},\"part\":\{job.parts},\"records\":[\{serialized.join(",")}]"
+    self.host("zip_add", args, SyncHostWait::ZipImportAdd(job))
+  }
+}
+
+fn Sync::archive_add_reply(self : Sync, job : ArchiveImport, v : json::Json) -> Unit {
+  if !self.host_scope(job.ws, v) { return }
+  if !b(v, "ok") || n(v, "next_part") != job.parts + 1 {
+    self.out.push(SyncOut::Say("The import could not be saved. The original archive was retained."))
+    return
+  }
+  job.parts += 1
+  self.advance_archive_import(job)
+}
+
+fn Sync::advance_archive_import(self : Sync, job : ArchiveImport) -> Unit {
+  if job.cursor < job.total { self.request_archive_page(job); return }
+  if job.metadata {
+    if !self.archive_targets_available(job) { return }
+    job.metadata = false
+    job.cursor = 0
+    if job.total > 0 { self.request_archive_page(job); return }
+  }
+  self.publish_archive_import(job)
+}
+
+fn Sync::archive_targets_available(self : Sync, job : ArchiveImport) -> Bool {
+  let occupied : Map[String, String] = Map::new()
+  for key in self.stable_paths.keys() {
+    let (ws, path) = split_inner(key)
+    if ws == job.ws { occupied.set(ascii_lower(path), path) }
+  }
+  let collisions : Array[String] = []
+  for path in job.targets.keys() {
+    match (occupied.get(path), job.targets.get(path)) {
+      (Some(current), Some(candidate)) => collisions.push(candidate.name + " / " + current)
+      _ => ()
+    }
+  }
+  if collisions.length() > 0 {
+    collisions.sort()
+    self.out.push(SyncOut::Say("Existing paths: " + collisions.join(", ")))
+    return false
+  }
+  true
+}
+
+fn Sync::publish_archive_import(self : Sync, job : ArchiveImport) -> Unit {
+  if !self.archive_targets_available(job) { return }
+  for path in job.targets.keys() {
+    match job.targets.get(path) {
+      Some(row) if job.staged.get(row.id) != Some(row.path) => {
+        self.out.push(SyncOut::Say("The archive is missing a recovery record: " + row.path))
+        return
+      }
+      _ => ()
+    }
+  }
+  let puts : Array[StoredDoc] = []
+  if job.restore {
+    if self.replicas.contains(job.ws) {
+      self.out.push(SyncOut::Say("The recovery workspace already exists."))
+      return
+    }
+    let local = new_replica(job.ws, "", "Restored backup")
+    local.token = job.op_id
+    local.local_only = true
+    puts.push(local.stored_record(self.owner))
+  } else {
+    // The normal send queue uses this durable descriptor to resume the
+    // original archive upload and freeze one import.manifest operation.
+    let key = self.owner + "/" + reserved_key(job.ws, "import/" + job.op_id)
+    let body = "{\"op_id\":\{q(job.op_id)},\"manifest\":\{q(job.manifest)},\"sha256\":\{q(job.source_hash)},\"size\":\{job.source_size},\"members_rev\":\{job.members_rev}}"
+    puts.push(StoredDoc::{ key, seq: 0, dirty: true, updated: self.now, head: "{\"kind\":\"import\"}", body })
+  }
+  let k = self.number()
+  self.host_requests.set(k, SyncHostWait::ZipImportCommit(job))
+  self.local_command(job.ws, LocalCmd::CommitArchive(k, puts, [], job.manifest, job.parts, job.version))
+}
+
+fn Sync::archive_committed(self : Sync, k : Int, manifest : String, version : Int) -> Unit {
+  let job = match self.host_requests.get(k) {
+    Some(SyncHostWait::ZipImportCommit(job)) if job.manifest == manifest && version > 0 => job
+    _ => return
+  }
+  self.host_requests.remove(k)
+  self.read_local_view(job.ws, version)
+  let warnings = job.changes.copy()
+  if job.converted { warnings.push("Relative media links were converted. The original archive was retained.") }
+  if job.restore {
+    self.out.push(SyncOut::Event(ApiEvent::WorkspaceCreated(Workspace::{
+      id: job.ws, name: "Restored backup", role: "owner", created_at: self.now,
+    })))
+  }
+  self.out.push(SyncOut::Event(ApiEvent::Imported(job.imported, warnings)))
+}
+
+fn Sync::archive_commit_failed(self : Sync, k : Int) -> Unit {
+  if self.host_requests.get(k) is Some(SyncHostWait::ZipImportCommit(_)) {
+    self.host_requests.remove(k)
+    self.out.push(SyncOut::Say("The import was not saved. The original archive was retained."))
+  }
+}
+
+fn Sync::archive_records(self : Sync, job : ArchiveImport, row : json::Json, records : Array[StoredDoc]) -> Bool {
+  let name = s(row, "path")
+  let kind = s(row, "kind")
+  match kind {
+    "asset" => self.archive_index_original(job, name, row, records)
+    "original" if job.restore && job.backup => self.archive_restore_original(job, name, row, records)
+    "folder" if archive_asset_path(name) => true
+    "doc" | "folder" if job.backup => true
+    "doc" | "folder" => {
+      let path = archive_target_path(name, kind)
+      let target = match job.targets.get(ascii_lower(path)) { Some(t) => t; None => return false }
+      let text = if kind == "doc" {
+        match row.get_str("content") {
+          Some(body) => match archive_relink(job, path, body) { Some(clean) => clean; None => return false }
+          None => return false
+        }
+      } else { "" }
+      self.archive_live_record(job, target, text, text, "", [], records)
+    }
+    "backup" if job.restore =>
+    match row.get_str("content") {
+      Some(_) if name == "kozo-backup/manifest.json" => job.backup
+      Some(text) if name.starts_with("kozo-backup/records/") && job.backup =>
+      self.archive_restore_record(job, text, records)
+      Some(text) if archive_trash_path(name) =>
+      self.archive_recovered_record(job, name, "doc", "", "", text, true, false, [], records)
+      _ => false
+    }
+    _ => false
+  }
+}
+
+fn Sync::archive_restore_original(self : Sync, job : ArchiveImport, path : String, row : json::Json, records : Array[StoredDoc]) -> Bool {
+  let hash = match archive_original_hash(path) { Some(value) => value; None => return false }
+  let asset = row.get("asset").unwrap_or(json::Json::Null)
+  let size = asset.get_i64("size").unwrap_or(-1L)
+  if size < 0L || s(asset, "hash") != hash || s(asset, "ext") != "zip" || job.originals.get(hash) != Some(size) { return false }
+  let id = "recovery:original:" + hash
+  if job.staged.contains(id) { return true }
+  let entry = self.entry(job.ws, path)
+  entry.object_id = id
+  entry.generation = 1
+  entry.entry_kind = "archive_original"
+  entry.conflict = true
+  entry.offline_body_bytes = Some(size)
+  entry.updated_at = self.now
+  records.push(entry.stored(self.owner))
+  job.staged.set(id, path)
+  true
+}
+
+fn Sync::archive_index_original(self : Sync, job : ArchiveImport, name : String, row : json::Json, records : Array[StoredDoc]) -> Bool {
+  let path = match job.assets.get(name) { Some(value) => value; None => return false }
+  let (hash, ext) = match archive_media(path) { Some(value) => value; None => return false }
+  let original = row.get("asset").unwrap_or(json::Json::Null)
+  let size = original.get_i64("size").unwrap_or(-1L)
+  if s(original, "hash") != hash || s(original, "ext") != ext || job.asset_sizes.get(path) != Some(size) { return false }
+  let id = asset_entry_id(hash, ext)
+  if job.staged.contains(id) { return true }
+  if self.find_object(job.ws, id) is None {
+    match self.archive_asset_record(job.ws, original) {
+      Some(record) => records.push(record)
+      None => return false
+    }
+  }
+  job.staged.set(id, path)
+  true
+}
+
+fn Sync::archive_live_record(self : Sync, job : ArchiveImport, row : ArchiveTarget, text : String, base : String, title : String, assets : Array[ReplicaAsset], records : Array[StoredDoc]) -> Bool {
+  match job.staged.get(row.id) {
+    Some(path) => return row.kind == "folder" && path == row.path
+    None => ()
+  }
+  let parent_path = folder_of(row.path)
+  let mut parent = ""
+  if parent_path != "" {
+    match job.targets.get(ascii_lower(parent_path)) {
+      Some(above) if above.path == parent_path && above.kind == "folder" => {
+        parent = above.id
+        if !self.archive_live_record(job, above, "", "", "", [], records) { return false }
+      }
+      _ => return false
+    }
+  }
+  let e = self.entry(job.ws, row.path)
+  e.object_id = row.id
+  e.generation = 1
+  e.entry_kind = row.kind
+  e.parent_id = parent
+  e.local_body = text
+  e.base_body = base
+  e.media = assets
+  e.updated_at = self.now
+  e.title = if title != "" { title } else if row.kind == "folder" { base_of(row.path) } else { EditDoc::open(text).title() }
+  if !job.restore {
+    e.dirty = false
+    e.next_intent = 1L
+    e.pending.push(SyncIntent::{
+      number: 1L, kind: "import.wait", awaiting_confirmation: false, issued: false, operation_id: job.op_id,
+      revision: 0L, cursor: None, generation: 1, parent, parent_generation: if parent == "" { 0 } else { 1 },
+      name: base_of(row.path), members_rev: job.members_rev, share_rev: 0L, location_rev: 0L, content_rev: 0L,
+      tree_rev: 0L, text: "", args: job.op_id,
+    })
+  }
+  if row.kind == "doc" { job.imported.push(row.path) }
+  records.push(e.stored(self.owner))
+  job.staged.set(row.id, row.path)
+  true
+}
+
+fn Sync::archive_restore_record(self : Sync, job : ArchiveImport, content : String, records : Array[StoredDoc]) -> Bool {
+  let data = match json::parse(content) { Ok(v) => v; Err(_) => return false }
+  let path = s(data, "path")
+  let kind = s(data, "kind")
+  if kind == "archive_state" {
+    self.archive_restore_state(job, data, records)
+    return true
+  }
+  if kind == "workspace_control" && b(data, "private") {
+    self.archive_restore_operations(job, "Workspace operations", data, records)
+    return true
+  }
+  if !archive_path_valid(path) || (kind != "doc" && kind != "folder") { return false }
+  let title = s(data, "title")
+  let assets = match archive_saved_assets(job, data) { Some(media) => media; None => return false }
+  match (data.get_str("local_body"), data.get_str("base_body"), data.get_bool("trashed"), data.get_bool("private")) {
+    (Some(text), Some(base), Some(trash), Some(hidden)) => {
+      self.archive_restore_operations(job, "Operations for " + path, data, records)
+      if trash || hidden {
+        self.archive_recovered_record(job, path, kind, title, base, text, trash, hidden, assets, records)
+      } else {
+        match job.targets.get(ascii_lower(path)) {
+          Some(row) if row.path == path && row.kind == kind => {
+            if archive_relink(job, path, text) != Some(text) || archive_relink(job, path, base) != Some(base) { return false }
+            self.archive_live_record(job, row, text, base, title, assets, records)
+          }
+          _ => false
+        }
+      }
+    }
+    _ => false
+  }
+}
+
+fn Sync::archive_restore_operations(self : Sync, job : ArchiveImport, title : String, data : json::Json, records : Array[StoredDoc]) -> Unit {
+  let operations : Array[String] = []
+  for row in items(data, "pending") {
+    match intent_of(row) {
+      Some(intent) => {
+        operations.push(archive_backup_intent(intent))
+        if b(row, "requires_input") { operations.push("Enter authorization details again to perform this action.") }
+      }
+      None => ()
+    }
+  }
+  if operations.length() > 0 {
+    self.archive_evidence(job, title, operations, records)
+  }
+}
+
+fn Sync::archive_restore_state(self : Sync, job : ArchiveImport, data : json::Json, records : Array[StoredDoc]) -> Unit {
+  let lines : Array[String] = []
+  let device = s(data, "replica_id")
+  let workspace = s(data, "workspace_id")
+  if sync_id(device) { lines.push("- Original replica: \{device}") }
+  if sync_id(workspace) { lines.push("- Original workspace: \{workspace}") }
+  match obj(data, "frozen") {
+    Some(batch) if is_digest(s(batch, "digest")) => {
+      let key = s(batch, "op_id")
+      lines.push("- Original batch: \{n64(batch, "batch_id")}")
+      let outcome = s(batch, "outcome")
+      if outcome == "committed" || outcome == "rejected" || outcome == "cancelled" {
+        lines.push("- Receipt outcome: " + outcome)
+      }
+      if b(batch, "cancel") { lines.push("- Cancellation had been requested.") }
+      if sync_id(key) { lines.push("- Operation ID: \{key}") }
+      lines.push("- Batch digest: \{s(batch, "digest")}")
+      match optional_cursor(batch, "base") {
+        Some(c) => lines.push("- Original base: " + c.encode())
+        None => ()
+      }
+      match optional_cursor(batch, "receipt") {
+        Some(c) => lines.push("- Published receipt: " + c.encode())
+        None => ()
+      }
+    }
+    _ => ()
+  }
+  for archive in items(data, "imports") {
+    let id = s(archive, "op_id")
+    let digest = s(archive, "sha256")
+    if sync_id(id) && is_digest(digest) { lines.push("- Import \{id}: \{digest} (\{n64(archive, "size")} bytes)") }
+  }
+  if lines.length() > 0 {
+    self.archive_evidence(job, "Original synchronization receipts", lines, records)
+  }
+}
+
+fn Sync::archive_evidence(self : Sync, job : ArchiveImport, title : String, lines : Array[String], records : Array[StoredDoc]) -> Unit {
+  let entry = self.entry(job.ws, "Recovered synchronization evidence.md")
+  entry.object_id = "recovery:\{job.op_id}:evidence:\{job.cursor}"
+  entry.generation = 1
+  entry.title = title
+  entry.local_body = "# \{title}\n\nThese records are for review. They will not be sent automatically.\n\n" + lines.join("\n\n") + "\n"
+  entry.conflict = true
+  entry.recovery_reason = "Original operation and receipt details from the local backup."
+  entry.updated_at = self.now
+  records.push(entry.stored(self.owner))
+}
+
+fn archive_saved_assets(job : ArchiveImport, data : json::Json) -> Option[Array[ReplicaAsset]] {
+  let sources = strs(data, "assets")
+  for intent in items(data, "pending") { sources.extend(archive_references(s(intent, "text"))) }
+  let assets : Array[ReplicaAsset] = []
+  let seen : Map[String, Bool] = Map::new()
+  for link in sources {
+    let file = archive_link_file(link)
+    if seen.contains(file) { continue }
+    match (archive_media(file), job.asset_sizes.get(file)) {
+      (Some((hash, ext)), Some(size)) => {
+        assets.push(ReplicaAsset::{ hash, ext, size, upload_id: job.op_id.replace("-", ""), sealed: false, published: false })
+        seen.set(file, true)
+      }
+      (Some(_), None) => return None
+      _ => ()
+    }
+  }
+  Some(assets)
+}
+
+fn Sync::archive_recovered_record(self : Sync, job : ArchiveImport, path : String, kind : String, title : String, base : String, text : String, trash : Bool, hidden : Bool, assets : Array[ReplicaAsset], records : Array[StoredDoc]) -> Bool {
+  if archive_relink(job, path, text) != Some(text) || archive_relink(job, path, base) != Some(base) { return false }
+  let e = self.entry(job.ws, path)
+  e.object_id = "recovery:\{job.op_id}:\{job.cursor}"
+  e.generation = 1
+  e.entry_kind = kind
+  e.title = title
+  e.base_body = base
+  e.local_body = text
+  e.trashed = trash
+  e.conflict = hidden
+  e.media = assets
+  e.recovery_reason = if hidden { "Private draft recovered from a local backup." } else { "" }
+  e.updated_at = self.now
+  records.push(e.stored(self.owner))
+  true
+}
+
+// Scanner positions are byte offsets in a Markdown parser's raw block.
+// Escaped punctuation and inline code are skipped; the original source
+// stays in the selected ZIP, including the spelling of rewritten links.
+fn archive_media_links(raw : String) -> Array[(Int, Int)] {
+  let spans : Array[(Int, Int)] = []
+  let mut i = 0
+  let mut code_ticks = 0
+  while i < raw.length() {
+    let byte = raw.code_unit_at(i)
+    if byte == 92 && code_ticks == 0 { i += 2; continue }
+    if byte == 96 {
+      let start = i
+      while i < raw.length() && raw.code_unit_at(i) == 96 { i += 1 }
+      let ticks = i - start
+      if code_ticks == 0 { code_ticks = ticks } else if code_ticks == ticks { code_ticks = 0 }
+      continue
+    }
+    if code_ticks != 0 || byte != 33 || i + 1 >= raw.length() || raw.code_unit_at(i + 1) != 91 {
+      i += 1
+      continue
+    }
+    let rest = raw.slice(i + 2, raw.length())
+    let middle = rest.index_of("](")
+    let nested = rest.index_of("![")
+    if middle < 0 || (nested >= 0 && nested < middle) { i += 2; continue }
+    let start = i + 2 + middle + 2
+    let dest = raw.slice(start, raw.length())
+    let close = dest.index_of(")")
+    if close < 0 { i += 2; continue }
+    let space = dest.index_of(" ")
+    let stop = if space >= 0 && space < close { space } else { close }
+    if stop > 0 { spans.push((start, start + stop)) }
+    i = start + close + 1
+  }
+  spans
+}
+
+fn archive_references(text : String) -> Array[String] {
+  let sources : Array[String] = []
+  if !text.contains("![") { return sources }
+  for block in parse(text).blocks {
+    if block.block is Block::CodeBlock(_, _) || block.block is Block::RawBlock { continue }
+    for span in archive_media_links(block.raw) {
+      let (start, stop) = span
+      sources.push(block.raw.slice(start, stop))
+    }
+  }
+  sources
+}
+
+fn archive_local_media(src : String) -> Bool {
+  !src.starts_with("#") && !src.starts_with("/") && !src.split("/")[0].contains(":")
+}
+
+fn archive_link_file(src : String) -> String {
+  let query = src.index_of("?")
+  let fragment = src.index_of("#")
+  let end = if query >= 0 && (fragment < 0 || query < fragment) { query } else if fragment >= 0 { fragment } else { src.length() }
+  src.slice(0, end)
+}
+
+fn archive_link_path(path : String) -> Option[String] {
+  let parts : Array[String] = []
+  for bit in path.split("/") {
+    if bit == "" || bit == "." { continue }
+    if bit == ".." {
+      if parts.length() == 0 { return None }
+      arr_remove(parts, parts.length() - 1)
+    } else {
+      parts.push(bit)
+    }
+  }
+  Some(parts.join("/"))
+}
+
+fn archive_destination(job : ArchiveImport, parent : String, src : String) -> Option[String] {
+  if !archive_local_media(src) { return Some(src) }
+  let path = archive_link_file(src)
+  let suffix = src.slice(path.length(), src.length())
+  if archive_media(path) is Some(_) {
+    return if job.assets.get(path) == Some(path) { Some(src) } else { None }
+  }
+  let file = url_decode(path)
+  let relative = archive_link_path(in_folder(parent, file)).unwrap_or("")
+  let root = archive_link_path(file).unwrap_or("")
+  match job.assets.get(relative) {
+    Some(a) => Some(a + suffix)
+    None => match job.assets.get(root) { Some(a) => Some(a + suffix); None => None }
+  }
+}
+
+fn archive_relink(job : ArchiveImport, path : String, text : String) -> Option[String] {
+  if !text.contains("![") { return Some(text) }
+  let doc = parse(text)
+  let out = StringBuilder::new()
+  match doc.frontmatter { Some(f) => out.write_string(f.raw); None => () }
+  let parent = folder_of(path)
+  for block in doc.blocks {
+    if block.block is Block::CodeBlock(_, _) || block.block is Block::RawBlock {
+      out.write_string(block.raw)
+      continue
+    }
+    let mut from = 0
+    for span in archive_media_links(block.raw) {
+      let (start, stop) = span
+      let original = block.raw.slice(start, stop)
+      let destination = match archive_destination(job, parent, original) { Some(s) => s; None => return None }
+      if destination != original { job.converted = true }
+      out.write_string(block.raw.slice(from, start))
+      out.write_string(destination)
+      from = stop
+    }
+    out.write_string(block.raw.slice(from, block.raw.length()))
+  }
+  Some(out.to_string())
+}

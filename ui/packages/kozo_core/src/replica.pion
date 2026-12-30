@@ -1,0 +1,2269 @@
+///| Sync-v1 workspace metadata and request encoding. Markdown edits still use Entry and merge3.
+import "json"
+
+let account_space_id : String = "_account"
+
+pub struct SyncStorageStatus {
+  pub ready : Bool
+  pub preparing : Bool
+  pub unkept : Bool
+  pub pending : Int
+  pub last_synced_at : Int64
+  pub reason : String
+  pub total : Option[OfflineInventory]
+  pub downloaded : OfflineInventory
+  pub available_bytes : Option[Int64]
+  pub paused : Bool
+}
+
+#derive(Eq)
+pub struct SyncActionItem {
+  pub id : String
+  pub ws : String
+  pub actions : Array[SyncAction]
+  pub comparison_loaded : Bool
+  pub path : String
+  pub reason : String
+  pub local_body : String
+  pub base_body : String
+}
+
+#derive(Eq)
+pub enum SyncAction {
+  Confirm
+  Compare
+  Retry
+  Cancel
+  KeepCopy
+  Export
+  ExportArchive
+}
+
+#derive(Eq)
+struct SyncCursor {
+  epoch : String
+  seq : Int64
+  commit_id : String
+}
+
+fn cursor_of(v : json::Json) -> Option[SyncCursor] {
+  let epoch = s(v, "epoch")
+  let commit_id = s(v, "commit_id")
+  let seq = v.get_i64("seq").unwrap_or(-1L)
+  if epoch == "" || commit_id == "" || seq < 0L {
+    None
+  } else {
+    Some(SyncCursor::{ epoch, seq, commit_id })
+  }
+}
+
+fn SyncCursor::encode(self : SyncCursor) -> String {
+  "{\"epoch\":\{q(self.epoch)},\"seq\":\{self.seq},\"commit_id\":\{q(self.commit_id)}}"
+}
+
+fn cursor_json(v : Option[SyncCursor]) -> String {
+  match v { Some(c) => c.encode(); None => "null" }
+}
+
+struct SyncBatch {
+  number : Int64
+  base : SyncCursor
+  operations : String
+  mut digest : String
+  object_id : String
+  text : String
+  intent : Int64
+  consumed : Int64
+  mut receipt : Option[SyncCursor]
+  mut outcome : String
+  kind : String
+  op_id : String
+  args : String
+  mut result_token : String
+  mut reason : String
+  mut cancel : Bool
+}
+
+fn optional_cursor(v : json::Json, key : String) -> Option[SyncCursor] {
+  match obj(v, key) { Some(c) => cursor_of(c); None => None }
+}
+
+fn SyncBatch::encode(self : SyncBatch) -> String {
+  "{\"batch_id\":\{self.number},\"base\":\{self.base.encode()},\"operations\":\{q(self.operations)}," +
+  "\"digest\":\{q(self.digest)},\"object_id\":\{q(self.object_id)},\"text\":\{q(self.text)},\"intent\":\{self.intent},\"consumed\":\{self.consumed}," +
+  "\"receipt\":\{cursor_json(self.receipt)},\"outcome\":\{q(self.outcome)},\"kind\":\{q(self.kind)},\"op_id\":\{q(self.op_id)}," +
+  "\"args\":\{q(self.args)},\"result_token\":\{q(self.result_token)},\"reason\":\{q(self.reason)},\"cancel\":\{self.cancel}}"
+}
+
+fn batch_of(v : json::Json) -> Option[SyncBatch] {
+  let digest = s(v, "digest")
+  let operations = s(v, "operations")
+  let receipt = optional_cursor(v, "receipt")
+  let outcome = s(v, "outcome")
+  let number = v.get_i64("batch_id").unwrap_or(0L)
+  let consumed = v.get_i64("consumed").unwrap_or(-1L)
+  if number <= consumed || consumed < 0L || !is_digest(digest) || !operations.starts_with("[[") || !operations.ends_with("]]") ||
+  s(v, "object_id") == "" || s(v, "kind") == "" || !sync_id(s(v, "op_id")) ||
+  v.get_str("text") is None || v.get_str("args") is None || v.get_bool("cancel") is None ||
+  v.get_i64("intent").unwrap_or(-1L) < 0L || !stored_cursor_valid(v, "receipt") ||
+  (if receipt is Some(_) { outcome != "committed" && outcome != "rejected" && outcome != "cancelled" } else { outcome != "" }) {
+    return None
+  }
+  match optional_cursor(v, "base") {
+    None => None
+    Some(base) => Some(SyncBatch::{
+      number,
+      base, operations, digest,
+      object_id: s(v, "object_id"),
+      text: s(v, "text"),
+      intent: n64(v, "intent"),
+      consumed, receipt, outcome,
+      kind: s(v, "kind"), op_id: s(v, "op_id"), args: s(v, "args"), result_token: s(v, "result_token"),
+      reason: s(v, "reason"),
+      cancel: b(v, "cancel"),
+    })
+  }
+}
+
+fn stored_cursor_valid(v : json::Json, field : String) -> Bool {
+  match v.get(field) {
+    Some(value) => value.is_null() || cursor_of(value) is Some(_)
+    None => false
+  }
+}
+
+struct WorkspaceReplica {
+  id : String
+  mut server_id : String
+  mut name : String
+  mut token : String
+  mut cursor : Option[SyncCursor]
+  mut members_rev : Int64
+  mut members_expanded_rev : Int64
+  mut revision : Int64
+  mut availability : ReplicaAvailability
+  mut kept_availability : ReplicaAvailability
+  mut available_inventory : Option[OfflineInventory]
+  mut asset_repairs_pending : Bool
+  mut local_only : Bool
+  mut owner_genesis_verified : Bool
+  mut confirmation_ready : Bool
+  mut selected : Bool
+  account_summaries : Map[String, AccountSnapshot]
+  mut workspace_list_denied : Bool
+  mut replacement : String
+  mut shares : Array[BoundShare]
+  mut shares_known : Bool
+  mut local_events : Array[ApiEvent]
+  mut consumed : Int64
+  mut frozen : Option[SyncBatch]
+  mut batch_id : Int64
+  mut batch_seq : Int
+  mut batch_changed : Bool
+  mut reason : String
+  mut paused : Bool
+  mut synced_at : Int64
+  mut seq : Int
+  mut changed : Bool
+  mut stored : Bool
+  mut flight : Int
+  mut binding : Bool
+  mut upload : Option[ReplicaUpload]
+  imports : Map[String, ReplicaImport]
+  mut preparing_import : String
+  mut request : SyncRpc
+  mut pull : Bool
+  mut queried : Bool
+  mut retry_at : Int64
+  mut next_probe : Int64
+  mut snapshot : Option[SyncCursor]
+  mut snapshot_checkpoint : Option[SyncCursor]
+  mut snapshot_page_token : String
+  mut through : Option[SyncCursor]
+  mut fragment_at : Option[SyncCursor]
+  mut pending_commits : Array[ReplicaRead]
+  mut page : String
+  mut fetched : Array[RemoteObject]
+  mut reading : Option[ReplicaRead]
+  mut stage : Option[ReplicaStage]
+  mut staged_through : Option[SyncCursor]
+}
+
+fn new_replica(id : String, server_id : String, name : String) -> WorkspaceReplica {
+  WorkspaceReplica::{
+    id, server_id, name, token: "", cursor: None, members_rev: 0L, members_expanded_rev: 0L, revision: 0L, availability: availability_empty(), kept_availability: availability_empty(), available_inventory: None, asset_repairs_pending: false, local_only: false, owner_genesis_verified: false, confirmation_ready: false, selected: true, account_summaries: Map::new(), workspace_list_denied: false, replacement: "", shares: [], shares_known: false, local_events: [], consumed: 0L, frozen: None, batch_id: 0L, batch_seq: 0, batch_changed: false, reason: "", paused: false,
+    synced_at: 0L, seq: 0, changed: true, stored: false, flight: 0, binding: false, upload: None, imports: Map::new(), preparing_import: "", request: SyncRpc::Snapshot, pull: true, queried: false,
+    retry_at: 0L, next_probe: 0L, snapshot: None, snapshot_checkpoint: None, snapshot_page_token: "", through: None, fragment_at: None, pending_commits: [], page: "", fetched: [], reading: None, stage: None, staged_through: None,
+  }
+}
+
+fn reserved_key(ws : String, kind : String) -> String {
+  url_encode(ws) + "/%00sync%2F" + url_encode(kind)
+}
+
+fn reserved_record(owner : String, key : String) -> Option[(String, String)] {
+  if !key.starts_with(owner + "/") {
+    return None
+  }
+  let k = key.slice(owner.length() + 1, key.length())
+  let marker = "/%00sync%2F"
+  let i = k.index_of(marker)
+  if i < 0 {
+    None
+  } else {
+    Some((url_decode(k.slice(0, i)), url_decode(k.slice(i + marker.length(), k.length()))))
+  }
+}
+
+fn WorkspaceReplica::stored_record(self : WorkspaceReplica, owner : String) -> StoredDoc {
+  let shares : Array[String] = []
+  for share in self.shares { shares.push(share.encode()) }
+  let summaries : Array[String] = []
+  for tag in self.account_summaries.keys() {
+    match self.account_summaries.get(tag) {
+      Some(value) => summaries.push(value.encode())
+      None => ()
+    }
+  }
+  let body = "{\"availability\":\{self.availability.encode()},\"account\":[\{summaries.join(",")}],\"shares\":[\{shares.join(",")}],\"shares_known\":\{self.shares_known},\"name\":\{q(self.name)},\"server_id\":\{q(self.server_id)},\"replica\":\{q(self.token)}," +
+  "\"cursor\":\{cursor_json(self.cursor)},\"snapshot_checkpoint\":\{cursor_json(self.snapshot_checkpoint)},\"workspace_list_denied\":\{self.workspace_list_denied}," +
+  "\"snapshot_page_token\":\{q(self.snapshot_page_token)},\"members_rev\":\{self.members_rev},\"members_expanded_rev\":\{self.members_expanded_rev},\"workspace_revision\":\{self.revision},\"local_only\":\{self.local_only},\"owner_genesis_verified\":\{self.owner_genesis_verified},\"selected\":\{self.selected},\"replacement\":\{q(self.replacement)},\"consumed\":\{self.consumed}," +
+  "\"batch_id\":\{self.batch_id},\"reason\":\{q(self.reason)},\"paused\":\{self.paused},\"synced_at\":\{self.synced_at}}"
+  StoredDoc::{
+    key: owner + "/" + reserved_key(self.id, "space"), seq: self.seq, dirty: self.frozen is Some(_),
+    updated: self.synced_at, head: "{\"kind\":\"space\",\"mode\":\"sync_v1\"}", body,
+  }
+}
+
+fn replica_from_record(id : String, record : StoredDoc) -> Option[WorkspaceReplica] {
+  let v = match json::parse(record.body) { Ok(v) => v; Err(_) => return None }
+  let token = s(v, "replica")
+  let server = match v.get_str("server_id") { Some(server) => server; None => return None }
+  let name = match v.get_str("name") { Some(name) => name; None => return None }
+  let consumed = v.get_i64("consumed").unwrap_or(-1L)
+  let batch_id = v.get_i64("batch_id").unwrap_or(-1L)
+  if !sync_id(token) || (server != "" && !sync_id(server)) || !stored_cursor_valid(v, "cursor") ||
+  consumed < 0L || batch_id < 0L || (batch_id > 0L && batch_id - 1L != consumed) ||
+  v.get_i64("members_rev").unwrap_or(-1L) < 0L {
+    return None
+  }
+  let replica = new_replica(id, server, name)
+  replica.token = token
+  replica.cursor = optional_cursor(v, "cursor")
+  replica.snapshot_page_token = s(v, "snapshot_page_token")
+  replica.snapshot_checkpoint = optional_cursor(v, "snapshot_checkpoint")
+  if (replica.snapshot_checkpoint is Some(_)) != (replica.snapshot_page_token != "") ||
+  (replica.snapshot_checkpoint is Some(_) && replica.cursor is Some(_)) { return None }
+  replica.snapshot = replica.snapshot_checkpoint
+  replica.page = replica.snapshot_page_token
+  replica.members_rev = n64(v, "members_rev")
+  replica.members_expanded_rev = expanded_revision(v, "members_expanded_rev", replica.members_rev)
+  replica.revision = n64(v, "workspace_revision")
+  replica.availability = availability_restore(v)
+  replica.kept_availability = replica.availability
+  replica.available_inventory = replica.availability.total
+  replica.local_only = b(v, "local_only")
+  replica.owner_genesis_verified = b(v, "owner_genesis_verified")
+  replica.workspace_list_denied = b(v, "workspace_list_denied")
+  replica.selected = v.get_bool("selected").unwrap_or(true)
+  for value in items(v, "account") {
+    match account_snapshot_of(value) {
+      Some(snapshot) => replica.account_summaries.set(snapshot.kind, snapshot)
+      None => ()
+    }
+  }
+  if replica.local_only && replica.server_id != "" { return None }
+  replica.replacement = s(v, "replacement")
+  replica.shares_known = b(v, "shares_known")
+  for share in items(v, "shares") {
+    match bound_share_of(share) { Some(link) => replica.shares.push(link); None => return None }
+  }
+  replica.consumed = consumed
+  replica.batch_id = batch_id
+  replica.reason = s(v, "reason")
+  replica.paused = b(v, "paused")
+  replica.synced_at = n64(v, "synced_at")
+  replica.seq = record.seq
+  replica.changed = false
+  replica.stored = true
+  Some(replica)
+}
+
+struct RemoteObject {
+  kind : String
+  id : String
+  path : String
+  parent : String
+  name : String
+  generation : Int
+  location_rev : Int64
+  content_rev : Int64
+  share_rev : Int64
+  share_expanded_rev : Int64
+  tree_rev : Int64
+  deleted : Bool
+  retained : Bool
+  asset_dimensions : Option[(Int, Int)]
+  updated : Int64
+  body_hash : String
+  body_url : String
+  body_size : Int64
+  mut text : Option[String]
+}
+
+fn remote_object(v : json::Json) -> Option[RemoteObject] {
+  let kind = s(v, "kind")
+  let asset = kind == "asset" || kind == "asset_removed"
+  let hash = s(v, "sha256")
+  let ext = s(v, "ext")
+  let id = if asset { "asset:" + hash + "." + ext } else { s(v, "object_id") }
+  let generation = n(v, "generation")
+  if (kind == "folder" || kind == "doc") && (!sync_id(id) || generation < 1) { return None }
+  if kind == "purged" && id == "" { return None }
+  if asset && (!is_digest(hash) || ext == "") { return None }
+  if !(kind == "doc" || kind == "folder" || asset || kind == "purged" || kind == "members" ||
+    kind == "workspace" || kind == "workspace_removed") { return None }
+  let body = if asset { v } else { obj(v, "body").unwrap_or(json::Json::Null) }
+  Some(RemoteObject::{
+    kind, id, path: s(v, "path"), parent: s(v, "parent_id"), name: if asset { ext } else { s(v, "name") }, generation,
+    location_rev: n64(v, "location_rev"), content_rev: n64(v, "content_rev"), share_rev: n64(v, "share_rev"),
+    share_expanded_rev: expanded_revision(v, "share_expanded_rev", n64(v, "share_rev")), tree_rev: n64(v, "tree_rev"),
+    deleted: kind == "purged" || b(v, "deleted") || v.get_i64("deleted_at") is Some(_), retained: b(v, "retained"), asset_dimensions: if asset { asset_pixel_dimensions(v) } else { None },
+    updated: if kind == "members" { n64(v, "members_rev") } else { n64(v, "updated_at") }, body_hash: s(body, "sha256"),
+    body_url: s(body, "url"), body_size: body.get_i64("size").unwrap_or(-1L), text: if asset { None } else { body.get_str("text") },
+  })
+}
+
+struct ReplicaRead {
+  cursor : SyncCursor
+  members_rev : Int64
+  members_expanded_rev : Int64
+  revision : Int64
+  inventory : Option[OfflineInventory]
+  rows : Array[RemoteObject]
+  mut at : Int
+  receipt : Option[SyncBatch]
+  final_page : Bool
+}
+
+fn expanded_revision(v : json::Json, key : String, revision : Int64) -> Int64 {
+  match v.get_i64(key) {
+    Some(expanded) if expanded >= 0L && expanded <= revision => expanded
+    _ => revision
+  }
+}
+
+fn sync_id(value : String) -> Bool {
+  if value == "" || value.length() > 128 { return false }
+  for i in 0..<value.length() {
+    let c = value.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 95) { return false }
+  }
+  true
+}
+
+fn is_digest(v : String) -> Bool {
+  if v.length() != 64 { return false }
+  for i in 0..<v.length() {
+    let c = v.code_unit_at(i)
+    if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) {
+      return false
+    }
+  }
+  true
+}
+
+struct ReplicaMark {
+  replica : WorkspaceReplica
+  batch : Bool
+  descriptor : Option[ReplicaImport]
+  availability : ReplicaAvailability
+  local_events : Array[ApiEvent]
+  seq : Int
+}
+
+enum SyncHostWait {
+  Unlock
+  Uuids
+  Hash(String, SyncBatch)
+  VerifyBatch(String, Int, SyncBatch)
+  VerifyInline(String, SyncRpc, json::Json)
+  HistoryVerify(String)
+  HistoryBody(String)
+  StorageCapacity
+  Body(String, SyncCursor, RemoteObject)
+  DownloadAsset(String, SyncCursor, RemoteObject)
+  RepairAsset(String, ReplicaAssetRepair)
+  StageBegin(String, SyncCursor)
+  StageRecord(String, SyncCursor, Int)
+  StageCommit(String, String, SyncCursor, Array[SyncOut])
+  OpenAsset(String, String)
+  StageAsset(String, String, Int, Int, String)
+  UploadPart(String, Int)
+  ReadMarkdown(String, String)
+  ZipStage(ArchiveImport)
+  ZipPage(ArchiveImport)
+  ZipImportAdd(ArchiveImport)
+  ZipImportCommit(ArchiveImport)
+  ZipBegin(String, ArchiveScope)
+  ZipAdd(WorkspaceRead)
+  ZipSave(String)
+  GuestList
+  GuestClaim(String)
+  SaveText(String)
+  Untracked
+}
+
+fn Sync::local_command(self : Sync, ws : String, cmd : LocalCmd) -> Unit {
+  let owned = SyncScope::{ owner: self.owner, ws, generation: self.unlocked, server_ws: "" }
+  if self.unlocked != "" {
+    self.out.push(SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(owned, cmd))))
+  }
+}
+
+pub fn Sync::generation(self : Sync) -> String {
+  self.unlocked
+}
+
+fn Sync::host(self : Sync, op : String, args : String, wait : SyncHostWait) -> Unit {
+  self.host_with_id(self.number(), op, args, wait)
+}
+
+fn Sync::host_with_id(self : Sync, id : Int, op : String, args : String, wait : SyncHostWait) -> Unit {
+  self.host_requests.set(id, wait)
+  self.out.push(SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, op, args))))
+}
+
+fn Sync::scope_args(self : Sync, ws : String) -> String {
+  ",\"owner\":\{q(self.owner)},\"ws\":\{q(ws)},\"generation\":\{q(self.unlocked)}"
+}
+
+pub fn Sync::unlock(self : Sync) -> Unit {
+  if self.owner != "" && self.unlocked == "" {
+    self.ready = false
+    self.host("unlock", ",\"owner\":\{q(self.owner)}", SyncHostWait::Unlock)
+  }
+}
+
+pub fn Sync::lock(self : Sync) -> Unit {
+  let old_generation = self.unlocked
+  self.state_changed = true
+  self.unlocked = ""
+  self.online = false
+  self.host_requests.clear()
+  self.stage_commit = 0
+  self.restore_picks.clear()
+  self.account_calls.clear()
+  self.account_first.clear()
+  self.clear_history()
+  self.available_bytes = None
+  self.book_counts.clear()
+  self.recovery_reads.clear()
+  self.stable_read_seq.clear()
+  for k in self.marks.keys() {
+    let marks = self.marks.get(k).unwrap_or([])
+    let dels = self.dropped.get(k).unwrap_or([])
+    let mut guarded = self.replica_marks.contains(k)
+    for mark in marks { guarded = guarded || self.is_sync(mark.entry.ws) }
+    for del in dels { guarded = guarded || reserved_record(self.owner, del.key) is Some(_) }
+    if guarded {
+      self.replica_failed(k)
+      self.settled(k)
+      self.dels.extend(dels)
+      for mark in marks {
+        if !mark.entry.kept() && self.lives(mark.entry) { self.touch(mark.entry, changed=false) }
+      }
+    }
+  }
+  self.stable_reads.clear()
+  self.local_edits.clear()
+  self.offline_workspace_fallback = None
+  self.media_urls.clear()
+  self.media_requested.clear()
+  self.guests.clear()
+  self.view_reads.clear()
+  self.search_read = None
+  self.exports_at.clear()
+  self.local_views.clear()
+  self.dirty_reads.clear()
+  self.uuid_pending = false
+  self.uuids = []
+  for ws in self.replicas.keys() {
+    match self.replicas.get(ws) {
+      Some(r) => {
+        r.flight = 0
+        r.binding = false
+        r.queried = false
+        r.reading = None
+        r.stage = None
+        r.pending_commits = []
+        r.fetched = []
+        r.page = r.snapshot_page_token
+        r.through = None
+        r.fragment_at = None
+        r.snapshot = r.snapshot_checkpoint
+        r.upload = None
+        r.preparing_import = ""
+        r.pull = true
+      }
+      None => ()
+    }
+  }
+  self.out.push(SyncOut::Send(ApiCmd::Local(LocalCmd::Host(self.number(), "lock", ",\"owner\":\{q(self.owner)},\"generation\":\{q(old_generation)}"))))
+}
+
+pub fn Sync::is_sync(self : Sync, ws : String) -> Bool {
+  self.replicas.contains(ws)
+}
+
+pub fn Sync::configure_workspace(self : Sync, local_id : String, server_id : String, mode : String) -> Unit {
+  if local_id == "" { return }
+  let id = self.local_workspace_id(local_id)
+  match self.replicas.get(id) {
+    Some(r) => {
+      if !r.local_only && mode == "sync_v1" && (r.server_id == server_id || r.server_id == "") {
+        if r.server_id != server_id {
+          r.server_id = server_id
+          r.changed = true
+        }
+        if r.reason == "sync_mode_unavailable" || r.reason == "unsupported_sync_mode" {
+          r.reason = ""
+          r.pull = r.selected && !r.paused
+          r.changed = true
+        }
+      } else if r.server_id != "" && r.reason != "workspace_access_lost" {
+        r.reason = "sync_mode_unavailable"
+        r.changed = true
+      }
+    }
+    None => if mode != "" && mode != "files" {
+      let r = new_replica(id, server_id, "")
+      r.selected = false
+      r.pull = false
+      if mode != "sync_v1" { r.reason = "unsupported_sync_mode" }
+      self.replicas.set(id, r)
+    }
+  }
+  self.capture_legacy_drafts(id)
+}
+
+fn Sync::capture_legacy_drafts(self : Sync, ws : String) -> Unit {
+  if !self.is_sync(ws) || self.unlocked == "" { return }
+  for key in self.active.keys() {
+    match self.active.get(key) {
+      Some(e) if e.ws == ws && e.object_id == "" && !e.sync_created && e.body_present && (e.dirty || e.pending_create) => {
+        let id = "recovery:legacy:" + url_encode(e.path) + ":" + e.seq.to_string()
+        if self.find_object(ws, id) is None {
+          let copy = self.internal_entry(ws, id, e.path, "doc")
+          copy.title = e.title
+          copy.base_title = e.base_title
+          copy.base_rev = e.base_rev
+          copy.base_body = e.base_body
+          copy.local_body = e.local_body
+          copy.sent = e.sent.copy()
+          copy.conflict = true
+          copy.recovery_reason = "A draft from before this workspace started synchronizing. Review its original text before copying it."
+          copy.updated_at = e.updated_at
+          self.touch(copy)
+        }
+      }
+      _ => ()
+    }
+  }
+}
+
+fn Sync::local_replica(self : Sync, server_id : String) -> Option[WorkspaceReplica] {
+  if server_id == "" { return None }
+  for key in self.replicas.keys() {
+    match self.replicas.get(key) {
+      Some(r) if r.server_id == server_id && r.replacement == "" => return Some(r)
+      _ => ()
+    }
+  }
+  self.replicas.get(server_id)
+}
+
+pub fn Sync::find_object(self : Sync, ws : String, object_id : String) -> Option[Entry] {
+  if object_id == "" { None } else { self.docs.get(reserved_key(ws, "object/" + object_id)) }
+}
+
+pub fn Sync::target_at(self : Sync, ws : String, path : String) -> Option[(String, Int)] {
+  match self.find(ws, path) {
+    Some(e) if e.object_id != "" => Some((e.object_id, e.generation))
+    _ => None
+  }
+}
+
+pub fn Sync::target_path(self : Sync, ws : String, object_id : String, generation : Int) -> Option[String] {
+  match self.find_object(ws, object_id) {
+    Some(e) if e.generation == generation && !self.trashed_on_device(e) => Some(e.path)
+    _ => None
+  }
+}
+
+fn Sync::parent_id(self : Sync, ws : String, folder : String) -> String {
+  match self.find(ws, folder) {
+    Some(e) if e.entry_kind == "folder" => e.object_id
+    _ => ""
+  }
+}
+
+pub fn Sync::refresh_replica(self : Sync, ws : String) -> Unit {
+  match self.local_replica(ws) {
+    Some(r) if r.selected && !r.paused && r.reason == "" => { r.pull = true; self.drive_replica(r.id) }
+    _ => ()
+  }
+}
+
+fn Sync::replica_record(self : Sync, r : StoredDoc) -> Bool {
+  let (ws, kind) = match reserved_record(self.owner, r.key) { Some(pair) => pair; None => return false }
+  if kind == "space" {
+    if r.body == "" {
+      if !self.replicas.contains(ws) {
+        let space = new_replica(ws, "", "")
+        space.seq = r.seq
+        self.replicas.set(ws, space)
+      }
+      match self.replicas.get(ws) {
+        Some(space) if !space.stored || r.seq > space.seq => self.local_command(ws, LocalCmd::GetDoc(r.key))
+        _ => ()
+      }
+    } else {
+      match replica_from_record(ws, r) {
+        Some(remote) => {
+          let fresh = match self.replicas.get(ws) { Some(here) => remote.seq > here.seq || (remote.seq == here.seq && here.token == ""); None => true }
+          if fresh {
+            match self.replicas.get(ws) {
+              Some(here) => {
+                remote.asset_repairs_pending = here.asset_repairs_pending
+                if here.reason == "workspace_access_lost" && remote.reason != here.reason {
+                  remote.reason = here.reason
+                  remote.account_summaries.clear()
+                  remote.shares = []
+                  remote.shares_known = false
+                  remote.changed = true
+                }
+                if here.staged_through is Some(staged) && remote.cursor == Some(staged) {
+                  remote.through = here.through
+                  remote.page = here.page
+                  remote.fragment_at = here.fragment_at
+                  remote.pending_commits = here.pending_commits
+                }
+                for id in here.imports.keys() {
+                  match here.imports.get(id) { Some(value) => remote.imports.set(id, value); None => () }
+                }
+              }
+              None => ()
+            }
+            self.replicas.set(ws, remote)
+            self.reconcile_book_inventory(remote)
+            if remote.batch_id > 0L {
+              self.local_command(ws, LocalCmd::GetDoc(self.owner + "/" + reserved_key(ws, "batch/\{remote.batch_id}")))
+            }
+          }
+        }
+        None => {
+          if ws == account_space_id && !self.replicas.contains(ws) {
+            let unavailable = new_replica(ws, "", "")
+            unavailable.seq = r.seq
+            self.replicas.set(ws, unavailable)
+          }
+          self.sync_read_failed(r.key, "invalid_replica")
+        }
+      }
+    }
+  } else if kind.starts_with("batch/") {
+    match self.replicas.get(ws) {
+      Some(replica) if kind == "batch/\{replica.batch_id}" && r.body != "" && r.seq > replica.batch_seq =>
+      match json::parse(r.body) {
+        Ok(v) =>
+        match batch_of(v) {
+          Some(batch) if batch.number == replica.batch_id && batch.consumed <= replica.consumed => {
+            replica.batch_seq = r.seq
+            self.host("sha256", self.scope_args(ws) + ",\"text\":\{q(batch.operations)}", SyncHostWait::VerifyBatch(ws, r.seq, batch))
+          }
+          _ => self.sync_read_failed(r.key, "invalid_frozen_batch")
+        }
+        Err(_) => self.sync_read_failed(r.key, "invalid_frozen_batch"),
+      }
+      _ => ()
+    }
+  } else if kind.starts_with("history/") {
+    self.history_record(ws, kind, r)
+  } else if kind.starts_with("import/") {
+    self.record_import(ws, kind, r)
+  } else if kind.starts_with("object/") || kind.starts_with("draft/") {
+    match entry_of(self.owner, self.ids + 1, r) {
+      Some(e) =>
+      match self.docs.get(e.key()) {
+        None => {
+          self.ids += 1
+          self.docs.set(e.key(), e)
+          self.index_local(e, e.path)
+          self.track(e)
+          self.observe_missing_asset(e)
+          ignore(self.first_heard(e.key(), e.seq))
+        }
+        Some(old) if e.seq == old.seq && e.generation == old.generation && e.body_present && !old.body_present => {
+          self.ids += 1
+          self.docs.set(e.key(), e)
+          self.index_local(e, old.path)
+          self.track(e)
+          self.observe_missing_asset(e)
+        }
+        Some(old) => if e.seq > old.seq {
+          self.adopt_replica_entry(old, e)
+        }
+      }
+      None => self.sync_read_failed(r.key, "invalid_object"),
+    }
+  }
+  true
+}
+
+fn Sync::request_entry_body(self : Sync, e : Entry) -> Unit {
+  let key = self.owner + "/" + e.key()
+  if e.seq <= 0 {
+    self.sync_read_failed(key, "The device has no saved version of this document.")
+  } else if self.stable_read_seq.get(key) != Some(e.seq) {
+    self.stable_read_seq.set(key, e.seq)
+    self.local_command(e.ws, LocalCmd::GetAt(key, e.seq))
+  }
+}
+
+fn Sync::sync_entry_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  if self.stable_read_seq.get(key) != Some(seq) { return }
+  self.stable_read_seq.remove(key)
+  match reserved_record(self.owner, key) {
+    Some((ws, kind)) =>
+    match self.docs.get(reserved_key(ws, kind)) {
+      Some(e) if e.seq > seq => self.request_entry_body(e)
+      Some(e) if e.seq == seq => self.sync_read(key, record)
+      _ => self.sync_read_failed(key, "The device copy changed before it could be opened.")
+    }
+    None => ()
+  }
+}
+
+fn Sync::sync_read(self : Sync, key : String, record : Option[StoredDoc]) -> Unit {
+  match record {
+    Some(r) => {
+      self.dirty_reads.remove(key)
+      ignore(self.replica_record(r))
+      match reserved_record(self.owner, key) {
+        Some((ws, _)) =>
+        match self.replicas.get(ws) {
+          Some(replica) if replica.reading is Some(_) => self.fetch_next(replica)
+          _ => ()
+        }
+        None => ()
+      }
+      let requests = self.stable_reads.get(key).unwrap_or([])
+      let edits = self.local_edits.get(key).unwrap_or([])
+      self.stable_reads.remove(key)
+      self.local_edits.remove(key)
+      match reserved_record(self.owner, key) {
+        Some((ws, slug)) if slug.starts_with("object/") || slug.starts_with("draft/") => {
+          let entry = self.docs.get(reserved_key(ws, slug))
+          match (self.replicas.get(ws), entry) {
+            (Some(replica), Some(e)) => { for change in edits { self.apply_local_edit(replica, e, change) } }
+            _ => ()
+          }
+          for n in requests {
+            match entry {
+              Some(e) if e.body_present => self.out.push(SyncOut::Event(ApiEvent::SyncDocOpened(e, n)))
+              _ => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, "", n, "Local record unavailable.")))
+            }
+          }
+        }
+        _ => ()
+      }
+    }
+    None => if reserved_record(self.owner, key) is Some(_) { self.sync_read_failed(key, "local_record_missing") }
+  }
+}
+
+fn Sync::sync_read_failed(self : Sync, key : String, reason : String) -> Unit {
+  self.replica_search_failed(key)
+  self.stable_read_seq.remove(key)
+  if self.recovery_reads.contains(key) {
+    self.recovery_reads.remove(key)
+    self.out.push(SyncOut::Say("The selected recovery record could not be read."))
+  }
+  if self.exports_at.contains(key) {
+    self.exports_at.remove(key)
+    self.out.push(SyncOut::Say("The selected Markdown could not be read."))
+  }
+  match reserved_record(self.owner, key) {
+    Some((ws, kind)) => {
+      match self.local_views.get(ws) {
+        Some(view) if view.unresolved.length() > 0 && view.unresolved[0].key == key => self.local_views.remove(ws)
+        _ => ()
+      }
+      match self.replicas.get(ws) {
+        Some(r) => {
+          if r.stage is Some(stage) && stage.original is Some((original, _)) && original == key {
+            self.reset_replica_stage(r)
+            self.dirty_reads.set(key, true)
+          }
+          if kind.starts_with("object/") {
+            let known = r.availability
+            r.availability = ReplicaAvailability::{ total: known.total, downloaded: known.downloaded, coherent: false }
+            r.changed = true
+          }
+          if self.dirty_reads.contains(key) || !kind.starts_with("object/") {
+            r.reason = reason
+            r.reading = None
+          }
+        }
+        None => ()
+      }
+      self.dirty_reads.remove(key)
+      for n in self.stable_reads.get(key).unwrap_or([]) {
+        self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, "", n, reason)))
+      }
+      self.stable_reads.remove(key)
+      self.archive_read_failed(key)
+      if self.local_edits.contains(key) {
+        self.local_edits.remove(key)
+        self.out.push(SyncOut::Say("The local document could not be read."))
+      }
+    }
+    None => ()
+  }
+}
+
+fn Sync::replica_puts(self : Sync, puts : Array[StoredDoc]) -> Array[ReplicaMark] {
+  let out : Array[ReplicaMark] = []
+  for ws in self.replicas.keys() {
+    match self.replicas.get(ws) {
+      Some(r) if r.token != "" => {
+        for id in r.imports.keys() {
+          match r.imports.get(id) {
+            Some(value) if value.changed => {
+              puts.push(value.record(self.owner, r.id, self.now))
+              out.push(ReplicaMark::{ replica: r, batch: false, descriptor: Some(value), availability: r.kept_availability, local_events: [], seq: value.seq })
+              value.changed = false
+            }
+            _ => ()
+          }
+        }
+        if !r.changed { continue }
+        puts.push(r.stored_record(self.owner))
+        out.push(ReplicaMark::{ replica: r, batch: false, descriptor: None, availability: r.availability, local_events: r.local_events.copy(), seq: r.seq })
+        r.changed = false
+        r.stored = false
+        if r.batch_changed {
+          match r.frozen {
+            Some(batch) => {
+              puts.push(StoredDoc::{
+                key: self.owner + "/" + reserved_key(ws, "batch/\{batch.number}"), seq: r.batch_seq,
+                dirty: true, updated: self.now, head: "{\"kind\":\"batch\"}", body: batch.encode(),
+              })
+              out.push(ReplicaMark::{ replica: r, batch: true, descriptor: None, availability: r.kept_availability, local_events: [], seq: r.batch_seq })
+            }
+            None => ()
+          }
+          r.batch_changed = false
+        }
+      }
+      _ => ()
+    }
+  }
+  out
+}
+
+fn Sync::has_replica_mark(self : Sync, mark : ReplicaMark) -> Bool {
+  match self.replicas.get(mark.replica.id) {
+    Some(current) => current.seq == mark.replica.seq && current.token == mark.replica.token
+    None => false
+  }
+}
+
+fn Sync::replica_kept(self : Sync, id : Int, seqs : Array[Int]) -> Int {
+  let marks = self.replica_marks.get(id).unwrap_or([])
+  self.replica_marks.remove(id)
+  for i in 0..<marks.length() {
+    let m = marks[i]
+    if !self.has_replica_mark(m) { continue }
+    let seq = seqs[i]
+    if m.descriptor is Some(value) {
+      if m.replica.imports.get(value.op_id) is Some(active) && active.seq == value.seq {
+        active.seq = seq
+      }
+    } else if m.batch {
+      if seq > m.replica.batch_seq { m.replica.batch_seq = seq }
+    } else if seq > m.replica.seq {
+      let first = m.replica.seq == 0
+      m.replica.seq = seq
+      m.replica.stored = true
+      m.replica.kept_availability = m.availability
+      for ev in m.local_events { self.out.push(SyncOut::Event(ev)) }
+      for _ in m.local_events {
+        if m.replica.local_events.length() > 0 { arr_remove(m.replica.local_events, 0) }
+      }
+      if first && m.replica.name != "" {
+        self.out.push(SyncOut::Event(ApiEvent::WorkspaceCreated(Workspace::{
+          id: m.replica.id, name: m.replica.name, role: "owner", created_at: self.now,
+        })))
+      }
+    }
+  }
+  marks.length()
+}
+
+fn Sync::replica_failed(self : Sync, id : Int) -> Unit {
+  let marks = self.replica_marks.get(id).unwrap_or([])
+  self.replica_marks.remove(id)
+  for m in marks {
+    if !self.has_replica_mark(m) { continue }
+    if m.descriptor is Some(value) && m.replica.imports.get(value.op_id) is Some(active) && active.seq == value.seq {
+      active.changed = true
+    }
+    m.replica.changed = true
+    m.replica.stored = false
+    if m.batch { m.replica.batch_changed = true }
+    if m.replica.reason == "" { m.replica.reason = "local_transaction_failed" }
+  }
+}
+
+pub fn Sync::local_workspace_id(self : Sync, server_id : String) -> String {
+  match self.local_replica(server_id) { Some(r) => r.id; None => server_id }
+}
+
+pub fn Sync::server_workspace_id(self : Sync, local_id : String) -> String {
+  match self.replicas.get(local_id) { Some(r) => r.server_id; None => local_id }
+}
+
+fn Sync::next_uuid(self : Sync) -> String {
+  if self.uuids.length() == 0 { return "" }
+  let id = self.uuids[self.uuids.length() - 1]
+  arr_remove(self.uuids, self.uuids.length() - 1)
+  id
+}
+
+pub fn Sync::create_offline_workspace(self : Sync, name : String) -> Unit {
+  if trim(name) != "" {
+    self.new_spaces.push(trim(name))
+    self.unlock()
+    self.drive_replicas()
+  }
+}
+
+fn Sync::drive_replicas(self : Sync) -> Unit {
+  if !self.ready || self.unlocked == "" || !self.keeps { return }
+  if !self.uuid_pending && self.uuids.length() < 8 {
+    self.uuid_pending = true
+    self.host("uuid", ",\"count\":16", SyncHostWait::Uuids)
+  }
+  while self.new_spaces.length() > 0 && self.uuids.length() > 1 {
+    let name = self.new_spaces[0]
+    arr_remove(self.new_spaces, 0)
+    let ws = "local_" + self.next_uuid()
+    let r = new_replica(ws, "", name)
+    r.token = self.next_uuid()
+    self.replicas.set(ws, r)
+  }
+  for ws in self.replicas.keys() {
+    self.drive_replica(ws)
+  }
+}
+
+fn Sync::assign_object(self : Sync, e : Entry) -> Unit {
+  if e.object_id != "" || !e.body_present || !self.lives(e) { return }
+  let id = self.next_uuid()
+  if id == "" { return }
+  let old = e.key()
+  let seq = e.seq
+  self.docs.remove(old)
+  e.object_id = id
+  e.generation = 1
+  for i in 0..<e.pending.length() {
+    let intent = e.pending[i]
+    if intent.generation == 0 && !intent.issued {
+      e.pending[i] = SyncIntent::{ ..intent, generation: 1 }
+    }
+  }
+  self.docs.set(e.key(), e)
+  self.index_local(e, e.path)
+  if seq > 0 { self.rekeyed(e, old, seq) } else { self.touch(e) }
+}
+
+fn Sync::drive_replica(self : Sync, ws : String) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  if !self.ready || self.unlocked == "" || !self.keeps || self.replica_marks.keys().length() > 0 || self.local_views.contains(ws) { return }
+  if r.reason == "forked" && r.replacement == "" && r.server_id != "" && r.stored {
+    let id = self.next_uuid()
+    if id == "" { return }
+    let replacement = "local_" + id
+    let next = new_replica(replacement, r.server_id, r.name)
+    next.token = id
+    r.replacement = replacement
+    r.changed = true
+    self.replicas.set(replacement, next)
+    self.out.push(SyncOut::Say("The server history changed. The original device copy is preserved separately."))
+    return
+  }
+  if !r.selected { return }
+  if r.token == "" {
+    if r.seq > 0 || r.reason != "" { return }
+    r.token = self.next_uuid()
+    r.changed = r.token != ""
+    return
+  }
+  for key in self.active.keys() {
+    match self.active.get(key) {
+      Some(e) if e.ws == ws && e.object_id == "" && e.sync_created && e.pending_create && e.dirty =>
+      self.assign_object(e)
+      _ => ()
+    }
+  }
+  for key in self.active.keys() {
+    match self.active.get(key) {
+      Some(e) if e.ws == ws && e.dirty && !e.body_present => {
+        let full = self.owner + "/" + e.key()
+        if !self.dirty_reads.contains(full) {
+          self.dirty_reads.set(full, true)
+          self.request_entry_body(e)
+        }
+        return
+      }
+      _ => ()
+    }
+  }
+  if r.owner_genesis_verified && r.stored && r.batch_id == 0L {
+    for key in self.active.keys() {
+      match self.active.get(key) {
+        Some(e) if e.ws == ws && e.dirty && e.kept() && e.body_present =>
+        if self.adopt_private_genesis(r, e) { return }
+        _ => ()
+      }
+    }
+  }
+  if self.online && self.now >= r.retry_at {
+    if r.reason == "workspace_access_unconfirmed" {
+      r.retry_at = self.now + sync_probe_ms
+      self.request_workspace_access()
+      return
+    }
+    if r.reason == "workspace_missing_from_list" {
+      r.retry_at = self.now + sync_probe_ms
+      self.verify_workspace_access(r)
+      return
+    }
+  }
+  if r.changed || !r.stored || !self.online || self.now < r.retry_at || r.flight != 0 || r.reading is Some(_) ||
+  r.reason != "" || r.paused || self.owner.ends_with("/local") {
+    return
+  }
+  if r.id == account_space_id {
+    self.drive_account(r)
+    return
+  }
+  if r.server_id == "" {
+    if !r.local_only && !r.binding && r.name != "" {
+      r.binding = true
+      self.remote_send(r, ApiCmd::CreateSyncWorkspace(r.name, r.id))
+    }
+    return
+  }
+  if r.batch_id > 0L && r.frozen is None { return }
+  match r.frozen {
+    Some(batch) if batch.receipt is None => {
+      let base = batch.base
+      let key = "\"replica_id\":\{q(r.token)},\"batch_id\":\{batch.number},\"digest\":\{q(batch.digest)}"
+      if !r.queried && !batch.cancel {
+        self.rpc(r, SyncRpc::Status, "{\{key},\"cursor\":\{base.encode()}}")
+      } else {
+        let payload = if batch.cancel { "\"cancel\":true" } else { "\"operations\":\{batch.operations}" }
+        self.rpc(r, SyncRpc::Push, "{\{key},\"cursor\":\{batch.base.encode()},\"consumed\":\{batch.consumed},\{payload}}")
+      }
+      return
+    }
+    _ => ()
+  }
+  if r.pending_commits.length() > 0 {
+    r.reading = Some(r.pending_commits[0])
+    arr_remove(r.pending_commits, 0)
+    self.fetch_next(r)
+    return
+  }
+  if r.next_probe > 0L && self.now >= r.next_probe { r.pull = true }
+  if r.pull || r.frozen is Some(_) {
+    match r.cursor {
+      Some(c) => {
+        let through = match r.through { Some(t) => ",\"through\":\{t.encode()}"; None => "" }
+        let page = if r.page == "" { "" } else { ",\"page_token\":\{q(r.page)}" }
+        self.rpc(r, SyncRpc::Pull, "{\"epoch\":\{q(c.epoch)},\"after\":\{c.seq},\"commit_id\":\{q(c.commit_id)},\"limit\":100\{through}\{page}}")
+      }
+      None => {
+        let page = match r.snapshot {
+          Some(c) => ",\"snapshot\":\{c.encode()},\"page_token\":\{q(r.page)}"
+          None => ""
+        }
+        self.rpc(r, SyncRpc::Snapshot, "{\"limit\":100\{page}}")
+      }
+    }
+    return
+  }
+  if self.drive_account(r) || self.drive_import(r) { return }
+  for key in self.active.keys() {
+    match self.active.get(key) {
+      Some(e) if e.ws == ws && e.object_id != "" && e.dirty && !e.conflict && e.kept() && e.body_present &&
+      (!e.open || e.due || (e.pending.length() > 0 && e.pending[0].kind != "doc.write")) && e.stuck == "" => {
+        if self.freeze_entry(r, e) { return }
+      }
+      _ => ()
+    }
+  }
+  match self.next_asset_repair(r) {
+    Some(repair) => {
+      let args = self.scope_args(r.id) + repair.remote_args(r.server_id)
+      r.flight = self.number()
+      self.host_with_id(r.flight, "asset_stage", args, SyncHostWait::RepairAsset(r.id, repair))
+    }
+    None => ignore(self.drive_history(r))
+  }
+}
+
+fn Sync::remote_send(self : Sync, replica : WorkspaceReplica, cmd : ApiCmd) -> Unit {
+  let request_scope = SyncScope::{ owner: self.owner, ws: replica.id, generation: self.unlocked, server_ws: replica.server_id }
+  self.out.push(SyncOut::Send(ApiCmd::Scoped(request_scope, cmd)))
+}
+
+fn Sync::rpc(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, arguments : String) -> Unit {
+  let request = self.number()
+  r.flight = request
+  r.request = rpc
+  self.remote_send(r, ApiCmd::WorkspaceSync(r.server_id, rpc, request, arguments))
+}
+
+fn write_digest_command(id : String, generation : Int, content_rev : Int64, text : String, members_rev : Int64, share_rev : Int64) -> String {
+  "[\"doc.write\",[\{q(id)},\{generation}],\{content_rev},[\"inline\",\{q(text)}],[\{members_rev},\{share_rev}]]"
+}
+
+fn digest_operations(op_id : String, command : String) -> String {
+  "[[\{q(op_id)},[],\{command}]]"
+}
+
+///| The original personal workspace had only this owner. Match the local
+///| pre-binding audience to the server's observed genesis revision once.
+fn Sync::adopt_private_genesis(self : Sync, r : WorkspaceReplica, e : Entry) -> Bool {
+  if !r.owner_genesis_verified || r.frozen is Some(_) { return false }
+  let mut changed = false
+  for i in 0..<e.pending.length() {
+    let intent = e.pending[i]
+    if intent.members_rev == 0L && !intent.issued && audience_command(intent.kind) {
+      e.pending[i] = SyncIntent::{ ..intent, members_rev: 1L }
+      changed = true
+    }
+  }
+  if changed {
+    e.draft_members = 1L
+    self.touch(e)
+  }
+  changed
+}
+
+fn Sync::freeze_entry(self : Sync, r : WorkspaceReplica, e : Entry) -> Bool {
+  let cursor = match r.cursor { Some(c) => c; None => return false }
+  if e.pending.length() == 0 { return false }
+  let intent = e.pending[0]
+  if intent.awaiting_confirmation || audience_requires_review(r, e, intent) { return false }
+  let uses_parent = intent.kind == "folder.create" || intent.kind == "doc.create" || intent.kind == "move" || intent.kind == "restore"
+  if uses_parent && intent.parent != "" {
+    match self.find_object(e.ws, intent.parent) {
+      Some(parent) if parent.pending_create => return false
+      _ => ()
+    }
+  }
+  let target = "[\{q(e.object_id)},\{intent.generation}]"
+  let audience = "[\{intent.members_rev},\{intent.share_rev}]"
+  if uses_parent && intent.parent_generation < 0 { return false }
+  let parent = "[\{q(intent.parent)},\{intent.parent_generation}]"
+  let name = q(intent.name)
+  let body = "[\"inline\",\{q(intent.text)}]"
+  let command = match intent.kind {
+    "folder.create" => "[\"folder.create\",\{q(e.object_id)},\{parent},\{name},\{audience}]"
+    "doc.create" => "[\"doc.create\",\{q(e.object_id)},\{parent},\{name},\{body},\{audience}]"
+    "move" => "[\"move\",\{target},\{intent.location_rev},\{parent},\{name},\{audience}]"
+    "delete" => "[\"delete\",\{target},\{intent.location_rev},\{intent.content_rev},\{intent.tree_rev},\{intent.args == "true"}]"
+    "restore" => "[\"restore\",\{target},\{parent},\{name},\{audience}]"
+    "doc.write" => write_digest_command(e.object_id, intent.generation, intent.content_rev, intent.text, intent.members_rev, intent.share_rev)
+    "share.create" => "[\"share.create\",\{target},\{q(intent.args)},\{intent.content_rev},\{audience}]"
+    "share.revoke" => "[\"share.revoke\",\{q(intent.args)},\{target},\{intent.share_rev}]"
+    "purge" | "asset.remove" =>
+    match cleanup_command(e, intent) { Some(cmd) => cmd; None => return false }
+    _ => return false
+  }
+  let op_id = self.next_uuid()
+  if op_id == "" { return false }
+  let dependencies = match self.prepare_media(r, e, intent) { Some(value) => value; None => return true }
+  let revocation = self.revocation_dependency(r, e, intent)
+  let comma = if revocation != "" && dependencies.1 != "" { "," } else { "" }
+  let operations = "[\{dependencies.0}[\{q(op_id)},[\{dependencies.1}\{comma}\{revocation}],\{command}]]"
+  let batch = SyncBatch::{
+    number: r.consumed + 1L, base: cursor, operations,
+    digest: "", object_id: e.object_id, text: intent.text, intent: intent.number, consumed: self.consumed_floor(r), receipt: None, outcome: "", kind: intent.kind, op_id, args: intent.args, result_token: "", reason: "", cancel: false,
+  }
+  r.flight = -1
+  self.host("sha256", self.scope_args(r.id) + ",\"text\":\{q(operations)}", SyncHostWait::Hash(r.id, batch))
+  true
+}
+
+fn Sync::host_scope(self : Sync, ws : String, v : json::Json) -> Bool {
+  self.unlocked != "" && s(v, "owner") == self.owner && s(v, "ws") == ws && s(v, "generation") == self.unlocked
+}
+
+fn Sync::sync_host_reply(self : Sync, id : Int, op : String, v : json::Json) -> Unit {
+  let waiting = self.host_requests.get(id)
+  self.host_requests.remove(id)
+  let ok = b(v, "ok")
+  match waiting {
+    Some(SyncHostWait::Unlock) if op == "unlock" =>
+    if ok {
+      self.unlocked = s(v, "generation")
+      self.local_command("", LocalCmd::OpenBook(self.owner))
+      if !self.owner.ends_with("/local") { self.host("guest_list", self.scope_args(""), SyncHostWait::GuestList) }
+    } else {
+      self.out.push(SyncOut::Event(ApiEvent::Local(LocalEvent::Book(self.owner, false, [], []))))
+    }
+    Some(SyncHostWait::Uuids) if op == "uuid" => {
+      self.uuid_pending = false
+      if ok && self.unlocked != "" {
+        for id in strs(v, "ids") {
+          if sync_id(id) { self.uuids.push(id) }
+        }
+      }
+    }
+    Some(SyncHostWait::Hash(ws, batch)) if op == "sha256" =>
+    match self.replicas.get(ws) {
+      Some(r) if r.flight == -1 => {
+        r.flight = 0
+        let digest = s(v, "sha256")
+        if ok && is_digest(digest) && self.host_scope(ws, v) {
+          batch.digest = digest
+          r.frozen = Some(batch)
+          r.queried = true
+          r.batch_id = batch.number
+          r.batch_seq = 0
+          r.batch_changed = true
+          r.changed = true
+          self.touch_batch_entry(r, batch.object_id)
+        } else {
+          r.reason = "local_digest_failed"
+        }
+      }
+      _ => ()
+    }
+    Some(SyncHostWait::VerifyBatch(ws, seq, batch)) if op == "sha256" =>
+    match self.replicas.get(ws) {
+      Some(r) if r.batch_id == batch.number && r.batch_seq == seq && self.host_scope(ws, v) => {
+        if ok && s(v, "sha256") == batch.digest { r.frozen = Some(batch) }
+        else { self.sync_read_failed(self.owner + "/" + reserved_key(ws, "batch/\{batch.number}"), "invalid_frozen_batch") }
+      }
+      _ => ()
+    }
+    Some(SyncHostWait::VerifyInline(ws, rpc, page)) if op == "sha256" =>
+    match self.replicas.get(ws) {
+      Some(r) if r.flight == id && r.request == rpc && self.host_scope(ws, v) => {
+        r.flight = 0
+        if ok { self.apply_sync_page(r, rpc, page) }
+        else {
+          r.reason = "inline_body_verification_failed"
+          r.changed = true
+        }
+      }
+      _ => ()
+    }
+    Some(SyncHostWait::HistoryVerify(ws)) if op == "sha256" => self.history_verified(ws, id, v)
+    Some(SyncHostWait::HistoryBody(ws)) if op == "body_fetch" => self.history_body(ws, id, v)
+    Some(SyncHostWait::Body(ws, cursor, object)) if op == "body_fetch" =>
+    self.body_reply(ws, cursor, object, ok && self.host_scope(ws, v), v.get_str("text"))
+    Some(SyncHostWait::DownloadAsset(ws, cursor, object)) if op == "asset_stage" => {
+      let asset = obj(v, "asset").unwrap_or(json::Json::Null)
+      let valid = ok && self.host_scope(ws, v) && s(asset, "hash") == object.body_hash && s(asset, "ext") == object.name &&
+      n64(asset, "size") == object.body_size
+      self.body_reply(ws, cursor, object, valid, Some(downloaded_asset_text(object, asset)))
+    }
+    Some(SyncHostWait::RepairAsset(ws, repair)) if op == "asset_stage" =>
+    match self.replicas.get(ws) {
+      Some(r) if r.flight == id && self.host_scope(ws, v) => {
+        r.flight = 0
+        let asset = obj(v, "asset").unwrap_or(json::Json::Null)
+        if !self.finish_asset_repair(r, repair, ok, asset) {
+          r.retry_at = self.now + sync_probe_ms
+          r.pull = true
+        }
+      }
+      _ => ()
+    }
+    Some(SyncHostWait::StageBegin(ws, cursor)) if op == "zip_begin" =>
+    self.replica_stage_reply(ws, cursor, v, 0)
+    Some(SyncHostWait::StageRecord(ws, cursor, count)) if op == "zip_add" =>
+    self.replica_stage_reply(ws, cursor, v, count)
+    Some(SyncHostWait::StorageCapacity) if op == "storage" && self.host_scope("", v) => {
+      let before = self.available_bytes
+      self.storage_capacity_reply(v)
+      self.state_changed = self.state_changed || before != self.available_bytes
+    }
+    Some(SyncHostWait::OpenAsset(ws, src)) if op == "asset_open" =>
+    if self.host_scope(ws, v) {
+      let url = if ok { s(v, "url") } else { "" }
+      self.media_urls.set(inner_key(ws, src), url)
+      if url == "" { self.asset_file_missing(ws, src) }
+      self.out.push(SyncOut::Event(ApiEvent::LocalAssetReady(ws, src, url)))
+    }
+    Some(SyncHostWait::StageAsset(ws, object_id, generation, uid, name)) if op == "asset_stage" =>
+    if self.host_scope(ws, v) {
+      if ok { self.asset_staged(ws, object_id, generation, uid, name, v) }
+      else { self.asset_pick_failed(ws, uid, object_id, generation, "The original could not be saved on this device.") }
+    }
+    Some(SyncHostWait::UploadPart(ws, n)) if op == "asset_send" =>
+    self.upload_reply(ws, n, if ok && self.host_scope(ws, v) { n_from_reply(v) } else { 0 }, s(v, "body"))
+    Some(SyncHostWait::ReadMarkdown(ws, name)) if op == "text_read" =>
+    if ok && self.host_scope(ws, v) {
+      match v.get_str("text") {
+        Some(content) => {
+          let e = self.make(ws, "", stem_of(name), content)
+          e.local_events.push(ApiEvent::Imported([e.path], []))
+        }
+        None => ()
+      }
+    }
+    Some(SyncHostWait::GuestList) if op == "guest_list" && ok && self.host_scope("", v) => self.note_guests(v)
+    Some(SyncHostWait::GuestClaim(ws)) if op == "guest_claim" =>
+    if ok && self.host_scope(ws, v) {
+      self.guests.remove(ws)
+      self.local_command("", LocalCmd::OpenBook(self.owner))
+    } else {
+      self.out.push(SyncOut::Say("The local workspace could not be claimed."))
+    }
+    Some(SyncHostWait::ZipStage(job)) if op == "zip_stage" => self.archive_stage_reply(job, v)
+    Some(SyncHostWait::ZipPage(job)) if op == "zip_page" => self.archive_page_reply(job, v)
+    Some(SyncHostWait::ZipImportAdd(job)) if op == "zip_add" => self.archive_add_reply(job, v)
+    Some(SyncHostWait::ZipBegin(ws, target)) if op == "zip_begin" && ok && self.host_scope(ws, v) =>
+    self.begin_archive_export(ws, s(v, "manifest"), target)
+    Some(SyncHostWait::ZipAdd(read)) if op == "zip_add" =>
+    if ok && self.host_scope(read.ws, v) && n(v, "next_part") == read.part + 1 {
+      read.part += 1
+      self.continue_view_read(read)
+    } else {
+      self.out.push(SyncOut::Say("The local archive could not be written."))
+    }
+    Some(SyncHostWait::ZipSave(ws)) if op == "zip_save" =>
+    if ok && self.host_scope(ws, v) {
+      self.out.push(SyncOut::Event(ApiEvent::Exported("Kozo.zip")))
+    } else {
+      let missing = strs(v, "missing")
+      self.out.push(SyncOut::Say(if missing.length() == 0 { "The local archive could not be saved." } else { "Missing originals: " + missing.join(", ") }))
+    }
+    Some(SyncHostWait::SaveText(ws)) if op == "text_save" && self.host_scope(ws, v) =>
+    if ok { self.out.push(SyncOut::Event(ApiEvent::Exported("Markdown"))) }
+    else { self.out.push(SyncOut::Say("The Markdown export could not be saved.")) }
+    _ => ()
+  }
+  self.drive_replicas()
+}
+
+fn Sync::touch_batch_entry(self : Sync, r : WorkspaceReplica, id : String) -> Unit {
+  match self.find_object(r.id, id) {
+    Some(e) => self.touch(e, changed=false)
+    None => ()
+  }
+}
+
+pub fn Sync::remote_said(self : Sync, ev : ApiEvent) -> Bool {
+  match ev {
+    ApiEvent::Local(LocalEvent::Doc(key, record)) if reserved_record(self.owner, key) is Some(_) => {
+      self.store_said(LocalEvent::Doc(key, record))
+      true
+    }
+    ApiEvent::WorkspaceMode(ws, mode) => {
+      self.configure_workspace(self.local_workspace_id(ws), ws, mode)
+      true
+    }
+    ApiEvent::Workspaces(workspaces) => {
+      let visible : Array[Workspace] = []
+      for w in workspaces {
+        let id = self.local_workspace_id(w.id)
+        if self.replicas.get(id) is Some(r) && r.reason == "workspace_access_lost" { continue }
+        visible.push(Workspace::{ id, name: self.account_workspace_title(id, w.name), role: w.role, created_at: w.created_at })
+      }
+      for id in self.replicas.keys() {
+        match self.replicas.get(id) {
+          Some(r) if r.server_id == "" && r.stored && r.name != "" =>
+          visible.push(Workspace::{ id, name: self.account_workspace_title(id, r.name), role: "owner", created_at: 0L })
+          _ => ()
+        }
+      }
+      self.out.push(SyncOut::Event(ApiEvent::Workspaces(visible)))
+      true
+    }
+    ApiEvent::SyncWorkspaceCreated(id, workspace, mode) => {
+      match self.replicas.get(id) {
+        Some(r) if r.binding => {
+          r.binding = false
+          if mode == "sync_v1" && workspace.id != "" && workspace.role == "owner" &&
+          (r.server_id == "" || workspace.id == r.server_id) && self.local_workspace_id(workspace.id) == workspace.id {
+            r.server_id = workspace.id
+            r.changed = true
+            r.pull = true
+          } else {
+            r.reason = "workspace_binding_unverified"
+          }
+        }
+        _ => ()
+      }
+      true
+    }
+    ApiEvent::SyncShares(server, links) =>
+    match self.local_replica(server) {
+      Some(r) => { self.cache_shares(r, links); true }
+      None => false
+    }
+    ApiEvent::Shares(server, list) =>
+    match self.local_replica(server) {
+      Some(r) => {
+        if list.length() == 0 { self.cache_shares(r, []) }
+        true
+      }
+      None => false
+    }
+    ApiEvent::AccountReply(request, status, body) => {
+      self.account_reply(request, status, body)
+      true
+    }
+    ApiEvent::MediaStageReply(server, n, status, body) =>
+    match self.local_replica(server) {
+      Some(r) if r.preparing_import != "" && r.flight == n => {
+        self.import_prepared(server, n, status, body)
+        true
+      }
+      Some(r) => { self.upload_reply(r.id, n, status, body); true }
+      None => true
+    }
+    ApiEvent::WorkspaceSyncReply(server, rpc, n, status, body) => {
+      match self.local_replica(server) {
+        Some(r) if r.server_id == server && r.flight == n && r.request == rpc && self.unlocked != "" => {
+          r.flight = 0
+          self.replica_answer(r, rpc, status, body)
+        }
+        _ => ()
+      }
+      true
+    }
+    ApiEvent::DocChanged(ws, _, _) | ApiEvent::PathMoved(ws, _, _) | ApiEvent::WorkspaceChanged(ws) |
+    ApiEvent::DocMoved(ws, _, _, _) | ApiEvent::FolderMoved(ws, _, _, _) | ApiEvent::FolderDeleted(ws, _) |
+    ApiEvent::DocTrashed(ws, _) | ApiEvent::FolderCreated(ws, _, _) =>
+    match self.local_replica(ws) {
+      Some(r) => { self.refresh_replica(r.id); true }
+      None => false
+    }
+    ApiEvent::Offline(ApiCmd::CreateSyncWorkspace(_, ws)) => {
+      match self.replicas.get(ws) {
+        Some(r) => { r.binding = false; r.retry_at = self.now + pause_ms }
+        None => ()
+      }
+      true
+    }
+    _ => false
+  }
+}
+
+fn Sync::suspend_workspace_access(self : Sync, r : WorkspaceReplica, reason : String) -> Unit {
+  self.reset_replica_stage(r)
+  r.reason = reason
+  r.flight = 0
+  r.changed = true
+}
+
+fn Sync::deny_workspace_access(self : Sync, r : WorkspaceReplica) -> Unit {
+  self.suspend_workspace_access(r, "workspace_access_lost")
+  r.account_summaries.clear()
+  r.shares = []
+  r.shares_known = false
+  self.out.push(SyncOut::Event(ApiEvent::WorkspaceDeleted(r.id)))
+}
+
+fn Sync::confirm_workspace_access(self : Sync, workspaces : Array[Workspace]) -> Unit {
+  let accessible : Map[String, Bool] = Map::new()
+  for workspace in workspaces { accessible.set(workspace.id, true) }
+  for key in self.replicas.keys() {
+    let r = match self.replicas.get(key) {
+      Some(r) if r.server_id != "" => r
+      _ => continue
+    }
+    if accessible.contains(r.server_id) {
+      if r.reason == "workspace_access_lost" || r.reason == "workspace_access_unconfirmed" ||
+      r.reason == "workspace_missing_from_list" {
+        self.verify_workspace_access(r)
+      }
+    } else if r.reason == "workspace_access_unconfirmed" {
+      self.deny_workspace_access(r)
+    } else if r.reason == "" && r.cursor is Some(_) {
+      self.suspend_workspace_access(r, "workspace_missing_from_list")
+      self.verify_workspace_access(r)
+    }
+  }
+}
+
+fn Sync::replica_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, status : Int, body : String) -> Unit {
+  if self.history_answer(r, rpc, status, body) { return }
+  if status == 404 && r.server_id != "" {
+    self.suspend_workspace_access(r, "workspace_access_unconfirmed")
+    self.request_workspace_access()
+    return
+  }
+  let v = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
+  let result = s(v, "status")
+  if status == 0 || status == 408 || status == 429 || status >= 500 {
+    r.retry_at = self.now + pause_ms
+    r.queried = false
+    return
+  }
+  if status < 200 || status >= 300 || result == "forked" || result == "rebuild_required" {
+    let code = s(v, "code")
+    r.reason = if result != "" { result } else if code != "" { code } else { "sync_http_\{status}" }
+    r.changed = true
+    return
+  }
+  match rpc {
+    SyncRpc::Push | SyncRpc::Status => self.batch_answer(r, rpc, v, result)
+    SyncRpc::Snapshot | SyncRpc::Pull => self.verify_sync_page(r, rpc, v)
+  }
+}
+
+fn Sync::verify_sync_page(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, page : json::Json) -> Unit {
+  let texts : Array[String] = []
+  let mut valid = true
+  if rpc == SyncRpc::Snapshot {
+    valid = collect_inline_texts(items(page, "entries"), texts)
+  } else {
+    for commit in items(page, "commits") {
+      if !collect_inline_texts(items(commit, "changes"), texts) {
+        valid = false
+        break
+      }
+    }
+  }
+  if !valid {
+    r.reason = "invalid_inline_body"
+    r.changed = true
+  } else if texts.length() == 0 {
+    self.apply_sync_page(r, rpc, page)
+  } else {
+    let id = self.number()
+    r.flight = id
+    r.request = rpc
+    let args = self.scope_args(r.id) + ",\"items\":[" + texts.join(",") + "]"
+    self.host_with_id(id, "sha256", args, SyncHostWait::VerifyInline(r.id, rpc, page))
+  }
+}
+
+fn collect_inline_texts(rows : Array[json::Json], out : Array[String]) -> Bool {
+  for row in rows {
+    if s(row, "kind") != "doc" { continue }
+    let body = match obj(row, "body") { Some(body) => body; None => continue }
+    if body.get("text") is None { continue }
+    let text = match body.get_str("text") { Some(value) => value; None => return false }
+    let digest = s(body, "sha256")
+    let size = body.get_i64("size").unwrap_or(-1L)
+    if !is_digest(digest) || size < 0L { return false }
+    out.push("{\"text\":\{q(text)},\"sha256\":\{q(digest)},\"size\":\{size}}")
+  }
+  true
+}
+
+fn Sync::apply_sync_page(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, page : json::Json) -> Unit {
+  match rpc {
+    SyncRpc::Snapshot => self.snapshot_answer(r, page, s(page, "status"))
+    SyncRpc::Pull => self.pull_answer(r, page, s(page, "status"))
+    _ => ()
+  }
+}
+
+fn Sync::batch_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, v : json::Json, status : String) -> Unit {
+  let batch = match r.frozen { Some(b) => b; None => return }
+  if status == "not_found" && rpc == SyncRpc::Status {
+    r.queried = true
+    return
+  }
+  if status == "committed" || status == "rejected" || status == "cancelled" {
+    let receipt = obj(v, "receipt").unwrap_or(json::Json::Null)
+    let at = optional_cursor(receipt, "cursor")
+    if s(receipt, "replica_id") == r.token && n64(receipt, "batch_id") == batch.number &&
+    s(receipt, "digest") == batch.digest && at is Some(_) {
+      batch.receipt = at
+      batch.outcome = status
+      for result in items(receipt, "results") {
+        if s(result, "op_id") == batch.op_id && s(result, "object_id") == batch.object_id { batch.result_token = s(result, "token") }
+      }
+      batch.reason = s(receipt, "reason")
+      if batch.reason == "" { batch.reason = s(v, "reason") }
+      r.batch_changed = true
+      r.changed = true
+      r.pull = true
+      return
+    }
+  }
+  r.reason = if status == "" { "invalid_sync_receipt" } else { status }
+}
+
+fn remote_rows(items_in : Array[json::Json]) -> Option[Array[RemoteObject]] {
+  let out : Array[RemoteObject] = []
+  for v in items_in {
+    match remote_object(v) {
+      Some(entry) => out.push(entry)
+      None => return None
+    }
+  }
+  Some(out)
+}
+
+fn Sync::snapshot_answer(self : Sync, r : WorkspaceReplica, v : json::Json, status : String) -> Unit {
+  match (optional_cursor(v, "snapshot"), v.get("entries"), v.get_i64("members_rev")) {
+    (Some(cursor), Some(entries), Some(members)) if status == "ok" && members >= 0L =>
+    match entries.as_array() {
+      Some(rows) =>
+      match remote_rows(rows) {
+        Some(parsed) => {
+          match r.snapshot {
+            Some(previous) if previous != cursor => { r.reason = "snapshot_identity_changed"; return }
+            _ => ()
+          }
+          let total = availability_inventory(v)
+          if r.snapshot is Some(_) && r.available_inventory is Some(_) && total != r.available_inventory {
+            r.reason = "snapshot_inventory_changed"
+            r.changed = true
+            return
+          }
+          r.available_inventory = total
+          r.snapshot = Some(cursor)
+          r.page = s(v, "next_page_token")
+          r.reading = Some(ReplicaRead::{ cursor, members_rev: members, members_expanded_rev: expanded_revision(v, "members_expanded_rev", members), revision: v.get_i64("workspace_revision").unwrap_or(r.revision), inventory: total, rows: parsed, at: 0, receipt: None, final_page: r.page == "" })
+          self.fetch_next(r)
+          return
+        }
+        None => ()
+      }
+      None => ()
+    }
+    _ => ()
+  }
+  r.reason = "invalid_snapshot"
+}
+
+fn Sync::pull_answer(self : Sync, r : WorkspaceReplica, v : json::Json, status : String) -> Unit {
+  let start = match r.cursor { Some(c) => c; None => return }
+  let through = match optional_cursor(v, "through") {
+    Some(c) if c.seq >= start.seq => c
+    _ => { r.reason = "invalid_pull_bound"; return }
+  }
+  if status != "ok" || (r.through is Some(_) && r.through != Some(through)) {
+    r.reason = "invalid_pull"
+    return
+  }
+  let sequence = match v.get("commits") {
+    Some(commits) => commits.as_array()
+    None => None
+  }
+  let commits = match sequence { Some(c) => c; None => { r.reason = "invalid_pull_commits"; return } }
+  r.through = Some(through)
+  let delivered = match optional_cursor(v, "cursor") {
+    Some(c) if c.seq >= start.seq && c.seq <= through.seq => c
+    _ => { r.reason = "invalid_delivered_cursor"; return }
+  }
+  let mut tail = start
+  let reads : Array[ReplicaRead] = []
+  for commit in commits {
+    let cursor = match optional_cursor(commit, "cursor") {
+      Some(c) if c.seq == tail.seq + 1L && c.seq <= through.seq && s(commit, "parent_commit_id") == tail.commit_id => c
+      _ => { r.reason = "invalid_commit_chain"; return }
+    }
+    if r.fragment_at is Some(_) && r.fragment_at != Some(cursor) {
+      r.reason = "fragment_identity_changed"
+      return
+    }
+    let rows = match remote_rows(items(commit, "changes")) {
+      Some(rows) => rows
+      None => { r.reason = "invalid_pull_change"; return }
+    }
+    let complete = cursor.seq <= delivered.seq
+    let receipt = match r.frozen {
+      Some(batch) if batch.receipt == Some(cursor) => Some(batch)
+      _ => None
+    }
+    let members = commit.get_i64("members_rev").unwrap_or(r.members_rev)
+    reads.push(ReplicaRead::{
+      cursor, members_rev: members, members_expanded_rev: expanded_revision(commit, "members_expanded_rev", members),
+      revision: commit.get_i64("workspace_revision").unwrap_or(r.revision), inventory: availability_inventory(commit), rows, at: 0, receipt,
+      final_page: complete,
+    })
+    if !complete {
+      r.fragment_at = Some(cursor)
+      break
+    }
+    r.fragment_at = None
+    tail = cursor
+  }
+  r.page = s(v, "next_page_token")
+  if delivered != tail || (r.page == "" && tail != through) {
+    r.reason = "incomplete_pull"
+    return
+  }
+  if reads.length() > 0 {
+    r.pending_commits = reads
+  } else if r.page == "" {
+    r.through = None
+    if r.frozen is None {
+      r.pull = false
+      r.next_probe = self.now + sync_probe_ms
+    } else {
+      // A receipt beyond this completed pull will be checked against a newly
+      // captured bound. An empty pull must never pin the old head forever.
+      r.retry_at = self.now + pause_ms
+    }
+  }
+}
+
+fn Sync::fetch_next(self : Sync, r : WorkspaceReplica) -> Unit {
+  let read = match r.reading { Some(read) => read; None => return }
+  let fragment = r.snapshot is None && !read.final_page
+  if r.stage is None && replica_stage_required(fragment, read.rows) {
+    let stage = new_replica_stage(read.cursor, r.availability)
+    r.stage = Some(stage)
+    self.host("zip_begin", stage.begin_args(self.scope_args(r.id)), SyncHostWait::StageBegin(r.id, read.cursor))
+    return
+  }
+  if r.stage is Some(stage) && (stage.manifest == "" || stage.awaiting is Some(_)) { return }
+  while read.at < read.rows.length() {
+    let object = read.rows[read.at]
+    match self.find_object(r.id, object.id) {
+      Some(local) if !local.body_present && (local.dirty || (local.archive_waiting != "" && r.stage is None)) => {
+        let key = self.owner + "/" + local.key()
+        if !self.dirty_reads.contains(key) {
+          self.dirty_reads.set(key, true)
+          self.request_entry_body(local)
+        }
+        return
+      }
+      _ => ()
+    }
+    if object.kind == "asset" && object.text is None {
+      let url = replica_asset_download_url(r.server_id, object.body_hash, object.name, read.cursor)
+      if object.body_url != url || object.body_size < 0L {
+        self.reset_replica_stage(r)
+        r.reason = "invalid_asset_location"
+        r.changed = true
+        return
+      }
+      let args = self.scope_args(r.id) + ",\"server_ws\":\{q(r.server_id)},\"remote\":{" +
+      "\"url\":\{q(url)},\"sha256\":\{q(object.body_hash)},\"ext\":\{q(object.name)},\"size\":\{object.body_size}}"
+      self.host("asset_stage", args, SyncHostWait::DownloadAsset(r.id, read.cursor, object))
+      return
+    }
+    if object.kind != "doc" || object.text is Some(_) || (object.deleted && object.body_url == "") {
+      if r.stage is Some(stage) {
+        if self.stage_fetch_cold_import(r, read, object) { return }
+        match self.find_object(r.id, object.id) {
+          Some(local) if !local.body_present && local.archive_waiting != "" => {
+            let key = self.owner + "/" + local.key()
+            if !self.dirty_reads.contains(key) {
+              self.dirty_reads.set(key, true)
+              self.request_entry_body(local)
+            }
+            return
+          }
+          _ => ()
+        }
+        let ready = self.replica_stage_rows(r, read)
+        if ready.length() > 0 {
+          match stage.record_args(self.scope_args(r.id), ready) {
+            Some(args) => {
+              self.host("zip_add", args, SyncHostWait::StageRecord(r.id, stage.cursor, ready.length()))
+              return
+            }
+            None => { self.reset_replica_stage(r); return }
+          }
+        }
+        r.fetched.push(object)
+      }
+      read.at += 1
+      continue
+    }
+
+    match self.find_object(r.id, object.id) {
+      Some(e) if e.body_present && e.content_rev == object.content_rev && is_digest(object.body_hash) &&
+      object.body_hash == e.base_rev && e.offline_body_bytes == Some(object.body_size) => {
+        object.text = Some(e.base_body)
+        continue
+      }
+      _ => ()
+    }
+    let at = read.cursor
+    let url = "/api/v1/workspaces/" + url_encode(r.server_id) + "/sync/content/" + url_encode(object.id) + "/" + object.body_hash +
+    "?epoch=\{url_encode(at.epoch)}&seq=\{at.seq}&commit_id=\{url_encode(at.commit_id)}"
+    if object.body_url != url || !is_digest(object.body_hash) || object.body_size < 0L {
+      self.reset_replica_stage(r)
+      r.reason = "invalid_body_location"
+      r.changed = true
+      return
+    }
+    let args = self.scope_args(r.id) + ",\"server_ws\":\{q(r.server_id)},\"url\":\{q(object.body_url)},\"sha256\":\{q(object.body_hash)},\"size\":\{object.body_size}"
+    self.host("body_fetch", args, SyncHostWait::Body(r.id, read.cursor, object))
+    return
+  }
+  if r.stage is Some(stage) {
+    if fragment {
+      r.reading = None
+    } else {
+      self.commit_replica_stage(r, stage, ReplicaRead::{ ..read, rows: r.fetched, at: r.fetched.length() })
+    }
+    return
+  }
+  self.apply_remote(r, read)
+}
+
+///| Keep one bounded part in memory and release it before another host read.
+fn Sync::replica_stage_rows(self : Sync, r : WorkspaceReplica, read : ReplicaRead) -> Array[StagedReplicaObject] {
+  let rows : Array[StagedReplicaObject] = []
+  let mut remaining = replica_stage_body_budget
+  for index in read.at..<read.rows.length() {
+    let object = read.rows[index]
+    let local = self.find_object(r.id, object.id)
+    let row = match self.stage_replica_object(r, read, object, local) {
+      Some(row) => row
+      None => break
+    }
+    let bytes = staged_replica_bytes(row)
+    if rows.length() > 0 && bytes > remaining { break }
+    rows.push(row)
+    remaining -= bytes
+    if remaining <= 0L { break }
+  }
+  rows
+}
+
+fn Sync::replica_stage_reply(self : Sync, ws : String, cursor : SyncCursor, reply : json::Json, count : Int) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  let stage = match r.stage { Some(stage) if stage.cursor == cursor => stage; _ => return }
+  if !self.host_scope(ws, reply) { return }
+  let accepted = if count == 0 { stage.accept_begin(reply) } else { stage.accept_record(reply) }
+  if !accepted {
+    self.reset_replica_stage(r)
+    return
+  }
+  if count > 0 {
+    match r.reading {
+      Some(read) if read.cursor == cursor && count <= read.rows.length() - read.at => {
+        for i in read.at..<read.at + count { read.rows[i].text = None }
+        read.at += count
+      }
+      _ => { self.reset_replica_stage(r); return }
+    }
+  }
+  self.fetch_next(r)
+}
+
+fn Sync::reset_replica_stage(self : Sync, r : WorkspaceReplica) -> Unit {
+  match r.stage {
+    Some(stage) =>
+    match stage.discard_args(self.scope_args(r.id)) {
+      Some(args) => self.host("zip_discard", args, SyncHostWait::Untracked)
+      None => ()
+    }
+    None => ()
+  }
+  r.stage = None
+  r.reading = None
+  r.fetched = []
+  r.snapshot = r.snapshot_checkpoint
+  r.through = None
+  r.fragment_at = None
+  r.pending_commits = []
+  r.page = r.snapshot_page_token
+  r.pull = true
+  r.retry_at = self.now + pause_ms
+}
+
+fn Sync::copy_stage_entry(self : Sync, projection : Sync, ws : String, id : String) -> Unit {
+  if projection.find_object(ws, id) is Some(_) { return }
+  match self.find_object(ws, id) {
+    Some(entry) => {
+      let pending : Array[SyncIntent] = []
+      for intent in entry.pending { pending.push(SyncIntent::{ ..intent }) }
+      let media : Array[ReplicaAsset] = []
+      for asset in entry.media { media.push(ReplicaAsset::{ ..asset }) }
+      let local = Entry::{ ..entry, pending, media, local_events: [] }
+      projection.docs.set(local.key(), local)
+    }
+    None => ()
+  }
+}
+
+fn Sync::commit_replica_stage(self : Sync, r : WorkspaceReplica, stage : ReplicaStage, read : ReplicaRead) -> Unit {
+  // A device write while staging invalidates the original workspace version.
+  // Keep the user's still-uncommitted edits on their normal save path.
+  if self.stage_commit != 0 || self.touched.length() > 0 || self.dels.length() > 0 || self.marks.keys().length() > 0 {
+    self.reset_replica_stage(r)
+    return
+  }
+  let projection = Sync::new(self.owner)
+  projection.now = self.now
+  projection.ids = self.ids
+  let imports : Map[String, ReplicaImport] = Map::new()
+  for id in r.imports.keys() {
+    match r.imports.get(id) {
+      Some(value) => imports.set(id, ReplicaImport::{ ..value })
+      None => ()
+    }
+  }
+  let durable = WorkspaceReplica::{ ..r, imports, local_events: [], shares: r.shares.copy(), availability: stage.availability }
+  projection.replicas.set(r.id, durable)
+  for row in read.rows {
+    self.copy_stage_entry(projection, r.id, row.id)
+  }
+  match read.receipt {
+    Some(batch) => self.copy_stage_entry(projection, r.id, batch.object_id)
+    None => ()
+  }
+  projection.apply_remote(durable, read)
+  let k = self.number()
+  let puts : Array[StoredDoc] = []
+  for mark in projection.replica_puts(puts) {
+    for event in mark.local_events { projection.out.push(SyncOut::Event(event)) }
+  }
+  let marks : Array[Mark] = []
+  for e in projection.touched {
+    if !e.body_present { continue }
+    puts.push(e.stored(self.owner))
+    marks.push(Mark::{ entry: e, key: e.key(), n: e.n, body: e.local_body, rev: e.base_rev, local_events: [], seq: e.seq })
+  }
+  let put_keys : Map[String, Bool] = Map::new()
+  for put in puts { put_keys.set(put.key, true) }
+  let dels : Array[LocalDel] = []
+  for del in projection.dels {
+    if !put_keys.contains(del.key) { dels.push(del) }
+  }
+  self.capture_history(k, puts, marks)
+  match stage.commit(k, puts, dels) {
+    Some(cmd) => {
+      self.stage_commit = k
+      self.host_requests.set(k, SyncHostWait::StageCommit(r.id, stage.manifest, read.cursor, projection.out))
+      self.local_command(r.id, cmd)
+    }
+    None => {
+      self.history_capture_clear(k)
+      self.reset_replica_stage(r)
+    }
+  }
+}
+
+fn Sync::replica_stage_committed(self : Sync, k : Int, manifest : String, version : Int, seqs : Array[Int]) -> Unit {
+  let (ws, through, events) = match self.host_requests.get(k) {
+    Some(SyncHostWait::StageCommit(ws, expected, through, events)) if expected == manifest => (ws, through, events)
+    _ => return
+  }
+  self.host_requests.remove(k)
+  self.stage_commit = 0
+  self.state_changed = true
+  self.history_capture_kept(k, seqs, seqs.length() - self.history_capture_count(k))
+  self.history_capture_clear(k)
+  match self.replicas.get(ws) {
+    Some(r) => {
+      r.reading = None
+      r.stage = None
+      r.fetched = []
+      r.staged_through = Some(through)
+    }
+    None => ()
+  }
+  self.read_local_view(ws, version)
+  for output in events {
+    match output {
+      SyncOut::Event(ev) => self.out.push(SyncOut::Event(ev))
+      SyncOut::Say(message) => self.out.push(SyncOut::Say(message))
+      _ => ()
+    }
+  }
+}
+
+fn Sync::replica_stage_failed(self : Sync, k : Int) -> Bool {
+  let ws = match self.host_requests.get(k) {
+    Some(SyncHostWait::StageCommit(ws, _, _, _)) => ws
+    _ => return false
+  }
+  self.host_requests.remove(k)
+  self.stage_commit = 0
+  self.state_changed = true
+  self.history_capture_clear(k)
+  match self.replicas.get(ws) {
+    Some(r) => self.reset_replica_stage(r)
+    None => ()
+  }
+  self.read_local_view(ws, 0)
+  true
+}
+
+fn Sync::body_reply(self : Sync, ws : String, cursor : SyncCursor, object : RemoteObject, ok : Bool, content : Option[String]) -> Unit {
+  match self.replicas.get(ws) {
+    Some(r) if r.reading is Some(read) && read.cursor == cursor && read.at < read.rows.length() => {
+      let current = read.rows[read.at]
+      if current.id != object.id || current.body_url != object.body_url || current.body_hash != object.body_hash ||
+      current.text is Some(_) { return }
+      if ok && content is Some(_) {
+        current.text = content
+        self.fetch_next(r)
+      } else {
+        self.reset_replica_stage(r)
+        self.out.push(SyncOut::Say("A workspace file could not be downloaded or verified."))
+      }
+    }
+    _ => ()
+  }
+}
+
+fn Sync::isolate_replica_intents(self : Sync, e : Entry, at : SyncCursor, why : String) -> Unit {
+  let mut draft = e.pending_create || e.local_body != e.base_body
+  for asset in e.media { draft = draft || !asset.published }
+  for intent in e.pending {
+    draft = draft || (intent.kind != "purge" && intent.kind != "asset.remove")
+  }
+  if draft { self.preserve_replica_draft(e, at.commit_id, e.local_body, e.base_body, why) }
+  e.pending = []
+  e.media = []
+  e.revocation_batch = 0L
+  e.revocation_digest = ""
+  e.pending_create = false
+  e.dirty = false
+  e.stuck = ""
+  e.local_body = e.base_body
+  e.title = e.base_title
+}
+
+fn Sync::preserve_replica_draft(self : Sync, entry : Entry, suffix : String, text : String, base : String, why : String) -> Unit {
+  let id = "recovery:" + entry.object_id + ":" + suffix
+  if self.find_object(entry.ws, id) is Some(_) { return }
+  let copy = self.internal_entry(entry.ws, id, entry.path, entry.entry_kind)
+  copy.title = entry.title
+  copy.local_body = text
+  copy.base_body = base
+  copy.pending = entry.pending.copy()
+  copy.dirty = copy.entry_kind == "workspace_control" && copy.pending.length() > 0
+  copy.media = entry.media.copy()
+  copy.conflict = true
+  copy.recovery_reason = why
+  copy.updated_at = self.now
+  self.touch(copy)
+}
+
+fn Sync::apply_object(self : Sync, r : WorkspaceReplica, row : RemoteObject, at : SyncCursor, receipt : Option[SyncBatch]) -> Unit {
+  if self.apply_asset_row(r, row, at, receipt) { return }
+  if row.kind == "purged" { self.apply_purged_row(r, row, at, receipt); return }
+  let old = self.find_object(r.id, row.id)
+  if row.kind == "members" { return }
+  if row.kind == "workspace_removed" {
+    r.reason = "workspace_removed"
+    r.local_events.push(ApiEvent::WorkspaceDeleted(r.id))
+    return
+  }
+  if row.kind == "workspace" { return }
+  let path = if row.path != "" { row.path } else {
+    match old {
+      Some(e) => e.path
+      None => if row.deleted { ".trash/" + row.id } else { return }
+    }
+  }
+  let e = match old { Some(e) => e; None => self.entry(r.id, path) }
+  let from = e.path
+  let previous = e.local_body
+  let old_location = e.location_rev
+  let old_content = e.content_rev
+  let old_tree = e.tree_rev
+  let remote = row.text.unwrap_or(e.base_body)
+  let own_batch = match receipt {
+    Some(batch) if batch.outcome == "committed" && batch.object_id == row.id && batch.receipt == Some(at) => Some(batch)
+    _ => None
+  }
+  let imported = self.is_imported_row(e, receipt, at)
+  if imported {
+    if e.base_body != remote && e.local_body != e.base_body {
+      self.isolate_replica_intents(e, at, "The published archive contains different document bytes.")
+      e.local_body = remote
+    } else if e.local_body == e.base_body {
+      e.local_body = remote
+    }
+  } else if e.dirty && (row.deleted || (e.generation > 0 && e.generation != row.generation)) && own_batch is None {
+    self.isolate_replica_intents(e, at, "The synced document was deleted or restored.")
+    e.local_body = remote
+  } else if own_batch is Some(batch) {
+    if e.local_body == batch.text {
+      e.local_body = remote
+    } else if row.content_rev != e.content_rev && batch.text != remote {
+      match merge3(batch.text, e.local_body, remote) {
+        Merge3::Clean(text) => e.local_body = text
+        Merge3::Conflict(_, _) => {
+          self.isolate_replica_intents(e, at, "Your later edit overlaps with a synced change.")
+          e.local_body = remote
+        }
+      }
+    }
+    e.pending_create = false
+
+  } else if !e.dirty || !e.body_present {
+    e.local_body = remote
+  } else if row.content_rev != e.content_rev {
+    match merge3(e.base_body, e.local_body, remote) {
+      Merge3::Clean(text) =>
+      if rebase_text_intents(e, row, remote) { e.local_body = text }
+      else {
+        self.isolate_replica_intents(e, at, "An earlier edit overlaps with a synced change.")
+        e.local_body = remote
+      }
+      Merge3::Conflict(_, _) => {
+        self.isolate_replica_intents(e, at, "The same part changed on another device.")
+        e.local_body = remote
+      }
+    }
+  }
+  let mut later_move = false
+  let mut projected_trash = row.deleted
+  for intent in e.pending {
+    if own_batch is Some(batch) && batch.intent == intent.number { continue }
+    if intent.kind == "move" { later_move = true }
+    if intent.kind == "delete" { projected_trash = true }
+    if intent.kind == "restore" { projected_trash = false }
+  }
+  apply_published_fields(e, row, path, remote, !later_move, projected_trash)
+  if imported { self.settle_imported_row(r, e, remote, at) }
+  e.dirty = e.pending_create || e.local_body != e.base_body || e.pending.length() > 0
+  match own_batch {
+    Some(batch) => {
+      for asset in e.media {
+        if referenced_media(batch.text).contains(asset.src()) && asset.sealed { asset.published = true }
+      }
+      self.share_receipt(r, e, batch)
+      self.settle_intent(r, e, batch)
+      self.advance_own_preconditions(r, e, old_location, old_content, old_tree)
+    }
+    None => ()
+  }
+  apply_published_titles(e, remote)
+  self.docs.set(e.key(), e)
+  self.index_local(e, from)
+  self.touch(e)
+  if from != e.path { self.out.push(SyncOut::Renamed(e, from, e.path)) }
+  if previous != e.local_body { self.out.push(SyncOut::Text(e)) }
+}
+
+fn Sync::apply_remote(self : Sync, r : WorkspaceReplica, read : ReplicaRead) -> Unit {
+  r.members_rev = read.members_rev
+  r.members_expanded_rev = read.members_expanded_rev
+  r.revision = read.revision
+  r.availability = r.availability.expect(read.inventory)
+  r.available_inventory = read.inventory
+  let mut reproject = false
+  for object in read.rows {
+    match self.find_object(r.id, object.id) {
+      Some(e) if e.entry_kind == "folder" && (object.deleted || (object.path != "" && e.path != object.path)) => reproject = true
+      _ => ()
+    }
+    let before = availability_entry(self.find_object(r.id, object.id))
+    self.apply_object(r, object, read.cursor, read.receipt)
+    let after = availability_entry(self.find_object(r.id, object.id))
+    r.availability = r.availability.replace(before, after)
+  }
+  r.reading = None
+  if reproject { self.rebuild_projection(r.id) }
+  if r.snapshot is Some(_) && !read.final_page {
+    r.snapshot_checkpoint = Some(read.cursor)
+    r.snapshot_page_token = r.page
+  }
+  if read.final_page {
+    let just_snapshotted = r.snapshot is Some(_)
+    if just_snapshotted && r.cursor is None && !r.local_only && r.id.starts_with("local_") && r.server_id != "" && r.name != "" &&
+    read.cursor.seq == 1L && read.revision == 1L && read.members_rev == 1L && read.members_expanded_rev == 1L &&
+    read.inventory == Some(availability_zero()) && read.rows.length() == 0 {
+      r.owner_genesis_verified = true
+    }
+    r.cursor = Some(read.cursor)
+    if r.snapshot is Some(_) {
+      r.snapshot = None
+      r.snapshot_checkpoint = None
+      r.snapshot_page_token = ""
+    }
+    if r.page == "" && r.pending_commits.length() == 0 { r.through = None }
+    r.pull = just_snapshotted || r.page != "" || r.pending_commits.length() > 0
+    r.synced_at = self.now
+    r.next_probe = self.now + sync_probe_ms
+    match read.receipt {
+      Some(batch) => {
+        self.settle_import(r, batch)
+        match self.find_object(r.id, batch.object_id) {
+          Some(e) if batch.outcome != "committed" && self.preserve_audience_rejection(r, e, batch) => ()
+          Some(e) if batch.outcome != "committed" && self.settle_cleanup_failure(r, e, batch) => ()
+          Some(e) if batch.outcome != "committed" => {
+            let reason = if batch.reason == "" { batch.outcome } else { batch.reason }
+            let from = e.path
+            let unpublished = e.pending_create && e.published_path == ""
+            self.isolate_replica_intents(e, read.cursor, reason)
+            if batch.kind == "share.revoke" || batch.kind == "share.create" {
+              let target = if batch.kind == "share.create" { from } else { batch.args }
+              r.local_events.push(ApiEvent::ShareFailed(r.id, target, batch.kind == "share.create", reason))
+            }
+            if unpublished {
+              self.docs.remove(e.key())
+              self.active.remove(e.id)
+              e.trashed = true
+              if e.seq > 0 { self.dels.push(LocalDel::{ key: self.owner + "/" + e.key(), to: "", seq: e.seq }) }
+            } else {
+              if e.published_path != "" { e.path = e.published_path }
+              e.parent_id = e.published_parent
+              e.trashed = e.published_trashed
+              self.touch(e)
+              if e.open && from != e.path { r.local_events.push(ApiEvent::WorkspaceChanged(r.id)) }
+              if e.open { self.out.push(SyncOut::Text(e)) }
+            }
+            self.index_local(e, from)
+            if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
+          }
+          Some(e) if e.pending_create && e.content_rev > 0L => { e.pending_create = false; self.touch(e) }
+          _ => ()
+        }
+        self.dels.push(LocalDel::{ key: self.owner + "/" + reserved_key(r.id, "batch/\{batch.number}"), to: "", seq: r.batch_seq })
+        r.frozen = None
+        r.batch_id = 0L
+        r.batch_seq = 0
+        r.consumed = batch.number
+        r.queried = false
+      }
+      None => ()
+    }
+  }
+  r.changed = true
+  if read.rows.length() > 0 || read.receipt is Some(_) {
+    self.out.push(SyncOut::Event(ApiEvent::WorkspaceChanged(r.id)))
+  }
+}
+
+///| SSE is a hint. A foreground client checks an otherwise idle workspace
+///| once per minute so disconnected replicas can still converge.
+let sync_probe_ms : Int64 = 60000L
+
+pub fn Sync::next_wake_at(self : Sync) -> Int64 {
+  if !self.online || self.unlocked == "" { return 0L }
+  let mut earliest = 0L
+  for key in self.replicas.keys() {
+    match self.replicas.get(key) {
+      Some(r) if r.selected && !r.paused && (r.reason == "" || r.reason == "workspace_access_unconfirmed" || r.reason == "workspace_missing_from_list") &&
+      r.flight == 0 && r.reading is None =>
+      {
+        let at = if r.retry_at > self.now { r.retry_at } else { r.next_probe }
+        if at > 0L && (earliest == 0L || at < earliest) { earliest = at }
+      }
+      _ => ()
+    }
+  }
+  earliest
+}

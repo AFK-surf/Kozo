@@ -2,6 +2,7 @@
 //// in-memory objects, path-style, every request's SigV4 signature checked.
 
 import gleam/option.{type Option, None}
+import kozo/storage/port
 import kozo/storage/s3
 import kozo/storage/s3_sigv4
 
@@ -48,6 +49,7 @@ pub fn start_with(
       endpoint: "http://127.0.0.1:" <> int_text(port),
       region: "auto",
       path_style: True,
+      publication: port.ConditionalHead,
       credentials: s3_sigv4.Credentials(access_key, secret_key, token),
       part_size:,
       retries: 3,
@@ -71,6 +73,12 @@ pub fn stop(server: Server) -> Nil
 /// Answer the next `n` requests with 503 SlowDown.
 @external(erlang, "kozo_s3_loopback", "fail_next")
 pub fn fail_next(server: Server, n: Int) -> Nil
+
+@external(erlang, "kozo_s3_loopback", "drop_next_put")
+pub fn drop_next_put(server: Server) -> Nil
+
+@external(erlang, "kozo_s3_loopback", "ignore_conditions")
+pub fn ignore_conditions(server: Server) -> Nil
 
 pub fn stats(server: Server) -> Stats {
   let #(objects, uploads, requests, bad) = stats_ffi(server)

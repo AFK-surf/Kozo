@@ -1,6 +1,7 @@
 // The app's state and what changes it. Everything the server does goes through `worker` as a typed `ApiCmd`; its
 // answers come back as `ApiEvent`s on the render thread (ui::Worker::bind), never blocking it.
 
+import "hostapi"
 import "kozo_core"
 import "signals"
 import "ui"
@@ -34,6 +35,12 @@ pub enum SaveState {
 pub enum SheetKind {
   NoSheet
   NewWorkspace
+  SyncDetails
+  WorkspaceAssets
+  NeedsAttention
+  History
+  ClaimDrafts
+  RestoreBackup
   ///| The workspace's members and invites.
   Members
   ///| Personal access tokens for agents (MCP).
@@ -42,6 +49,7 @@ pub enum SheetKind {
   Move
   ///| Quick rename a document (filename only, same folder).
   RenameDoc
+  DocumentProperties
   ///| What can be done to the document `doc_target` (from the sidebar `…` button).
   DocActions
   ///| The token just issued: its secret, once.
@@ -94,6 +102,15 @@ pub enum SignInWay {
   Token
 }
 
+struct DocumentPropertiesTarget {
+  workspace : String
+  pane : Int
+  document_generation : Int
+  object : Option[(String, String, Int)]
+  title : String
+  tags : Array[String]
+}
+
 pub struct App {
   pub worker : ui::Worker[kozo_core::ApiCmd, kozo_core::ApiEvent]
   ///| Where the server is (for share links): the page's own origin on the web; chosen by the person in a native app
@@ -136,11 +153,14 @@ pub struct App {
   pub ws_menu : signals::Signal[Bool]
   pub typography : signals::Signal[Bool]
   pub sharing : signals::Signal[Bool]
+  share_target : signals::Ref[Option[(String, String, Int)]]
+  shares_verified : signals::Signal[Bool]
   ///| The open document's menu (move, rename, export, trash).
   pub doc_menu : signals::Signal[Bool]
+  doc_menu_target : signals::Ref[Option[(String, String, Int)]]
   pub sheet : signals::Signal[SheetKind]
   ///| Monotonic generation bumped on every sheet open/switch/close so stale async responses cannot hijack a later sheet.
-  pub sheet_gen : signals::Ref[Int]
+  pub sheet_gen : signals::Signal[Int]
   ///| Monotonic client request sequence for `CreateFolder` / `MoveFolder` / `MoveDoc`.
   action_seq : signals::Ref[Int]
   ///| Request number issued by the currently open sheet (`0` if none).
@@ -153,6 +173,13 @@ pub struct App {
   pub doc_target : signals::Signal[String]
   // the server's
   pub auth : signals::Signal[AuthState]
+  pub guest : signals::Signal[Bool]
+  pub sync_view_rev : signals::Signal[Int]
+  sync_state_pending : signals::Ref[Bool]
+  pub trash_review : signals::Ref[Option[(String, String, Array[kozo_core::SyncPurgeTarget])]]
+  pub history_object : signals::Ref[(String, String, Int)]
+  history_rev : signals::Signal[Int]
+  shell_ready : signals::Ref[Bool]
   ///| The ways to sign in the server offers (`auth.providers`).
   pub providers : signals::Signal[Array[kozo_core::Provider]]
   pub user : signals::Signal[Option[kozo_core::User]]
@@ -226,6 +253,7 @@ pub struct App {
   pub assets : signals::Ref[Map[String, (Int, Int)]]
   ///| Bumped as a size arrives (`asset.info`): what a media frame's aspect follows.
   pub sized : signals::Signal[Int]
+  media_requests : signals::Ref[Bool]
   pub mut doc_surface : ui::DocSurface
   pub doc_node : signals::Ref[Option[view::NodeId]]
   pub doc_gen : signals::Ref[Int]
@@ -241,22 +269,30 @@ pub struct App {
   pub offline : signals::Signal[Bool]
   ///| Something waits for a moment or for the server: `tick` is wanted.
   pub restless : signals::Signal[Bool]
+  ///| Next timed replica action on the core's wall clock (zero when idle).
+  sync_wake_at : signals::Signal[Int64]
   ///| How long until the server is tried again.
   pub probe_ms : signals::Ref[Double]
   ///| Bumped as what the device has changes (which rows can be opened offline).
   kept_rev : signals::Signal[Int]
   kept_count : signals::Ref[Int]
   ///| Who was last signed in here, as the device remembers (`None` too until it answered: `snap_known`).
-  snap : signals::Ref[Option[kozo_core::SessionSnap]]
+  snap : signals::Signal[Option[kozo_core::SessionSnap]]
   snap_known : signals::Ref[Bool]
+  session_epoch : signals::Ref[Int]
+  providers_at : signals::Ref[Int64]
+  resuming_workspace : signals::Ref[String]
   ///| The first `auth.me` found no server.
   no_server : signals::Ref[Bool]
   ///| What waits for words to be on the server (moving, trashing, signing out), frozen to its originating workspace/doc.
   after_save : signals::Ref[Option[PendingSave]]
   ///| Frozen target of the open Move/Rename dialog: `(workspace, entry_id, path, must_be_open)`.
   move_target : signals::Ref[Option[(String, Int, String, Bool)]]
+  // Captured when a contextual sheet opens, or a destination row is selected.
+  sheet_object : signals::Ref[Option[(String, Int)]]
+  destination_object : signals::Ref[Option[(String, Int)]]
   ///| Frozen targets of in-flight media uploads, keyed by monotonic `uid`: `(workspace, pane_index, entry_id, doc_gen, caret_block)`.
-  upload_targets : Map[Int, (String, Int, Int, Int, Int)]
+  upload_targets : Map[Int, (String, Int, Int, Int, Int, Option[(String, Int)])]
   upload_seq : signals::Ref[Int]
   ///| Frozen targets of in-flight `CreateDoc` requests, keyed by request `n`: `(workspace, pane_index, doc_gen)`.
   creating_targets : Map[Int, (String, Int, Int)]
@@ -265,7 +301,12 @@ pub struct App {
   ///| A sign-in that waits for that.
   after_out : signals::Ref[Option[() -> Unit]]
   // forms
+  properties_target : signals::Ref[Option[DocumentPropertiesTarget]]
+  pub properties_title : ui::Field
+  pub properties_tags : ui::Field
+  pub properties_error : signals::Signal[String]
   pub new_ws_name : ui::Field
+  pub new_ws_offline : signals::Signal[Bool]
   pub token_name : ui::Field
   ///| The role the next invite joins with.
   pub invite_role : signals::Signal[String]
@@ -288,6 +329,7 @@ pub struct App {
   pub pick_media : signals::Ref[() -> Unit]
   ///| Opens the host's picker for Markdown or ZIP files to import.
   pub pick_import : signals::Ref[() -> Unit]
+  pick_restore : signals::Ref[() -> Unit]
   ///| Goes to a provider's sign-in, its `login_url` (the web page navigates there; elsewhere: nothing to go to).
   pub sign_in : signals::Ref[(String) -> Unit]
   ///| Reads a video's bytes for a host whose player asks the program for them (`player::MediaTrack.read`: Apple's
@@ -337,15 +379,25 @@ pub fn App::new(
     ws_menu: signals::signal(false),
     typography: signals::signal(false),
     sharing: signals::signal(false),
+    share_target: signals::ref_new(None),
+    shares_verified: signals::signal(false),
     doc_menu: signals::signal(false),
+    doc_menu_target: signals::ref_new(None),
     sheet: signals::signal(SheetKind::NoSheet),
-    sheet_gen: signals::ref_new(0),
+    sheet_gen: signals::signal(0),
     action_seq: signals::ref_new(0),
     active_sheet_req: signals::ref_new(0),
     picker_create_ctx: signals::ref_new(None),
     folder_ws: signals::ref_new(""),
     doc_target: signals::signal(""),
     auth: signals::signal(AuthState::Checking),
+    guest: signals::signal(false),
+    sync_view_rev: signals::signal(0),
+    sync_state_pending: signals::ref_new(false),
+    trash_review: signals::ref_new(None),
+    history_object: signals::ref_new(("", "", 0)),
+    history_rev: signals::signal(0),
+    shell_ready: signals::ref_new(false),
     providers: signals::signal([]),
     user: signals::signal(None),
     scopes: signals::signal([]),
@@ -396,6 +448,7 @@ pub fn App::new(
     save: left.save,
     assets: signals::ref_new(Map::new()),
     sized: signals::signal(0),
+    media_requests: signals::ref_new(false),
     doc_surface: left.doc_surface,
     doc_node: left.doc_node,
     doc_gen: left.doc_gen,
@@ -406,20 +459,31 @@ pub fn App::new(
     books: Map::new(),
     offline: signals::signal(false),
     restless: signals::signal(false),
+    sync_wake_at: signals::signal(0L),
     probe_ms: signals::ref_new(probe_first_ms),
     kept_rev: signals::signal(0),
     kept_count: signals::ref_new(0),
-    snap: signals::ref_new(None),
+    snap: signals::signal(None),
     snap_known: signals::ref_new(false),
+    session_epoch: signals::ref_new(0),
+    providers_at: signals::ref_new(0L),
+    resuming_workspace: signals::ref_new(""),
     no_server: signals::ref_new(false),
     after_save: signals::ref_new(None),
     move_target: signals::ref_new(None),
+    sheet_object: signals::ref_new(None),
+    destination_object: signals::ref_new(None),
     upload_targets: Map::new(),
     upload_seq: signals::ref_new(0),
     creating_targets: Map::new(),
     leaving: signals::ref_new(false),
     after_out: signals::ref_new(None),
+    properties_target: signals::ref_new(None),
+    properties_title: ui::Field::new(),
+    properties_tags: ui::Field::new(),
+    properties_error: signals::signal(""),
     new_ws_name: ui::Field::new(),
+    new_ws_offline: signals::signal(false),
     token_name: ui::Field::new(),
     invite_role: signals::signal("member"),
     token_scopes: signals::signal(["read", "write"]),
@@ -432,6 +496,7 @@ pub fn App::new(
     move_new_folder_field: ui::Field::new(),
     pick_media: signals::ref_new(fn() { () }),
     pick_import: signals::ref_new(fn() { () }),
+    pick_restore: signals::ref_new(fn() { () }),
     sign_in: signals::ref_new(fn(_url : String) { () }),
     media_read: signals::ref_new(None),
     palette_query: ui::Field::new(),
@@ -462,7 +527,7 @@ pub fn App::active(self : App) -> Pane {
   if self.split.get() && self.active_pane.get() == 1 { self.right } else { self.left }
 }
 
-fn App::active_untracked(self : App) -> Pane {
+pub fn App::active_untracked(self : App) -> Pane {
   if self.split.untracked() && self.active_pane.untracked() == 1 { self.right } else { self.left }
 }
 
@@ -700,11 +765,12 @@ pub fn App::begin_upload(self : App) -> Int {
     }
   }
   let pane = self.active_untracked()
-  let eid = match pane.entry.v {
-    Some(e) => e.id
-    None => -1
+  let (eid, target) = match pane.entry.v {
+    Some(e) if e.object_id != "" => (e.id, Some((e.object_id, e.generation)))
+    Some(e) => (e.id, None)
+    None => (-1, None)
   }
-  self.upload_targets.set(uid, (self.workspace.untracked(), pane.index, eid, pane.doc_gen.v, pane.doc.caret.block))
+  self.upload_targets.set(uid, (self.workspace.untracked(), pane.index, eid, pane.doc_gen.v, pane.doc.caret.block, target))
   uid
 }
 
@@ -716,6 +782,176 @@ pub fn pane_font(app : App, pane : Pane) -> kozo_core::FontPreset {
   }
 }
 
+pub fn App::enter_guest(self : App) -> Unit {
+  if self.auth.untracked() != AuthState::SignedOut || self.guest.untracked() || self.leaving.v {
+    return
+  }
+  self.clear_desk()
+  self.put_away()
+  let guest = kozo_core::Sync::new(kozo_core::owner_of(self.origin, "local"))
+  self.number_after_all(guest)
+  self.sync.v = guest
+  self.guest.set(true)
+  self.offline.set(true)
+  guest.lost()
+  guest.set_shell_ready(self.shell_ready.v)
+  guest.unlock()
+  self.turn()
+}
+
+pub fn App::leave_guest(self : App) -> Unit {
+  self.keep()
+  if self.at_risk() {
+    self.notice.set("Save or copy your unsaved words before switching accounts.")
+    return
+  }
+  self.guest.set(false)
+  self.workspaces.set([])
+  self.clear_desk()
+  self.put_away()
+  self.offline.set(false)
+}
+
+pub fn App::new_workspace(self : App, name : String) -> Unit {
+  if self.new_ws_offline.untracked() || self.guest.untracked() {
+    self.sync.v.create_offline_workspace(name)
+    self.turn()
+  } else {
+    self.send(kozo_core::ApiCmd::CreateWorkspace(name))
+  }
+}
+
+fn App::request_history(self : App, more~ : Bool = false) -> Unit {
+  let (ws, object, generation) = self.history_object.v
+  self.sync.v.request_history(ws, object, generation, more~)
+  self.turn()
+  self.history_rev.set(self.history_rev.untracked() + 1)
+}
+
+fn App::select_history(self : App, version : String) -> Unit {
+  self.keep()
+  let (ws, object, generation) = self.history_object.v
+  self.sync.v.select_history(ws, object, generation, version)
+  self.turn()
+  self.history_rev.set(self.history_rev.untracked() + 1)
+}
+
+fn App::restore_history(self : App, version : String, as_copy : Bool) -> Unit {
+  self.keep()
+  let (ws, object, generation) = self.history_object.v
+  let restored = self.sync.v.restore_history(ws, object, generation, version, as_copy)
+  self.turn()
+  if restored { self.set_sheet(SheetKind::NoSheet) }
+}
+
+///| Account requests and workspace requests share a single review sheet.
+fn App::attention_items(self : App, ws : String) -> Array[kozo_core::SyncActionItem] {
+  let items = self.sync.v.action_items(ws)
+  if ws != "" {
+    for item in self.sync.v.action_items("") { items.push(item) }
+  }
+  items
+}
+
+fn App::request_account_change(self : App, cmd : kozo_core::ApiCmd, review~ : Bool = false) -> Unit {
+  let managed = self.sync.v.generation() != ""
+  if managed { self.sync_state_pending.v = true }
+  self.send(cmd)
+  if managed && review { self.open_sheet(SheetKind::NeedsAttention) }
+}
+
+pub fn App::sync_action(self : App, ws : String, id : String, choice : kozo_core::SyncAction) -> Unit {
+  if ws != "" && ws != self.workspace.untracked() {
+    return
+  }
+  self.sync.v.action(ws, id, choice)
+  self.sync_state_pending.v = true
+  self.turn()
+}
+
+pub fn App::set_download_paused(self : App, paused : Bool) -> Unit {
+  self.sync.v.set_download_paused(self.workspace.untracked(), paused)
+  self.sync_state_pending.v = true
+  self.turn()
+}
+
+fn App::download_all_workspaces(self : App) -> Unit {
+  for workspace in self.workspaces.untracked() {
+    let ws = workspace.id
+    if self.sync.v.is_sync(ws) && self.sync.v.server_workspace_id(ws) != "" {
+      self.sync.v.set_download_paused(ws, false)
+    }
+  }
+  self.sync_state_pending.v = true
+  self.turn()
+}
+
+fn App::request_trash_removal(self : App, ws : String, targets : Array[kozo_core::SyncPurgeTarget]) -> Unit {
+  let unlock = self.sync.v.generation()
+  if ws != self.workspace.untracked() || unlock == "" || targets.length() == 0 { return }
+  self.keep()
+  ignore(self.sync.v.purge_trash(ws, targets))
+  self.open_sheet(SheetKind::NeedsAttention)
+  self.trash_review.v = Some((ws, unlock, targets))
+  self.sync_state_pending.v = true
+  self.turn()
+}
+
+fn App::confirm_trash_removal(self : App, shown_in : Int) -> Unit {
+  if shown_in != self.sheet_gen.untracked() || self.offline.untracked() { return }
+  match self.trash_review.v {
+    Some((ws, unlock, targets)) if ws == self.workspace.untracked() && unlock == self.sync.v.generation() => {
+      self.keep()
+      ignore(self.sync.v.confirm_trash_purge(ws, targets))
+      self.sync_state_pending.v = true
+      self.turn()
+    }
+    _ => ()
+  }
+}
+
+fn App::request_asset_removal(self : App, ws : String, src : String, revision : Int64) -> Unit {
+  if ws == self.workspace.untracked() && self.sync.v.remove_workspace_asset(ws, src, revision) {
+    self.sync_state_pending.v = true
+    self.turn()
+    self.open_sheet(SheetKind::NeedsAttention)
+  } else {
+    self.notice.set("This attachment is unavailable for removal.")
+  }
+}
+
+fn App::export_workspace(self : App) -> Unit {
+  self.keep()
+  self.sync.v.request_archive_export(self.workspace.untracked(), kozo_core::ArchiveScope::Library)
+  self.turn()
+}
+
+pub fn App::backup_workspace(self : App) -> Unit {
+  self.keep()
+  self.sync.v.backup_workspace(self.workspace.untracked())
+  self.turn()
+}
+
+fn App::restore_backup(self : App) -> Unit {
+  self.set_sheet(SheetKind::NoSheet)
+  (self.pick_restore.v)()
+}
+
+pub fn App::save_unsaved(self : App) -> Unit {
+  let pane = self.active_untracked()
+  let path = pane.open_path_untracked()
+  let name = if path == "" { "Untitled.md" } else { kozo_core::base_of(path) }
+  self.sync.v.save_unkept_markdown(self.workspace.untracked(), name, pane.doc.to_markdown())
+  self.turn()
+}
+
+pub fn App::claim_draft(self : App, id : String) -> Unit {
+  if self.auth.untracked() == AuthState::SignedIn {
+    self.sync.v.claim_guest_workspace(id)
+    self.turn()
+  }
+}
+
 ///| Starts the session: who is signed in (then their workspaces, or the sign-in page). A native app with no server
 ///| chosen yet asks for one first.
 pub fn App::start(self : App) -> Unit {
@@ -723,7 +959,9 @@ pub fn App::start(self : App) -> Unit {
     self.auth.set(AuthState::SignedOut)
     return
   }
-  self.snap.v = None
+  self.session_epoch.v += 1
+  self.resuming_workspace.v = ""
+  self.snap.set(None)
   self.snap_known.v = false
   self.no_server.v = false
   self.leaving.v = false
@@ -731,21 +969,24 @@ pub fn App::start(self : App) -> Unit {
   // Who was here last (the app starts from that with no server in reach; or they signed out and the server is still to
   // be told), then who is (`auth.me`, once that is known).
   self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(kozo_core::url_encode(self.origin))))
-  self.send(kozo_core::ApiCmd::Providers)
+  if self.providers_at.v == 0L { self.send(kozo_core::ApiCmd::Providers) }
 }
 
 ///| The server the person typed (an address, or an invite link to it): used from now on, and asked how to sign in.
-pub fn App::connect(self : App, input : String) -> Unit {
+pub fn App::connect(self : App, input : String, opened_invite~ : String = "") -> Unit {
   match kozo_core::server_origin(input) {
     Err(why) => self.sign_in_error.set(why)
     Ok(origin) => {
-      let invite = kozo_core::invite_of_link(input)
-      if invite != "" {
+      let invite = if opened_invite != "" { opened_invite } else { kozo_core::invite_of_link(input) }
+      if origin != self.origin || invite != "" {
         self.pending_invite.v = invite
+      }
+      if origin != self.origin {
+        self.providers.set([])
+        self.providers_at.v = 0L
       }
       self.origin = origin
       self.server.set(origin)
-      self.providers.set([])
       self.sign_in_error.set("")
       self.sign_in_way.set(SignInWay::Ways)
       (self.use_server.v)(origin)
@@ -863,7 +1104,7 @@ fn App::told_out(self : App) -> Unit {
 }
 
 fn App::keep_no_one(self : App, value : String) -> Unit {
-  self.snap.v = None
+  self.snap.set(None)
   self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), value)))
 }
 
@@ -872,6 +1113,10 @@ fn App::keep_no_one(self : App, value : String) -> Unit {
 fn App::put_away(self : App) -> Unit {
   let old = self.sync.v
   old.lost()
+  if old.owner != "" {
+    self.drain_device_only(old)
+    old.lock()
+  }
   let next = kozo_core::Sync::new("")
   self.number_after_all(next)
   self.sync.v = next
@@ -893,17 +1138,21 @@ fn App::number_after_all(self : App, s : kozo_core::Sync) -> Unit {
   }
 }
 
+fn App::drain_device_only(self : App, book : kozo_core::Sync) -> Unit {
+  for out in book.take_out() {
+    match out {
+      kozo_core::SyncOut::Send(cmd) => if cmd is kozo_core::ApiCmd::Local(_) { self.worker.send(cmd) }
+      _ => ()
+    }
+  }
+}
+
 ///| What those put away still want of the device (nothing of theirs goes to the server), and those done with it let go.
 fn App::see_to_books(self : App) -> Unit {
   for owner in self.books.keys() {
     match self.books.get(owner) {
       Some(b) => {
-        for o in b.take_out() {
-          match o {
-            kozo_core::SyncOut::Send(cmd) => if cmd is kozo_core::ApiCmd::Local(_) { self.send(cmd) }
-            _ => ()
-          }
-        }
+        self.drain_device_only(b)
         if !b.unkept() {
           self.books.remove(owner)
         }
@@ -956,6 +1205,9 @@ fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
     }
   }
   self.sync.v.lost()
+  if was && ended && self.sync.v.owner != "" {
+    self.sync.v.lock()
+  }
   self.auth.set(AuthState::SignedOut)
   self.user.set(None)
   self.scopes.set([])
@@ -1047,11 +1299,21 @@ fn doc_name_input_of(path : String) -> String {
 
 ///| Opens, switches, or closes the active sheet, bumping `sheet_gen` so stale async replies cannot affect a later sheet.
 pub fn App::set_sheet(self : App, kind : SheetKind) -> Unit {
-  self.sheet_gen.v = self.sheet_gen.v + 1
+  self.sheet_gen.set(self.sheet_gen.untracked() + 1)
+  self.trash_review.v = None
   self.active_sheet_req.v = 0
   self.picker_create_ctx.v = None
+  if self.sheet.untracked() == SheetKind::DocumentProperties && kind != SheetKind::DocumentProperties {
+    self.properties_target.v = None
+    self.properties_title.set("")
+    self.properties_tags.set("")
+    self.properties_error.set("")
+  }
   if kind == SheetKind::NoSheet {
     self.move_target.v = None
+    self.sheet_object.v = None
+    self.destination_object.v = None
+    self.history_object.v = ("", "", 0)
     self.move_new_folder_open.set(false)
   }
   self.sheet.set(kind)
@@ -1060,32 +1322,63 @@ pub fn App::set_sheet(self : App, kind : SheetKind) -> Unit {
 ///| Updates the destination folder selected inside the visual folder picker, recording manual user choice so a late
 ///| `FolderCreated` reply will not override it.
 pub fn App::select_move_folder(self : App, path : String) -> Unit {
-  self.move_folder_selected.set(path)
+  self.set_move_destination(path)
   match self.picker_create_ctx.v {
     Some((gen, ws, req_n, _)) => self.picker_create_ctx.v = Some((gen, ws, req_n, true))
     None => ()
   }
 }
 
-///| Whether the frozen target of `DocActions` still belongs to the active workspace.
-pub fn App::doc_action_ws_matches(self : App) -> Bool {
-  match self.move_target.v {
-    Some((ws, _, _, _)) => ws == self.workspace.untracked()
+fn App::set_move_destination(self : App, path : String) -> Unit {
+  self.move_folder_selected.set(path)
+  self.destination_object.v = self.sync.v.target_at(self.workspace.untracked(), path)
+}
+
+///| The source and destination rows a dialog showed must still refer to the same objects.
+fn App::target_unchanged(self : App, ws : String, path : String, target : Option[(String, Int)]) -> Bool {
+  if !self.sync.v.is_sync(ws) || path == "" {
+    return true
+  }
+  match target {
+    Some((id, generation)) => self.sync.v.target_path(ws, id, generation) == Some(path)
     None => false
   }
 }
 
-pub fn App::close_overlays(self : App) -> Unit {
+fn App::check_target(self : App, ws : String, path : String, target : Option[(String, Int)]) -> Bool {
+  if self.target_unchanged(ws, path, target) {
+    true
+  } else {
+    self.notice.set("This item changed. Choose it again.")
+    false
+  }
+}
+
+pub fn App::folder_action_matches(self : App) -> Bool {
+  let ws = self.workspace.untracked()
+  (self.folder_ws.v == "" || self.folder_ws.v == ws) &&
+  self.check_target(ws, self.folder_target.untracked(), self.sheet_object.v)
+}
+
+///| Whether the frozen target of `DocActions` still belongs to the active workspace.
+pub fn App::doc_action_ws_matches(self : App) -> Bool {
+  match self.move_target.v {
+    Some((ws, _, path, _)) => ws == self.workspace.untracked() && self.check_target(ws, path, self.sheet_object.v)
+    None => false
+  }
+}
+
+pub fn App::close_overlays(self : App, keep_sheet~ : Bool = false) -> Unit {
   self.palette.set(false)
   if self.window_w.untracked() < sidebar_min_w {
     self.drawer.set(false)
   }
   self.ws_menu.set(false)
   self.typography.set(false)
-  self.sharing.set(false)
-  self.doc_menu.set(false)
+  self.set_sharing(false)
+  self.set_document_menu(false)
   self.folder_ws.v = ""
-  self.set_sheet(SheetKind::NoSheet)
+  if !keep_sheet { self.set_sheet(SheetKind::NoSheet) }
 }
 
 ///| Captures a frozen move/rename target for `path` (whether open in a pane or chosen from the sidebar tree).
@@ -1107,6 +1400,7 @@ fn App::freeze_doc_target(self : App, path : String) -> Unit {
     }
   }
   self.move_target.v = Some((ws, eid, path, must_be_open))
+  self.sheet_object.v = self.sync.v.target_at(ws, path)
   self.doc_target.set(path)
 }
 
@@ -1120,12 +1414,12 @@ pub fn App::open_move_doc(self : App, path : String) -> Unit {
   }
   self.ws_menu.set(false)
   self.palette.set(false)
-  self.doc_menu.set(false)
+  self.set_document_menu(false)
   self.freeze_doc_target(path)
   let folder = kozo_core::folder_of(path)
   let stem = doc_name_input_of(path)
   self.move_orig_name.v = stem
-  self.move_folder_selected.set(folder)
+  self.set_move_destination(folder)
   self.move_folder_query.set("")
   self.move_name_field.set(stem)
   self.move_path.set(path)
@@ -1148,11 +1442,11 @@ pub fn App::open_rename_doc(self : App, path : String) -> Unit {
   }
   self.ws_menu.set(false)
   self.palette.set(false)
-  self.doc_menu.set(false)
+  self.set_document_menu(false)
   self.freeze_doc_target(path)
   let stem = doc_name_input_of(path)
   self.move_orig_name.v = stem
-  self.move_folder_selected.set(kozo_core::folder_of(path))
+  self.set_move_destination(kozo_core::folder_of(path))
   self.move_name_field.set(stem)
   self.move_path.set(path)
   self.set_sheet(SheetKind::RenameDoc)
@@ -1180,7 +1474,9 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
   self.palette.set(false)
   match kind {
     SheetKind::Members => {
-      self.send(kozo_core::ApiCmd::ListMembers(self.workspace.get()))
+      let ws = self.workspace.get()
+      if self.sync.v.is_sync(ws) { self.send(kozo_core::ApiCmd::GetWorkspace(ws)) }
+      self.send(kozo_core::ApiCmd::ListMembers(ws))
       if self.can_admin() {
         self.send(kozo_core::ApiCmd::ListInvites(self.workspace.get()))
       } else {
@@ -1211,7 +1507,51 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
         None => return
       }
     }
-    SheetKind::NewWorkspace => self.new_ws_name.set("")
+    SheetKind::NewWorkspace => {
+      self.new_ws_name.set("")
+      self.new_ws_offline.set(false)
+    }
+    SheetKind::DocumentProperties => {
+      let pane = self.active_untracked()
+      if pane.meta.untracked() is None { return }
+      let object = self.freeze_active_document()
+      if !self.active_document_matches(object) {
+        self.notice.set("The document changed. Reopen its properties to review it.")
+        return
+      }
+      let (title, tags) = document_properties(pane.doc)
+      self.properties_target.v = Some(DocumentPropertiesTarget::{
+        workspace: self.workspace.untracked(), pane: pane.index, document_generation: pane.doc_gen.v,
+        object, title, tags,
+      })
+      self.properties_title.set(title)
+      self.properties_tags.set(tags.join(", "))
+      self.properties_error.set("")
+    }
+    SheetKind::History => {
+      match self.freeze_active_document() {
+        Some(target) => self.history_object.v = target
+        None => return
+      }
+      self.request_history()
+    }
+    SheetKind::SyncDetails => {
+      self.sync.v.refresh_storage_capacity()
+      self.turn()
+    }
+    SheetKind::NeedsAttention => {
+      let ws = self.workspace.untracked()
+      if ws != "" && self.sync.v.is_sync(ws) && !self.offline.untracked() {
+        for item in self.sync.v.action_items(ws) {
+          if self.sync.v.audience_targets(ws, item.id).length() > 0 {
+            self.send(kozo_core::ApiCmd::ListMembers(ws))
+            self.send(kozo_core::ApiCmd::ListShares(ws))
+            break
+          }
+        }
+      }
+    }
+    SheetKind::WorkspaceAssets | SheetKind::ClaimDrafts | SheetKind::RestoreBackup => ()
     SheetKind::NoSheet | SheetKind::DocActions | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::RenameFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder | SheetKind::FolderActions | SheetKind::LeaveUnsent => ()
   }
   self.set_sheet(kind)
@@ -1230,8 +1570,25 @@ pub fn App::invite_url(self : App, secret : String) -> String {
   "\{self.origin}/?invite=\{kozo_core::url_encode(secret)}"
 }
 
+///| User commands go through the local workspace before they can leave the device.
 pub fn App::send(self : App, cmd : kozo_core::ApiCmd) -> Unit {
-  self.worker.send(cmd)
+  if !self.send_from_device(cmd) {
+    self.worker.send(cmd)
+  }
+}
+
+///| Let the core handle workspace commands before any ordinary-file network fallback.
+fn App::send_from_device(self : App, cmd : kozo_core::ApiCmd) -> Bool {
+  if !self.sync.v.workspace_command(cmd) {
+    return false
+  }
+  self.turn()
+  true
+}
+
+pub fn App::local_workspace(self : App) -> Bool {
+  ignore(self.sync_view_rev.get())
+  self.sync.v.is_sync(self.workspace.get())
 }
 
 ///| The operations `ApiEvent::Failed` names for a public link that could not be made or taken away (the same on every
@@ -1240,9 +1597,57 @@ pub let share_create_op : String = "share.create"
 
 pub let share_revoke_op : String = "share.revoke"
 
+fn App::freeze_active_document(self : App) -> Option[(String, String, Int)] {
+  match self.active_untracked().entry.v {
+    Some(e) if e.object_id != "" => Some((e.ws, e.object_id, e.generation))
+    _ => None
+  }
+}
+
+fn App::active_document_matches(self : App, target : Option[(String, String, Int)]) -> Bool {
+  let ws = self.workspace.untracked()
+  if !self.sync.v.is_sync(ws) {
+    return target is None
+  }
+  match (target, self.active_untracked().entry.v) {
+    (Some((space, id, generation)), Some(e)) =>
+    space == ws && e.object_id == id && e.generation == generation &&
+    self.sync.v.target_path(ws, id, generation) == Some(e.path)
+    _ => false
+  }
+}
+
+fn App::set_document_menu(self : App, on : Bool) -> Unit {
+  self.doc_menu_target.v = if on { self.freeze_active_document() } else { None }
+  self.doc_menu.set(on)
+}
+
+fn App::document_menu_action(self : App, run : () -> Unit) -> Unit {
+  let target = self.doc_menu_target.v
+  self.set_document_menu(false)
+  if self.active_document_matches(target) {
+    run()
+  } else {
+    self.notice.set("This document changed. Reopen its actions to review it.")
+  }
+}
+
+///| Freeze the document shown by the share popover until it closes.
+pub fn App::set_sharing(self : App, on : Bool) -> Unit {
+  self.share_target.v = if on { self.freeze_active_document() } else { None }
+  self.sharing.set(on)
+  if on && self.share_target.v is Some(_) {
+    self.shares_verified.set(false)
+    self.send(kozo_core::ApiCmd::ListShares(self.workspace.untracked()))
+  }
+}
+
 ///| Whether the active document's public link is on, as its switch shows it: what was asked for until it is answered.
 pub fn App::share_on(self : App) -> Bool {
   let pane = self.active()
+  if self.local_workspace() {
+    return pane.share.get() is Some(_)
+  }
   match pane.share_want.get() {
     Some(w) => w
     None => pane.share.get() is Some(_)
@@ -1256,6 +1661,11 @@ pub fn App::set_shared(self : App, on : Bool) -> Unit {
   if pane.share_want.get() is Some(_) {
     return
   }
+  if !self.active_document_matches(self.share_target.v) {
+    self.notice.set("This document changed. Reopen Share to review it.")
+    return
+  }
+  self.capture()
   match pane.meta.get() {
     Some(m) =>
     if on {
@@ -1351,6 +1761,7 @@ pub fn App::settle_pane(self : App, pane : Pane, focus~ : Bool = true) -> Unit {
     pane.bring_caret()
     pane.doc_surface.focus()
   }
+  self.keep_completed_edit(pane)
 }
 
 pub fn App::settle(self : App, focus~ : Bool = true) -> Unit {
@@ -1362,6 +1773,16 @@ pub fn App::edited_pane(self : App, pane : Pane, now : Double) -> Unit {
   pane.sync_sel()
   self.refresh_pane(pane)
   pane.bring_caret()
+  self.keep_completed_edit(pane)
+}
+
+///| Submit completed input to the local transaction queue. Scheduling remote sends is the core's job.
+fn App::keep_completed_edit(self : App, pane : Pane) -> Unit {
+  if self.sync.v.is_sync(self.workspace.untracked()) && pane.doc.version != pane.captured.v {
+    self.clock()
+    self.capture_pane(pane)
+    self.turn()
+  }
 }
 
 pub fn App::edited(self : App, now : Double) -> Unit {
@@ -1517,6 +1938,13 @@ fn App::capture(self : App) -> Unit {
   }
 }
 
+fn App::flush_media_requests(self : App) -> Unit {
+  if self.media_requests.v {
+    self.media_requests.v = false
+    self.turn()
+  }
+}
+
 ///| Sees to what `sync` wants, and to what comes of it, until nothing is left; then shows where things stand.
 fn App::turn(self : App) -> Unit {
   if self.turning.v {
@@ -1564,17 +1992,35 @@ fn App::turn(self : App) -> Unit {
     self.kept_count.v = kept
     self.kept_rev.set(self.kept_rev.untracked() + 1)
   }
-  self.restless.set(self.offline.untracked() || self.sync.v.waits() || self.books.length() > 0)
+  self.restless.set((self.offline.untracked() && !self.guest.untracked()) || self.sync.v.waits() || self.books.length() > 0)
+  self.sync_wake_at.set(self.sync.v.next_wake_at())
+  if self.sync_state_pending.v {
+    self.sync_state_pending.v = false
+    self.sync_view_rev.set(self.sync_view_rev.untracked() + 1)
+    match self.account_snapshot() {
+      Some(snapshot) if snapshot.workspaces.length() > 0 && self.sync.v.kept_workspace_list() =>
+      self.persist_session(snapshot)
+      _ => ()
+    }
+  }
   self.saved_then()
 }
 
 fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
   match o {
-    kozo_core::SyncOut::Send(cmd) => self.send(cmd)
+    kozo_core::SyncOut::Send(cmd) => self.worker.send(cmd)
+    kozo_core::SyncOut::StateChanged => self.sync_state_pending.v = true
+    kozo_core::SyncOut::Event(ev) => {
+      self.take_local_event(ev)
+      if !(ev is kozo_core::ApiEvent::DocumentHistoryChanged(_, _, _)) {
+        self.sync_state_pending.v = true
+      }
+    }
     kozo_core::SyncOut::Text(e) => {
       for pane in [self.left, self.right] {
         if pane.shows(e) {
           let writing = signals::untracked(fn() { pane.doc_surface.focused() })
+          pane.entry.v = Some(e)
           pane.doc.take(e.local_body)
           pane.captured.v = pane.doc.version
           self.settle_pane(pane, focus=writing)
@@ -1590,10 +2036,14 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
     }
     kozo_core::SyncOut::Renamed(e, from, to) =>
     if e.ws == self.workspace.untracked() {
-      self.tree.move_doc(from, to)
+      if e.object_id == "" {
+        self.tree.move_doc(from, to)
+      }
+
       let mut matched_active = false
       for pane in [self.left, self.right] {
         if pane.shows(e) {
+          pane.entry.v = Some(e)
           pane.renamed.v = true
           if e.pending_create {
             pane.share.set(None)
@@ -1615,6 +2065,9 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
         self.tree.active = self.active_untracked().open_path_untracked()
       }
       self.bump()
+      if e.object_id != "" {
+        self.refresh_tree()
+      }
     }
     kozo_core::SyncOut::Listed(ws, m) =>
     if ws == self.workspace.untracked() {
@@ -1634,7 +2087,7 @@ fn App::see_to(self : App, o : kozo_core::SyncOut) -> Unit {
 
 ///| Opens a document in `pane`. Never opens the same path in both panes simultaneously: if it is already open (or
 ///| opening) in the other pane, focuses that pane instead.
-pub fn App::open_doc_in(self : App, pane : Pane, path : String) -> Unit {
+pub fn App::open_doc_in(self : App, pane : Pane, path : String, first~ : Bool = false) -> Unit {
   if self.split.untracked() {
     let other = self.other_pane(pane)
     if other.open_path_untracked() == path || (other.opening.v != "" && other.opening.v == path) {
@@ -1643,8 +2096,14 @@ pub fn App::open_doc_in(self : App, pane : Pane, path : String) -> Unit {
     }
   }
   self.flush()
-  pane.opening_first.v = false
+  pane.opening_first.v = first
   let ws = self.workspace.untracked()
+  pane.opening.v = path
+  pane.opening_n.v = self.sync.v.number()
+  let open = kozo_core::ApiCmd::OpenDoc(ws, path, pane.opening_n.v)
+  if self.send_from_device(open) {
+    return
+  }
   match self.sync.v.find(ws, path) {
     Some(e) => {
       pane.opening.v = ""
@@ -1658,15 +2117,14 @@ pub fn App::open_doc_in(self : App, pane : Pane, path : String) -> Unit {
     if self.offline.untracked() {
       self.open_kept_in(pane, path)
     } else {
-      pane.opening.v = path
-      pane.opening_n.v = self.sync.v.number()
-      self.send(kozo_core::ApiCmd::OpenDoc(ws, path, pane.opening_n.v))
+      self.worker.send(open)
     }
   }
 }
 
 ///| Opens a document in the active pane (or focuses the other pane if already open there).
 pub fn App::open_doc(self : App, path : String) -> Unit {
+  self.open_first.v = ""
   self.open_doc_in(self.active_untracked(), path)
 }
 
@@ -1864,12 +2322,17 @@ pub fn App::new_doc(self : App, folder~ : String = "") -> Unit {
   self.flush()
   let ws = self.workspace.untracked()
   let pane = self.active_untracked()
+  let n = self.sync.v.number()
+  self.creating_targets.set(n, (ws, pane.index, pane.doc_gen.v))
+  let cmd = kozo_core::ApiCmd::CreateDoc(ws, folder, "", n)
+  if self.send_from_device(cmd) {
+    return
+  }
   if self.offline.untracked() {
+    self.creating_targets.remove(n)
     self.make_here_in(pane, folder)
   } else {
-    let n = self.sync.v.number()
-    self.creating_targets.set(n, (ws, pane.index, pane.doc_gen.v))
-    self.send(kozo_core::ApiCmd::CreateDoc(ws, folder, "", n))
+    self.worker.send(cmd)
   }
 }
 
@@ -1898,6 +2361,7 @@ fn App::out_of_reach(self : App) -> Unit {
   self.sync.v.lost()
   if !self.offline.untracked() {
     self.offline.set(true)
+    self.sync_state_pending.v = true
     self.probe_ms.v = probe_first_ms
   }
   self.turn()
@@ -1905,7 +2369,7 @@ fn App::out_of_reach(self : App) -> Unit {
 
 ///| Asks whether the server is in reach again (`SignedIn` says it is).
 pub fn App::probe(self : App) -> Unit {
-  if self.offline.untracked() {
+  if self.offline.untracked() && !self.guest.untracked() {
     if self.auth.untracked() != AuthState::SignedIn && self.providers.untracked().length() == 0 {
       self.send(kozo_core::ApiCmd::Providers)
     }
@@ -1919,6 +2383,15 @@ pub fn App::probe(self : App) -> Unit {
   }
 }
 
+///| The app is visible again and can check the current replica even with no document open.
+fn App::foreground(self : App) -> Unit {
+  if self.offline.untracked() {
+    self.probe()
+  } else if self.auth.untracked() == AuthState::SignedIn && self.sync.v.is_sync(self.workspace.untracked()) {
+    self.catch_up()
+  }
+}
+
 ///| A moment passed with something still to do: the server tried again, or what waited for its moment sent.
 pub fn App::tick(self : App) -> Unit {
   for owner in self.books.keys() {
@@ -1928,18 +2401,14 @@ pub fn App::tick(self : App) -> Unit {
     }
   }
   self.see_to_books()
-  if self.offline.untracked() {
+  let offline = self.offline.untracked()
+  if offline {
     self.probe_ms.v = if self.probe_ms.v * 2.0 > probe_most_ms { probe_most_ms } else { self.probe_ms.v * 2.0 }
-    self.capture()
-    self.sync.v.offer()
-    self.turn()
-    self.probe()
-  } else {
-    self.capture()
-    self.sync.v.offer()
-    self.sync.v.pump()
-    self.turn()
   }
+  self.capture()
+  self.sync.v.offer()
+  self.turn()
+  if offline { self.probe() }
 }
 
 ///| What the host says of itself: the page hidden or going (`flush`), the network there or gone, the workspace's events
@@ -1948,6 +2417,17 @@ pub fn App::tick(self : App) -> Unit {
 pub fn App::host_said(self : App, name : String, value~ : String = "") -> Unit {
   match name {
     "flush" => self.flush()
+    "shell_ready" => {
+      self.shell_ready.v = value == "1"
+      self.sync.v.set_shell_ready(self.shell_ready.v)
+      self.sync_state_pending.v = true
+      self.turn()
+    }
+    "picked" => {
+      self.capture()
+      self.sync.v.picked(value)
+      self.turn()
+    }
     "online" => {
       self.probe_ms.v = probe_first_ms
       self.probe()
@@ -1973,6 +2453,12 @@ pub fn App::host_said(self : App, name : String, value~ : String = "") -> Unit {
 ///| What may have changed unheard: the folders open, and the open documents.
 fn App::catch_up(self : App) -> Unit {
   self.capture()
+  let ws = self.workspace.untracked()
+  if self.sync.v.is_sync(ws) {
+    self.sync.v.refresh_replica(ws)
+    self.turn()
+    return
+  }
   self.refresh_tree()
   for pane in [self.left, self.right] {
     match pane.entry.v {
@@ -1986,17 +2472,13 @@ fn App::catch_up(self : App) -> Unit {
 ///| The server answers again: everything unsent goes, what changed meanwhile comes.
 fn App::in_reach(self : App) -> Unit {
   self.offline.set(false)
+  self.sync_state_pending.v = true
   self.probe_ms.v = probe_first_ms
   self.capture()
   self.sync.v.back()
   self.turn()
+  self.resuming_workspace.v = self.workspace.untracked()
   self.send(kozo_core::ApiCmd::ListWorkspaces)
-  let ws = self.workspace.untracked()
-  if ws != "" {
-    self.send(kozo_core::ApiCmd::ListMembers(ws))
-    self.send(kozo_core::ApiCmd::Subscribe(ws))
-    self.catch_up()
-  }
 }
 
 ///| Someone is signed in (or was, and there is no server to ask): their `sync`, and nothing of anyone before them.
@@ -2014,6 +2496,7 @@ fn App::is_person(self : App, u : kozo_core::User, scopes : Array[String]) -> Bo
     self.books.remove(owner)
     self.number_after_all(theirs)
     self.sync.v = theirs
+    theirs.set_shell_ready(self.shell_ready.v)
     self.clock()
   }
   self.user.set(Some(u))
@@ -2026,16 +2509,16 @@ fn App::start_offline(self : App) -> Unit {
   if self.auth.get() == AuthState::SignedIn || !self.no_server.v || !self.snap_known.v {
     return
   }
-  match self.snap.v {
+  match self.snap.untracked() {
     Some(snap) =>
     if !snap.ended {
       ignore(self.is_person(snap.user, snap.scopes))
       self.sync.v.lost()
-      self.workspaces.set(snap.workspaces)
       self.sign_in_error.set("")
       self.trying.set(false)
       self.auth.set(AuthState::SignedIn)
-      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::OpenBook(self.sync.v.owner)))
+      self.sync.v.unlock()
+      self.turn()
       return
     }
     None => ()
@@ -2048,48 +2531,123 @@ fn App::start_offline(self : App) -> Unit {
   )
 }
 
+///| Display data for the account currently open on this device.
+fn App::account_snapshot(self : App) -> Option[kozo_core::SessionSnap] {
+  match (self.snap.get(), self.user.get()) {
+    (Some(snapshot), Some(user)) if !snapshot.ended && snapshot.user.id == user.id => Some(snapshot)
+    _ => None
+  }
+}
+
+fn App::verified_providers(self : App, snapshot : kozo_core::SessionSnap) -> kozo_core::SessionSnap {
+  let at = self.providers_at.v
+  if at == 0L || at < snapshot.providers_at { return snapshot }
+  let labels : Array[String] = []
+  for provider in self.providers.untracked() { labels.push(provider.label) }
+  kozo_core::SessionSnap::{ ..snapshot, provider_labels: labels, providers_at: at }
+}
+
+fn App::persist_session(self : App, snapshot : kozo_core::SessionSnap) -> Unit {
+  let kept = if snapshot.workspaces.length() > 0 && self.sync.v.kept_workspace_list() {
+    kozo_core::SessionSnap::{ ..snapshot, workspaces: [] }
+  } else { snapshot }
+  self.snap.set(Some(kept))
+  self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), kept.encode())))
+}
+
+fn App::record_profile(self : App, user : kozo_core::User, scopes : Array[String]) -> Unit {
+  let at = self.sync.v.now
+  let snapshot = match self.snap.untracked() {
+    Some(previous) if previous.user.id == user.id =>
+    kozo_core::SessionSnap::{ ..previous, user, scopes, profile_at: at, ended: false }
+    _ => kozo_core::SessionSnap::{
+      user, scopes, profile_at: at, provider_labels: [], providers_at: 0L,
+      workspaces: [], workspace: "", path: "", ended: false,
+    }
+  }
+  self.persist_session(self.verified_providers(snapshot))
+}
+
 ///| What the app starts from next time, with a server in reach or not.
 fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
   match self.user.untracked() {
     Some(u) => {
+      let previous = match self.snap.untracked() {
+        Some(snapshot) if snapshot.user.id == u.id => Some(snapshot)
+        _ => None
+      }
+      let (profile_at, provider_labels, providers_at, legacy_workspaces) = match previous {
+        Some(snapshot) => (snapshot.profile_at, snapshot.provider_labels, snapshot.providers_at, snapshot.workspaces)
+        None => (0L, [], 0L, [])
+      }
+      let workspace = self.workspace.untracked()
+      let opened_path = self.open_path()
+      let path = match previous {
+        Some(snapshot) if opened_path == "" && workspace == snapshot.workspace && snapshot.path != "" &&
+        (self.open_first.v == snapshot.path || self.active_untracked().opening.v == snapshot.path) => snapshot.path
+        _ => opened_path
+      }
       let snap = kozo_core::SessionSnap::{
         user: u,
+        profile_at,
+        provider_labels,
+        providers_at,
         scopes: self.scopes.untracked(),
-        workspaces: self.workspaces.untracked(),
-        workspace: self.workspace.untracked(),
-        path: self.open_path(),
+        workspaces: legacy_workspaces,
+        workspace,
+        path,
         ended,
       }
-      self.snap.v = Some(snap)
-      self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::KeepSession(kozo_core::url_encode(self.origin), snap.encode())))
+      self.persist_session(self.verified_providers(snap))
     }
     None => ()
   }
 }
 
+pub fn App::receive_invite(self : App, secret : String) -> Unit {
+  if secret != "" {
+    self.pending_invite.v = secret
+    self.review_pending_invite()
+  }
+}
+
+///| The native host can select the initial server and queue an invitation before the UI starts.
+pub fn App::receive_host_invite(self : App, origin : String, current : String, delivered : String) -> Unit {
+  if delivered == "" || delivered != current { return }
+  if self.origin == "" && origin != "" {
+    self.connect(origin, opened_invite=delivered)
+  } else if origin == self.origin && origin != "" {
+    self.receive_invite(delivered)
+  }
+}
+
+fn App::review_pending_invite(self : App) -> Unit {
+  let invite = self.pending_invite.v
+  if invite == "" || self.auth.untracked() != AuthState::SignedIn ||
+  !self.sync.v.ready || self.sync.v.generation() == "" { return }
+  self.request_account_change(kozo_core::ApiCmd::AcceptInvite(invite), review=true)
+}
+
 ///| What the device has of the person is known: their workspaces, from the server or as last known.
 fn App::book_open(self : App) -> Unit {
   if self.offline.untracked() {
-    self.enter_workspaces()
+    self.open_offline_workspaces()
+    self.review_pending_invite()
     return
   }
   self.sync.v.back()
-  let invite = self.pending_invite.v
-  if invite != "" {
-    self.pending_invite.v = ""
-    self.send(kozo_core::ApiCmd::AcceptInvite(invite))
-  }
+  self.review_pending_invite()
+  self.resuming_workspace.v = self.workspace.untracked()
   self.send(kozo_core::ApiCmd::ListWorkspaces)
-  // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
-  let ws = self.workspace.get()
-  if ws != "" {
-    self.load_folder("")
-    self.send(kozo_core::ApiCmd::ListMembers(ws))
-    self.send(kozo_core::ApiCmd::Subscribe(ws))
-    self.flush()
-  }
   // Ready before its sheet is opened (which asks again), so the sheet never grows as it comes up.
   self.send(kozo_core::ApiCmd::ListTokens)
+}
+
+fn App::open_offline_workspaces(self : App) -> Unit {
+  if self.auth.untracked() != AuthState::SignedIn || !self.sync.v.ready { return }
+  let legacy = match self.account_snapshot() { Some(snapshot) => snapshot.workspaces; None => [] }
+  self.resuming_workspace.v = ""
+  self.sync.v.open_offline_workspaces(legacy)
 }
 
 ///| No workspace open yet: the URL's workspace if given, else the one they were last in, else the first.
@@ -2098,7 +2656,7 @@ fn App::enter_workspaces(self : App) -> Unit {
   if self.workspace.get() != "" || list.length() == 0 {
     return
   }
-  let want_ws = self.open_workspace.v
+  let want_ws = self.sync.v.local_workspace_id(self.open_workspace.v)
   if want_ws != "" {
     self.open_workspace.v = ""
     for w in list {
@@ -2111,7 +2669,7 @@ fn App::enter_workspaces(self : App) -> Unit {
     self.open_first.v = ""
     self.notice.set("Workspace not found.")
   }
-  match (self.snap.v, self.user.get()) {
+  match (self.snap.untracked(), self.user.get()) {
     (Some(snap), Some(u)) =>
     if snap.user.id == u.id {
       for w in list {
@@ -2135,11 +2693,14 @@ fn App::enter_workspaces(self : App) -> Unit {
 ///| - SignedIn: `"/w/<workspace>/<focused-pane-doc-path>"` (or `"/w/<workspace>"` when no doc is open yet)
 ///| In split view, always reflects the currently focused pane (`active()`).
 pub fn App::route_path(self : App) -> String {
-  match self.auth.untracked() {
+  let auth = if self.guest.untracked() { AuthState::SignedIn } else { self.auth.untracked() }
+  match auth {
     AuthState::Checking => ""
     AuthState::SignedOut => if self.open_workspace.v != "" || self.open_first.v != "" { "" } else { "/" }
     AuthState::SignedIn => {
-      let ws = self.workspace.untracked()
+      let local_id = self.workspace.untracked()
+      let server_id = self.sync.v.server_workspace_id(local_id)
+      let ws = if server_id == "" { local_id } else { server_id }
       if ws == "" {
         return ""
       }
@@ -2167,7 +2728,7 @@ pub fn App::route_path(self : App) -> String {
 
 ///| Whether a document can be opened now: any with a server in reach, else those the device has.
 pub fn App::available(self : App, path : String) -> Bool {
-  if !self.offline.get() {
+  if !self.offline.get() && !self.local_workspace() {
     return true
   }
   ignore(self.kept_rev.get())
@@ -2257,10 +2818,13 @@ pub fn App::load_folder(self : App, folder : String, more~ : Bool = false) -> Un
   }
   match self.tree.begin_load(folder, more~) {
     Some(cursor) => {
-      if self.offline.untracked() {
-        self.list_kept(ws, folder, cursor)
-      } else {
-        self.send(kozo_core::ApiCmd::ListFolder(ws, folder, cursor, kozo_core::folder_page))
+      let cmd = kozo_core::ApiCmd::ListFolder(ws, folder, cursor, kozo_core::folder_page)
+      if !self.send_from_device(cmd) {
+        if self.offline.untracked() {
+          self.list_kept(ws, folder, cursor)
+        } else {
+          self.worker.send(cmd)
+        }
       }
       self.bump()
     }
@@ -2312,7 +2876,8 @@ fn App::paged(
 ///| Opens or closes a folder in the drawer (listing it the first time).
 pub fn App::toggle_folder(self : App, folder : String) -> Unit {
   let n = self.tree.node(folder)
-  if self.offline.untracked() && !n.expanded && !n.loaded && self.sync.v.folder(self.workspace.untracked(), folder) is None {
+  let ws = self.workspace.untracked()
+  if self.offline.untracked() && !self.sync.v.is_sync(ws) && !n.expanded && !n.loaded && self.sync.v.folder(ws, folder) is None {
     self.notice.set(needs_server)
     return
   }
@@ -2339,7 +2904,7 @@ pub fn App::loaded_docs(self : App) -> Array[kozo_core::DocMeta] {
 ///| What the tree shows again after the workspace changed elsewhere: every open folder, as much of it as is loaded.
 fn App::refresh_tree(self : App) -> Unit {
   let ws = self.workspace.get()
-  if ws == "" || self.offline.untracked() {
+  if ws == "" || (self.offline.untracked() && !self.sync.v.is_sync(ws)) {
     return
   }
   if !self.tree.node("").loaded {
@@ -2364,11 +2929,14 @@ fn App::open_something(self : App, folder : String) -> Unit {
   }
   let first = self.open_first.v
   if first != "" && folder == "" {
+    let ws = self.workspace.untracked()
+    if self.sync.v.is_sync(ws) && !self.sync.v.has(ws, first) && !self.sync.v.storage_status(ws).ready {
+      return
+    }
     self.open_first.v = ""
     self.seeking.v = ""
     self.reveal_path(first)
-    self.open_doc_in(self.left, first)
-    self.left.opening_first.v = self.left.opening.v == first
+    self.open_doc_in(self.left, first, first=true)
     return
   }
   match self.tree.find(folder) {
@@ -2405,12 +2973,13 @@ pub fn App::folder_sheet(self : App, kind : SheetKind, folder : String) -> Unit 
   self.ws_menu.set(false)
   self.folder_ws.v = self.workspace.untracked()
   self.folder_target.set(folder)
+  self.sheet_object.v = self.sync.v.target_at(self.folder_ws.v, folder)
   match kind {
     SheetKind::NewFolder => self.folder_field.set("")
     SheetKind::RenameFolder => self.folder_field.set(kozo_core::base_of(folder))
     SheetKind::MoveFolder => {
       self.folder_field.set(folder)
-      self.move_folder_selected.set(kozo_core::folder_of(folder))
+      self.set_move_destination(kozo_core::folder_of(folder))
       self.move_folder_query.set("")
       self.move_new_folder_open.set(false)
       self.move_new_folder_field.set("")
@@ -2427,7 +2996,7 @@ pub fn App::folder_sheet(self : App, kind : SheetKind, folder : String) -> Unit 
 ///| The new folder the sheet names: made in its folder.
 pub fn App::create_folder(self : App) -> Unit {
   let ws = self.workspace.untracked()
-  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+  if !self.folder_action_matches() {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
@@ -2449,15 +3018,18 @@ pub fn App::create_folder_in_picker(self : App) -> Unit {
   }
   let ws = self.workspace.untracked()
   let parent = self.move_folder_selected.untracked()
+  if !self.check_target(ws, parent, self.destination_object.v) {
+    return
+  }
   let req_n = self.next_action_seq()
-  self.picker_create_ctx.v = Some((self.sheet_gen.v, ws, req_n, false))
+  self.picker_create_ctx.v = Some((self.sheet_gen.untracked(), ws, req_n, false))
   self.send(kozo_core::ApiCmd::CreateFolder(ws, if parent == "" { name } else { parent + "/" + name }, req_n))
 }
 
 ///| Renames `folder_target` in place (single segment, same parent).
 pub fn App::rename_folder(self : App) -> Unit {
   let ws = self.workspace.untracked()
-  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+  if !self.folder_action_matches() {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
@@ -2472,21 +3044,21 @@ pub fn App::rename_folder(self : App) -> Unit {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
-  let req_n = self.next_action_seq()
-  self.active_sheet_req.v = req_n
-  self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+  self.move_folder_at(ws, from, to)
 }
 
 ///| Moves `folder_target` into `move_folder_selected` (visual folder picker).
 pub fn App::move_folder_to_selected(self : App) -> Unit {
   let ws = self.workspace.untracked()
-  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+  if !self.folder_action_matches() {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
   let from = self.folder_target.untracked()
   let dest_parent = self.move_folder_selected.untracked()
+  if !self.check_target(ws, dest_parent, self.destination_object.v) {
+    return
+  }
   if dest_parent == from || dest_parent.starts_with(from + "/") {
     self.notice.set("A folder cannot be moved into itself.")
     return
@@ -2497,17 +3069,14 @@ pub fn App::move_folder_to_selected(self : App) -> Unit {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
-  let req_n = self.next_action_seq()
-  self.active_sheet_req.v = req_n
-  self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+  self.move_folder_at(ws, from, to)
 }
 
 ///| The folder the sheet is for, to the path it names: its documents' words written first (a write in flight would
 ///| land at the old path).
 pub fn App::move_folder(self : App) -> Unit {
   let ws = self.workspace.untracked()
-  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+  if !self.folder_action_matches() {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
@@ -2517,22 +3086,29 @@ pub fn App::move_folder(self : App) -> Unit {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
+  self.move_folder_at(ws, from, to)
+}
+
+fn App::move_folder_at(self : App, ws : String, from : String, to : String) -> Unit {
   let req_n = self.next_action_seq()
   self.active_sheet_req.v = req_n
-  self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::MoveFolder(ws, from, to, req_n)) })
+  self.change_after_input(ws, None, from, fn(path) { self.send(kozo_core::ApiCmd::MoveFolder(ws, path, to, req_n)) }, whole_folder=true)
 }
 
 ///| The folder the sheet is for, deleted: its documents to the trash (each restored from there to its folder).
 pub fn App::delete_folder(self : App) -> Unit {
   let ws = self.workspace.untracked()
-  if self.folder_ws.v != "" && self.folder_ws.v != ws {
+  if self.sheet.untracked() == SheetKind::DeleteFolder && self.folder_ws.v == ws &&
+  self.sheet_object.v is Some((id, generation)) && self.sync.v.retry_local_delete(ws, id, generation) {
+    self.turn()
+    return
+  }
+  if !self.folder_action_matches() {
     self.set_sheet(SheetKind::NoSheet)
     return
   }
   let at = self.folder_target.get()
-  self.sync.v.hurry()
-  self.when_saved_bound(true, ws, None, "", fn(_) { self.send(kozo_core::ApiCmd::DeleteFolder(ws, at, true)) })
+  self.change_after_input(ws, None, at, fn(path) { self.send(kozo_core::ApiCmd::DeleteFolder(ws, path, true)) }, whole_folder=true)
 }
 
 ///| Moves the active document to the trash, bound to its originating workspace and entry.
@@ -2550,25 +3126,37 @@ pub fn App::trash_doc_at(self : App, path : String) -> Unit {
     return
   }
   let ws = self.workspace.untracked()
-  for pane in [self.left, self.right] {
-    if pane.index == 1 && !self.split.untracked() {
-      continue
+  self.change_after_input(ws, self.sync.v.find(ws, path), path, fn(current) {
+    self.send(kozo_core::ApiCmd::TrashDoc(ws, current))
+  })
+}
+
+///| Submit structural changes on the same queue as editor input. Ordinary
+///| files still need any overlapping writes to settle at their old path.
+fn App::change_after_input(
+  self : App,
+  ws : String,
+  entry : Option[kozo_core::Entry],
+  path : String,
+  change : (String) -> Unit,
+  whole_folder~ : Bool = false,
+) -> Unit {
+  if self.sync.v.is_sync(ws) {
+    self.capture()
+    change(path)
+  } else if whole_folder {
+    self.sync.v.hurry()
+    self.when_saved_bound(true, ws, None, "", fn(_) { change(path) })
+  } else {
+    match entry {
+      Some(e) if e.open || e.dirty => {
+        if e.dirty {
+          self.sync.v.push(e)
+        }
+        self.when_saved_bound(false, ws, entry, path, change)
+      }
+      _ => change(path)
     }
-    if pane.open_path_untracked() == path {
-      self.when_saved_bound(false, ws, pane.entry.v, path, fn(cur_path) {
-        self.send(kozo_core::ApiCmd::TrashDoc(ws, cur_path))
-      })
-      return
-    }
-  }
-  match self.sync.v.find(ws, path) {
-    Some(e) if e.dirty => {
-      self.sync.v.push(e)
-      self.when_saved_bound(false, ws, Some(e), path, fn(cur_path) {
-        self.send(kozo_core::ApiCmd::TrashDoc(ws, cur_path))
-      })
-    }
-    _ => self.send(kozo_core::ApiCmd::TrashDoc(ws, path))
   }
 }
 
@@ -2611,8 +3199,8 @@ pub fn App::move_doc(self : App, to : String) -> Unit {
     Some(m) => {
       let path = m.path
       let req_n = self.next_action_seq()
-      self.when_saved_bound(false, ws, pane.entry.v, path, fn(cur_path) {
-        self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_path, to, req_n))
+      self.change_after_input(ws, pane.entry.v, path, fn(current) {
+        self.send(kozo_core::ApiCmd::MoveDoc(ws, current, to, req_n))
       })
     }
     None => ()
@@ -2623,10 +3211,15 @@ pub fn App::move_doc(self : App, to : String) -> Unit {
 pub fn App::submit_move(self : App) -> Unit {
   match self.move_target.v {
     Some((ws, eid, from_path, must_be_open)) => {
-      let to = self.compose_move_target(self.move_folder_selected.untracked(), from_path, self.move_name_field.text())
+      let dest = self.move_folder_selected.untracked()
+      let to = self.compose_move_target(dest, from_path, self.move_name_field.text())
       if ws != self.workspace.untracked() {
         self.set_sheet(SheetKind::NoSheet)
         self.notice.set("That document is no longer open.")
+        return
+      }
+      if !self.check_target(ws, from_path, self.sheet_object.v) ||
+      !self.check_target(ws, dest, self.destination_object.v) {
         return
       }
       let mut found_entry : Option[kozo_core::Entry] = None
@@ -2661,21 +3254,10 @@ pub fn App::submit_move(self : App) -> Unit {
       }
       let req_n = self.next_action_seq()
       self.active_sheet_req.v = req_n
-      if alive {
-        self.when_saved_bound(false, ws, found_entry, cur_from, fn(cur_path) {
-          self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_path, to, req_n))
-        })
-      } else {
-        match self.sync.v.find(ws, cur_from) {
-          Some(e) if e.dirty => {
-            self.sync.v.push(e)
-            self.when_saved_bound(false, ws, Some(e), cur_from, fn(cur_path) {
-              self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_path, to, req_n))
-            })
-          }
-          _ => self.send(kozo_core::ApiCmd::MoveDoc(ws, cur_from, to, req_n))
-        }
-      }
+      let target = if alive { found_entry } else { self.sync.v.find(ws, cur_from) }
+      self.change_after_input(ws, target, cur_from, fn(current) {
+        self.send(kozo_core::ApiCmd::MoveDoc(ws, current, to, req_n))
+      })
     }
     None => {
       self.set_sheet(SheetKind::NoSheet)
@@ -2683,13 +3265,19 @@ pub fn App::submit_move(self : App) -> Unit {
   }
 }
 
+fn App::cancel_search(self : App) -> Unit {
+  self.sync.v.cancel_search()
+  self.hits.set([])
+}
+
 pub fn App::switch_workspace(self : App, id : String) -> Unit {
   if id == self.workspace.get() {
     return
   }
-  // (its words are on the device and on their way: they go on being sent from any workspace)
+  // A pending account review remains the same dialog when its first workspace appears.
+  let keep_review = self.workspace.untracked() == "" && self.sheet.untracked() == SheetKind::NeedsAttention
   self.flush()
-  self.close_overlays()
+  self.close_overlays(keep_sheet=keep_review)
   self.show_trash.set(false)
   self.after_save.v = None
   self.upload_targets.clear()
@@ -2698,6 +3286,8 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   self.active_pane.set(0)
   self.close_pane_doc(self.right)
   self.close_pane_doc(self.left)
+  self.cancel_search()
+  self.query.set("")
   self.workspace.set(id)
   self.members.set([])
   self.invites.set([])
@@ -2712,6 +3302,20 @@ pub fn App::switch_workspace(self : App, id : String) -> Unit {
   self.keep_session()
 }
 
+fn App::workspace_removed(self : App, ws : String) -> Unit {
+  let remaining : Array[kozo_core::Workspace] = []
+  for w in self.workspaces.untracked() {
+    if w.id != ws { remaining.push(w) }
+  }
+  self.workspaces.set(remaining)
+  if self.workspace.untracked() == ws {
+    self.capture()
+    self.set_sheet(SheetKind::NoSheet)
+    self.clear_desk()
+    if remaining.length() > 0 { self.switch_workspace(remaining[0].id) }
+  }
+}
+
 pub fn App::current_workspace(self : App) -> Option[kozo_core::Workspace] {
   for w in self.workspaces.get() {
     if w.id == self.workspace.get() {
@@ -2719,6 +3323,49 @@ pub fn App::current_workspace(self : App) -> Option[kozo_core::Workspace] {
     }
   }
   None
+}
+
+fn document_properties(doc : kozo_core::EditDoc) -> (String, Array[String]) {
+  match doc.frontmatter {
+    Some(front) => (front.title.unwrap_or(""), front.tags)
+    None => ("", [])
+  }
+}
+
+pub fn App::save_document_properties(self : App) -> Unit {
+  if self.sheet.untracked() != SheetKind::DocumentProperties { return }
+  let target = match self.properties_target.v { Some(target) => target; None => return }
+  let pane = self.active_untracked()
+  if target.workspace != self.workspace.untracked() || target.pane != pane.index ||
+  target.document_generation != pane.doc_gen.v || !self.active_document_matches(target.object) {
+    self.properties_error.set("The document changed. Reopen its properties to review it.")
+    return
+  }
+
+  let title_input = self.properties_title.text()
+  let clean_title = kozo_core::trim(title_input)
+  let title = if title_input == target.title || clean_title == target.title { None } else { Some(clean_title) }
+  let tags_input = self.properties_tags.text()
+  let tags : Array[String] = []
+  for word in tags_input.split(",") {
+    let word = kozo_core::trim(word)
+    if word != "" { tags.push(word) }
+  }
+  let changed_tags = if tags_input == target.tags.join(", ") || tags == target.tags { None } else { Some(tags) }
+  let (actual_title, actual_tags) = document_properties(pane.doc)
+  if (title is Some(_) && actual_title != target.title) || (changed_tags is Some(_) && actual_tags != target.tags) {
+    self.properties_error.set("The properties changed. Reopen them before saving.")
+    return
+  }
+
+  match pane.doc.set_properties(title, changed_tags) {
+    Ok(_) => {
+      self.refresh_pane(pane)
+      self.keep()
+      self.set_sheet(SheetKind::NoSheet)
+    }
+    Err(message) => self.properties_error.set(message)
+  }
 }
 
 pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
@@ -2746,14 +3393,71 @@ pub fn App::set_font(self : App, f : kozo_core::FontPreset) -> Unit {
 pub fn App::on_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   // What is typed by now is `sync`'s before anything is made of what came.
   self.capture()
-  self.take_event(ev)
+  if !self.sync.v.remote_said(ev) {
+    self.take_event(ev)
+  }
   self.turn()
+}
+
+///| Changes from the core are already durable and keyed by stable identity.
+fn App::take_local_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
+  match ev {
+    kozo_core::ApiEvent::FolderPage(ws, folder, cursor, folders, docs, next, more) =>
+    if ws == self.workspace.untracked() {
+      self.paged(folder, cursor, folders, docs, next, more)
+    }
+    kozo_core::ApiEvent::FolderMoved(ws, from, _, n) =>
+    if ws == self.workspace.untracked() {
+      self.refresh_tree()
+      self.folder_move_settled(ws, from, n)
+    }
+    kozo_core::ApiEvent::DocMoved(ws, _, to, n) =>
+    if ws == self.workspace.untracked() {
+      self.doc_move_settled(ws, to, n)
+    }
+    kozo_core::ApiEvent::SyncTrashApplied(ws, id, generation) =>
+    if ws == self.workspace.untracked() {
+      match self.sync.v.find_object(ws, id) {
+        Some(e) if e.generation == generation && e.trashed => {
+          if self.sheet_object.v == Some((id, generation)) {
+            match self.sheet.untracked() {
+              SheetKind::DeleteFolder if self.folder_ws.v == ws => {
+                self.set_sheet(SheetKind::NoSheet)
+                self.drawer.set(true)
+              }
+              SheetKind::Move | SheetKind::RenameDoc | SheetKind::DocActions =>
+              if self.move_target.v is Some((target_ws, _, _, _)) && target_ws == ws {
+                self.set_sheet(SheetKind::NoSheet)
+              }
+              _ => ()
+            }
+          }
+          self.refresh_after_local_trash(ws)
+        }
+        _ => ()
+      }
+    }
+    _ => self.take_event(ev)
+  }
+}
+
+fn App::refresh_after_local_trash(self : App, ws : String) -> Unit {
+  // A path can already belong to another object. The core checks the
+  // stable document and any deleted ancestor in the device view.
+  for pane in [self.left, self.right] {
+    match pane.entry.v {
+      Some(e) if self.sync.v.trashed_on_device(e) => self.close_pane_doc(pane)
+      _ => ()
+    }
+  }
+  self.refresh_tree()
+  self.send(kozo_core::ApiCmd::ListTrash(ws))
 }
 
 fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
   match ev {
     // (asked before they signed out)
-    kozo_core::ApiEvent::SignedIn(_, _) if self.leaving.v => ()
+    kozo_core::ApiEvent::SignedIn(_, _) if self.leaving.v || self.guest.untracked() => ()
     kozo_core::ApiEvent::SignedIn(u, scopes) => {
       if self.token_trying.v {
         self.token_trying.v = false
@@ -2763,19 +3467,19 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.sign_in_error.set("")
       let first = self.auth.get() != AuthState::SignedIn
       let another = self.is_person(u, scopes)
+      self.record_profile(u, scopes)
       if first || another {
         self.offline.set(false)
         self.auth.set(AuthState::SignedIn)
-        // What this device has of them first: words of theirs the server does not have may be among it.
-        self.send(kozo_core::ApiCmd::Local(kozo_core::LocalCmd::OpenBook(self.sync.v.owner)))
+        self.sync.v.unlock()
       } else if self.offline.get() {
         self.in_reach()
       }
     }
     kozo_core::ApiEvent::Local(l) =>
     match l {
-      kozo_core::LocalEvent::Session(_, value) => {
-        self.snap.v = kozo_core::session_snap_of(value)
+      kozo_core::LocalEvent::Session(key, value) if key == kozo_core::url_encode(self.origin) => {
+        self.snap.set(kozo_core::session_snap_of(value))
         self.snap_known.v = true
         if value == kozo_core::session_leaving {
           self.leaving.v = true
@@ -2792,7 +3496,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         }
       }
       kozo_core::LocalEvent::Book(owner, works, docs, folders) =>
-      if owner == self.sync.v.owner && self.auth.get() == AuthState::SignedIn {
+      if owner == self.sync.v.owner && (self.auth.get() == AuthState::SignedIn || self.guest.untracked()) {
         self.sync.v.book(works, docs, folders)
         self.book_open()
       }
@@ -2830,10 +3534,25 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.out_of_reach()
       self.without_server(cmd)
     }
+    kozo_core::ApiEvent::DocumentHistoryChanged(ws, object, generation) =>
+    if self.history_object.v == (ws, object, generation) {
+      self.history_rev.set(self.history_rev.untracked() + 1)
+    }
+    kozo_core::ApiEvent::ServerHealth(_) => self.sync_state_pending.v = true
+    kozo_core::ApiEvent::IndexRebuilt(ws, docs, folders) =>
+    if ws == self.workspace.untracked() {
+      self.notice.set("Search index rebuilt for \{docs} documents and \{folders} folders.")
+    }
     kozo_core::ApiEvent::Providers(list) => {
       self.providers.set(list)
+      self.providers_at.v = self.sync.v.now
+      match self.account_snapshot() {
+        Some(snapshot) => self.persist_session(self.verified_providers(snapshot))
+        None => ()
+      }
       self.trying.set(false)
     }
+    kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated if self.guest.untracked() => ()
     kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated if self.leaving.v => self.told_out()
     kozo_core::ApiEvent::SignedOut | kozo_core::ApiEvent::Unauthenticated => {
       if self.sign_in_error.get() != "" && self.offline.get() {
@@ -2877,13 +3596,28 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         None => ()
       }
     }
+    kozo_core::ApiEvent::WorkspaceMode(_, _) | kozo_core::ApiEvent::WorkspaceSyncReply(_, _, _, _, _) | kozo_core::ApiEvent::SyncWorkspaceCreated(_, _, _) | kozo_core::ApiEvent::MediaStageReply(_, _, _, _) | kozo_core::ApiEvent::AccountReply(_, _, _) => ()
     kozo_core::ApiEvent::Workspaces(list) => {
+      let resume = self.resuming_workspace.v
+      self.resuming_workspace.v = ""
       self.workspaces.set(list)
       self.enter_workspaces()
+      if resume != "" && self.workspace.untracked() == resume && !self.offline.untracked() && self.current_workspace() is Some(_) {
+        self.load_folder("")
+        self.send(kozo_core::ApiCmd::ListMembers(resume))
+        self.send(kozo_core::ApiCmd::Subscribe(resume))
+        if !self.sync.v.is_sync(resume) { self.catch_up() }
+        self.flush()
+      }
       self.keep_session()
     }
     kozo_core::ApiEvent::WorkspaceCreated(w) | kozo_core::ApiEvent::Joined(w) => {
-      let list = self.workspaces.get().copy()
+      let list : Array[kozo_core::Workspace] = []
+      for existing in self.workspaces.get() {
+        if existing.id != w.id {
+          list.push(existing)
+        }
+      }
       list.push(w)
       self.workspaces.set(list)
       self.switch_workspace(w.id)
@@ -2898,32 +3632,25 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.workspaces.set(list)
     }
     kozo_core::ApiEvent::Members(ws, list) => if ws == self.workspace.get() && list != self.members.get() { self.members.set(list) }
+    kozo_core::ApiEvent::WorkspaceDeleted(ws) => self.workspace_removed(ws)
+    kozo_core::ApiEvent::MemberRoleUpdated(ws, _, _) =>
+    if ws == self.workspace.untracked() { self.send(kozo_core::ApiCmd::ListMembers(ws)) }
     kozo_core::ApiEvent::MemberRemoved(ws, user) => {
       let me = match self.user.get() {
         Some(u) => u.id
         None => ""
       }
       if user == me {
-        // Left it: it is gone from the list, and the next one opens.
-        let list : Array[kozo_core::Workspace] = []
-        for w in self.workspaces.get() {
-          if w.id != ws {
-            list.push(w)
-          }
-        }
-        self.workspaces.set(list)
-        self.set_sheet(SheetKind::NoSheet)
-        if self.workspace.get() == ws {
-          self.clear_desk()
-          if list.length() > 0 {
-            self.switch_workspace(list[0].id)
-          }
-        }
+        self.workspace_removed(ws)
       } else if ws == self.workspace.get() {
         self.send(kozo_core::ApiCmd::ListMembers(ws))
       }
     }
     kozo_core::ApiEvent::Invites(ws, list) => if ws == self.workspace.get() && list != self.invites.get() { self.invites.set(list) }
+    kozo_core::ApiEvent::InviteSaved(invite) => {
+      if self.pending_invite.v == invite { self.pending_invite.v = "" }
+      hostapi::app_tell("kozo.invite_taken", invite)
+    }
     kozo_core::ApiEvent::InviteCreated(_, secret) => {
       // As a token's: the pending list is asked for again as the members sheet comes back.
       self.invite_link.set(self.invite_url(secret))
@@ -2960,9 +3687,9 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.drawer.set(true)
       } else if self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::MoveFolder {
         match self.picker_create_ctx.v {
-          Some((gen, pws, req_n, user_changed)) if n == req_n && req_n > 0 && gen == self.sheet_gen.v && pws == ws && !user_changed => {
+          Some((gen, pws, req_n, user_changed)) if n == req_n && req_n > 0 && gen == self.sheet_gen.untracked() && pws == ws && !user_changed => {
             self.picker_create_ctx.v = None
-            self.move_folder_selected.set(f.path)
+            self.set_move_destination(f.path)
             self.move_new_folder_open.set(false)
             self.move_new_folder_field.set("")
           }
@@ -2973,13 +3700,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::FolderMoved(ws, from, to, n) =>
     if ws == self.workspace.get() {
       self.follow_folder(from, to)
-      if (self.sheet.get() == SheetKind::MoveFolder || self.sheet.get() == SheetKind::RenameFolder) &&
-      from == self.folder_target.untracked() &&
-      (self.folder_ws.v == "" || self.folder_ws.v == ws) &&
-      n > 0 && n == self.active_sheet_req.v {
-        self.set_sheet(SheetKind::NoSheet)
-        self.drawer.set(true)
-      }
+      self.folder_move_settled(ws, from, n)
     }
     kozo_core::ApiEvent::FolderDeleted(ws, path) =>
     if ws == self.workspace.get() {
@@ -2988,10 +3709,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.sync.v.folder_deleted(ws, path)
       self.tree.remove_folder(path)
       self.bump()
-      if self.sheet.get() == SheetKind::DeleteFolder && self.folder_target.untracked() == path {
-        self.set_sheet(SheetKind::NoSheet)
-        self.drawer.set(true)
-      }
+      self.folder_delete_settled(path)
       if self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc || self.sheet.get() == SheetKind::DocActions {
         let hit = match self.move_target.v {
           Some((mws, _, mpath, _)) => mws == ws && mpath.starts_with(path + "/")
@@ -3025,6 +3743,24 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.send(kozo_core::ApiCmd::ListTrash(ws))
     }
     kozo_core::ApiEvent::Trash(ws, list) => if ws == self.workspace.get() { self.trash.set(list) }
+    kozo_core::ApiEvent::SyncTrashApplied(_, _, _) => ()
+    kozo_core::ApiEvent::SyncDocOpened(e, n) => {
+      if e.ws != self.workspace.untracked() || e.object_id == "" {
+        return
+      }
+      for pane in [self.left, self.right] {
+        if pane.opening.v != "" && pane.opening_n.v == n {
+          pane.opening.v = ""
+          let other = self.other_pane(pane)
+          if self.split.untracked() && other.shows(e) {
+            self.focus_pane(other.index)
+          } else {
+            self.show_entry_in(pane, e)
+          }
+          break
+        }
+      }
+    }
     kozo_core::ApiEvent::DocOpened(m, body, assets, n) => {
       // Sizes from the files' headers (`asset.info`), each asked for once: the frame takes its aspect as it comes.
       for a in assets {
@@ -3107,18 +3843,10 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::DocMoved(ws, from, to, n) => {
       self.sync.v.moved(ws, from, to)
-      if ws != self.workspace.untracked() {
-        return
+      if ws == self.workspace.untracked() {
+        self.follow_move_ui(from, to)
+        self.doc_move_settled(ws, to, n)
       }
-      self.follow_move_ui(from, to)
-      if (self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc) &&
-      n > 0 && n == self.active_sheet_req.v {
-        match self.move_target.v {
-          Some((mws, _, _, _)) if mws == ws => self.set_sheet(SheetKind::NoSheet)
-          _ => ()
-        }
-      }
-      self.notice.set("Moved to \{to}.")
     }
     kozo_core::ApiEvent::PathMoved(ws, from, to) => {
       self.sync.v.moved(ws, from, to)
@@ -3166,71 +3894,23 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.bump()
       self.send(kozo_core::ApiCmd::ListTrash(self.workspace.get()))
     }
-    kozo_core::ApiEvent::Found(_, hits) => {
+    kozo_core::ApiEvent::Found(query, hits) =>
+    if query == self.query.text() {
       self.hits.set(hits)
       self.refresh_rows()
     }
+    kozo_core::ApiEvent::LocalAssetReady(ws, _, _) =>
+    if ws == self.workspace.untracked() { self.sized.set(self.sized.untracked() + 1) }
     kozo_core::ApiEvent::AssetSized(a) => {
       self.assets.v.set(a.src, (a.width, a.height))
       self.sized.set(self.sized.get() + 1)
     }
-    kozo_core::ApiEvent::AssetUploaded(ws, uid, target_path, name, a) => {
-      if a.width > 0 && a.height > 0 {
-        self.assets.v.set(a.src, (a.width, a.height))
-        self.sized.set(self.sized.get() + 1)
-      }
-      if ws != self.workspace.untracked() {
-        if uid > 0 {
-          self.upload_targets.remove(uid)
-        }
-        self.notice.set("Uploaded \{name}, but the workspace changed.")
-        return
-      }
-      if uid > 0 {
-        // Keep the uid entry alive for multi-file batches from the same picker invocation; evict only on mismatch or workspace switch.
-        match self.upload_targets.get(uid) {
-          Some((t_ws, pane_idx, eid, gen, caret_block)) => {
-            let pane = self.pane(pane_idx)
-            let cur_eid = match pane.entry.v {
-              Some(e) => e.id
-              None => -1
-            }
-            let pane_alive = pane_idx == 0 || self.split.untracked()
-            let eid_ok = cur_eid == eid || (eid < 0 && cur_eid >= 0)
-            if t_ws == ws && pane_alive && pane.doc_gen.v == gen && eid_ok {
-              if eid < 0 && cur_eid >= 0 {
-                self.upload_targets.set(uid, (t_ws, pane_idx, cur_eid, gen, caret_block))
-              }
-              let max_block = if pane.doc.blocks.length() > 0 { pane.doc.blocks.length() - 1 } else { 0 }
-              let at = if caret_block < 0 { 0 } else if caret_block > max_block { max_block } else { caret_block }
-              pane.doc.insert_media(at, name, a.src)
-              self.settle_pane(pane, focus=pane.index == self.active_pane.untracked())
-            } else {
-              self.upload_targets.remove(uid)
-              self.notice.set("Uploaded \{name}, but the target document changed.")
-            }
-          }
-          None => self.notice.set("Uploaded \{name}, but the target document changed.")
-        }
-      } else if target_path != "" {
-        let mut matched : Option[Pane] = None
-        for pane in [self.left, self.right] {
-          if (pane.index == 0 || self.split.untracked()) && pane.open_path_untracked() == target_path {
-            matched = Some(pane)
-            break
-          }
-        }
-        match matched {
-          Some(pane) => {
-            pane.doc.insert_media(pane.doc.caret.block, name, a.src)
-            self.settle_pane(pane, focus=pane.index == self.active_pane.untracked())
-          }
-          None => self.notice.set("Uploaded \{name}, but the target document is no longer open.")
-        }
-      } else {
-        self.notice.set("Uploaded \{name}, but no target document was open.")
-      }
-    }
+    kozo_core::ApiEvent::SyncAssetUploadFailed(ws, _, _, _, message) =>
+    if ws == self.workspace.untracked() { self.notice.set(message) }
+    kozo_core::ApiEvent::SyncAssetUploaded(ws, uid, object, generation, name, asset) =>
+    self.put_attachment(ws, uid, "", name, asset, stable=Some((object, generation)))
+    kozo_core::ApiEvent::AssetUploaded(ws, uid, path, name, asset) =>
+    self.put_attachment(ws, uid, path, name, asset)
     kozo_core::ApiEvent::Imported(paths, warnings) => {
       // Where they landed: listed again.
       self.refresh_tree()
@@ -3239,26 +3919,58 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.notice.set(if warnings.length() > 0 { "Imported \{what}. \{warnings[0]}" } else { "Imported \{what}." })
     }
     kozo_core::ApiEvent::Exported(name) => self.notice.set("Exported \{name}.")
+    kozo_core::ApiEvent::SharePending(ws, id, generation) =>
+    if ws == self.workspace.untracked() {
+      for pane in [self.left, self.right] {
+        match pane.entry.v {
+          Some(e) if e.object_id == id && e.generation == generation => pane.share_want.set(None)
+          _ => ()
+        }
+      }
+    }
+    kozo_core::ApiEvent::SyncShares(ws, links) =>
+    if ws == self.workspace.untracked() {
+      self.shares_verified.set(true)
+      for pane in [self.left, self.right] {
+        match pane.entry.v {
+          Some(e) if e.object_id != "" => {
+            let mut visible : Option[kozo_core::Share] = None
+            for link in links {
+              if link.object_id == e.object_id && link.generation == e.generation {
+                let summary = link.summary
+                visible = Some(kozo_core::Share::{ ..summary, path: e.path })
+                break
+              }
+            }
+            if visible != pane.share.untracked() { pane.share.set(visible) }
+            if visible is Some(_) && pane.share_want.untracked() == Some(true) {
+              pane.share_want.set(None)
+            }
+          }
+          _ => ()
+        }
+      }
+    }
     kozo_core::ApiEvent::Shares(ws, list) =>
     if ws == self.workspace.get() {
       for pane in [self.left, self.right] {
-        let mut found : Option[kozo_core::Share] = None
-        let open = pane.open_path_untracked()
-        for sh in list {
-          if open != "" && sh.path == open {
-            found = Some(sh)
+        match pane.entry.v {
+          Some(e) if e.object_id == "" => {
+            let mut found : Option[kozo_core::Share] = None
+            for sh in list {
+              if sh.path == e.path { found = Some(sh); break }
+            }
+            if found != pane.share.untracked() { pane.share.set(found) }
           }
-        }
-        if found != pane.share.untracked() {
-          pane.share.set(found)
+          _ => ()
         }
       }
     }
     kozo_core::ApiEvent::ShareCreated(ws, sh) =>
     if ws == self.workspace.untracked() {
       for pane in [self.left, self.right] {
-        match pane.meta.untracked() {
-          Some(m) if m.path == sh.path => {
+        match pane.entry.v {
+          Some(e) if e.object_id == "" && e.path == sh.path => {
             pane.share.set(Some(sh))
             if pane.share_want.untracked() == Some(true) {
               pane.share_want.set(None)
@@ -3286,7 +3998,11 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         }
       }
     }
-    kozo_core::ApiEvent::WorkspaceChanged(ws) => if ws == self.workspace.get() { self.refresh_tree() }
+    kozo_core::ApiEvent::WorkspaceChanged(ws) =>
+    if ws == self.workspace.get() {
+      self.refresh_tree()
+      if self.show_trash.untracked() { self.send(kozo_core::ApiCmd::ListTrash(ws)) }
+    }
     kozo_core::ApiEvent::DocChanged(ws, path, rev) => self.sync.v.heard(ws, path, rev)
     kozo_core::ApiEvent::Failed(op, why) => {
       // The switch goes back to the link as it is (and is said why).
@@ -3340,6 +4056,67 @@ pub fn App::open_path(self : App) -> String {
   self.active().open_path()
 }
 
+fn App::put_attachment(
+  self : App,
+  ws : String,
+  uid : Int,
+  path : String,
+  name : String,
+  asset : kozo_core::Asset,
+  stable~ : Option[(String, Int)] = None,
+) -> Unit {
+  if ws != self.workspace.untracked() {
+    self.upload_targets.remove(uid)
+    self.notice.set("Saved \{name}, but the workspace changed.")
+    return
+  }
+  if uid > 0 {
+    match self.upload_targets.get(uid) {
+      Some((target_ws, pane_index, eid, generation, caret_block, intended)) if intended == stable => {
+        let pane = self.pane(pane_index)
+        let alive = pane_index == 0 || self.split.untracked()
+        let (current_eid, current) = match pane.entry.v {
+          Some(e) if e.object_id != "" && !e.trashed => (e.id, Some((e.object_id, e.generation)))
+          Some(e) if e.object_id == "" => (e.id, None)
+          _ => (-1, None)
+        }
+        let matches = if stable is Some(_) { current == stable } else { current is None && (eid < 0 || current_eid == eid) }
+        if target_ws == ws && alive && pane.doc_gen.v == generation && matches {
+          if eid < 0 && current_eid >= 0 {
+            self.upload_targets.set(uid, (target_ws, pane_index, current_eid, generation, caret_block, intended))
+          }
+          self.insert_attachment(pane, caret_block, name, asset)
+          return
+        }
+      }
+      _ => ()
+    }
+    self.upload_targets.remove(uid)
+  } else if stable is None && path != "" {
+    for pane in [self.left, self.right] {
+      if (pane.index == 0 || self.split.untracked()) && pane.open_path_untracked() == path {
+        match pane.entry.v {
+          Some(e) if e.object_id == "" => self.insert_attachment(pane, pane.doc.caret.block, name, asset)
+          _ => break
+        }
+        return
+      }
+    }
+  }
+  self.notice.set("Saved \{name}, but the target document changed.")
+}
+
+fn App::insert_attachment(self : App, pane : Pane, block : Int, name : String, asset : kozo_core::Asset) -> Unit {
+  if asset.width > 0 && asset.height > 0 {
+    self.assets.v.set(asset.src, (asset.width, asset.height))
+    self.sized.set(self.sized.untracked() + 1)
+  }
+  let last = if pane.doc.blocks.length() > 0 { pane.doc.blocks.length() - 1 } else { 0 }
+  let at = if block < 0 { 0 } else if block > last { last } else { block }
+  pane.doc.insert_media(at, name, asset.src)
+  self.settle_pane(pane, focus=pane.index == self.active_pane.untracked())
+}
+
 ///| Clears `share_want` only on the pane matching `(ws, path_or_token, on)`.
 fn App::share_answered_for(self : App, ws : String, key : String, on : Bool) -> Unit {
   if ws != self.workspace.untracked() {
@@ -3360,6 +4137,34 @@ fn App::share_answered_for(self : App, ws : String, key : String, on : Bool) -> 
     if matched {
       pane.share_want.set(None)
     }
+  }
+}
+
+fn App::doc_move_settled(self : App, ws : String, to : String, n : Int) -> Unit {
+  if (self.sheet.get() == SheetKind::Move || self.sheet.get() == SheetKind::RenameDoc) &&
+  n > 0 && n == self.active_sheet_req.v {
+    match self.move_target.v {
+      Some((mws, _, _, _)) if mws == ws => self.set_sheet(SheetKind::NoSheet)
+      _ => ()
+    }
+  }
+  self.notice.set("Moved to \{to}.")
+}
+
+fn App::folder_move_settled(self : App, ws : String, from : String, n : Int) -> Unit {
+  if (self.sheet.get() == SheetKind::MoveFolder || self.sheet.get() == SheetKind::RenameFolder) &&
+  from == self.folder_target.untracked() &&
+  (self.folder_ws.v == "" || self.folder_ws.v == ws) &&
+  n > 0 && n == self.active_sheet_req.v {
+    self.set_sheet(SheetKind::NoSheet)
+    self.drawer.set(true)
+  }
+}
+
+fn App::folder_delete_settled(self : App, path : String) -> Unit {
+  if self.sheet.get() == SheetKind::DeleteFolder && self.folder_target.untracked() == path {
+    self.set_sheet(SheetKind::NoSheet)
+    self.drawer.set(true)
   }
 }
 
@@ -3444,6 +4249,7 @@ fn App::without_server(self : App, cmd : kozo_core::ApiCmd) -> Unit {
       self.no_server.v = true
       self.start_offline()
     }
+    kozo_core::ApiCmd::ListWorkspaces => self.open_offline_workspaces()
     kozo_core::ApiCmd::OpenDoc(ws, path, n) =>
     if ws == self.workspace.get() {
       for pane in [self.left, self.right] {
@@ -3497,6 +4303,9 @@ fn App::without_server(self : App, cmd : kozo_core::ApiCmd) -> Unit {
 
 ///| The pixel size of a media block's file, when the server said it.
 pub fn App::media_size(self : App, src : String) -> Option[(Int, Int)] {
+  if self.local_workspace() {
+    return self.sync.v.asset_dimensions(self.workspace.untracked(), src)
+  }
   ignore(self.sized.get())
   match self.assets.v.get(src) {
     Some((w, h)) => if w > 0 && h > 0 { Some((w, h)) } else { None }

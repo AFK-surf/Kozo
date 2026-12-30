@@ -22,7 +22,6 @@ import java.util.function.Consumer;
 import dev.invar.KozoHost;
 import dev.invar.NativeViews;
 import surf.afk.kozo.net.KozoCore;
-import surf.afk.kozo.net.LocalStore;
 import surf.afk.kozo.net.MediaProxy;
 
 /**
@@ -58,10 +57,13 @@ public final class Bridge {
         String cookies = Secrets.read(app, prefs.getString("cookies", ""));
         core = new KozoCore(new Platform(), origin, token, cookies);
         core.setFontsDir(fonts(app));
-        core.setStore(new LocalStore(new File(app.getFilesDir(), "kozo-offline")));
+        File copy = new File(app.getFilesDir(), "kozo-offline");
+        core.setStore(new SqliteLocalStore(copy));
+        core.setReplicaRoot(copy);
         followNetwork(app, core);
         try {
             media = new MediaProxy(core.client(), core::workspace);
+            media.setLocal(core);
             core.setMediaRoot(media.root());
         } catch (IOException e) {
             Log.w(TAG, "media reader: " + e);
@@ -111,12 +113,7 @@ public final class Bridge {
 
     static void invited(String server, String secret) {
         KozoCore c = core;
-        if (c == null) return;
-        if (!server.isEmpty() && c.client().origin().isEmpty()) {
-            // opened with an invite before any server was chosen: that server, and the program told at its start
-            c.useServer(server);
-        }
-        c.invited(secret);
+        if (c != null) c.invited(server, secret);
     }
 
     /** Copies the bundled fonts out of the APK once (a later build's fonts replace them): their folder, or "". */
@@ -258,6 +255,10 @@ public final class Bridge {
 
         @Override public void save(String name, String type, byte[] data, Consumer<Boolean> done) {
             SaveActivity.start(app, name, type, data, done);
+        }
+
+        @Override public void saveFile(String name, String type, KozoCore.Source source, Consumer<Boolean> done) {
+            SaveActivity.start(app, name, type, source, done);
         }
 
         @Override public void openLogin(String url) {

@@ -1,0 +1,490 @@
+import "json"
+
+test "account sync uses the original confirmed workspace revision and cursor" {
+  let at = SyncCursor::{ epoch: "epoch_a", seq: 42L, commit_id: "commit_original" }
+  let frozen_guard = account_write_guard("mutation-original", 6L, at)
+  let rename = account_request_route(ApiCmd::RenameWorkspace("ws_remote", "Renamed"), "mutation-original", frozen_guard)
+  assert(rename.method == "PATCH" && rename.path == "/api/v1/workspaces/ws_remote")
+  match json::parse(rename.body) {
+    Ok(v) => {
+      assert(s(v, "name") == "Renamed")
+      let sync = must(obj(v, "sync"))
+      assert(s(sync, "idempotency_key") == "mutation-original")
+      assert(n64(sync, "if_revision") == 6L)
+      assert(optional_cursor(sync, "cursor") == Some(at))
+      assert(sync.get("operation_id") is None)
+    }
+    Err(_) => panic("rename route lost its JSON object")
+  }
+  let revoke = account_request_route(ApiCmd::RevokeInvite("ws_remote", "inv_first"), "mutation-original", frozen_guard)
+  assert(revoke.method == "DELETE" && revoke.body == "{\"sync\":" + frozen_guard + "}")
+  assert(account_request_route(ApiCmd::RenameWorkspace("ws_remote", "Renamed"), "mutation-original", "").method == "")
+}
+
+test "account token creation is distinguishable by old servers and looks up only metadata" {
+  let command = ApiCmd::CreateToken("Fixture", ["read"])
+  let first = account_request_route(command, "same-token-operation", "")
+  let retry = account_request_route(command, "same-token-operation", "")
+  assert(first.path == "/api/v1/sync/tokens")
+  assert(first.method == "POST" && retry.body == first.body)
+  assert(command.route().path == "/api/v1/tokens")
+  let status = account_token_status_route("same-token-operation")
+  assert(status.method == "GET" && status.path == "/api/v1/tokens/status?operation_id=same-token-operation")
+  match account_token_status(200, "{\"token\":{\"id\":\"tok_fixture\",\"revoked\":true}}") {
+    AccountTokenStatus::Issued(token, true) => assert(token.id == "tok_fixture")
+    _ => panic("an existing revoked token was not recognized")
+  }
+  assert(account_token_status(404, "{\"code\":\"not_found\"}") is AccountTokenStatus::RetryOriginal)
+  assert(account_token_status(504, "{\"code\":\"outcome_unknown\"}") is AccountTokenStatus::RetryOriginal)
+  assert(account_token_status(504, "") is AccountTokenStatus::Uncertain)
+}
+
+test "account authorization drafts require confirmation and backups omit invitation secrets" {
+  let role = must(account_intent(ApiCmd::UpdateMemberRole("local_workspace", "usr_fixture", "owner")))
+  assert(role.confirm && role.workspace == "local_workspace")
+  match account_pending_cmd(role.kind, "ws_remote", role.args) {
+    Some(ApiCmd::UpdateMemberRole("ws_remote", "usr_fixture", "owner")) => ()
+    _ => panic("the confirmed operation lost its server binding")
+  }
+  assert(account_pending_cmd(role.kind, "", role.args) is None)
+  assert(!must(account_intent(ApiCmd::RemoveMember("local_workspace", "usr_fixture"))).confirm)
+  assert(must(account_intent(ApiCmd::DeleteWorkspace("local_workspace"))).confirm)
+  let invite = must(account_intent(ApiCmd::AcceptInvite("fixture-invitation-bearer")))
+  assert(invite.confirm && invite.workspace == "")
+  assert(account_backup_args(invite.kind, invite.args) is None)
+  let token = must(account_intent(ApiCmd::CreateToken("Fixture", ["read"])))
+  assert(token.confirm && token.workspace == "")
+  let scrubbed = must(account_backup_args(token.kind, "{\"name\":\"Fixture\",\"scopes\":[\"read\"],\"secret\":\"fixture-secret\"}"))
+  assert(!scrubbed.contains("fixture-secret"))
+}
+
+test "account snapshot distinguishes verified empty lists from missing or denied data" {
+  let cmd = ApiCmd::ListInvites("ws_remote")
+  assert(account_snapshot(cmd, 200, "{}", 7L) is None)
+  assert(account_snapshot(cmd, 503, "{\"invites\":[]}", 7L) is None)
+  assert(account_snapshot(cmd, 200, "{\"invites\":[{}]}", 7L) is None)
+  assert(account_snapshot(cmd, 200, "{\"invites\":[]}", 0L) is Some(_))
+  let snapshot = must(account_snapshot(cmd, 200, "{\"invites\":[]}", 7L))
+  match snapshot.event("local_workspace") {
+    Some(ApiEvent::Invites("local_workspace", invites)) => assert(invites.length() == 0)
+    _ => panic("a verified empty list did not carry the local workspace")
+  }
+  assert(snapshot.at == 7L)
+}
+
+test "account snapshot strips invitation secrets and does not select a workspace mode" {
+  let invite = must(account_snapshot(ApiCmd::ListInvites("ws_remote"), 200,
+    "{\"invites\":[{\"id\":\"inv_fixture\",\"role\":\"member\",\"secret\":\"fixture-invite-secret\"}]}", 12L))
+  assert(!invite.encode().contains("fixture-invite-secret"))
+  let spaces = must(account_snapshot(ApiCmd::ListWorkspaces, 200,
+    "{\"workspaces\":[{\"id\":\"ws_remote\",\"name\":\"Share\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}", 14L))
+  match spaces.event("") {
+    Some(ApiEvent::Workspaces(list)) => assert(list[0].id == "ws_remote")
+    _ => panic("cached summaries may display workspaces without selecting their mode")
+  }
+}
+
+test "account snapshots leave identity and provider requests on their original routes" {
+  let device = Sync::new(owner_of("https://kozo.example", "usr_fixture"))
+  device.unlocked = "generation_a"
+  device.ready = true
+  assert(!device.workspace_command(ApiCmd::Me))
+  assert(!device.workspace_command(ApiCmd::Providers))
+  let legacy = match json::parse("{\"kind\":\"auth.me\",\"payload\":\"{}\",\"at\":23}") {
+    Ok(value) => value
+    Err(_) => panic("invalid old account summary fixture")
+  }
+  assert(account_snapshot_of(legacy) is None)
+}
+
+test "account pending operations survive a device restart without online confirmation" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let first = Sync::new(owner)
+  first.unlocked = "generation_a"
+  first.ready = true
+  first.online = false
+  assert(first.workspace_command(ApiCmd::CreateToken("Fixture", ["read"])))
+  for _ in 0..<3 { apply_local_outputs(first, store) }
+  let saved = first.action_items("")
+  assert(saved.length() == 1 && saved[0].actions[0] is SyncAction::Confirm)
+
+  let reopened = Sync::new(owner)
+  reopened.unlocked = "generation_b"
+  reopened.online = false
+  for reply in store.handle("device", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, works, records, folders) => reopened.book(works, records, folders)
+      _ => ()
+    }
+  }
+  for _ in 0..<3 { apply_local_outputs(reopened, store) }
+  let pending = reopened.action_items("")
+  assert(pending.length() == 1 && pending[0].id == saved[0].id && pending[0].actions[0] is SyncAction::Confirm)
+  reopened.online = true
+  for out in reopened.take_out() {
+    assert(!(out is SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::AccountCall(_, _, _)))))
+  }
+  reopened.action("", pending[0].id, SyncAction::Cancel)
+  assert(reopened.action_items("").length() == 0)
+}
+
+test "account snapshot follows the original scoped request and becomes unavailable at lock" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let device = Sync::new(owner)
+  device.ready = true
+  device.unlocked = "generation_a"
+  device.now = 42L
+  assert(device.workspace_command(ApiCmd::ListTokens))
+  let mut request = 0
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Scoped(binding, ApiCmd::AccountCall(n, ApiCmd::ListTokens, route))) => {
+        assert(binding.owner == owner && binding.generation == "generation_a")
+        assert(binding.ws == "" && binding.server_ws == "" && route.path == "/api/v1/tokens")
+        request = n
+      }
+      _ => ()
+    }
+  }
+  assert(request > 0)
+  assert(device.account_snapshot_at("", "token.list") is None)
+  ignore(device.remote_said(ApiEvent::AccountReply(request + 1000, 200, "{\"tokens\":[]}")))
+  assert(device.account_snapshot_at("", "token.list") is None)
+  assert(device.remote_said(ApiEvent::AccountReply(request, 200, "{\"tokens\":[]}")))
+  assert(device.account_snapshot_at("", "token.list") == Some(42L))
+  device.lock()
+  assert(device.account_snapshot_at("", "token.list") is None)
+}
+
+fn next_account_test_request(device : Sync, store : MockStore) -> Option[(SyncScope, Int, Route)] {
+  for _ in 0..<8 {
+    let mut sent : Option[(SyncScope, Int, Route)] = None
+    for output in device.take_out() {
+      match output {
+        SyncOut::Send(ApiCmd::Scoped(binding, ApiCmd::AccountCall(n, _, route))) =>
+        sent = Some((binding, n, route))
+        SyncOut::Send(ApiCmd::Local(local)) => {
+          for reply in store.handle("account-device", local) { device.store_said(reply) }
+        }
+        _ => ()
+      }
+    }
+    if sent is Some(_) { return sent }
+  }
+  None
+}
+
+test "account invitation remains private until the original owner confirms and joins through the scoped route" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let initial = Sync::new(owner)
+  initial.unlocked = "generation_a"
+  initial.ready = true
+  let invite = "synthetic-invitation"
+  assert(initial.workspace_command(ApiCmd::AcceptInvite(invite)))
+  assert(next_account_test_request(initial, store) is None)
+  let saved = initial.action_items("")
+  let device = Sync::new(owner)
+  device.unlocked = "generation_b"
+  device.online = false
+  device.uuids = ["112233445566778899aabbccddeeff00"]
+  for reply in store.handle("new-session", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, workspaces, records, folders) => device.book(workspaces, records, folders)
+      _ => ()
+    }
+  }
+  assert(next_account_test_request(device, store) is None)
+  let pending = device.action_items("")
+  assert(pending.length() == 1 && pending[0].actions.contains(SyncAction::Confirm))
+  assert(saved.length() == 1 && saved[0].id == pending[0].id)
+  assert(!pending[0].reason.contains(invite))
+  device.online = true
+  device.action("", pending[0].id, SyncAction::Confirm)
+  let (request_scope, request, route) = must(next_account_test_request(device, store))
+  assert(request_scope.owner == owner && request_scope.generation == "generation_b" &&
+    request_scope.ws == "" && request_scope.server_ws == "")
+  assert(route.method == "POST" && route.path == "/api/v1/invites/accept")
+  assert(route.body == "{\"secret\":\{q(invite)}}")
+  let result = "{\"workspace\":{\"id\":\"ws_joined\",\"name\":\"Joined\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}}"
+  assert(device.remote_said(ApiEvent::AccountReply(request, 200, result)))
+  let mut joined = false
+  for _ in 0..<3 {
+    for output in device.take_out() {
+      match output {
+        SyncOut::Event(ApiEvent::Joined(workspace)) => joined = workspace.id == "ws_joined" && workspace.role == "member"
+        SyncOut::Send(ApiCmd::Local(local)) => {
+          for reply in store.handle("account-device", local) { device.store_said(reply) }
+        }
+        _ => ()
+      }
+    }
+  }
+  assert(joined && device.action_items("").length() == 0)
+}
+
+test "account token lost response recovers metadata on the original owner and operation id" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let device = Sync::new(owner)
+  device.unlocked = "generation_a"
+  device.uuids = ["112233445566778899aabbccddeeff00", "221133445566778899aabbccddeeff00"]
+  device.ready = true
+  device.now = 10L
+  assert(device.workspace_command(ApiCmd::CreateToken("Fixture", ["read"])))
+  assert(next_account_test_request(device, store) is None)
+  let pending = device.action_items("")
+  assert(pending.length() == 1 && pending[0].actions[0] is SyncAction::Confirm)
+  device.action("", pending[0].id, SyncAction::Confirm)
+  let (original_scope, lost_request, sent) = must(next_account_test_request(device, store))
+  assert(original_scope.owner == owner && sent.method == "POST" && sent.path == "/api/v1/sync/tokens")
+  let original_operation = match json::parse(sent.body) {
+    Ok(v) => s(v, "operation_id")
+    Err(_) => panic("the original token issuance had no operation JSON")
+  }
+  assert(original_operation != "")
+
+  let other_owner = owner_of("https://kozo.example", "usr_other")
+  let other = Sync::new(other_owner)
+  other.unlocked = "generation_other"
+  for reply in store.handle("other-account", LocalCmd::OpenBook(other_owner)) {
+    match reply {
+      LocalEvent::Book(_, works, rows, folders) => other.book(works, rows, folders)
+      _ => ()
+    }
+  }
+  assert(other.action_items("").length() == 0 && next_account_test_request(other, store) is None)
+
+  let reopened = Sync::new(owner)
+  reopened.after(device)
+  reopened.unlocked = "generation_b"
+  reopened.now = 20L
+  for reply in store.handle("new-session", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, works, rows, folders) => reopened.book(works, rows, folders)
+      _ => ()
+    }
+  }
+  let (new_scope, lookup, query) = must(next_account_test_request(reopened, store))
+  assert(new_scope.owner == owner && new_scope.generation == "generation_b" && lookup != lost_request)
+  assert(query.method == "GET" && query.path == account_token_status_route(original_operation).path)
+  ignore(reopened.remote_said(ApiEvent::AccountReply(lost_request, 200, "{\"secret\":\"old-reply\"}")))
+  assert(reopened.action_items("").length() == 1)
+  assert(reopened.remote_said(ApiEvent::AccountReply(lookup, 504, "{\"code\":\"outcome_unknown\"}")))
+  let (resumed_scope, retry, resent) = must(next_account_test_request(reopened, store))
+  assert(resumed_scope.owner == owner && resumed_scope.generation == "generation_b")
+  assert(resent.method == "POST" && resent.path == sent.path && resent.body == sent.body)
+  assert(reopened.remote_said(ApiEvent::AccountReply(retry, 409, "{\"code\":\"conflict\"}")))
+  reopened.now += pause_ms
+  let (_, later, repeated_query) = must(next_account_test_request(reopened, store))
+  assert(repeated_query.method == "GET" && repeated_query.path == query.path)
+  assert(reopened.remote_said(ApiEvent::AccountReply(later, 200, "{\"token\":{\"id\":\"tok_fixture\",\"revoked\":false}}")))
+  assert(next_account_test_request(reopened, store) is None)
+  assert(reopened.action_items("").length() == 0)
+}
+
+test "account pending record cannot replace a document id or a folder path of the same name" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let ws = "ws_account_fixture"
+  let space = new_replica(ws, ws, "Fixture")
+  space.token = "112233445566778899aabbccddeeff00"
+  space.cursor = Some(SyncCursor::{ epoch: "epoch_fixture", seq: 2L, commit_id: "commit_fixture" })
+  space.revision = 1L
+  let doc = new_entry(1, ws, "paper.md")
+  doc.object_id = "workspace_control"
+  doc.generation = 1
+  doc.published_path = doc.path
+  doc.local_body = "Document remains here."
+  doc.base_body = doc.local_body
+  doc.offline_body_bytes = Some(22L)
+  let folder = new_entry(2, ws, "workspace_control")
+  folder.object_id = "folder_fixture"
+  folder.generation = 1
+  folder.entry_kind = "folder"
+  folder.published_path = folder.path
+  let inventory = OfflineInventory::{ documents: 1L, folders: 1L, assets: 0L, bytes: 22L }
+  space.availability = availability_empty().expect(Some(inventory)).replace(availability_zero(), inventory)
+  ignore(store.handle("seed", LocalCmd::Commit(1, [space.stored_record(owner), doc.stored(owner), folder.stored(owner)], [])))
+
+  let device = Sync::new(owner)
+  device.unlocked = "generation_a"
+  device.online = false
+  for reply in store.handle("account-device", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, works, records, folders) => device.book(works, records, folders)
+      _ => ()
+    }
+  }
+  apply_local_outputs(device, store)
+  assert(device.workspace_command(ApiCmd::RenameWorkspace(ws, "Renamed offline")))
+  assert(device.account_workspace_title(ws, "Fixture") == "Fixture")
+  for _ in 0..<4 { apply_local_outputs(device, store) }
+  assert(device.account_workspace_title(ws, "Fixture") == "Renamed offline")
+  assert(device.find_object(ws, "workspace_control") is Some(_))
+  assert(must(device.find_object(ws, "workspace_control")).entry_kind == "doc")
+  assert(device.find(ws, "workspace_control") is Some(_))
+  assert(must(device.find(ws, "workspace_control")).object_id == "folder_fixture")
+  assert(device.action_items(ws).length() == 1)
+
+  let reopened = Sync::new(owner)
+  reopened.unlocked = "generation_b"
+  reopened.online = false
+  for reply in store.handle("account-device-reopened", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, works, records, folders) => reopened.book(works, records, folders)
+      _ => ()
+    }
+  }
+  apply_local_outputs(reopened, store)
+  assert(reopened.find_object(ws, "workspace_control") is Some(_))
+  let original = must(reopened.find_object(ws, "workspace_control"))
+  assert(original.path == "paper.md" && original.entry_kind == "doc")
+  assert(reopened.find(ws, "workspace_control") is Some(_))
+  assert(must(reopened.find(ws, "workspace_control")).object_id == "folder_fixture")
+  assert(reopened.local_docs(ws).length() == 1)
+  assert(reopened.account_workspace_title(ws, "Fixture") == "Renamed offline")
+  for key in reopened.stable_paths.keys() {
+    match reopened.docs.get(must(reopened.stable_paths.get(key))) {
+      Some(e) => assert(e.entry_kind != "workspace_control")
+      None => ()
+    }
+  }
+  assert(must(store.doc(owner + "/" + doc.key())).body.contains("Document remains here."))
+}
+
+test "account cold start immediately shows an authorized response before its clock arrives" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let device = Sync::new(owner)
+  device.ready = true
+  device.unlocked = "cold-generation"
+  assert(device.now == 0L)
+  assert(device.workspace_command(ApiCmd::ListTokens))
+  let (_, request, _) = must(next_account_test_request(device, store))
+  assert(device.remote_said(ApiEvent::AccountReply(request, 200, "{\"tokens\":[]}")))
+  let mut delivered = false
+  for output in device.take_out() {
+    match output {
+      SyncOut::Event(ApiEvent::Tokens(rows)) => delivered = rows.length() == 0
+      _ => ()
+    }
+  }
+  assert(delivered)
+  assert(device.account_snapshot_at("", "token.list") is None)
+}
+
+test "account maintenance keeps index rebuild pending and never replays cached server health" {
+  let request = must(account_intent(ApiCmd::RebuildIndex("local_workspace")))
+  assert(request.kind == "index.rebuild" && !request.confirm && request.workspace == "local_workspace")
+  let remote = must(account_pending_cmd(request.kind, "ws_remote", request.args))
+  let route = account_request_route(remote, "stable-operation", "")
+  assert(route.method == "POST" && route.path == "/api/v1/workspaces/ws_remote/index/rebuild")
+  assert(route.body == remote.route().body && !route.body.contains("sync"))
+  assert(account_pending_cmd(request.kind, "", request.args) is None)
+  let health = must(account_snapshot(ApiCmd::SystemHealth, 200, "{\"status\":\"ok\",\"version\":\"test\"}", 90L))
+  assert(health.kind == "system.health" && health.at == 90L)
+  assert(health.event("") is None)
+  assert(!health.encode().contains("version"))
+  assert(account_snapshot(ApiCmd::SystemHealth, 503, "{\"status\":\"ok\"}", 100L) is None)
+}
+
+test "account queues index rebuild offline and sends one authorized workspace request on reconnect" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let device = Sync::new(owner)
+  let ws = "ws_index_fixture"
+  let replica = new_replica(ws, ws, "Fixture")
+  replica.token = "fixture_repl"
+  replica.cursor = Some(SyncCursor::{ epoch: "epoch_fixture", seq: 2L, commit_id: "commit_fixture" })
+  replica.revision = 1L
+  replica.availability = availability_empty().expect(Some(availability_zero()))
+  replica.kept_availability = replica.availability
+  replica.stored = true
+  replica.changed = false
+  replica.pull = false
+  device.replicas.set(ws, replica)
+  device.ready = true
+  device.unlocked = "index-generation"
+  device.uuids = ["112233445566778899aabbccddeeff00"]
+  device.online = false
+  assert(device.workspace_command(ApiCmd::RebuildIndex(ws)))
+  assert(next_account_test_request(device, store) is None)
+  let pending = device.action_items(ws)
+  assert(pending.length() == 1 && !(pending[0].actions[0] is SyncAction::Confirm))
+
+  device.online = true
+  let (binding, request, route) = must(next_account_test_request(device, store))
+  assert(binding.owner == owner && binding.generation == "index-generation")
+  assert(binding.ws == ws && binding.server_ws == ws)
+  assert(route.method == "POST" && route.path == "/api/v1/workspaces/ws_index_fixture/index/rebuild")
+  assert(device.remote_said(ApiEvent::AccountReply(request, 200,
+    "{\"docs\":1,\"folders\":0,\"reindexed\":1,\"removed\":0,\"skipped\":0,\"took_ms\":5}")))
+  assert(next_account_test_request(device, store) is None)
+  assert(device.action_items(ws).length() == 0)
+}
+
+test "account recovers an issued action through the original receipt instead of creating a document" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let device = Sync::new(owner)
+  device.unlocked = "recover-generation"
+  device.ready = true
+  device.online = false
+  assert(device.workspace_command(ApiCmd::CreateToken("Recoverable token", ["read"])))
+  let control = must(device.find_object(account_space_id, account_control_id))
+  let original = control.pending[0]
+  original.issued = true
+  original.awaiting_confirmation = false
+  original.operation_id = "original_request"
+  device.preserve_replica_draft(control, "fixture", "", "", "Another window saved a different access action.")
+  arr_remove(control.pending, 0)
+  control.dirty = false
+  device.touch(control)
+  let actions = device.action_items("")
+  assert(actions.length() == 1 && actions[0].reason.contains("Check the original request"))
+  assert(actions[0].local_body == "" && !actions[0].comparison_loaded)
+  assert(actions[0].actions.length() == 1 && actions[0].actions[0] is SyncAction::Retry)
+  device.action("", actions[0].id, SyncAction::KeepCopy)
+  device.action("", actions[0].id, SyncAction::Cancel)
+  assert(device.action_items("").length() == 1)
+  assert(device.local_docs(account_space_id).length() == 0)
+
+  device.action("", actions[0].id, SyncAction::Retry)
+  assert(control.pending.length() == 1)
+  let resumed = control.pending[0]
+  assert(resumed.operation_id == "original_request" && resumed.issued && resumed.number != original.number)
+  assert(device.account_recovery_items("").length() == 0)
+  assert(next_account_test_request(device, store) is None)
+  device.online = true
+  let (_, _, lookup) = must(next_account_test_request(device, store))
+  assert(lookup.method == "GET" && lookup.path == account_token_status_route("original_request").path)
+}
+
+test "account recovery asks for missing invitation input without revealing it" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let device = Sync::new(owner)
+  device.unlocked = "recover-generation"
+  device.ready = true
+  device.online = false
+  let replica = must(device.account_replica(""))
+  let recovered = device.internal_entry(account_space_id, "recovery:account:fixture", account_control_id, "workspace_control")
+  recovered.conflict = true
+  device.queue_intent(replica, recovered, "workspace.invites.accept", "{}", confirm=true)
+  let actions = device.action_items("")
+  assert(actions.length() == 1 && actions[0].reason.contains("saved invitation"))
+  device.action("", actions[0].id, SyncAction::Confirm)
+  assert(recovered.pending.length() == 1)
+  assert(device.find_object(account_space_id, account_control_id) is None)
+  let mut explained = false
+  for out in device.take_out() {
+    match out {
+      SyncOut::Say(text) if text.contains("Enter the original invitation link again") => explained = true
+      _ => ()
+    }
+  }
+  assert(explained)
+  device.action("", actions[0].id, SyncAction::Cancel)
+  assert(device.action_items("").length() == 0)
+}

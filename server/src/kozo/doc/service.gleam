@@ -406,9 +406,11 @@ fn walk(
   depth: Int,
 ) -> Result(#(List(Folder), List(Entry)), DocError) {
   use #(folders, docs) <- result.try(children(storage, dir))
-  case depth + 1 >= max_depth {
-    True -> Ok(#(folders, docs))
-    False ->
+  case depth + 1 >= max_depth, folders {
+    True, [folder, ..] ->
+      Error(Invalid("folders nest too deep below " <> folder.path))
+    True, [] -> Ok(#([], docs))
+    False, _ ->
       list.try_fold(folders, #(folders, docs), fn(acc, folder) {
         use #(fs, ds) <- result.map(walk(storage, folder.path, depth + 1))
         #(list.append(fs, acc.0), list.append(ds, acc.1))
@@ -711,6 +713,21 @@ pub fn create(
 ) -> Result(Doc, DocError) {
   use <- exclusive(ws)
   use folder <- result.try(target_folder(ws, folder))
+  use content <- result.try(created_content(title, body, font, tags))
+  use at <- result.try(free_path(ws, folder, path.slugify(title)))
+  use doc <- result.map(store(ws, at, content))
+  changed(ws, doc, actor)
+  announce(ws, "doc.created", actor)
+  doc
+}
+
+/// Prepare a new document without storage or publication effects.
+pub fn created_content(
+  title: String,
+  body: String,
+  font: Option(Font),
+  tags: List(String),
+) -> Result(String, DocError) {
   use _ <- result.try(check_tags(tags))
   let title = string.trim(title)
   let body = case body, title {
@@ -723,14 +740,10 @@ pub fn create(
       [] -> None
       _ -> Some(tags)
     })
-  let content =
+  Ok(
     markdown.patch_frontmatter(markdown.parse(body), patch)
-    |> markdown.serialize
-  use at <- result.try(free_path(ws, folder, path.slugify(title)))
-  use doc <- result.map(store(ws, at, content))
-  changed(ws, doc, actor)
-  announce(ws, "doc.created", actor)
-  doc
+    |> markdown.serialize,
+  )
 }
 
 /// A new document holding exactly `content` (an import), named after `name`
@@ -835,6 +848,32 @@ fn doc_tag(current_path: String, current_rev: String) -> String {
   }
 }
 
+fn automatic_slug(current_path: String, content: String) -> Option(String) {
+  case markdown.name_of(markdown.parse(content)) {
+    Some(title) -> {
+      let title = string.trim(title)
+      let slug = path.slugify(title)
+      case title != "" && strip_hex8_suffix(path.stem(current_path)) != slug {
+        True -> Some(slug)
+        False -> None
+      }
+    }
+    None -> None
+  }
+}
+
+/// The first automatic rename candidate, with the existing stable suffix.
+pub fn automatic_name(
+  current_path: String,
+  current_rev: String,
+  content: String,
+) -> Option(String) {
+  automatic_slug(current_path, content)
+  |> option.map(fn(slug) {
+    slug <> "-" <> doc_tag(current_path, current_rev) <> ".md"
+  })
+}
+
 fn choose_rename_dest(
   ws: Workspace,
   current_path: String,
@@ -919,75 +958,49 @@ fn replace_or_rename(
   auto_rename: Bool,
   actor: String,
 ) -> Result(Doc, DocError) {
-  case auto_rename {
-    False -> replace(ws, current, content, actor)
-    True -> {
-      let parsed = markdown.parse(content)
-      case markdown.name_of(parsed) {
-        Some(title) -> {
-          let trimmed = string.trim(title)
-          case trimmed == "" {
+  let slug = case auto_rename {
+    True -> automatic_slug(current.path, content)
+    False -> None
+  }
+  case slug {
+    None -> replace(ws, current, content, actor)
+    Some(slug) -> {
+      let bytes = <<content:utf8>>
+      case bit_array.byte_size(bytes) > max_doc_bytes() {
+        True -> Error(too_large())
+        False -> {
+          let folder = path.split(current.path).0
+          use dest <- result.try(choose_rename_dest(
+            ws,
+            current.path,
+            current.rev,
+            folder,
+            slug,
+            bytes,
+          ))
+          case dest == current.path {
             True -> replace(ws, current, content, actor)
             False -> {
-              let slug = path.slugify(trimmed)
-              case strip_hex8_suffix(path.stem(current.path)) == slug {
-                True -> replace(ws, current, content, actor)
-                False -> {
-                  let bytes = <<content:utf8>>
-                  case bit_array.byte_size(bytes) > max_doc_bytes() {
-                    True -> Error(too_large())
-                    False -> {
-                      let folder = path.split(current.path).0
-                      use dest <- result.try(choose_rename_dest(
-                        ws,
-                        current.path,
-                        current.rev,
-                        folder,
-                        slug,
-                        bytes,
-                      ))
-                      case dest == current.path {
-                        True -> replace(ws, current, content, actor)
-                        False -> {
-                          use _ <- result.try(make_folder(
-                            ws,
-                            path.split(dest).0,
-                          ))
-                          use _ <- result.try(
-                            io(ws.storage.write_atomic(dest, bytes)),
-                          )
-                          use stat <- result.try(io(ws.storage.stat(dest)))
-                          use doc <- result.try(doc_of(
-                            dest,
-                            bytes,
-                            stat.mtime_ms,
-                          ))
-                          use _ <- result.try(
-                            follow(ws, [#(current.path, dest)]),
-                          )
-                          // Never delete `dest` on a source-delete error: deterministic
-                          // `<slug>-<8hex>.md` makes retries idempotent on the same path.
-                          case ws.storage.delete(current.path) {
-                            Ok(_) ->
-                              Ok(finish_rename(ws, current.path, doc, actor))
-                            Error(port.NotFound) -> Error(NotFound)
-                            Error(del_err) ->
-                              case ws.storage.stat(current.path) {
-                                Error(port.NotFound) ->
-                                  Ok(finish_rename(ws, current.path, doc, actor))
-                                _ -> Error(Storage(del_err))
-                              }
-                          }
-                        }
-                      }
-                    }
+              use _ <- result.try(make_folder(ws, path.split(dest).0))
+              use _ <- result.try(io(ws.storage.write_atomic(dest, bytes)))
+              use stat <- result.try(io(ws.storage.stat(dest)))
+              use doc <- result.try(doc_of(dest, bytes, stat.mtime_ms))
+              use _ <- result.try(follow(ws, [#(current.path, dest)]))
+              // Never delete `dest` on a source-delete error: deterministic
+              // `<slug>-<8hex>.md` makes retries idempotent on the same path.
+              case ws.storage.delete(current.path) {
+                Ok(_) -> Ok(finish_rename(ws, current.path, doc, actor))
+                Error(port.NotFound) -> Error(NotFound)
+                Error(del_err) ->
+                  case ws.storage.stat(current.path) {
+                    Error(port.NotFound) ->
+                      Ok(finish_rename(ws, current.path, doc, actor))
+                    _ -> Error(Storage(del_err))
                   }
-                }
               }
             }
           }
         }
-        None -> replace(ws, current, content, actor)
       }
     }
   }
@@ -1064,14 +1077,23 @@ pub fn update_meta(
   actor actor: String,
 ) -> Result(Doc, DocError) {
   use <- exclusive(ws)
-  use _ <- result.try(check_tags(option.unwrap(tags, [])))
   use at <- result.try(checked(at))
   use current <- result.try(read(ws, at))
-  let content =
-    markdown.parse(current.content)
-    |> markdown.patch_frontmatter(Patch(title:, font:, tags:))
-    |> markdown.serialize
+  use content <- result.try(patched_content(current.content, title, font, tags))
   replace(ws, current, content, actor)
+}
+
+/// Change frontmatter without altering untouched blocks.
+pub fn patched_content(
+  content: String,
+  title: Option(String),
+  font: Option(Font),
+  tags: Option(List(String)),
+) -> Result(String, DocError) {
+  use _ <- result.map(check_tags(option.unwrap(tags, [])))
+  markdown.parse(content)
+  |> markdown.patch_frontmatter(Patch(title:, font:, tags:))
+  |> markdown.serialize
 }
 
 pub type Moved {

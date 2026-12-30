@@ -1,3 +1,5 @@
+import "json"
+
 ///| The device's store in memory, as kozo.js (IndexedDB) and the Android app (files) keep it: what tests and shots run
 ///| over. Its records outlive the app over it, so a test starts the app again on them; `page` tells the pages of one
 ///| browser apart.
@@ -14,6 +16,7 @@ pub struct MockStore {
   sessions : Map[String, String]
   ///| The last `seq` given: one count for the whole store, so a key let go of and made again never counts back.
   mut seq : Int
+  mut uuid : Int
   ///| Nothing can be kept (a private window, a full disk).
   pub mut broken : Bool
   ///| What the other pages are told of commits (kozo.js's BroadcastChannel): the page that wrote, and what. A test
@@ -22,7 +25,7 @@ pub struct MockStore {
 }
 
 pub fn MockStore::new() -> MockStore {
-  MockStore::{ docs: Map::new(), folders: Map::new(), sessions: Map::new(), seq: 0, broken: false, told: [] }
+  MockStore::{ docs: Map::new(), folders: Map::new(), sessions: Map::new(), seq: 0, uuid: 0, broken: false, told: [] }
 }
 
 ///| A record as kept, by key.
@@ -39,17 +42,50 @@ pub fn MockStore::keys(self : MockStore) -> Array[String] {
   keys
 }
 
+fn MockStore::uuid_reply(self : MockStore, args : String) -> String {
+  let v = match json::parse("{" + args.slice(1, args.length()) + "}") {
+    Ok(v) => v
+    Err(_) => return "{\"ok\":false}"
+  }
+  let count = n(v, "count")
+  if count < 1 || count > 1024 { return "{\"ok\":false}" }
+  let ids : Array[String] = []
+  let zeros = "000000000000"
+  for _ in 0..<count {
+    self.uuid += 1
+    let suffix = self.uuid.to_string()
+    ids.push("00000000-0000-4000-8000-" + zeros.slice(0, zeros.length() - suffix.length()) + suffix)
+  }
+  "{\"ok\":true,\"ids\":" + str_array(ids) + "}"
+}
+
 pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Array[LocalEvent] {
+  match cmd {
+    LocalCmd::Guarded(_, inner) => return self.handle(page, inner)
+    LocalCmd::Host(k, op, args) => {
+      let response = match op {
+        "unlock" => "{\"ok\":true,\"generation\":\"mock-generation\"}"
+        "lock" => "{\"ok\":true}"
+        "uuid" => self.uuid_reply(args)
+        _ => ""
+      }
+      return match json::parse(response) { Ok(v) => [LocalEvent::HostReply(k, op, v)]; Err(_) => [] }
+    }
+    _ => ()
+  }
   if self.broken {
     return match cmd {
       LocalCmd::LoadSession(k) => [LocalEvent::Session(k, "")]
       LocalCmd::OpenBook(owner) => [LocalEvent::Book(owner, false, [], [])]
       LocalCmd::GetDoc(k) => [LocalEvent::Doc(k, None)]
-      LocalCmd::Commit(k, _, _) => [LocalEvent::NotKept(k, "QuotaExceededError")]
+      LocalCmd::GetAt(k, seq) => [LocalEvent::At(k, seq, None)]
+      LocalCmd::ReadWorkspace(owner, ws) => [LocalEvent::WorkspaceBook(owner, ws, false, [])]
+      LocalCmd::Commit(k, _, _) | LocalCmd::CommitArchive(k, _, _, _, _, _) => [LocalEvent::NotKept(k, "QuotaExceededError")]
       _ => []
     }
   }
   match cmd {
+    LocalCmd::Guarded(_, _) | LocalCmd::Host(_, _, _) => []
     LocalCmd::LoadSession(k) => [LocalEvent::Session(k, self.sessions.get(k).unwrap_or(""))]
     LocalCmd::KeepSession(k, v) => {
       self.sessions.set(k, v)
@@ -66,7 +102,8 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
           Some(r) =>
           if k.starts_with(owner + "/") {
             let d = r.doc
-            docs.push(if d.dirty { d } else { StoredDoc::{ key: d.key, seq: d.seq, dirty: false, updated: d.updated, head: d.head, body: "" } })
+            let space = reserved_record(owner, d.key) is Some((_, "space"))
+            docs.push(if space || d.dirty { d } else { StoredDoc::{ key: d.key, seq: d.seq, dirty: false, updated: d.updated, head: d.head, body: "" } })
           }
           None => ()
         }
@@ -80,6 +117,18 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
       [LocalEvent::Book(owner, true, docs, folders)]
     }
     LocalCmd::GetDoc(k) => [LocalEvent::Doc(k, self.doc(k))]
+    LocalCmd::GetAt(key, seq) =>
+    [LocalEvent::At(key, seq, match self.doc(key) { Some(r) if r.seq == seq => Some(r); _ => None })]
+    LocalCmd::ReadWorkspace(owner, ws) => {
+      let rows : Array[StoredDoc] = []
+      for key in self.keys() {
+        match (reserved_record(owner, key), self.doc(key)) {
+          (Some((work, _)), Some(record)) if work == ws => rows.push(record)
+          _ => ()
+        }
+      }
+      [LocalEvent::WorkspaceBook(owner, ws, true, rows)]
+    }
     LocalCmd::ForgetClean(owner) => {
       for k in self.keys() {
         match self.docs.get(k) {
@@ -94,6 +143,7 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
       }
       []
     }
+    LocalCmd::CommitArchive(k, _, _, _, _, _) => [LocalEvent::NotKept(k, "Archive manifest is not staged")]
     LocalCmd::Commit(n, puts, dels) => {
       // Unsent words another page wrote since are never written over.
       let clash : Array[StoredDoc] = []

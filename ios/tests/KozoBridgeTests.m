@@ -17,6 +17,9 @@
 #import "KozoEvents.h"
 #import "KozoJson.h"
 #import "KozoLocalStore.h"
+#import "KozoReplica.h"
+#import "KozoReplicaArchive.h"
+#include <sqlite3.h>
 #import "KozoMediaProxy.h"
 #import "KozoServerUrl.h"
 
@@ -510,23 +513,6 @@ static NSString *file_of(NSString *root, NSString *owner, NSString *key) {
       stringByAppendingPathComponent:[KozoLocalStore name:key]];
 }
 
-/// A store whose writes are watched, or fail (the disk full) the given number of times.
-@interface KZStore : KozoLocalStore
-@property(nonatomic) int failing;
-@property(nonatomic, copy) void (^before)(NSString *path);
-@end
-@implementation KZStore
-- (BOOL)write:(NSString *)path data:(NSData *)data error:(NSError **)error {
-  if (self.before) self.before(path);
-  if (self.failing > 0) {
-    self.failing--;
-    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOSPC userInfo:@{NSLocalizedDescriptionKey : @"No space left on device"}];
-    return NO;
-  }
-  return [super write:path data:data error:error];
-}
-@end
-
 static NSData *fetch(NSString *url, NSDictionary *headers, NSString *method, NSHTTPURLResponse **res) {
   NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:url]];
   r.HTTPMethod = method ?: @"GET";
@@ -586,59 +572,57 @@ static void stores(void) {
     CHECK(docs_of(s, MIRA).count == 1, @"hers untouched");
   });
 
-  test(@"store: the app ended while writing: a half file beside is let go of, the one in place is whole", ^{
-    NSString *f = file_of(root, LIN, key), *tmp = [f stringByAppendingString:@".tmp"];
-    NSData *whole = [NSData dataWithContentsOfFile:f];
-    for (NSNumber *cut in @[ @0, @1, @40, @(whole.length / 2), @(whole.length - 1) ]) {
-      [[whole subdataWithRange:NSMakeRange(0, cut.unsignedIntegerValue)] writeToFile:tmp atomically:NO];
-      KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:root];
-      CHECK(docs_of(s, LIN).count == 1 && [body_of_doc(s, key) isEqualToString:[words stringByAppendingString:@"2"]] &&
-                ![NSFileManager.defaultManager fileExistsAtPath:tmp],
-            @"cut at %@", cut);
+  test(@"store: v1 migration takes complete newer drafts and retains every source byte", ^{
+    NSString *r2 = [root stringByAppendingPathComponent:@"migrate"];
+    NSString *f = file_of(r2, LIN, key), *tmp = [f stringByAppendingString:@".tmp"];
+    [NSFileManager.defaultManager createDirectoryAtPath:f.stringByDeletingLastPathComponent
+                           withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *head = @"{\"pending_create\":true,\"base_rev\":\"before\"}";
+    NSString *body = KozoJsonString(@{@"local_body" : @"周末😀\r\n", @"base_body" : words, @"sent" : @[words, @"newest"]});
+    NSDictionary *metadata = @{@"key" : key, @"seq" : @20, @"updated" : @5, @"dirty" : @YES, @"head" : head};
+    NSString *old = [NSString stringWithFormat:@"%@\n%@\n", KozoJsonString(metadata), KozoJsonString(words)];
+    NSMutableDictionary *newer = [metadata mutableCopy];
+    newer[@"seq"] = @21;
+    NSString *latest = [NSString stringWithFormat:@"%@\n%@\n", KozoJsonString(newer), KozoJsonString(body)];
+    [old writeToFile:f atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    [latest writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    NSString *partial = [file_of(r2, LIN, [LIN stringByAppendingString:@"/ws_1/partial.md"]) stringByAppendingString:@".tmp"];
+    [@"partial" writeToFile:partial atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    @autoreleasepool {
+      KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:r2];
+      id saved = docs_of(s, LIN).firstObject;
+      CHECK([KozoStr(saved, @"body") isEqualToString:body] && [KozoStr(saved, @"head") isEqualToString:head] &&
+            KozoNum(saved, @"seq", 0) == 21, @"v1 metadata and texts");
+      CHECK(KozoBool(commit(s, doc(key, 21, YES, @"changed in SQLite"), @""), @"ok"), @"post-migration edit");
     }
+    KozoLocalStore *reopened = [[KozoLocalStore alloc] initWithRoot:r2];
+    CHECK([body_of_doc(reopened, key) isEqualToString:@"changed in SQLite"], @"migration ran once");
+    CHECK([[NSString stringWithContentsOfFile:f encoding:NSUTF8StringEncoding error:NULL] isEqualToString:old] &&
+          [[NSString stringWithContentsOfFile:tmp encoding:NSUTF8StringEncoding error:NULL] isEqualToString:latest] &&
+          [[NSString stringWithContentsOfFile:partial encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"partial"],
+          @"legacy sources remained unchanged");
   });
 
-  test(@"store: ended after writing, before the move: the newer words are taken", ^{
+  test(@"store: real SQLite rollback and tombstones prevent partial rename and stale resurrection", ^{
     KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:root];
-    NSString *f = file_of(root, LIN, key), *tmp = [f stringByAppendingString:@".tmp"];
-    NSData *old = [NSData dataWithContentsOfFile:f];
-    commit(s, doc(key, 3, YES, @"newest"), @"");
-    rename(f.fileSystemRepresentation, tmp.fileSystemRepresentation);
-    [old writeToFile:f atomically:NO];
-    CHECK([body_of_doc([[KozoLocalStore alloc] initWithRoot:root], key) isEqualToString:[words stringByAppendingString:@"2"]], @"as if ended there");
-    KozoLocalStore *t = [[KozoLocalStore alloc] initWithRoot:root];
-    CHECK([KozoJsonString(docs_of(t, LIN)) containsString:@"newest"] && ![NSFileManager.defaultManager fileExistsAtPath:tmp], @"taken");
-    // An older one beside never replaces it.
-    [old writeToFile:tmp atomically:NO];
-    KozoLocalStore *u = [[KozoLocalStore alloc] initWithRoot:root];
-    docs_of(u, LIN);
-    CHECK([body_of_doc(u, key) isEqualToString:@"newest"] && ![NSFileManager.defaultManager fileExistsAtPath:tmp], @"not gone back");
-  });
-
-  test(@"store: a rename writes the new before it lets go of the old", ^{
-    KZStore *s = [[KZStore alloc] initWithRoot:root];
-    s.before = ^(NSString *path) {
-      CHECK([NSFileManager.defaultManager fileExistsAtPath:file_of(root, LIN, key)], @"the old one is still there");
-    };
-    docs_of(s, LIN);
-    id r = commit(s, doc([LIN stringByAppendingString:@"/ws_1/b.md"], 0, YES, @"newest"),
-                  KozoJsonString(@{@"key" : key, @"to" : [LIN stringByAppendingString:@"/ws_1/b.md"], @"seq" : @4}));
-    CHECK(KozoBool(r, @"ok") && !body_of_doc(s, key) && [body_of_doc(s, [LIN stringByAppendingString:@"/ws_1/b.md"]) isEqualToString:@"newest"], @"%@", r);
-  });
-
-  test(@"store: no room: what the server has goes first; none at all is said, what is there stays", ^{
-    KZStore *s = [[KZStore alloc] initWithRoot:root];
-    s.failing = 1;
     NSString *b = [LIN stringByAppendingString:@"/ws_1/b.md"];
-    id stale = commit(s, doc(b, 1, YES, @"older"), @"");
-    CHECK(!KozoBool(stale, @"ok") && [KozoJsonString(stale) containsString:@"newest"], @"made on an older one: refused, with what is there");
-    long long seq = KozoNum(docs_of(s, LIN)[0], @"seq", 0);
-    CHECK(KozoBool(commit(s, doc(b, seq, YES, @"more"), @""), @"ok"), @"kept at the second try");
-    CHECK(docs_of(s, MIRA).count == 0 && [body_of_doc(s, b) isEqualToString:@"more"], @"a clean one made room");
-    s.failing = 2;
-    id r = commit(s, doc(b, 0, YES, @"lost?"), @"");
-    CHECK(!KozoBool(r, @"ok") && [KozoStr(r, @"error") containsString:@"No space"], @"%@", r);
-    CHECK([body_of_doc(s, b) isEqualToString:@"more"], @"as it was: %@", body_of_doc(s, b));
+    long long seq = KozoNum(docs_of(s, LIN).firstObject, @"seq", 0);
+    NSString *del = KozoJsonString(@{@"key" : key, @"to" : b, @"seq" : @(seq)});
+    NSString *path = [root stringByAppendingPathComponent:@"copy.sqlite3"];
+    sqlite3 *db = NULL;
+    CHECK(sqlite3_open(path.fileSystemRepresentation, &db) == SQLITE_OK, @"open test connection");
+    CHECK(sqlite3_exec(db, "CREATE TRIGGER stop_rename BEFORE INSERT ON docs WHEN NEW.deleted=1 BEGIN SELECT RAISE(ABORT,'stop rename'); END", NULL, NULL, NULL) == SQLITE_OK,
+          @"install SQLite failure");
+    id failed = commit(s, doc(b, 0, YES, @"newest"), del);
+    CHECK(!KozoBool(failed, @"ok") && [KozoStr(failed, @"detail") containsString:@"stop rename"] &&
+          body_of_doc(s, key) && !body_of_doc(s, b), @"transaction rolled back");
+    CHECK(sqlite3_exec(db, "DROP TRIGGER stop_rename", NULL, NULL, NULL) == SQLITE_OK, @"remove failure");
+    sqlite3_close(db);
+    CHECK(KozoBool(commit(s, doc(b, 0, YES, @"newest"), del), @"ok") &&
+          !body_of_doc(s, key) && [body_of_doc(s, b) isEqualToString:@"newest"], @"rename committed");
+    id stale = commit(s, doc(key, 0, YES, @"stale"), @"");
+    id tomb = KozoList(stale, @"clash").firstObject;
+    CHECK(!KozoBool(stale, @"ok") && KozoNum(tomb, @"seq", 0) > seq && !body_of_doc(s, key), @"tombstone stops stale write");
   });
 
   test(@"store: no folder to write in, a question that is none: answered, never thrown", ^{
@@ -658,21 +642,30 @@ static void stores(void) {
           @"nothing written where the app runs");
   });
 
-  test(@"store: past CLEAN_MOST (500) the oldest clean ones go as the person's documents are opened", ^{
-    NSString *r2 = [root stringByAppendingPathComponent:@"trim"];
-    KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:r2];
-    NSMutableArray *puts = [NSMutableArray new];
-    for (int i = 0; i < 505; i++) {
-      [puts addObject:KozoJsonString(@{@"key" : [NSString stringWithFormat:@"%@/ws_1/n%d.md", LIN, i], @"seq" : @0, @"dirty" : @NO, @"updated" : @(i), @"head" : @"", @"body" : @"x"})];
+  test(@"store: restart preserves 10,000 clean bodies and a large Unicode draft", ^{
+    NSString *r2 = [root stringByAppendingPathComponent:@"replica"];
+    NSString *draftKey = [LIN stringByAppendingString:@"/ws_1/draft.md"];
+    NSString *large = [@"" stringByPaddingToLength:1000000 withString:@"原文😀\r\n" startingAtIndex:0];
+    @autoreleasepool {
+      KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:r2];
+      for (int base = 0; base < 10000; base += 500) {
+        NSMutableArray *puts = [NSMutableArray new];
+        for (int i = base; i < base + 500; i++) {
+          [puts addObject:doc([NSString stringWithFormat:@"%@/ws_1/n%05d.md", LIN, i], 0, NO, words)];
+        }
+        CHECK(KozoBool(commit(s, [puts componentsJoinedByString:@","], @""), @"ok"), @"kept page %d", base);
+      }
+      CHECK(KozoBool(commit(s, doc(draftKey, 0, YES, large), @""), @"ok"), @"saved multi-MB draft");
     }
-    [puts addObject:doc([LIN stringByAppendingString:@"/ws_1/unsent.md"], 0, YES, @"mine")];
-    CHECK(KozoBool(commit(s, [puts componentsJoinedByString:@","], @""), @"ok"), @"kept");
-    CHECK(docs_of(s, LIN).count == 506, @"all listed the first time");
-    NSArray *after = docs_of([[KozoLocalStore alloc] initWithRoot:r2], LIN);
-    CHECK(after.count == 501, @"%lu", (unsigned long)after.count);
-    CHECK(![KozoJsonString(after) containsString:@"/ws_1/n4.md"] && [KozoJsonString(after) containsString:@"/ws_1/n5.md"] &&
-              [KozoJsonString(after) containsString:@"unsent.md"],
-          @"the oldest went, the unsent stayed");
+    KozoLocalStore *reopened = [[KozoLocalStore alloc] initWithRoot:r2];
+    NSArray *all = docs_of(reopened, LIN);
+    CHECK(all.count == 10001, @"%lu", (unsigned long)all.count);
+    for (id row in all) {
+      if (KozoBool(row, @"dirty")) continue;
+      NSString *k = KozoStr(row, @"key");
+      CHECK(!KozoStr(row, @"body").length && [body_of_doc(reopened, k) isEqualToString:words], @"original bytes %@", k);
+    }
+    CHECK([body_of_doc(reopened, draftKey) isEqualToString:large], @"draft bytes after restart");
   });
 
   test(@"core: the store on its own thread, in order, with no server at all; the network said", ^{
@@ -682,9 +675,9 @@ static void stores(void) {
     for (int i = 1; i <= 20; i++) {
       [core tell:@"kozo.store"
              arg:[NSString stringWithFormat:@"{\"id\":%d,\"op\":\"commit\",\"put\":[%@],\"del\":[]}", i,
-                                            doc([LIN stringByAppendingString:@"/ws_1/fast.md"], 0, YES, [NSString stringWithFormat:@"v%d", i])]];
+                                            doc([NSString stringWithFormat:@"%@/ws_1/fast%d.md", LIN, i], 0, YES, [NSString stringWithFormat:@"v%d", i])]];
     }
-    [core tell:@"kozo.store" arg:KozoJsonString(@{@"id" : @21, @"op" : @"get", @"key" : [LIN stringByAppendingString:@"/ws_1/fast.md"]})];
+    [core tell:@"kozo.store" arg:KozoJsonString(@{@"id" : @21, @"op" : @"get", @"key" : [LIN stringByAppendingString:@"/ws_1/fast20.md"]})];
     CHECK([await_answer(core, @"\"store\":21") containsString:@"\"body\":\"v20\""], @"the last one");
     [core host:@"offline"];
     CHECK([await_answer(core, @"offline") containsString:@"\"host\":\"offline\""], @"said");
@@ -696,6 +689,269 @@ static void stores(void) {
   });
 
   [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+}
+
+static void full_disk(void) {
+  NSString *volume = NSProcessInfo.processInfo.environment[@"KOZO_TEST_FULL_DISK"];
+  if (!volume.length) return;
+  test(@"store: SQLite FULL on an isolated small filesystem rolls back and preserves the current draft", ^{
+    NSString *root = [volume stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSString *first = [LIN stringByAppendingString:@"/ws_1/existing.md"];
+    KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+    CHECK(KozoBool(commit(store, doc(first, 0, YES, @"原稿😀"), @""), @"ok"), @"initial commit");
+    NSString *fill = [root stringByAppendingPathComponent:@"fill"];
+    CHECK([NSFileManager.defaultManager createFileAtPath:fill contents:nil attributes:nil], @"fill file");
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:fill];
+    @try {
+      NSData *blank = [NSMutableData dataWithLength:64 * 1024];
+      NSError *e = nil;
+      while ([fh writeData:blank error:&e]) {}
+      CHECK(e != nil, @"filesystem exhausted");
+      NSString *newKey = [LIN stringByAppendingString:@"/ws_1/new.md"];
+      NSString *large = [@"" stringByPaddingToLength:120000 withString:@"新稿😀" startingAtIndex:0];
+      id failed = commit(store, [NSString stringWithFormat:@"%@,%@", doc(first, 1, YES, @"change"), doc(newKey, 0, YES, large)], @"");
+      CHECK(!KozoBool(failed, @"ok") && [KozoStr(failed, @"error") isEqualToString:@"quota"], @"real quota %@", failed);
+      [fh closeFile];
+      fh = nil;
+      [NSFileManager.defaultManager removeItemAtPath:fill error:NULL];
+      CHECK([body_of_doc(store, first) isEqualToString:@"原稿😀"] && !body_of_doc(store, newKey), @"all rolled back");
+    } @finally {
+      [fh closeFile];
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+    }
+  });
+}
+
+static void replica_files(void) {
+  test(@"replica: streamed original, offline Range, ZIP round trip, and owner generations", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    @try {
+      KZPlatform *p = [KZPlatform new];
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:@"https://kozo.example" token:@"" cookies:@""];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSDictionary *unlocked = KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]);
+      NSString *generation = KozoStr(unlocked, @"generation");
+      CHECK(generation.length > 0, @"verified account unlocked");
+      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithClient:core.client workspace:^NSString * { return @""; } error:NULL];
+      [proxy setReplica:replica];
+      replica.mediaRoot = proxy.root;
+      NSMutableDictionary *request = [@{@"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation} mutableCopy];
+      id event = KozoJsonParse([replica picked:request kind:@"asset" name:@"test.mp4" type:@"video/mp4" source:[KZSource generated:48 << 20]]);
+      request[@"op"] = @"asset_stage";
+      request[@"source"] = KozoStr(KozoJsonParse(KozoStr(event, @"value")), @"source");
+      NSDictionary *asset = KozoJsonParse([replica answer:request store:store])[@"asset"];
+      CHECK(KozoNum(asset, @"size", -1) == (48 << 20), @"original copied");
+      request[@"op"] = @"asset_open";
+      request[@"hash"] = asset[@"hash"];
+      request[@"ext"] = @"mp4";
+      NSString *url = KozoStr(KozoJsonParse([replica answer:request store:store]), @"url");
+      NSHTTPURLResponse *response = nil;
+      NSData *range = fetch(url, @{@"Range" : @"bytes=2-5"}, @"GET", &response);
+      CHECK(response.statusCode == 206 && [KozoText(range) isEqualToString:@"kkkk"], @"offline 206");
+      fetch(url, @{@"Range" : @"bytes=99999999-"}, @"GET", &response);
+      CHECK(response.statusCode == 416, @"offline 416");
+
+      const uint8_t nestedBytes[] = {0x50, 0x4b, 0, 0x80, 0xff, 0x0a};
+      KZSource *nested = [KZSource new];
+      nested.data = [NSData dataWithBytes:nestedBytes length:sizeof nestedBytes];
+      nested.n = (long long)nested.data.length;
+      id nestedPick = KozoJsonParse([replica picked:request kind:@"asset" name:@"original.zip" type:@"application/zip" source:nested]);
+      request[@"op"] = @"asset_stage";
+      request[@"source"] = KozoStr(KozoJsonParse(KozoStr(nestedPick, @"value")), @"source");
+      NSDictionary *nestedAsset = KozoJsonParse([replica answer:request store:store])[@"asset"];
+      CHECK(KozoNum(nestedAsset, @"size", -1) == sizeof nestedBytes, @"original ZIP bytes staged through the file stream");
+
+      request[@"op"] = @"zip_begin";
+      request[@"name"] = @"Kozo.zip";
+      request[@"backup"] = @YES;
+      request[@"manifest"] = KozoStr(KozoJsonParse([replica answer:request store:store]), @"manifest");
+      request[@"op"] = @"zip_add";
+      request[@"part"] = @0;
+      NSString *largeBody = [@"" stringByPaddingToLength:480000 withString:@"原😀" startingAtIndex:0];
+      request[@"entries"] = @[@{@"path" : @"notes/A.markdown", @"text" : @"\uFEFF# 原稿😀\r\n"},
+                               @{@"path" : @"notes/B.md", @"text" : @"中文"},
+                               @{@"path" : @"assets/test.mp4", @"asset" : asset},
+                               @{@"path" : @"notes/Large.md", @"text" : largeBody},
+                               @{@"path" : @"empty", @"kind" : @"folder"},
+                               @{@"path" : @"kozo-backup/manifest.json", @"text" : @"{\"format\":\"kozo-local-backup\",\"version\":1}"},
+                               @{@"path" : [NSString stringWithFormat:@"kozo-backup/originals/%@.zip", nestedAsset[@"hash"]],
+                                 @"asset" : nestedAsset}];
+      id added = KozoJsonParse([replica answer:request store:store]);
+      id replayed = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoBool(added, @"ok") && KozoBool(replayed, @"ok"), @"part retry %@, %@", added, replayed);
+      request[@"op"] = @"zip_save";
+      request[@"parts"] = @1;
+      NSDictionary *output = [replica prepareExport:request];
+      KZSource *source = [KZSource new];
+      source.data = [NSData dataWithContentsOfFile:output[@"path"] options:NSDataReadingMappedIfSafe error:NULL];
+      source.n = (long long)source.data.length;
+      id zipEvent = KozoJsonParse([replica picked:request kind:@"zip" name:@"Kozo.zip" type:@"application/zip" source:source]);
+      request[@"op"] = @"zip_stage";
+      request[@"source"] = KozoStr(KozoJsonParse(KozoStr(zipEvent, @"value")), @"source");
+      CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"backup_restore_required"],
+            @"ordinary import refuses the private backup");
+      request[@"restore"] = @YES;
+      zipEvent = KozoJsonParse([replica picked:request kind:@"zip" name:@"Kozo.zip" type:@"application/zip" source:source]);
+      request[@"source"] = KozoStr(KozoJsonParse(KozoStr(zipEvent, @"value")), @"source");
+      id imported = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoNum(imported, @"remaining", -1) == 8, @"manifest %@", imported);
+      request[@"manifest"] = KozoStr(imported, @"manifest");
+      request[@"op"] = @"zip_page";
+      request[@"op_id"] = @"op_archive_01";
+      request[@"metadata"] = @YES;
+      id page = KozoJsonParse([replica answer:request store:store]);
+      id item = KozoList(page, @"items").firstObject;
+      CHECK(!item[@"content"] && [item[@"target_path"] isEqual:@"notes/A.md"] &&
+            [item[@"object_id"] isEqual:@"obj_27f7ccf942f6b4c49cb16c073030c41c9453f81e4292dac883daa6deb2c22b07"] &&
+            KozoList(item, @"parents").count == 1, @"archive identity and cold metadata %@", item);
+      request[@"metadata"] = @NO;
+      page = KozoJsonParse([replica answer:request store:store]);
+      NSString *body = KozoStr(KozoList(page, @"items").firstObject, @"content");
+      CHECK([body isEqualToString:@"\uFEFF# 原稿😀\r\n"], @"original BOM and CRLF");
+      CHECK([KozoStr(page, @"next") isEqual:@"1"], @"legacy singleton");
+      request[@"limit"] = @3;
+      request[@"max_bytes"] = @1;
+      request[@"metadata"] = @YES;
+      page = KozoJsonParse([replica answer:request store:store]);
+      NSArray *rows = KozoList(page, @"items");
+      NSArray *parents = KozoList(rows.firstObject, @"parents");
+      CHECK(rows.count == 3 && [KozoStr(page, @"next") isEqual:@"3"] &&
+            !rows[0][@"content"] && !rows[1][@"content"] && parents.count == 1 &&
+            [parents isEqual:rows[1][@"parents"]] && [parents[0][@"path"] isEqual:@"notes"] &&
+            [rows[2][@"kind"] isEqual:@"asset"], @"metadata batches stable siblings and streamed asset metadata by count");
+      request[@"metadata"] = @NO;
+      request[@"limit"] = @64;
+      request[@"max_bytes"] = @([body lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+      page = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoList(page, @"items").count == 1 && [KozoStr(page, @"next") isEqual:@"1"],
+            @"UTF-8 byte budget stops before next text");
+      request[@"after"] = @"1";
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      CHECK(rows.count == 2 && [KozoStr(page, @"next") isEqual:@"3"] &&
+            [rows[0][@"content"] isEqual:@"中文"] && [rows[1][@"kind"] isEqual:@"asset"],
+            @"asset adds no text bytes");
+
+      request[@"after"] = @"3";
+      request[@"max_bytes"] = @(1 << 20);
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      CHECK(rows.count == 1 && [KozoStr(page, @"next") isEqual:@"4"] && [rows[0][@"content"] isEqual:largeBody],
+            @"over-budget text occupies a page alone");
+      request[@"after"] = @"4";
+      request[@"metadata"] = @YES;
+      request[@"max_bytes"] = @1;
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      BOOL backup = rows.count == 1 && [KozoStr(page, @"next") isEqual:@"5"] &&
+          [KozoStr(rows[0], @"content") containsString:@"kozo-local-backup"];
+      request[@"after"] = @"5";
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      BOOL privateZIP = rows.count == 3 && !KozoStr(page, @"next").length && [rows[0][@"kind"] isEqual:@"original"] &&
+          [rows[0][@"asset"][@"hash"] isEqual:nestedAsset[@"hash"]] &&
+          [rows[0][@"asset"][@"size"] isEqual:nestedAsset[@"size"]] && !rows[0][@"content"] &&
+          [rows[1][@"path"] isEqual:@"empty"] && [rows[2][@"object_id"] isEqual:parents[0][@"object_id"]];
+      request[@"after"] = @"8";
+      page = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoList(page, @"items").count == 0 && !KozoStr(page, @"next").length, @"terminal cursor returns an empty page");
+      [request removeObjectForKey:@"after"];
+      [request removeObjectForKey:@"limit"];
+      page = KozoJsonParse([replica answer:request store:store]);
+      CHECK([KozoStr(page, @"next") isEqual:@"1"], @"one missing bound preserves legacy paging");
+      request[@"limit"] = @3.5;
+      CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"invalid_archive_page"],
+            @"fractional limit rejected");
+      request[@"limit"] = @64;
+      request[@"max_bytes"] = @0;
+      CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"invalid_archive_page"],
+            @"zero byte budget rejected");
+      NSString *stagedPath = [root stringByAppendingPathComponent:[NSString stringWithFormat:@"originals/%@/%@/%@.md",
+          [KozoLocalStore name:LIN], [KozoLocalStore name:@"ws_1"], [KozoLocalStore name:@"中文"]]];
+      NSData *stagedBytes = [NSData dataWithContentsOfFile:stagedPath];
+      NSData *substitution = [@"文中" dataUsingEncoding:NSUTF8StringEncoding];
+      CHECK(stagedBytes.length == substitution.length && ![stagedBytes isEqual:substitution],
+            @"replacement has the same UTF-8 length");
+      request[@"metadata"] = @NO;
+      request[@"limit"] = @3;
+      request[@"max_bytes"] = @1024;
+      @try {
+        CHECK([substitution writeToFile:stagedPath atomically:YES], @"replace the staged second entry");
+        id damaged = KozoJsonParse([replica answer:request store:store]);
+        CHECK(!KozoBool(damaged, @"ok") && [KozoStr(damaged, @"error") isEqual:@"hash_mismatch"] && !damaged[@"items"],
+              @"same-length replacement must reject the entire page");
+      } @finally {
+        [stagedBytes writeToFile:stagedPath atomically:YES];
+      }
+      id verified = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoList(verified, @"items").count == 3 &&
+            [KozoStr(KozoList(verified, @"items").firstObject, @"content") isEqual:body], @"retry returns the verified page");
+
+      request[@"op"] = @"asset_send";
+      request[@"sha256"] = nestedAsset[@"hash"];
+      request[@"ext"] = @"zip";
+      CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"private_archive"],
+            @"restored private archive cannot be uploaded");
+      CHECK(backup && privateZIP, @"backup marker, private original, and directories with unchanged parent identity");
+      NSString *key = [LIN stringByAppendingString:@"/ws_1/%00sync%2Fdoc%2Fobject"];
+      request[@"op"] = @"zip_add";
+      request[@"records"] = @[@{@"key" : key, @"seq" : @0, @"head" : @"{}", @"body" : body, @"dirty" : @YES}];
+      CHECK(KozoBool(KozoJsonParse([replica answer:request store:store]), @"ok"), @"import part written");
+      NSMutableDictionary *read = [@{@"op" : @"get", @"key" : key, @"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation} mutableCopy];
+      CHECK(KozoJsonParse([replica answer:read store:store])[@"doc"] == NSNull.null, @"staged data invisible");
+      request[@"op"] = @"commit";
+      request[@"put"] = @[];
+      request[@"del"] = @[];
+      request[@"import"] = @{@"manifest" : imported[@"manifest"], @"parts" : @1, @"workspace_version" : imported[@"workspace_version"]};
+      id result = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoBool(result, @"ok") && KozoNum(result[@"import"], @"workspace_version", 0) > 0, @"published import %@", result);
+      store = [[KozoLocalStore alloc] initWithRoot:root];
+      id retry = KozoJsonParse([replica answer:request store:store]);
+      CHECK([result[@"import"] isEqual:retry[@"import"]] && !retry[@"changes"], @"receipt survives reopen");
+      CHECK([KozoStr(KozoJsonParse([replica answer:read store:store])[@"doc"], @"body") isEqual:body], @"published originals");
+      NSString *other = [LIN stringByAppendingString:@"/ws_1/%00sync%2Fdoc%2Fother"];
+      NSMutableDictionary *staging = [@{@"op" : @"zip_begin", @"records" : @YES, @"owner" : LIN,
+                                         @"ws" : @"ws_1", @"generation" : generation} mutableCopy];
+      id begun = KozoJsonParse([replica answer:staging store:store]);
+      CHECK(KozoBool(begun, @"ok") && [KozoStr(begun, @"manifest") hasPrefix:@"zip:"], @"records staging starts through the archive port");
+      long long oldSeq = KozoNum(KozoJsonParse([replica answer:read store:store])[@"doc"], @"seq", -1);
+      staging[@"op"] = @"zip_add";
+      staging[@"manifest"] = begun[@"manifest"];
+      staging[@"part"] = @0;
+      staging[@"records"] = @[@{@"key" : key, @"seq" : @(oldSeq), @"head" : @"{}", @"body" : @"新正文\r\n"}];
+      CHECK(KozoBool(KozoJsonParse([replica answer:staging store:store]), @"ok"), @"existing sequence staged");
+      request[@"import"] = @{@"manifest" : begun[@"manifest"], @"parts" : @1, @"workspace_version" : begun[@"workspace_version"]};
+      request[@"del"] = @[@{@"key" : key, @"seq" : @(oldSeq)}];
+      CHECK(!KozoBool(KozoJsonParse([replica answer:request store:store]), @"ok") &&
+            [body_of_doc(store, key) isEqual:body], @"duplicate direct and staged key rolls back");
+      request[@"del"] = @[];
+      request[@"put"] = @[@{@"key" : other, @"seq" : @0, @"head" : @"{}", @"body" : @"direct"}];
+      id replaced = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoBool(replaced, @"ok") && KozoList(replaced, @"seqs").count == 1 &&
+            [body_of_doc(store, key) isEqual:@"新正文\r\n"], @"staged update and direct put publish together");
+      CHECK(![NSFileManager.defaultManager fileExistsAtPath:KozoImportDirectory(root, LIN, @"ws_1", begun[@"manifest"])],
+            @"committed staging bytes removed");
+      CHECK([KozoJsonParse([replica answer:request store:store])[@"seqs"] isEqual:replaced[@"seqs"]], @"only direct sequence returned on receipt replay");
+      NSMutableDictionary *corrected = [request mutableCopy];
+      corrected[@"put"] = @[@{@"key" : other, @"seq" : @0, @"head" : @"{}", @"body" : @"direcT"}];
+      id refused = KozoJsonParse([replica answer:corrected store:store]);
+      CHECK([KozoStr(refused, @"error") isEqual:@"archive_commit_conflict"] &&
+            [body_of_doc(store, other) isEqual:@"direct"], @"same-length correction is a receipt conflict with no write");
+      request[@"op"] = @"zip_page";
+      [replica answer:@{@"op" : @"lock", @"owner" : LIN, @"ws" : @"ws_1"} store:store];
+      fetch(url, @{}, @"GET", &response);
+      CHECK(response.statusCode == 404 && !KozoBool(KozoJsonParse([replica answer:request store:store]), @"ok"), @"revoked reads");
+      [replica changed];
+      [replica verified:@{@"user" : @{@"id" : @"usr_10"}}];
+      CHECK(![replica allows:request], @"old account generation rejected");
+      [proxy close];
+      [core close];
+    } @finally {
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+    }
+  });
 }
 
 static KozoClient *signed_in_client(KZStub *stub, KZCreds *c, KozoCookieJar *jar) {
@@ -783,6 +1039,8 @@ int main(void) {
     });
 
     stores();
+    replica_files();
+    full_disk();
 
     KZStub *stub = [KZStub new];
 
@@ -962,7 +1220,7 @@ int main(void) {
       KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:@"" token:@"" cookies:@""];
       [core tell:@"kozo.link" arg:@"kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=s%2B3"];
       NSString *a = await_answer(core, @"\"host\":\"invite\"");
-      CHECK([a containsString:@"\"value\":\"s+3\""] && [[core said:@"kozo.invite"] isEqualToString:@"s+3"], @"%@", a);
+      CHECK([a containsString:@"\"value\":\"s+3\""] && [[core said:@"kozo.invite"] isEqualToString:@"s+3"], @"first invite delivered");
       CHECK([[core said:@"kozo.origin"] isEqualToString:@"https://kozo.example.com"] && [p.origin isEqualToString:@"https://kozo.example.com"], @"server chosen");
       [core tell:@"kozo.invite_taken" arg:@""];
       CHECK([core said:@"kozo.invite"].length == 0, @"taken");
@@ -970,10 +1228,28 @@ int main(void) {
             @"a server already chosen stays");
       CHECK([[core said:@"kozo.invite"] isEqualToString:@""], @"another server's invite secret is not taken for this one");
       NSString *b = await_answer(core, @"invite_elsewhere");
-      CHECK([b containsString:@"\"value\":\"https://other.example\""] && ![b containsString:@"x2"], @"said, without its secret: %@", b);
+      CHECK([b containsString:@"\"value\":\"https://other.example\""] && ![b containsString:@"x2"], @"foreign signal contains only its server");
       CHECK([core openLink:@"kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=x3"] && [[core said:@"kozo.invite"] isEqualToString:@"x3"],
             @"the same server's invite is taken");
       CHECK([core openLink:@"kozo://invite?invite=x4"] && [[core said:@"kozo.invite"] isEqualToString:@"x4"], @"one naming no server: this one's");
+      [core tell:@"kozo.invite_taken" arg:@"x3"];
+      CHECK([[core said:@"kozo.invite"] isEqualToString:@"x4"], @"an older acknowledgement leaves the new invite available");
+      [core tell:@"kozo.invite_taken" arg:@"x4"];
+      CHECK([core said:@"kozo.invite"].length == 0, @"a matching acknowledgement consumes the current invite");
+      [core tell:@"kozo.server" arg:@"https://KOZO.example.com/"];
+      CHECK([[core said:@"kozo.origin"] isEqualToString:@"https://kozo.example.com"], @"same normalized server");
+      CHECK([core openLink:@"kozo://invite?invite=same"], @"originless invite uses chosen server");
+      [core tell:@"kozo.server" arg:@"https://kozo.example.com"];
+      CHECK([[core said:@"kozo.invite"] isEqualToString:@"same"], @"same server preserves pending invite");
+      CHECK(![core openLink:@"https://extra.example/?invite=private"], @"other server cannot replace pending invite");
+      CHECK(![core openLink:@"kozo://invite?server=https%3A%2F%2Fextra.example%2Fpath&invite=value"],
+            @"an invalid explicit origin cannot be treated as the current server");
+      [core host:@"resume"];
+      [core tell:@"kozo.server" arg:@"https://other.example"];
+      CHECK([core said:@"kozo.invite"].length == 0, @"switch clears temporary invite");
+      NSArray *replies = KozoJsonParse([core said:@"kozo.answers"]);
+      CHECK(replies.count == 1 && [KozoStr(replies.firstObject, @"host") isEqualToString:@"resume"],
+            @"switch drops queued invite signals and preserves unrelated replies");
       CHECK(![core openLink:@"https://example.com/page"] && ![core openLink:@"mailto:lin@example.com"], @"not Kozo's");
       [core close];
     });

@@ -1,0 +1,121 @@
+import "json"
+
+pub struct BoundShare {
+  pub summary : Share
+  pub object_id : String
+  pub generation : Int
+  pub share_rev : Int64
+}
+
+fn bound_share_of(v : json::Json) -> Option[BoundShare] {
+  let link = share_of(v)
+  let id = s(v, "object_id")
+  let generation = n(v, "generation")
+  if link.token == "" || id == "" || generation < 1 { return None }
+  Some(BoundShare::{ summary: link, object_id: id, generation, share_rev: n64(v, "share_rev") })
+}
+
+fn BoundShare::encode(self : BoundShare) -> String {
+  let link = self.summary
+  "{\"token\":\{q(link.token)},\"path\":\{q(link.path)},\"url\":\{q(link.url)},\"markdown_url\":\{q(link.markdown_url)}," +
+  "\"created_at\":\{link.created_at},\"object_id\":\{q(self.object_id)},\"generation\":\{self.generation},\"share_rev\":\{self.share_rev}}"
+}
+
+fn Sync::cache_shares(self : Sync, r : WorkspaceReplica, shares : Array[BoundShare]) -> Unit {
+  r.shares = shares
+  r.shares_known = true
+  r.changed = true
+  self.emit_cached_shares(r)
+}
+
+fn Sync::emit_cached_shares(self : Sync, r : WorkspaceReplica) -> Unit {
+  let shown : Array[BoundShare] = []
+  for link in r.shares {
+    match self.target_path(r.id, link.object_id, link.generation) {
+      Some(path) =>
+      shown.push(BoundShare::{
+        summary: Share::{ token: link.summary.token, path, url: link.summary.url, markdown_url: link.summary.markdown_url, created_at: link.summary.created_at },
+        object_id: link.object_id, generation: link.generation, share_rev: link.share_rev,
+      })
+      None => ()
+    }
+  }
+  self.out.push(SyncOut::Event(ApiEvent::SyncShares(r.id, shown)))
+}
+
+fn Sync::list_local_shares(self : Sync, r : WorkspaceReplica) -> Unit {
+  if r.shares_known { self.emit_cached_shares(r) }
+  if self.online && r.server_id != "" && self.unlocked != "" {
+    self.remote_send(r, ApiCmd::ListShares(r.server_id))
+  } else if !r.shares_known {
+    self.out.push(SyncOut::Say("The last authorized share list is unavailable on this device."))
+  }
+}
+
+fn Sync::queue_share_revocation(self : Sync, r : WorkspaceReplica, token : String) -> Unit {
+  for link in r.shares {
+    if link.summary.token != token { continue }
+    match self.find_object(r.id, link.object_id) {
+      Some(entry) if entry.generation == link.generation && entry.share_rev == link.share_rev =>
+      self.with_local_body(r, entry, LocalEdit::Revoke(token))
+      _ => self.out.push(SyncOut::Event(ApiEvent::ShareFailed(r.id, token, false, "The linked document changed. Refresh sharing and confirm again.")))
+    }
+    return
+  }
+  self.out.push(SyncOut::Event(ApiEvent::ShareFailed(r.id, token, false, "The link cannot be verified on this device.")))
+}
+
+fn Sync::revocation_dependency(self : Sync, r : WorkspaceReplica, e : Entry, intent : SyncIntent) -> String {
+  ignore(self)
+  if e.revocation_batch < 1L || !is_digest(e.revocation_digest) || (intent.kind != "doc.write" && intent.kind != "doc.create") {
+    return ""
+  }
+  "[\"revoked\",{\"replica_id\":\{q(r.token)},\"batch_id\":\{e.revocation_batch}},\{q(e.revocation_digest)},[\{q(e.object_id)},\{intent.generation}]]"
+}
+
+fn Sync::consumed_floor(self : Sync, r : WorkspaceReplica) -> Int64 {
+  let mut floor = r.consumed
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == r.id && e.revocation_batch > 0L && e.revocation_batch <= floor => floor = e.revocation_batch - 1L
+      _ => ()
+    }
+  }
+  floor
+}
+
+fn Sync::share_receipt(self : Sync, r : WorkspaceReplica, e : Entry, batch : SyncBatch) -> Unit {
+  if batch.kind == "share.create" && batch.result_token != "" {
+    let share = Share::{ token: batch.result_token, path: e.path, url: "", markdown_url: "", created_at: self.now }
+    r.shares.push(BoundShare::{ summary: share, object_id: e.object_id, generation: e.generation, share_rev: e.share_rev })
+    r.shares_known = true
+    r.local_events.push(ApiEvent::ShareCreated(r.id, share))
+  } else if batch.kind == "share.revoke" {
+    let current : Array[BoundShare] = []
+    let mut still_shared = false
+    for share in r.shares {
+      if share.summary.token != batch.args {
+        current.push(share)
+        if share.object_id == e.object_id { still_shared = true }
+      }
+    }
+    r.shares = current
+    if !still_shared {
+      e.revocation_batch = batch.number
+      e.revocation_digest = batch.digest
+      for i in 1..<e.pending.length() {
+        let edit = e.pending[i]
+        if edit.kind != "doc.write" || edit.generation != e.generation || edit.members_rev != r.members_rev { continue }
+        e.pending[i] = SyncIntent::{
+          number: edit.number, kind: edit.kind, awaiting_confirmation: edit.awaiting_confirmation, issued: edit.issued,
+          operation_id: edit.operation_id, revision: edit.revision, cursor: edit.cursor, generation: edit.generation, parent: edit.parent, parent_generation: edit.parent_generation,
+          name: edit.name, members_rev: edit.members_rev, share_rev: e.share_rev, location_rev: edit.location_rev,
+          content_rev: e.content_rev, tree_rev: edit.tree_rev, text: edit.text, args: edit.args,
+        }
+      }
+    }
+    r.local_events.push(ApiEvent::ShareRevoked(r.id, batch.args))
+  } else if batch.kind == "doc.write" && e.revocation_batch > 0L {
+    if e.pending.length() <= 1 { e.revocation_batch = 0L; e.revocation_digest = "" }
+  }
+}

@@ -19,9 +19,11 @@ pub type Kind {
   Mp4
   Webm
   Mov
+  Mp3
+  M4a
 }
 
-pub const kinds = [Png, Jpeg, Gif, Webp, Avif, Svg, Mp4, Webm, Mov]
+pub const kinds = [Png, Jpeg, Gif, Webp, Avif, Svg, Mp4, Webm, Mov, Mp3, M4a]
 
 /// The extension an asset of this kind is stored under.
 pub fn ext(kind: Kind) -> String {
@@ -35,6 +37,8 @@ pub fn ext(kind: Kind) -> String {
     Mp4 -> "mp4"
     Webm -> "webm"
     Mov -> "mov"
+    Mp3 -> "mp3"
+    M4a -> "m4a"
   }
 }
 
@@ -49,6 +53,8 @@ pub fn mime(kind: Kind) -> String {
     Mp4 -> "video/mp4"
     Webm -> "video/webm"
     Mov -> "video/quicktime"
+    Mp3 -> "audio/mpeg"
+    M4a -> "audio/mp4"
   }
 }
 
@@ -69,6 +75,21 @@ const mp4_brands = [
   "M4VH", "M4VP", "MSNV", "dash", "mmp4", "3gp4", "3gp5", "3gp6", "f4v ",
 ]
 
+pub fn is_audio(kind: Kind) -> Bool {
+  case kind {
+    Mp3 | M4a -> True
+    _ -> False
+  }
+}
+
+/// The existing playable Markdown block covers both audio and video.
+pub fn is_playable(kind: Kind) -> Bool {
+  case kind {
+    Mp3 | M4a | Mp4 | Webm | Mov -> True
+    _ -> False
+  }
+}
+
 /// The kind of the file starting with `head` (its first 4 KiB are enough).
 pub fn sniff(head: BitArray) -> Result(Kind, Nil) {
   case head {
@@ -88,9 +109,10 @@ pub fn sniff(head: BitArray) -> Result(Kind, Nil) {
       let has = fn(wanted: String) {
         brand == <<wanted:utf8>> || has_brand(compatible, <<wanted:utf8>>)
       }
-      case has("avif") || has("avis") {
-        True -> Ok(Avif)
-        False ->
+      case has("avif") || has("avis"), has("M4A ") {
+        True, _ -> Ok(Avif)
+        False, True -> Ok(M4a)
+        False, False ->
           case brand {
             <<"qt  ":utf8>> -> Ok(Mov)
             _ ->
@@ -108,7 +130,75 @@ pub fn sniff(head: BitArray) -> Result(Kind, Nil) {
         |> result.unwrap(<<>>)
       find(header, <<"webm":utf8>>) |> result.replace(Webm)
     }
-    _ -> sniff_svg(head)
+    _ ->
+      case mp3_frame(head) || tagged_mp3(head) {
+        True -> Ok(Mp3)
+        False -> sniff_svg(head)
+      }
+  }
+}
+
+/// ID3's tag can be far larger than the media sniff prefix, for example
+/// when it carries album art. Return the byte where the audio must begin;
+/// the upload validates the actual frame at that offset as it goes by.
+pub fn mp3_offset(head: BitArray) -> Result(Int, Nil) {
+  case head {
+    <<
+      "ID3":utf8,
+      version,
+      revision,
+      flags,
+      0:size(1),
+      a:size(7),
+      0:size(1),
+      b:size(7),
+      0:size(1),
+      c:size(7),
+      0:size(1),
+      d:size(7),
+      _:bits,
+    >>
+      if version >= 2 && version <= 4 && revision != 255
+    -> {
+      let length = a * 2_097_152 + b * 16_384 + c * 128 + d
+      let footer = case version == 4 && int.bitwise_and(flags, 16) != 0 {
+        True -> 10
+        False -> 0
+      }
+      Ok(10 + length + footer)
+    }
+    _ -> Error(Nil)
+  }
+}
+
+/// MPEG Layer III sync and non-reserved frame settings (ISO/IEC 11172-3).
+/// Unlike an ID3 signature, these bits describe actual audio data.
+pub fn mp3_frame(bytes: BitArray) -> Bool {
+  case bytes {
+    <<
+      2047:size(11),
+      version:size(2),
+      1:size(2),
+      _:size(1),
+      rate:size(4),
+      sampling:size(2),
+      _:size(6),
+      emphasis:size(2),
+      _:bits,
+    >>
+      if version != 1 && rate > 0 && rate < 15 && sampling != 3 && emphasis != 2
+    -> True
+    _ -> False
+  }
+}
+
+fn tagged_mp3(bytes: BitArray) -> Bool {
+  case mp3_offset(bytes) {
+    Ok(at) ->
+      bit_array.slice(bytes, at, 4)
+      |> result.map(mp3_frame)
+      |> result.unwrap(False)
+    Error(_) -> False
   }
 }
 

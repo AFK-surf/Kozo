@@ -30,6 +30,8 @@ typedef void (^KozoEventListener)(NSString *ws, NSString *event, NSString *data)
 - (instancetype)initWithClient:(KozoClient *)client said:(KozoEventListener)said resumed:(void (^)(void))resumed;
 /// Follows `ws` ("" none), letting go of the one followed before.
 - (void)follow:(NSString *)ws;
+- (void)follow:(NSString *)ws binding:(nullable id)binding headers:(NSDictionary<NSString *, NSString *> *)headers
+          said:(KozoEventListener)said;
 - (void)stop;
 @end
 

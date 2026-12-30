@@ -107,9 +107,10 @@ pub fn upload(req: In, storage: Storage, max_bytes: Int) -> transport.Reply {
         Media(asset.Unsupported) -> #(
           415,
           "unsupported_media",
-          "not a PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, WebM or MOV file",
+          "not a PNG, JPEG, GIF, WebP, AVIF, SVG, MP4, WebM, MOV, MP3 or M4A file",
         )
         Media(asset.Empty) -> #(400, "empty", "the request has no body")
+        Media(asset.HashMismatch) -> #(422, "hash_mismatch", "SHA-256 mismatch")
         Media(asset.TooLarge(limit)) -> #(
           413,
           "too_large",

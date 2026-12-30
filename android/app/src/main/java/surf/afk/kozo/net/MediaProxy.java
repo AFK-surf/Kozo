@@ -5,6 +5,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -29,6 +30,7 @@ public final class MediaProxy {
     private final Supplier<String> workspace;
     private final String secret;
     private final ServerSocket socket;
+    private volatile KozoCore local;
     private final ExecutorService pool = Executors.newFixedThreadPool(6, r -> {
         Thread t = new Thread(r, "kozo-media");
         t.setDaemon(true);
@@ -54,6 +56,10 @@ public final class MediaProxy {
     /** {@code App::media_root}: a document's {@code src} is read at {@code root + "/" + src}. */
     public String root() {
         return "http://127.0.0.1:" + socket.getLocalPort() + "/" + secret + "/media";
+    }
+
+    public void setLocal(KozoCore core) {
+        local = core;
     }
 
     public void close() {
@@ -92,9 +98,17 @@ public final class MediaProxy {
                 answer(out, 405, "Method Not Allowed");
                 return;
             }
-            String path = parts[1].startsWith("/" + secret + "/media/")
-                    ? Paths.media(workspace.get(), decode(parts[1].substring(secret.length() + 8)))
-                    : null;
+            String prefix = "/" + secret + "/media/";
+            String resource = parts[1].startsWith(prefix) ? decode(parts[1].substring(prefix.length())) : "";
+            if (resource.startsWith(ReplicaFiles.MEDIA)) {
+                KozoCore core = local;
+                ReplicaFiles files = core == null ? null : core.replicaFiles();
+                ReplicaFiles.Handle handle = files == null ? null : files.media(resource.substring(ReplicaFiles.MEDIA.length()));
+                if (handle == null) answer(out, 404, "Not Found");
+                else serveLocal(out, parts[0], heads.get("range"), files, handle);
+                return;
+            }
+            String path = Paths.media(workspace.get(), resource);
             if (path == null) {
                 answer(out, 404, "Not Found");
                 return;
@@ -121,6 +135,55 @@ public final class MediaProxy {
         } catch (IOException ignored) {
             // the reader went away
         }
+    }
+
+    private static void serveLocal(OutputStream out, String method, String range, ReplicaFiles files,
+                                   ReplicaFiles.Handle handle) throws IOException {
+        try (RandomAccessFile original = new RandomAccessFile(handle.file(), "r")) {
+            long size = original.length();
+            long first = 0;
+            long end = size - 1;
+            if (range != null) {
+                try {
+                    if (size == 0 || !range.matches("bytes=[0-9]*-[0-9]*")) throw new NumberFormatException();
+                    String[] bounds = range.substring(6).split("-", -1);
+                    if (bounds[0].isEmpty()) {
+                        first = Math.max(0, size - Long.parseLong(bounds[1]));
+                    } else {
+                        first = Long.parseLong(bounds[0]);
+                        if (!bounds[1].isEmpty()) end = Math.min(end, Long.parseLong(bounds[1]));
+                    }
+                    if (first > end) throw new NumberFormatException();
+                } catch (NumberFormatException e) {
+                    writeHead(out, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + size +
+                            "\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+                    return;
+                }
+            }
+            if (!files.valid(handle)) {
+                answer(out, 404, "Not Found");
+                return;
+            }
+            long left = end - first + 1;
+            String response = range == null ? "HTTP/1.1 200 OK\r\n" :
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes " + first + "-" + end + "/" + size + "\r\n";
+            writeHead(out, response + "Content-Type: " + handle.mime() + "\r\nContent-Length: " + left +
+                    "\r\nAccept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+            if (method.equals("HEAD")) return;
+            original.seek(first);
+            byte[] bytes = new byte[64 * 1024];
+            while (left > 0 && files.valid(handle)) {
+                int n = original.read(bytes, 0, (int) Math.min(left, bytes.length));
+                if (n < 0) break;
+                out.write(bytes, 0, n);
+                left -= n;
+            }
+        }
+    }
+
+    private static void writeHead(OutputStream out, String head) throws IOException {
+        out.write(head.getBytes(StandardCharsets.ISO_8859_1));
+        out.flush();
     }
 
     private static void answer(OutputStream out, int status, String reason) throws IOException {

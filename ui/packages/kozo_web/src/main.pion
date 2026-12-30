@@ -3,12 +3,11 @@
 // from the browser to the server and never through the program), downloads, and the self-hosted fonts. The program
 // talks to it through the host's app calls:
 //
-//   tell kozo.request    { id, method, path, body, save }   a command's request (ApiCmd::route); `save`: an export,
-//                                                       whose `{ name, content_type, data_base64 }` the page saves
-//                                                       as a file, answering `{ name }` only
-//   tell kozo.subscribe  workspace id                 follow its SSE stream (one at a time)
-//   tell kozo.pick       workspace id                 pick media (uploaded: `PUT …/assets`), .md or .zip files
-//                                                     (imported: `import.markdown` / `import.zip`, base64)
+//   tell kozo.request    { id, method, path, body, save, … }  authorized RPCs also carry owner, ws, generation, server_ws
+//   tell kozo.subscribe  workspace id or scoped JSON; an empty string closes the stream
+//   tell kozo.pick       scoped JSON for local media, workspace and uid for ordinary files
+//   tell kozo.pick_import scoped JSON for local Markdown or ZIP, workspace id for ordinary files
+//   tell kozo.pick_context frozen local drag and drop target, or an empty string
 //   tell kozo.sign_in    login_url                    go to a provider's sign-in (auth.providers), and back here
 //   tell kozo.invite_taken                            the invite in the address was used: take it out
 //   tell kozo.store      { id, op, … }                the device's store (kozo_core's local.pion): IndexedDB
@@ -24,8 +23,8 @@
 //   said kozo.origin     the page's origin
 //   said kozo.invite     the invite secret the page was opened with (`/?invite=…`), or ""
 //
-// The page renews the 15-minute session itself: a request answered 401 is sent again after one shared
-// POST /auth/refresh; if that fails it says { unauthenticated } and the program shows the sign-in page.
+// The page renews ordinary sessions with POST /auth/refresh. A scoped response echoes owner, ws, generation,
+// and server_ws, including when that request encounters an expired session.
 // Answers are read before each frame; the page asks for a frame as each arrives. The render thread never waits.
 
 import "hostapi"
@@ -68,13 +67,7 @@ fn main() -> Unit {
       hostapi::app_tell("kozo.unsaved", if unsaved { "1" } else { "" })
     }
   }))
-  app.pick_media.v = fn() {
-    let uid = app.begin_upload()
-    hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
-  }
-  app.pick_import.v = fn() {
-    hostapi::app_tell("kozo.pick_import", app.workspace.untracked())
-  }
+  transport.bind_app(app)
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.pending_invite.v = hostapi::app_said("kozo.invite")
   let initial_route = hostapi::app_said("kozo.route")

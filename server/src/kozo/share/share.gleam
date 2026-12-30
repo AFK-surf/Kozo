@@ -1,9 +1,8 @@
 //// Public sharing of one document (DESIGN.md D12).
 ////
-//// A share is a random token that points at `{ workspace, path }`.  It is
-//// live: every request reads the document as it is now, so there is nothing
-//// to republish, and revoking is deleting the record.  Where the records are
-//// kept is the control plane's business: this module is handed a `Shares`.
+//// Ordinary-file shares follow paths. Synchronized spaces resolve the
+//// token's active document identity and generation from the published root.
+//// Rendering always uses the document and storage selected by its resolver.
 
 import gleam/bit_array
 import gleam/crypto
@@ -11,8 +10,10 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
+import kozo/auth/problem.{type Problem}
 import kozo/doc/markdown
-import kozo/doc/service.{type DocError, type Workspace}
+import kozo/doc/published
+import kozo/doc/service.{type Doc, type DocError, type Workspace}
 import kozo/media/asset.{type Reply, Bytes, Reply}
 import kozo/share/html
 import kozo/store/model.{type Share, Share}
@@ -153,6 +154,18 @@ const private_headers = [
   #("vary", "Accept"),
 ]
 
+/// The document and its fixed media storage. Synchronized shares can bind
+/// a media address to a separate check of the current publication.
+pub type Resolved {
+  Resolved(
+    workspace: Workspace,
+    doc: Doc,
+    media_authorizer: Option(
+      fn(String, String) -> Result(fn() -> Result(Nil, Problem), Problem),
+    ),
+  )
+}
+
 /// Answer a public request.  `open` gives the workspace of a share.  An
 /// unknown token, a revoked share, a missing document and an asset the
 /// document does not use are all the same `404`; a storage that does not
@@ -165,16 +178,44 @@ pub fn respond(
   range range: Option(String),
   if_none_match if_none_match: Option(String),
 ) -> Reply {
-  let found = {
-    use share <- result.try(shares.get(route.token))
-    use ws <- result.try(open(share.workspace_id))
-    use doc <- result.map(service.get(ws, share.path) |> result.map_error(Doc))
-    #(ws, doc)
+  respond_resolved(
+    fn(token) {
+      use share <- result.try(shares.get(token) |> result.map_error(as_problem))
+      use ws <- result.try(
+        open(share.workspace_id) |> result.map_error(as_problem),
+      )
+      use doc <- result.map(
+        service.get(ws, share.path)
+        |> result.map_error(fn(error) { as_problem(Doc(error)) }),
+      )
+      Resolved(ws, doc, None)
+    },
+    site,
+    route,
+    range:,
+    if_none_match:,
+  )
+}
+
+fn as_problem(error: ShareError) -> Problem {
+  case error {
+    Store(message) -> problem.Unavailable(message)
+    Doc(service.Storage(error)) -> problem.storage_problem(error)
+    _ -> problem.Missing("no such share")
   }
-  case found, route {
-    Error(Store(_)), _ | Error(Doc(service.Storage(_))), _ -> unavailable()
-    Error(_), _ -> not_found()
-    Ok(#(ws, doc)), Asset(token: _, name:) -> {
+}
+
+/// Render all share formats from a single authorized document and media view.
+pub fn respond_resolved(
+  resolve: fn(String) -> Result(Resolved, Problem),
+  site: Site,
+  route: Route,
+  range range: Option(String),
+  if_none_match if_none_match: Option(String),
+) -> Reply {
+  case resolve(route.token), route {
+    Error(error), _ -> share_problem(error)
+    Ok(Resolved(ws, doc, media_authorizer)), Asset(token: _, name:) -> {
       let hash = case string.split_once(name, ".") {
         Ok(#(hash, _)) -> hash
         Error(_) -> name
@@ -182,15 +223,33 @@ pub fn respond(
       // Only what the document mentions now, under the extension it mentions.
       case list.key_find(doc.assets, hash) {
         Ok(ext) if name == hash || name == hash <> "." <> ext ->
-          asset.serve(ws.storage, hash:, ext:, range:, if_none_match:)
+          case media_authorizer {
+            None -> asset.serve(ws.storage, hash:, ext:, range:, if_none_match:)
+            Some(authorize) ->
+              case authorize(hash, ext) {
+                Error(error) -> share_problem(error)
+                Ok(check) ->
+                  asset.serve_published(
+                    ws.storage,
+                    asset.path_of(hash, ext),
+                    hash,
+                    ext,
+                    range,
+                    if_none_match,
+                  )
+                  |> asset.with_authorized_read(fn() {
+                    check() |> result.map_error(published.storage_error)
+                  })
+              }
+          }
         _ -> not_found()
       }
     }
-    Ok(#(_, doc)), Markdown(_) ->
+    Ok(Resolved(doc:, ..)), Markdown(_) ->
       conditional(if_none_match, "\"" <> doc.rev <> "\"", fn() {
         #([#("content-type", "text/markdown; charset=utf-8")], doc.content)
       })
-    Ok(#(ws, doc)), Page(token) -> {
+    Ok(Resolved(workspace: ws, doc:, ..)), Page(token) -> {
       let parsed = markdown.parse(doc.content)
       let font = option.unwrap(doc.font, markdown.Sans)
       // The page changes with the document and with how it is typeset.
@@ -210,6 +269,13 @@ pub fn respond(
         #(html_headers, html.page(parsed, page))
       })
     }
+  }
+}
+
+fn share_problem(error: Problem) -> Reply {
+  case error {
+    problem.Missing(_) -> not_found()
+    _ -> unavailable()
   }
 }
 

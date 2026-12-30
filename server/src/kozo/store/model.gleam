@@ -35,6 +35,17 @@ pub type User {
   )
 }
 
+/// Operations reserve results within one user's namespace.
+pub fn operation_path(user_id: String, kind: String, key: String) -> String {
+  ".kozo/operations/"
+  <> user_id
+  <> "/"
+  <> kind
+  <> "/"
+  <> id.sha256_hex(key)
+  <> ".json"
+}
+
 /// One provider account of a user, as the provider last described it.
 pub type Identity {
   Identity(
@@ -354,6 +365,14 @@ pub type Role {
   Owner
 }
 
+pub fn role_rank(role: Role) -> Int {
+  case role {
+    Member -> 1
+    Admin -> 2
+    Owner -> 3
+  }
+}
+
 pub fn role_name(role: Role) -> String {
   case role {
     Member -> "member"
@@ -405,6 +424,23 @@ pub type Workspace {
     members: List(Membership),
     invites: List(Invite),
   )
+}
+
+pub fn membership(ws: Workspace, user_id: String) -> Result(Membership, Nil) {
+  list.find(ws.members, fn(member) { member.user_id == user_id })
+}
+
+pub fn valid_workspace_id(ws_id: String) -> Bool {
+  case ws_id {
+    "ws_" <> suffix if suffix != "" ->
+      suffix
+      |> string.to_graphemes
+      |> list.all(string.contains(
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        _,
+      ))
+    _ -> False
+  }
 }
 
 pub fn workspace_path(id: String) -> String {
@@ -513,14 +549,18 @@ pub fn workspace_shares_path(workspace_id: String) -> String {
 }
 
 pub fn share_to_json(s: Share) -> Json {
-  json.object([
+  json.object(share_fields(s))
+}
+
+pub fn share_fields(s: Share) -> List(#(String, Json)) {
+  [
     #("v", json.int(schema_version)),
     #("token", json.string(s.token)),
     #("workspace_id", json.string(s.workspace_id)),
     #("path", json.string(s.path)),
     #("created_by", json.string(s.created_by)),
     #("created_at", json.int(s.created_at)),
-  ])
+  ]
 }
 
 pub fn share_decoder() -> Decoder(Share) {

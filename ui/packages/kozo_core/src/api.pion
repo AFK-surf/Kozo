@@ -216,7 +216,33 @@ pub enum ExportFormat {
   Zip
 }
 
+#derive(Eq)
+pub enum SyncRpc {
+  Snapshot
+  Pull
+  Push
+  Status
+}
+
+pub fn SyncRpc::segment(self : SyncRpc) -> String {
+  match self {
+    SyncRpc::Snapshot => "snapshot"
+    SyncRpc::Pull => "pull"
+    SyncRpc::Push => "push"
+    SyncRpc::Status => "status"
+  }
+}
+
+pub struct SyncScope {
+  pub owner : String
+  pub ws : String
+  pub generation : String
+  pub server_ws : String
+}
+
 pub enum ApiCmd {
+  SystemHealth
+  RebuildIndex(String)
   ///| The ways to sign in (public: asked before anyone is).
   Providers
   Me
@@ -232,14 +258,19 @@ pub enum ApiCmd {
   RevokeToken(String)
   // workspaces
   ListWorkspaces
+  GetWorkspace(String)
   ///| Name: all a workspace needs.
   CreateWorkspace(String)
+  ///| Name and durable client creation ID for a new sync-v1 workspace.
+  CreateSyncWorkspace(String, String)
   ///| Workspace, new name.
   RenameWorkspace(String, String)
+  DeleteWorkspace(String)
   ///| Workspace.
   ListMembers(String)
   ///| Workspace, user id (your own: leave).
   RemoveMember(String, String)
+  UpdateMemberRole(String, String, String)
   ListInvites(String)
   ///| Workspace, role on joining.
   CreateInvite(String, String)
@@ -300,9 +331,17 @@ pub enum ApiCmd {
   Subscribe(String)
   ///| The device's own store (local.pion): never a request.
   Local(LocalCmd)
+  ///| Server workspace, RPC, client request number, JSON request body.
+  WorkspaceSync(String, SyncRpc, Int, String)
+  MediaStage(String, String, Int, String)
+  PrepareImport(String, String, Int)
+  Scoped(SyncScope, ApiCmd)
+  AccountCall(Int, ApiCmd, Route)
 }
 
 pub enum ApiEvent {
+  ServerHealth(String)
+  IndexRebuilt(String, Int, Int)
   Providers(Array[Provider])
   ///| The user, and the scopes of the credential (a web session has them all).
   SignedIn(User, Array[String])
@@ -320,15 +359,27 @@ pub enum ApiEvent {
   Workspaces(Array[Workspace])
   WorkspaceCreated(Workspace)
   WorkspaceUpdated(Workspace)
+  WorkspaceDeleted(String)
+  ///| Capability from a successful workspace response, before its list or created event.
+  WorkspaceMode(String, String)
+  ///| An HTTP response tied to an exact sync request.
+  WorkspaceSyncReply(String, SyncRpc, Int, Int, String)
+  AccountReply(Int, Int, String)
+  MediaStageReply(String, Int, Int, String)
+  ///| The binding response for a client-created workspace, carrying its stable creation ID.
+  SyncWorkspaceCreated(String, Workspace, String)
   ///| Workspace, members.
   Members(String, Array[Member])
   ///| Workspace, user id.
   MemberRemoved(String, String)
+  MemberRoleUpdated(String, String, String)
   Invites(String, Array[Invite])
   ///| The invite and its secret (shown once).
   InviteCreated(Invite, String)
   ///| Workspace, invite id.
   InviteRevoked(String, String)
+  ///| The original link, sent only to the local UI after the queued acceptance is durable.
+  InviteSaved(String)
   ///| The workspace joined.
   Joined(Workspace)
   ///| Workspace, docs.
@@ -342,9 +393,13 @@ pub enum ApiEvent {
   FolderMoved(String, String, String, Int)
   ///| A folder deleted (ours, or SSE `folder.deleted`): workspace, path.
   FolderDeleted(String, String)
+  ///| A synchronized object's local trash transaction was kept: workspace, object id, generation.
+  SyncTrashApplied(String, String, Int)
   Trash(String, Array[Trashed])
   ///| Doc, Markdown, the media it uses (sizes 0 until `AssetSized`), the question's number.
   DocOpened(DocMeta, String, Array[Asset], Int)
+  SyncDocOpened(Entry, Int)
+  LocalAssetReady(String, String, String)
   ///| `OpenDoc` failed for `(workspace, path, request_n, message)`.
   OpenFailed(String, String, Int, String)
   ///| The document, the write's number (0: an edit's).
@@ -364,12 +419,16 @@ pub enum ApiEvent {
   AssetSized(Asset)
   ///| Workspace, upload uid, drop target path, file name, the asset.
   AssetUploaded(String, Int, String, String, Asset)
+  SyncAssetUploaded(String, Int, String, Int, String, Asset)
+  SyncAssetUploadFailed(String, Int, String, Int, String)
   ///| The new documents' paths, and what the server warns about.
   Imported(Array[String], Array[String])
   ///| The file name it was saved as.
   Exported(String)
   ///| Workspace, its public links.
   Shares(String, Array[Share])
+  SyncShares(String, Array[BoundShare])
+  SharePending(String, String, Int)
   ShareCreated(String, Share)
   ///| `CreateShare` (`on=true`, `path`) or `RevokeShare` (`on=false`, `token`) failed.
   ShareFailed(String, String, Bool, String)
@@ -381,6 +440,7 @@ pub enum ApiEvent {
   PathMoved(String, String, String)
   ///| SSE `workspace.changed`: workspace (list again).
   WorkspaceChanged(String)
+  DocumentHistoryChanged(String, String, Int)
   ///| A write was refused (not for an old rev: `DocConflict`): path, HTTP status, why, the write's number.
   WriteRefused(String, Int, String, Int)
   ///| The server could not be reached: what was asked. A write may have landed all the same.
@@ -475,6 +535,8 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
   let del = fn(path : String) -> Route { Route::{ method: "DELETE", path, body: "" } }
   let post = fn(path : String, body : String) -> Route { Route::{ method: "POST", path, body } }
   match self {
+    ApiCmd::SystemHealth => get("/api/v1/system/health")
+    ApiCmd::RebuildIndex(w) => post(ws(w) + "/index/rebuild", "{}")
     ApiCmd::Providers => get("/api/v1/auth/providers")
     ApiCmd::Me => get("/api/v1/auth/me")
     ApiCmd::SignOut => post("/auth/logout", "")
@@ -483,9 +545,15 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::CreateToken(name, scopes) => post("/api/v1/tokens", "{\"name\":\{q(name)},\"scopes\":\{str_array(scopes)}}")
     ApiCmd::RevokeToken(id) => del("/api/v1/tokens/\{url_encode(id)}")
     ApiCmd::ListWorkspaces => get("/api/v1/workspaces")
+    ApiCmd::GetWorkspace(w) => get(ws(w))
     ApiCmd::CreateWorkspace(name) => post("/api/v1/workspaces", "{\"name\":\{q(name)}}")
+    ApiCmd::CreateSyncWorkspace(name, creation) =>
+    post("/api/v1/sync/workspaces", "{\"name\":\{q(name)},\"creation_id\":\{q(creation)}}")
     ApiCmd::RenameWorkspace(w, name) => Route::{ method: "PATCH", path: ws(w), body: "{\"name\":\{q(name)}}" }
+    ApiCmd::DeleteWorkspace(w) => del(ws(w))
     ApiCmd::ListMembers(w) => get(ws(w) + "/members")
+    ApiCmd::UpdateMemberRole(w, user, role) =>
+    Route::{ method: "PATCH", path: ws(w) + "/members/\{url_encode(user)}", body: "{\"role\":\{q(role)}}" }
     ApiCmd::RemoveMember(w, user) => del(ws(w) + "/members/\{url_encode(user)}")
     ApiCmd::ListInvites(w) => get(ws(w) + "/invites")
     ApiCmd::CreateInvite(w, role) => post(ws(w) + "/invites", "{\"role\":\{q(role)}}")
@@ -527,6 +595,12 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::CreateShare(w, p) => post(ws(w) + "/shares", "{\"path\":\{q(p)}}")
     ApiCmd::RevokeShare(w, token) => del(ws(w) + "/shares/\{url_encode(token)}")
     ApiCmd::Subscribe(w) => get(ws(w) + "/events")
+    ApiCmd::PrepareImport(w, upload, _) => post(ws(w) + "/import/prepare", "{\"upload_id\":\{q(upload)},\"name\":\"Kozo.zip\"}")
+    ApiCmd::MediaStage(w, seal, _, body) =>
+    post(ws(w) + "/stages" + (if seal == "" { "" } else { "/" + url_encode(seal) + "/seal" }), body)
+    ApiCmd::WorkspaceSync(w, rpc, _, body) => post(ws(w) + "/sync/" + rpc.segment(), body)
+    ApiCmd::Scoped(_, cmd) => cmd.route()
+    ApiCmd::AccountCall(_, _, route) => route
     ApiCmd::Local(_) => Route::{ method: "", path: "", body: "" }
   }
 }
@@ -534,6 +608,8 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
 ///| The operation's name (`ops.gleam`), for messages.
 pub fn ApiCmd::name(self : ApiCmd) -> String {
   match self {
+    ApiCmd::SystemHealth => "system.health"
+    ApiCmd::RebuildIndex(_) => "index.rebuild"
     ApiCmd::Providers => "auth.providers"
     ApiCmd::Me => "auth.me"
     ApiCmd::SignOut => "auth.logout"
@@ -542,8 +618,12 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::CreateToken(_, _) => "token.create"
     ApiCmd::RevokeToken(_) => "token.revoke"
     ApiCmd::ListWorkspaces => "workspace.list"
+    ApiCmd::GetWorkspace(_) => "workspace.get"
     ApiCmd::CreateWorkspace(_) => "workspace.create"
+    ApiCmd::CreateSyncWorkspace(_, _) => "workspace.create_sync"
     ApiCmd::RenameWorkspace(_, _) => "workspace.update"
+    ApiCmd::DeleteWorkspace(_) => "workspace.delete"
+    ApiCmd::UpdateMemberRole(_, _, _) => "workspace.members.update_role"
     ApiCmd::ListMembers(_) => "workspace.members.list"
     ApiCmd::RemoveMember(_, _) => "workspace.members.remove"
     ApiCmd::ListInvites(_) => "workspace.invites.list"
@@ -571,6 +651,10 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::CreateShare(_, _) => "share.create"
     ApiCmd::RevokeShare(_, _) => "share.revoke"
     ApiCmd::Subscribe(_) => "events"
+    ApiCmd::MediaStage(_, _, _, _) => "stage"
+    ApiCmd::PrepareImport(_, _, _) => "import.prepare"
+    ApiCmd::WorkspaceSync(_, rpc, _, _) => "sync." + rpc.segment()
+    ApiCmd::Scoped(_, cmd) | ApiCmd::AccountCall(_, cmd, _) => cmd.name()
     ApiCmd::Local(_) => "store"
   }
 }
@@ -579,6 +663,7 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
 pub fn ApiCmd::is_download(self : ApiCmd) -> Bool {
   match self {
     ApiCmd::Export(_, _, _) => true
+    ApiCmd::Scoped(_, cmd) => cmd.is_download()
     _ => false
   }
 }
@@ -608,4 +693,8 @@ pub fn day_of_ms(ms : Int64) -> String {
   let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
   let two = fn(n : Int) -> String { if n < 10 { "0\{n}" } else { n.to_string() } }
   "\{y}-\{two(m)}-\{two(d)}"
+}
+
+pub fn ApiCmd::request_scope(self : ApiCmd) -> Option[SyncScope] {
+  match self { ApiCmd::Scoped(request_scope, _) => Some(request_scope); _ => None }
 }

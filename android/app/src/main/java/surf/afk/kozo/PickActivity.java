@@ -9,7 +9,13 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 
+import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.io.InputStream;
 
 import surf.afk.kozo.net.KozoCore;
@@ -39,7 +45,7 @@ public final class PickActivity extends Activity {
                         "text/markdown", "text/x-markdown", "text/plain", "application/zip",
                         "application/x-zip-compressed", "application/octet-stream"}
                 : new String[] {
-                        "image/*", "video/*", "text/markdown", "text/x-markdown", "text/plain", "application/zip",
+                        "image/*", "video/*", "audio/mpeg", "audio/mp4", "text/markdown", "text/x-markdown", "text/plain", "application/zip",
                         "application/x-zip-compressed", "application/octet-stream"};
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
@@ -56,15 +62,25 @@ public final class PickActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request == PICK && result == RESULT_OK && data != null) {
-            ClipData clips = data.getClipData();
-            if (clips != null) {
-                for (int i = 0; i < clips.getItemCount(); i++) send(clips.getItemAt(i).getUri());
-            } else if (data.getData() != null) {
-                send(data.getData());
-            }
+        if (request != PICK || result != RESULT_OK || data == null) {
+            finish();
+            return;
         }
-        finish();
+        List<Uri> uris = new ArrayList<>();
+        ClipData clips = data.getClipData();
+        if (clips != null) {
+            for (int i = 0; i < clips.getItemCount(); i++) uris.add(clips.getItemAt(i).getUri());
+        } else if (data.getData() != null) {
+            uris.add(data.getData());
+        }
+        // Keep the system's read grant alive while a scoped pick is copied off the activity thread.
+        new Thread(() -> {
+            try {
+                for (Uri uri : uris) send(uri);
+            } finally {
+                runOnUiThread(this::finish);
+            }
+        }, "kozo-document-picker").start();
     }
 
     private void send(Uri uri) {
@@ -81,7 +97,17 @@ public final class PickActivity extends Activity {
         } catch (RuntimeException ignored) {
             // a provider that says nothing of its documents
         }
-        String type = cr.getType(uri);
+        String type;
+        try {
+            type = cr.getType(uri);
+        } catch (RuntimeException e) {
+            core.pickerUnreadable(pickWorkspace, name);
+            return;
+        }
+        if (pickWorkspace.startsWith("{")) {
+            sendScoped(core, cr, uri, name, type);
+            return;
+        }
         final long length = size;
         KozoCore.Source src = new KozoCore.Source() {
             @Override public InputStream open() throws FileNotFoundException {
@@ -96,4 +122,29 @@ public final class PickActivity extends Activity {
         };
         core.handlePicked(pickWorkspace, name, type, src, importOnly);
     }
+    private void sendScoped(KozoCore core, ContentResolver resolver, Uri uri, String name, String type) {
+        File copied = null;
+        try {
+            copied = File.createTempFile("kozo-picked-", ".part", getCacheDir());
+            try (InputStream in = resolver.openInputStream(uri); FileOutputStream out = new FileOutputStream(copied)) {
+                if (in == null) throw new FileNotFoundException(name);
+                byte[] bytes = new byte[64 * 1024];
+                for (int count; (count = in.read(bytes)) >= 0;) {
+                    if (count != 0) out.write(bytes, 0, count);
+                }
+            }
+            File selected = copied;
+            KozoCore.Source source = new KozoCore.Source() {
+                @Override public InputStream open() throws IOException { return new FileInputStream(selected); }
+                @Override public long length() { return selected.length(); }
+                @Override public void finished() { selected.delete(); }
+            };
+            if (core.handlePicked(pickWorkspace, name, type, source, importOnly)) copied = null;
+        } catch (IOException | RuntimeException e) {
+            core.pickerUnreadable(pickWorkspace, name);
+        } finally {
+            if (copied != null) copied.delete();
+        }
+    }
+
 }

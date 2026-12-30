@@ -107,6 +107,9 @@ pub fn storage(workspace_id: String, cfg: Config) -> Storage {
       on(workspace_id, c, p, sftp_mkdir_p)
     },
     test_connection: fn() { probe(cfg) },
+    publication: port.PublicationUnsupported,
+    read_head: fn(_) { Error(port.UnsupportedPublication) },
+    publish: fn(_, _, _) { Error(port.UnsupportedPublication) },
     open_temp_write: fn(dir) {
       use dir <- result.try(path.check(dir))
       use h <- result.map(open_temp_write(workspace_id, c, dir))

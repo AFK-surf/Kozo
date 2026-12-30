@@ -573,9 +573,9 @@ test "set_field byte-range replace/insert/CRLF and has_inline_mark" {
   debug_assert(r2 == "---\ntitle: Hi\nfont: mono\n---\n\n", "insert font before ---")
   // CRLF frontmatter replace and insert
   let r3 = set_field("---\r\ntitle: Hi\r\nfont: sans\r\n---\r\n\r\n", "font", "serif")
-  debug_assert(r3 == "---\r\ntitle: Hi\r\nfont: serif\n---\r\n\r\n", "replace existing font CRLF")
+  debug_assert(r3 == "---\r\ntitle: Hi\r\nfont: serif\r\n---\r\n\r\n", "replace existing font CRLF")
   let r4 = set_field("---\r\ntitle: Hi\r\n---\r\n", "font", "mono")
-  debug_assert(r4 == "---\r\ntitle: Hi\r\nfont: mono\n---\r\n", "insert font CRLF")
+  debug_assert(r4 == "---\r\ntitle: Hi\r\nfont: mono\r\n---\r\n", "insert font CRLF")
   // EditDoc::set_font preserves id/title/tags without reparsing
   let doc = EditDoc::open("---\nid: d1\ntitle: Note\ntags: [a, b]\n---\n\nHello\n")
   doc.set_font(FontPreset::Serif)
@@ -595,4 +595,100 @@ test "set_field byte-range replace/insert/CRLF and has_inline_mark" {
   debug_assert(has_inline_mark("Hello *world*"), "star detected")
   debug_assert(has_inline_mark("## Title with `code`", from=3), "backtick after marks detected")
   debug_assert(!has_inline_mark("*bold* plain tail", from=7), "from offset skips earlier mark")
+}
+
+test "edited source keeps the corpus heading CRLF through typing and undo" {
+  let after_heading = "\r\n\r\n第09999篇藏在树叶后面。\r\n\r\n![clip](assets/aa/fixture.mp4)\r\n"
+  let original = "# Fixture note 09999" + after_heading
+  let doc = EditDoc::open(original)
+  doc.type_text(0, "# Offline", 9, now=20.0)
+  doc.type_text(0, "# Offline native", 16, now=40.0)
+  let expected = "# Offline native" + after_heading
+  debug_assert(md_of(doc) == expected, md_of(doc))
+  debug_assert(doc.undo() && md_of(doc) == original, "undo restores the source bytes")
+  debug_assert(doc.redo() && md_of(doc) == expected, "redo keeps the original separators")
+}
+
+test "edited source keeps mixed line endings and whitespace-only blank lines" {
+  let doc = EditDoc::open("\r\nOld\r\nsecond\nthird\r\n \t\n\r\n# Heading\r\nfollowing")
+  doc.type_text(0, "Changed\nsecond\nthird", 7)
+  doc.type_text(1, "# Updated", 9)
+  debug_assert(md_of(doc) == "\r\nChanged\r\nsecond\nthird\r\n \t\n\r\n# Updated\r\nfollowing", md_of(doc))
+  let again = EditDoc::open(md_of(doc))
+  debug_assert(again.blocks.length() == 3, md_of(doc))
+  debug_assert(again.blocks[0].block == Block::Paragraph("Changed\nsecond\nthird"), "soft breaks remain in the same paragraph")
+}
+
+test "edited source preserves a missing final newline and separates a newly split block" {
+  let doc = EditDoc::open("# Title\r\n\r\nLast words")
+  doc.type_text(1, "New words", 3)
+  debug_assert(md_of(doc) == "# Title\r\n\r\nNew words", md_of(doc))
+  doc.set_caret(1, 3)
+  doc.split_at_selection()
+  debug_assert(md_of(doc) == "# Title\r\n\r\nNew\n\n words\n", md_of(doc))
+  let again = EditDoc::open(md_of(doc))
+  debug_assert(again.blocks.length() == 3, md_of(doc))
+  debug_assert(again.blocks[1].block == Block::Paragraph("New") && again.blocks[2].block == Block::Paragraph(" words"), "new paragraph stays separate")
+}
+
+test "edited source uses ordinary separators when a heading becomes a paragraph" {
+  let doc = EditDoc::open("# Before\r\nAfter")
+  doc.type_text(0, "Before", 6)
+  let again = EditDoc::open(md_of(doc))
+  debug_assert(md_of(doc) == "Before\n\nAfter", md_of(doc))
+  debug_assert(again.blocks.length() == 2, "transformed heading stays separate from the following paragraph")
+}
+
+test "edited source preserves line separators in a raw block" {
+  let doc = EditDoc::open("<!-- old\r\nsecond\n-->\r\n\r\nAfter")
+  doc.type_text(0, "<!-- new\nsecond\n-->", 8)
+  debug_assert(md_of(doc) == "<!-- new\r\nsecond\n-->\r\n\r\nAfter", md_of(doc))
+  debug_assert(EditDoc::open(md_of(doc)).blocks[0].block == Block::RawBlock, "raw block stays raw")
+}
+
+test "edited source cross-block replacement keeps the last block's exact terminal bytes" {
+  for ending in ["", "\n", "\r\n", "\r\n \t\n"] {
+    let before = "\r\nFirst block\n\nMiddle block\r\n\r\nLast block" + ending
+    let doc = EditDoc::open(before)
+    let id = doc.blocks[0].id
+    doc.set_selection(Caret::{ block: 0, offset: 6 }, Caret::{ block: 2, offset: 5 })
+    doc.insert_text("middle ")
+    let expected = "\r\nFirst middle block" + ending
+    debug_assert(md_of(doc) == expected && doc.blocks[0].id == id, md_of(doc))
+    debug_assert(doc.undo() && md_of(doc) == before, "undo restores original blocks")
+    debug_assert(doc.redo() && md_of(doc) == expected, "redo restores exact terminal bytes")
+  }
+}
+
+test "edited source cross-block join separates a following paragraph when the final heading is consumed" {
+  let doc = EditDoc::open("Start\r\n\r\n# end\r\nAfter")
+  doc.set_selection(Caret::{ block: 0, offset: 5 }, Caret::{ block: 1, offset: 3 })
+  ignore(doc.delete_selection())
+  debug_assert(md_of(doc) == "Startnd\r\n\nAfter", md_of(doc))
+  let read = EditDoc::open(md_of(doc))
+  debug_assert(read.blocks.length() == 2 && read.blocks[1].text() == "After", "following paragraph remains separate")
+}
+
+test "edited source cross-block backspace and forward delete use the last boundary" {
+  let back = EditDoc::open("first\r\n\r\nsecond")
+  back.backspace_at_start(1)
+  debug_assert(md_of(back) == "firstsecond", md_of(back))
+  let forward = EditDoc::open("first\r\n\r\nsecond\n")
+  forward.set_caret(0, 5)
+  ignore(forward.delete_by(Deletion::CharOn))
+  debug_assert(md_of(forward) == "firstsecond\n", md_of(forward))
+}
+
+test "edited source cross-block repair can join a generated and a parsed block" {
+  let doc = EditDoc::open("first\r\n\r\nlast")
+  doc.set_caret(0, 2)
+  doc.split_at_selection()
+  doc.set_selection(Caret::{ block: 1, offset: 1 }, Caret::{ block: 2, offset: 1 })
+  ignore(doc.delete_selection())
+  debug_assert(md_of(doc) == "fi\r\n\r\nrast", md_of(doc))
+  let other = EditDoc::open("first\r\n\r\n")
+  other.set_caret(0, 2)
+  other.split_at_selection()
+  other.backspace_at_start(1)
+  debug_assert(md_of(other) == "first\n", md_of(other))
 }

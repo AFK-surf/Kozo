@@ -46,7 +46,9 @@ import kozo/doc/path
 import kozo/doc/service.{type Workspace}
 import kozo/index/index.{type Index}
 import kozo/index/redis
+import kozo/index/sync_index
 import kozo/storage/port
+import kozo/sync/state.{type View}
 
 pub type Outcome {
   Outcome(
@@ -115,13 +117,45 @@ if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('EXPIRE', KEYS[1
 /// or it failed: then requests do not start one each).
 pub fn ensure(index: Index, ws: Workspace) -> Result(Bool, index.IndexError) {
   use ready <- result.map(index.ready(index, ws.key))
+  schedule(index, ws.key, ready, fn() {
+    let _ = build(index, ws)
+    Nil
+  })
+  ready
+}
+
+pub fn ensure_sync(index: Index, view: View) -> Result(Bool, index.IndexError) {
+  use ready <- result.map(sync_index.ready(index, view))
+  schedule(index, state.workspace(view).id, ready, fn() {
+    let _ = advance_sync(index, view)
+    Nil
+  })
+  ready
+}
+
+/// Run the Redis read only against the pinned workspace publication.
+pub fn read_sync(
+  index: Index,
+  view: View,
+  read: fn() -> Result(a, index.IndexError),
+) -> Result(a, index.IndexError) {
+  case sync_index.query(index, view, read) {
+    Error(index.Building) -> {
+      let _ = ensure_sync(index, view)
+      Error(index.Building)
+    }
+    answer -> answer
+  }
+}
+
+fn schedule(index: Index, id: String, ready: Bool, work: fn() -> Nil) -> Nil {
   case ready {
     True -> Nil
     False ->
       case
         redis.command(index.client, [
           "SET",
-          index.cooldown_key(ws.key),
+          index.cooldown_key(id),
           "1",
           "NX",
           "EX",
@@ -129,13 +163,53 @@ pub fn ensure(index: Index, ws: Workspace) -> Result(Bool, index.IndexError) {
         ])
       {
         Ok(redis.Simple(_)) -> {
-          process.spawn_unlinked(fn() { build(index, ws) })
+          process.spawn_unlinked(work)
           Nil
         }
         _ -> Nil
       }
   }
-  ready
+}
+
+pub fn run_sync(index: Index, view: View) -> Result(Outcome, ReconcileError) {
+  reconcile_sync(index, view, True)
+}
+
+pub fn advance_sync(
+  index: Index,
+  view: View,
+) -> Result(Outcome, ReconcileError) {
+  reconcile_sync(index, view, False)
+}
+
+fn reconcile_sync(
+  index: Index,
+  view: View,
+  rebuild_current: Bool,
+) -> Result(Outcome, ReconcileError) {
+  let started = now_ms()
+  locked(index, state.workspace(view).id, fn(lock, token) {
+    use counts <- result.map(
+      sync_index.refresh(
+        index,
+        view,
+        lock,
+        token,
+        lock_seconds,
+        started,
+        rebuild_current,
+      )
+      |> result.map_error(Failed),
+    )
+    Outcome(
+      docs: counts.docs,
+      folders: counts.folders,
+      reindexed: counts.reindexed,
+      removed: counts.removed,
+      skipped: 0,
+      took_ms: now_ms() - started,
+    )
+  })
 }
 
 /// The first build, unless another one finished while this one was being
@@ -145,7 +219,7 @@ fn build(
   index: Index,
   ws: Workspace,
 ) -> Result(Option(Outcome), ReconcileError) {
-  locked(index, ws, fn(lock, token) {
+  locked(index, ws.key, fn(lock, token) {
     case index.ready(index, ws.key) {
       Ok(True) -> {
         let _ = redis.command(index.client, ["DEL", index.cooldown_key(ws.key)])
@@ -159,7 +233,7 @@ fn build(
 /// Build or reconcile the workspace's index from its storage, holding the
 /// workspace's lock.
 pub fn run(index: Index, ws: Workspace) -> Result(Outcome, ReconcileError) {
-  locked(index, ws, fn(lock, token) { reconcile(index, ws, lock, token) })
+  locked(index, ws.key, fn(lock, token) { reconcile(index, ws, lock, token) })
 }
 
 /// `run`, unless another replica reconciled the workspace within the last
@@ -168,7 +242,7 @@ pub fn run_periodic(
   index: Index,
   ws: Workspace,
 ) -> Result(Option(Outcome), ReconcileError) {
-  locked(index, ws, fn(lock, token) {
+  locked(index, ws.key, fn(lock, token) {
     let recent = case
       redis.command(index.client, ["GET", index.reconciled_key(ws.key)])
     {
@@ -192,10 +266,10 @@ pub fn run_periodic(
 
 fn locked(
   index: Index,
-  ws: Workspace,
+  id: String,
   work: fn(String, String) -> Result(a, ReconcileError),
 ) -> Result(a, ReconcileError) {
-  let lock = index.lock_key(ws.key)
+  let lock = index.lock_key(id)
   let token =
     crypto.strong_random_bytes(16)
     |> bit_array.base16_encode
@@ -595,56 +669,62 @@ fn union(a: List(String), b: List(String)) -> List(String) {
   set.to_list(set.union(set.from_list(a), set.from_list(b)))
 }
 
-/// Reconcile every indexed workspace every `index.reconcile_ms` (0: never),
-/// in a process of its own.  `workspace` gives a workspace's documents, or
-/// `None` for one that no longer exists (its keys are removed), or `Error`
-/// when the storage cannot say.
-pub fn start_periodic(
-  index: Index,
-  workspace: fn(String) -> Result(Option(Workspace), Nil),
-) -> Nil {
+/// Visit every indexed workspace every `index.reconcile_ms` (0: never).
+/// The caller advances a synchronized index or reconciles ordinary files,
+/// and only purges a workspace when its absence is confirmed.
+pub fn start_periodic(index: Index, run: fn(String) -> Nil) -> Nil {
   case index.reconcile_ms > 0 {
     False -> Nil
     True -> {
-      process.spawn_unlinked(fn() { periodic(index, workspace) })
+      process.spawn_unlinked(fn() { periodic(index, run) })
       Nil
     }
   }
 }
 
-fn periodic(
-  index: Index,
-  workspace: fn(String) -> Result(Option(Workspace), Nil),
-) {
+fn periodic(index: Index, run: fn(String) -> Nil) {
   process.sleep(index.reconcile_ms)
-  sweep(index, workspace)
-  periodic(index, workspace)
+  each_workspace(index, run)
+  periodic(index, run)
 }
 
-/// One pass of the periodic reconciliation.
+/// One pass of the ordinary-file periodic reconciliation.
 pub fn sweep(
   index: Index,
   workspace: fn(String) -> Result(Option(Workspace), Nil),
 ) -> Nil {
+  each_workspace(index, fn(id) {
+    case workspace(id) {
+      Ok(Some(ws)) -> {
+        let _ = run_periodic(index, ws)
+        Nil
+      }
+      Ok(None) -> {
+        let _ = index.purge(index, id)
+        Nil
+      }
+      Error(_) -> Nil
+    }
+  })
+}
+
+fn each_workspace(index: Index, run: fn(String) -> Nil) -> Nil {
   case redis.command(index.client, ["SMEMBERS", index.workspaces_key]) {
     Ok(redis.Array(ids)) ->
       list.each(ids, fn(reply) {
         case redis.text(reply) {
-          Some(id) ->
-            case workspace(id) {
-              Ok(Some(ws)) -> {
-                let _ = run_periodic(index, ws)
-                Nil
-              }
-              Ok(None) -> {
-                let _ = index.purge(index, id)
-                Nil
-              }
-              Error(_) -> Nil
-            }
+          Some(id) -> run(id)
           None -> Nil
         }
       })
     _ -> Nil
   }
+}
+
+/// The same file inventory used to build the ordinary workspace index. The
+/// offline migration CLI uses it to compare the staged baseline before activation.
+pub fn legacy_entries(
+  ws: Workspace,
+) -> Result(#(List(service.Folder), List(service.Entry)), service.DocError) {
+  service.scan_all(ws)
 }

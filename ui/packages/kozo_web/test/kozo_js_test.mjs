@@ -2,9 +2,11 @@
 //   node ui/packages/kozo_web/test/kozo_js_test.mjs
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import { createHash, webcrypto } from 'node:crypto';
 import { FakeCaches, FakeIndexedDB, IDBKeyRange, channels } from './fake_browser.mjs';
 
-const src = readFileSync(new URL('../web/kozo.js', import.meta.url), 'utf8');
+const sourceOf = (name) => readFileSync(new URL('../web/' + name, import.meta.url), 'utf8');
+const src = ['local_disk.js', 'local_files.js', 'kozo.js'].map(sourceOf).join('\n');
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
@@ -52,7 +54,7 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSour
         location.href = u.href;
       },
     },
-    URLSearchParams, TextEncoder, AbortController, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, EventSource,
+    URL, URLSearchParams, TextEncoder, AbortController, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, EventSource, crypto: webcrypto,
   };
   if (idb) ctx.indexedDB = idb;
   if (Channel) ctx.BroadcastChannel = Channel;
@@ -99,6 +101,28 @@ const check = (label, got, want = true) => {
 const doc = (key, words, more = {}) => ({ key, seq: 0, dirty: true, updated: 1, head: '{}', body: words, ...more });
 const lin = 'https%3A%2F%2Fkozo.example/usr_1';
 const mira = 'https%3A%2F%2Fkozo.example/usr_10';
+
+// --- An invitation is removed only from the URL carrying that invitation. ---
+{
+  const initial = 'fixture-first';
+  const replacement = 'fixture-second';
+  const p = pageOf({ search: '?invite=' + initial });
+  check('first invitation was handed to the application', p.said('kozo.invite') === initial);
+  const later = new URL('/w/ws_2/note.md?invite=' + replacement + '&from=notes#part', p.location.origin);
+  Object.assign(p.location, { href: later.href, pathname: later.pathname, search: later.search, hash: later.hash });
+  p.tell('kozo.invite_taken', initial);
+  check('late reception leaves the newer invitation and URL untouched', p.location.href === later.href && p.replaced.length === 0);
+  p.tell('kozo.invite_taken', replacement);
+  check('matching reception removes just the current invitation',
+    p.location.href === new URL('/w/ws_2/note.md?from=notes#part', later).href && p.replaced.length === 1);
+  p.tell('kozo.invite_taken', replacement);
+  check('replayed invitation reception is harmless', p.replaced.length === 1);
+
+  const legacy = pageOf({ pathname: '/w/ws_2', search: '?from=notes&invite=' + initial, hash: '#part' });
+  legacy.tell('kozo.invite_taken');
+  check('legacy bare invitation reception still clears the parameter',
+    legacy.location.search === '?from=notes' && legacy.location.hash === '#part');
+}
 
 // --- clean path-based route ---
 {
@@ -214,11 +238,19 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   const full = new FakeIndexedDB();
   const p = pageOf({ idb: full });
   await p.ask('commit', { put: [doc(`${lin}/w/old.md`, 'o'.repeat(500), { dirty: false }), doc(`${lin}/w/mine.md`, 'unsent')], del: [] });
-  full.room = 700;
+  const measured = new FakeIndexedDB();
+  await pageOf({ idb: measured }).ask('commit', {
+    put: [doc(`${lin}/w/mine.md`, 'unsent'), doc(`${lin}/w/new.md`, 'n'.repeat(300))],
+  });
+  full.room = measured.size(measured.data);
   const made = await p.ask('commit', { put: [doc(`${lin}/w/new.md`, 'n'.repeat(300))], del: [] });
   check('full: room is made of what the server has', [made.ok, (await p.ask('get', { key: `${lin}/w/old.md` })).doc, (await p.ask('get', { key: `${lin}/w/mine.md` })).doc.body], [true, null, 'unsent']);
-  const no = await p.ask('commit', { put: [doc(`${lin}/w/huge.md`, 'h'.repeat(5000))], del: [] });
-  check('no room at all: said, and what is there stays', [no.ok, no.error, (await p.ask('get', { key: `${lin}/w/new.md` })).doc.body.length], [false, 'QuotaExceededError', 300]);
+  const no = await p.ask('commit', { put: [doc(`${lin}/w/mine.md`, 'changed'), doc(`${lin}/w/huge.md`, 'h'.repeat(5000))], del: [] });
+  check('no room at all: no write becomes visible, old data stays', [
+    no.ok, no.error, (await p.ask('get', { key: `${lin}/w/new.md` })).doc.body.length,
+    (await p.ask('get', { key: `${lin}/w/mine.md` })).doc.body,
+    (await p.ask('get', { key: `${lin}/w/huge.md` })).doc,
+  ], [false, 'quota', 300, 'unsent', null]);
   full.room = Infinity;
   check('room again: kept again', (await p.ask('commit', { put: [doc(`${lin}/w/huge.md`, 'h')], del: [] })).ok);
 }
@@ -289,53 +321,147 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   check('pick_import sends import.markdown for chosen file', [ansImp.ws, ansImp.status], ['ws_personal', 201]);
 }
 
-// --- sw.js ---
+// A reserved sync key compares every sequence, including clean writes and tombstones.
 {
+  const idb = new FakeIndexedDB();
+  const Channel = channels();
+  const a = pageOf({ idb, Channel });
+  const b = pageOf({ idb, Channel });
+  const owner = 'https%3A%2F%2Fkozo.example/local';
+  const ws = 'local_1';
+  const key = owner + '/' + ws + '/%00sync%2Fdoc%2F1';
+  const ga = await a.ask('unlock', { owner });
+  const gb = await b.ask('unlock', { owner });
+  const ca = { owner, ws, generation: ga.generation };
+  const cb = { owner, ws, generation: gb.generation };
+  const result = await a.ask('commit', { ...ca, put: [doc(key, 'base', { dirty: false })] });
+  check('sync clean commit is durable', [result.ok, result.seqs?.length], [true, 1]);
+  check('stale sync write conflicts with clean head', (await b.ask('commit', { ...cb, put: [doc(key, 'stale')] })).clash?.[0]?.body, 'base');
+  check('compare delete before publishing tombstone', (await b.ask('commit', { ...cb, del: [{ key, seq: 0 }] })).ok, false);
+  await a.ask('commit', { ...ca, del: [{ key, seq: result.seqs[0] }] });
+  check('deleted sync key still rejects a blind recreate', (await b.ask('commit', { ...cb, put: [doc(key, 'stale')] })).ok, false);
+  check('shared workspace lock persists across pages', [
+    (await a.ask('lock', { ...ca })).ok,
+    (await b.ask('get', { ...cb, key })).error,
+  ], [true, 'locked']);
+}
+
+const browserCache = new FakeCaches();
+const shellDB = new FakeIndexedDB();
+const origin = 'https://kozo.example';
+const build = '1'.repeat(64);
+const hash = (text) => createHash('sha256').update(text).digest('hex');
+const paths = ['/', '/host.js', '/kozo.js', '/kozo_web.wasm', '/fonts/kozo-fonts.css', '/fonts/a.woff2'];
+const manifest = { build, files: paths.map((path) => ({ path, sha256: hash('build:' + path) })) };
+const shellFiles = (id) => (path) => new Response(path === '/offline-shell.json' ?
+  JSON.stringify({ ...manifest, build: id }) : 'build:' + path,
+  path === '/' ? { headers: { 'Content-Type': 'text/html; charset=utf-8' } } : undefined);
+let network = shellFiles(build);
+function workerOf(fetched = (path) => network(path), windows = async () => []) {
   const on = {};
-  let net = (path) => new Response(`server:${path}`);
-  const origin = 'https://kozo.example';
-  const waits = [];
   const ctx = {
-    self: { addEventListener: (n, f) => { on[n] = f; }, location: { href: `${origin}/sw.js`, origin }, skipWaiting() {}, clients: { claim() {} } },
-    caches: new FakeCaches(), Response, URL, setTimeout, console,
-    fetch: async (r) => { const u = new URL(typeof r === 'string' ? r : r.url); return net(u.pathname); },
+    self: { addEventListener: (name, fn) => { on[name] = fn; }, location: { href: origin + '/sw.js', origin },
+      clients: { matchAll: windows } },
+    caches: browserCache, indexedDB: shellDB, IDBKeyRange, Response, URL, AbortController, setTimeout, clearTimeout, crypto: webcrypto, console,
+    fetch: async (r) => fetched(new URL(typeof r === 'string' ? r : r.url).pathname),
   };
+  ctx.importScripts = (name) => vm.runInContext(sourceOf(name), ctx);
   vm.createContext(ctx);
-  vm.runInContext(readFileSync(new URL('../web/sw.js', import.meta.url), 'utf8'), ctx);
-  const get = async (path, { mode = 'cors', clientId = 'c1', resultingClientId = '', method = 'GET' } = {}) => {
-    let answer = null;
-    on.fetch({ request: { url: origin + path, method, mode }, clientId, resultingClientId, waitUntil: (p) => waits.push(p), respondWith: (p) => { answer = p; } });
-    if (!answer) return 'the browser\'s own';
-    try { return await (await answer).text(); } catch (_) { return 'no answer'; }
+  vm.runInContext(sourceOf('sw.js'), ctx);
+  return {
+    async get(path, { mode = 'cors', clientId = 'c1', resultingClientId = '', method = 'GET' } = {}) {
+      let answer;
+      on.fetch({ request: { url: origin + path, method, mode, destination: '' }, clientId, resultingClientId,
+        respondWith: (out) => { answer = out; } });
+      if (!answer) return 'the browser’s own';
+      try {
+        const r = await answer;
+        return r.ok ? r.text() : r.status;
+      } catch (_) { return 'no answer'; }
+    },
+    async prepare(id) {
+      return new Promise((resolve) => on.message({ data: { build: id }, ports: [{ postMessage: resolve }], waitUntil() {} }));
+    },
   };
-  const keep = (files) => { on.message({ data: { keep: files }, waitUntil: (p) => waits.push(p) }); return waits.pop(); };
-  check('the API, sign-in, shares and writes are left alone', [await get('/api/v1/auth/me'), await get('/auth/github', { mode: 'navigate' }), await get('/s/tok', { mode: 'navigate' }), await get('/x', { method: 'PUT' })], Array(4).fill('the browser\'s own'));
-  await keep([`${origin}/host.js`, `${origin}/kozo_web.wasm`, `${origin}/api/v1/auth/me`, 'https://elsewhere.example/x.js', `${origin}/fonts/a.woff2`]);
-  check('online: the server\'s', [await get('/', { mode: 'navigate' }), await get('/host.js')], ['server:/', 'server:/host.js']);
-  net = () => { throw new TypeError('offline'); };
-  check('offline: the page and its files as kept, an invite link\'s too', [await get('/?invite=x', { mode: 'navigate', resultingClientId: 'c2' }), await get('/kozo_web.wasm', { clientId: 'c2' }), await get('/other.js')], ['server:/', 'server:/kozo_web.wasm', 'no answer']);
-  net = (path) => new Response(`new:${path}`);
-  net = (path) => new Response(`old:${path}`);
-  await get('/fonts/a.woff2');
-  net = (path) => new Response(`changed:${path}`);
-  const restarted = { ...ctx, self: { ...ctx.self, addEventListener: (n, f) => { on[n] = f; } } };
-  vm.createContext(restarted);
-  vm.runInContext(readFileSync(new URL('../web/sw.js', import.meta.url), 'utf8'), restarted);
-  const first = await get('/fonts/a.woff2');
-  await Promise.all(waits.splice(0));
-  check('a font changed under its name: as kept, then the new one', [first, await get('/fonts/a.woff2')], ['old:/fonts/a.woff2', 'changed:/fonts/a.woff2']);
-  net = () => { throw new TypeError('offline'); };
-  check('and offline as last kept', await get('/fonts/a.woff2'), 'changed:/fonts/a.woff2');
-  await get('/', { mode: 'navigate', resultingClientId: 'c2' });
-  net = (path) => new Response(`new:${path}`);
-  check('a page opened offline stays one build as the server comes back', await get('/host.js', { clientId: 'c2' }), 'server:/host.js');
-  check('the next page is the new one', await get('/host.js', { clientId: 'c3' }), 'new:/host.js');
-  net = (path) => (path === '/host.js' ? new Response('', { status: 500 }) : new Response(`half:${path}`));
-  await keep([`${origin}/host.js`]);
-  net = () => { throw new TypeError('offline'); };
-  check('a set not got whole replaces nothing', await get('/', { mode: 'navigate' }), 'server:/');
-  net = () => new Response('', { status: 502 });
-  check('a proxy with no server behind it: as offline', await get('/', { mode: 'navigate' }), 'server:/');
+}
+{
+  const worker = workerOf();
+  check('API and auth are left to the network', [
+    await worker.get('/api/v1/auth/me'), await worker.get('/s/tok', { mode: 'navigate' }),
+    await worker.get('/auth/github', { mode: 'navigate' }), await worker.get('/x', { method: 'PUT' }),
+  ], Array(4).fill('the browser’s own'));
+  check('verified shell includes every listed font', (await worker.prepare(build)).ready, true);
+  network = () => { throw new Error('offline'); };
+  check('offline workspace route opens the stored page', await worker.get('/w/ws_1/a.md', { mode: 'navigate', resultingClientId: 'c2' }), 'build:/');
+  network = (path) => new Response('new:' + path);
+  const restarted = workerOf();
+  check('offline client retains its shell and font after worker restart', [
+    await restarted.get('/kozo_web.wasm', { clientId: 'c2' }), await restarted.get('/fonts/a.woff2', { clientId: 'c2' }),
+    await restarted.get('/other.js', { clientId: 'c2' }), await restarted.get('/kozo_web.wasm', { clientId: 'c3' }),
+  ], ['build:/kozo_web.wasm', 'build:/fonts/a.woff2', 404, 'new:/kozo_web.wasm']);
+  const mismatch = '2'.repeat(64);
+  network = (path) => new Response(path === '/offline-shell.json' ? JSON.stringify({ ...manifest, build: mismatch })
+    : path === '/fonts/a.woff2' ? 'different' : 'build:' + path);
+  check('mismatched font does not publish its shell', (await restarted.prepare(mismatch)).error, 'shell_integrity');
+  network = () => new Response(null, { status: 503 });
+  check('gateway failure falls back to the last complete build', await restarted.get('/', { mode: 'navigate' }), 'build:/');
+  check('unknown local-media route is handled without network', await restarted.get('/_kozo_local_media/unknown'), 404);
+}
+
+{
+  const original = 'kozo-shell-' + build;
+  shellDB.data.get('shell').delete(original + ':/');
+  shellDB.data.get('shell').delete(original + ':/fonts/a.woff2');
+  check('a published shell with a missing root or font is fetched and verified again',
+    [(await workerOf(shellFiles(build)).prepare(build)).ready, shellDB.data.get('shell').has(original + ':/'),
+      shellDB.data.get('shell').has(original + ':/fonts/a.woff2')], [true, true, true]);
+  const build2 = '3'.repeat(64);
+  const files = shellFiles(build2);
+  let stalled;
+  const reachedFont = new Promise((resolve) => { stalled = resolve; });
+  let finish;
+  const interrupted = new Promise((resolve) => { finish = resolve; });
+  let offline = false;
+  const old = workerOf(async (path) => {
+    if (offline) throw new Error('offline');
+    if (path === '/fonts/a.woff2') {
+      stalled();
+      await interrupted;
+      return new Response(null, { status: 503 });
+    }
+    return files(path);
+  });
+  const attempted = old.prepare(build2);
+  await reachedFont;
+  check('a second worker can publish the complete set while an older fetch is pending',
+    (await workerOf(files).prepare(build2)).ready);
+  finish();
+  const failed = await attempted;
+  offline = true;
+  check('a late failed preparation cannot delete the currently published set',
+    [failed.error, await old.get('/w/ws_1/a.md', { mode: 'navigate' })], ['shell_unavailable', 'build:/']);
+  check('the failed cleanup left the exact file set under its pointer',
+    [...shellDB.data.get('shell').keys()].filter((key) => key.startsWith('kozo-shell-' + build2 + ':')).length, paths.length);
+
+  let aboutToPublish;
+  const wroteFiles = new Promise((resolve) => { aboutToPublish = resolve; });
+  let publish;
+  const waitForPublication = new Promise((resolve) => { publish = resolve; });
+  const late = '4'.repeat(64);
+  const newer = '5'.repeat(64);
+  const candidate = workerOf(shellFiles(late), async () => {
+    aboutToPublish();
+    await waitForPublication;
+    return [];
+  }).prepare(late);
+  await wroteFiles;
+  check('a concurrent complete build can publish and reclaim another candidate',
+    (await workerOf(shellFiles(newer)).prepare(newer)).ready);
+  publish();
+  const stale = await candidate;
+  check('a candidate removed before publication cannot replace the complete pointer',
+    [stale.error, shellDB.data.get('meta').get('offline-shell')?.value,
+      shellDB.data.get('shell').has('kozo-shell-' + newer + ':/')], ['shell_incomplete', 'kozo-shell-' + newer, true]);
 }
 
 if (failed) process.exit(1);

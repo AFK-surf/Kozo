@@ -1,7 +1,7 @@
 //// `LocalFs`: a `Storage` jailed in one directory (DESIGN.md D9).  Paths are
-//// resolved component by component below the root; symbolic links are
-//// followed only while they stay inside it, so neither `..`, absolute paths
-//// nor links can reach outside.  `write_atomic` writes a temporary file in
+//// resolved component by component below the root. Ordinary paths can
+//// follow links within the root. Private `.kozo` paths require real
+//// directories and files. `write_atomic` writes a temporary file in
 //// the same directory, `datasync`s it and renames it over the target.
 
 import gleam/result
@@ -41,13 +41,26 @@ fn storage(root: String) -> Storage {
     },
     delete: fn(p) {
       use p <- result.try(path.check_child(p))
+      use _ <- result.try(internal_name(p))
       delete(root, p)
     },
     mkdir_p: fn(p) {
       use p <- result.try(path.check(p))
+      use _ <- result.try(internal_name(p))
       mkdir_p(root, p)
     },
     test_connection: fn() { test_connection(root) },
+    publication: port.ConditionalHead,
+    read_head: fn(p) {
+      use p <- result.try(path.check_child(p))
+      use _ <- result.try(internal_name(p))
+      read_head(root, p)
+    },
+    publish: fn(p, expected, data) {
+      use p <- result.try(path.check_child(p))
+      use _ <- result.try(internal_name(p))
+      publish(root, p, expected, data)
+    },
     open_temp_write: fn(dir) {
       use dir <- result.try(path.check(dir))
       use h <- result.map(open_temp_write(root, dir))
@@ -130,6 +143,17 @@ fn read_all(root: String, p: String) -> Result(BitArray, StorageError)
 fn write_atomic(
   root: String,
   p: String,
+  data: BitArray,
+) -> Result(Nil, StorageError)
+
+@external(erlang, "kozo_localfs_ffi", "read_head")
+fn read_head(root: String, p: String) -> Result(port.Versioned, StorageError)
+
+@external(erlang, "kozo_localfs_ffi", "publish")
+fn publish(
+  root: String,
+  p: String,
+  expected: port.Expected,
   data: BitArray,
 ) -> Result(Nil, StorageError)
 

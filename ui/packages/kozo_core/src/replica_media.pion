@@ -1,0 +1,232 @@
+import "json"
+
+struct ReplicaAsset {
+  hash : String
+  ext : String
+  size : Int64
+  upload_id : String
+  mut sealed : Bool
+  mut published : Bool
+}
+
+fn ReplicaAsset::src(self : ReplicaAsset) -> String {
+  "assets/\{self.hash.slice(0, 2)}/\{self.hash}.\{self.ext}"
+}
+
+fn ReplicaAsset::encode(self : ReplicaAsset) -> String {
+  "{\"hash\":\{q(self.hash)},\"ext\":\{q(self.ext)},\"size\":\{self.size}," +
+  "\"upload_id\":\{q(self.upload_id)},\"sealed\":\{self.sealed},\"published\":\{self.published}}"
+}
+
+fn replica_asset_of(v : json::Json) -> Option[ReplicaAsset] {
+  let hash = s(v, "hash")
+  let ext = s(v, "ext")
+  let size = v.get_i64("size").unwrap_or(-1L)
+  let upload_id = match v.get_str("upload_id") { Some(id) => id; None => return None }
+  let sealed = b(v, "sealed")
+  let published = b(v, "published")
+  if !is_digest(hash) || ext == "" || size < 0L || (upload_id == "" && (sealed || published)) { return None }
+  Some(ReplicaAsset::{ hash, ext, size, upload_id, sealed, published })
+}
+
+enum UploadTarget {
+  Document(String, Int, Int64)
+  Archive(String)
+}
+
+struct ReplicaUpload {
+  target : UploadTarget
+  asset : ReplicaAsset
+  mut request : Int
+  mut expected_offset : Int64
+}
+
+fn n_from_reply(v : json::Json) -> Int {
+  n(v, "status")
+}
+
+fn Sync::asset_pick_failed(self : Sync, ws : String, uid : Int, id : String, generation : Int, message : String) -> Unit {
+  self.out.push(SyncOut::Event(ApiEvent::SyncAssetUploadFailed(ws, uid, id, generation, message)))
+}
+
+fn Sync::asset_staged(self : Sync, ws : String, id : String, generation : Int, uid : Int, name : String, v : json::Json) -> Unit {
+  let meta = obj(v, "asset").unwrap_or(json::Json::Null)
+  let hash = s(meta, "hash")
+  let ext = s(meta, "ext")
+  let size = meta.get_i64("size").unwrap_or(-1L)
+  if !is_digest(hash) || ext == "" || size < 0L {
+    self.asset_pick_failed(ws, uid, id, generation, "The saved original could not be verified.")
+    return
+  }
+  self.note_staged_asset(ws, meta)
+  let upload_id = self.next_uuid().replace("-", "")
+  let identity = if upload_id.length() == 32 { upload_id } else { hash.slice(0, 32) }
+  let asset = ReplicaAsset::{ hash, ext, size, upload_id: identity, sealed: false, published: false }
+  match self.find_object(ws, id) {
+    Some(e) if !e.trashed && e.body_present && e.generation == generation && upload_id.length() == 32 => {
+      e.media.push(asset)
+      let value = Asset::{ src: asset.src(), width: n(meta, "width"), height: n(meta, "height") }
+      e.local_events.push(ApiEvent::SyncAssetUploaded(ws, uid, id, generation, name, value))
+      self.touch(e)
+    }
+    _ => {
+      let key = "recovery:" + id + ":attachment:" + generation.to_string() + ":" + hash
+      let entry = match self.find_object(ws, key) {
+        Some(e) => e
+        None => {
+          let e = self.internal_entry(ws, key, name + ".md", "doc")
+          e.conflict = true
+          e.title = name
+          e.recovery_reason = "The selected document changed. The attachment is in this recovery copy and in the offline backup."
+          e.local_body = "![](" + asset.src() + ")\n"
+          e.media.push(asset)
+          e
+        }
+      }
+      entry.local_events.push(ApiEvent::SyncAssetUploadFailed(ws, uid, id, generation, entry.recovery_reason))
+      self.touch(entry)
+    }
+  }
+}
+
+fn referenced_media(text : String) -> Array[String] {
+  let out : Array[String] = []
+  for block in parse(text).blocks {
+    match block.block {
+      Block::Image(_, src) | Block::Video(_, src) => out.push(src)
+      _ => ()
+    }
+  }
+  out
+}
+
+fn Sync::prepare_media(self : Sync, r : WorkspaceReplica, e : Entry, intent : SyncIntent) -> Option[(String, String)] {
+  if (intent.kind != "doc.write" && intent.kind != "doc.create") || e.media.length() == 0 {
+    return Some(("", ""))
+  }
+  let references = referenced_media(intent.text)
+  let commands : Array[String] = []
+  let dependencies : Array[String] = []
+  for index in 0..<e.media.length() {
+    let a = e.media[index]
+    if !references.contains(a.src()) || a.published { continue }
+    if a.upload_id == "" {
+      let upload_id = self.next_uuid().replace("-", "")
+      if upload_id.length() == 32 {
+        e.media[index] = ReplicaAsset::{ ..a, upload_id }
+        self.touch(e)
+      }
+      return None
+    }
+    if !a.sealed {
+      if !audience_allows(intent.members_rev, r.members_rev, r.members_expanded_rev) ||
+      !audience_allows(intent.share_rev, e.share_rev, e.share_expanded_rev) ||
+      (intent.kind != "doc.create" && intent.generation != e.generation) {
+        e.stuck = "The document audience changed before the attachment was shared."
+        self.touch(e)
+        return None
+      }
+      self.begin_media(r, e, intent, a)
+      return None
+    }
+    let id = "asset_" + a.upload_id
+    let target = if intent.kind == "doc.create" { "null" } else { "[\{q(e.object_id)},\{intent.generation}]" }
+    commands.push("[\{q(id)},[],[\"asset.publish\",\{q(a.upload_id)},\{q(a.hash)},\{q(a.ext)},\{target},[\{intent.members_rev},\{intent.share_rev}]]],")
+    dependencies.push("[\"op\",\{q(id)}]")
+  }
+  Some((commands.join(""), dependencies.join(",")))
+}
+
+fn Sync::begin_media(self : Sync, r : WorkspaceReplica, e : Entry, intent : SyncIntent, asset : ReplicaAsset) -> Unit {
+  let audience = if intent.kind == "doc.create" { "" } else {
+    ",\"target_id\":\{q(e.object_id)},\"generation\":\{intent.generation},\"share_rev\":\{intent.share_rev}"
+  }
+  self.begin_staged_upload(r, UploadTarget::Document(e.object_id, e.generation, intent.number), asset, "asset", intent.members_rev, audience)
+}
+
+fn Sync::begin_staged_upload(self : Sync, r : WorkspaceReplica, target : UploadTarget, asset : ReplicaAsset, kind : String, members : Int64, audience : String) -> Unit {
+  let id = self.number()
+  let plan = "{\"upload_id\":\{q(asset.upload_id)},\"kind\":\{q(kind)},\"sha256\":\{q(asset.hash)},\"size\":\{asset.size}," +
+  "\"members_rev\":\{members}\{audience}}"
+  r.flight = id
+  r.upload = Some(ReplicaUpload::{ target, asset, request: id, expected_offset: -1L })
+  self.remote_send(r, ApiCmd::MediaStage(r.server_id, "", id, plan))
+}
+
+fn Sync::upload_reply(self : Sync, ws : String, id : Int, status : Int, body : String) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  let transfer = match r.upload {
+    Some(value) if value.request == id && r.flight == id && self.unlocked != "" => value
+    _ => return
+  }
+  r.flight = 0
+  r.upload = None
+  if status == 0 || status == 408 || status == 429 || status >= 500 {
+    r.retry_at = self.now + pause_ms
+    return
+  }
+  let entry = match transfer.target {
+    UploadTarget::Document(id, generation, intent) =>
+    match self.find_object(ws, id) {
+      Some(e) if e.generation == generation && e.pending.length() > 0 && e.pending[0].number == intent => Some(e)
+      _ => return
+    }
+    UploadTarget::Archive(id) => if r.imports.contains(id) { None } else { return }
+  }
+  let v = match json::parse(body) { Ok(parsed) => parsed; Err(_) => json::Json::Null }
+  let message = s(v, "message")
+  if status == 409 && audience_rejection(message) {
+    if entry is Some(e) { e.pending[0].awaiting_confirmation = true }
+    self.stage_blocked(r, transfer.target, entry, message)
+    r.pull = true
+    r.retry_at = 0L
+    return
+  }
+  let a = transfer.asset
+  let offset = v.get_i64("next_offset").unwrap_or(-1L)
+  if status < 200 || status >= 300 || s(v, "upload_id") != a.upload_id || s(v, "sha256") != a.hash ||
+  n64(v, "size") != a.size || offset < 0L || offset > a.size || offset < transfer.expected_offset {
+    self.stage_blocked(r, transfer.target, entry, "The original file could not be staged for its current audience.")
+    return
+  }
+  if b(v, "sealed") {
+    if offset != a.size { return }
+    a.sealed = true
+    match (transfer.target, entry) {
+      (UploadTarget::Archive(id), _) => self.prepare_import(r, id)
+      (_, Some(e)) => self.touch(e)
+      _ => ()
+    }
+    return
+  }
+  let request = self.number()
+  r.flight = request
+  transfer.request = request
+  r.upload = Some(transfer)
+  if offset == a.size {
+    transfer.expected_offset = offset
+    self.remote_send(r, ApiCmd::MediaStage(r.server_id, a.upload_id, request, "{}"))
+    return
+  }
+  let part = n64(v, "part_bytes")
+  if part < 1L || offset % part != 0L {
+    r.flight = 0
+    r.upload = None
+    self.stage_blocked(r, transfer.target, entry, "The server returned an invalid attachment range.")
+    return
+  }
+  let remaining = a.size - offset
+  let length = if remaining < part { remaining } else { part }
+  transfer.expected_offset = offset + length
+  let args = self.scope_args(ws) + ",\"server_ws\":\{q(r.server_id)},\"upload_id\":\{q(a.upload_id)},\"sha256\":\{q(a.hash)}," +
+  "\"ext\":\{q(a.ext)},\"offset\":\{offset},\"length\":\{length}"
+  self.host("asset_send", args, SyncHostWait::UploadPart(ws, request))
+}
+
+fn Sync::stage_blocked(self : Sync, r : WorkspaceReplica, target : UploadTarget, entry : Option[Entry], reason : String) -> Unit {
+  match (target, entry) {
+    (UploadTarget::Archive(id), _) => self.block_import(r, id, reason)
+    (_, Some(e)) => { e.stuck = reason; self.touch(e) }
+    _ => ()
+  }
+}

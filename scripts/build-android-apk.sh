@@ -48,10 +48,12 @@ export PION_CACHE_DIR="${PION_CACHE_DIR:-$HOME/.cache/kozo/cas}"
 export KOZO_INVAR_DIR
 
 # Pion's C runtime at the pinned rev, compiled for Android below (pionc builds a cross runtime only when it links).
-PION_RT_SRC="$HOME/.cache/kozo/pion-rt-$PION_REV"
+NATIVE_CACHE="${KOZO_NATIVE_CACHE:-$HOME/.cache/kozo}"
+mkdir -p "$NATIVE_CACHE"
+PION_RT_SRC="$NATIVE_CACHE/pion-rt-$PION_REV"
 if [ ! -f "$PION_RT_SRC/runtime/pion_rt.c" ]; then
   step "fetching Pion's runtime source ($PION_REV)"
-  tmp="$(mktemp -d "$HOME/.cache/kozo/.pion-rt.XXXXXX")"
+  tmp="$(mktemp -d "$NATIVE_CACHE/.pion-rt.XXXXXX")"
   git -C "$tmp" init -q
   git -C "$tmp" fetch -q --depth 1 --filter=blob:none https://github.com/AFK-surf/pion.git "$PION_REV"
   git -C "$tmp" sparse-checkout set --no-cone /runtime/
@@ -73,7 +75,7 @@ OFL-Inter.txt inter/OFL.txt 5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b3
 OFL-SourceSerif4.txt sourceserif4/OFL.txt 5f94c3fd3a23131a417ab5a0c8452de57e70c3cfb9f604d88241f7065ebf9fd9
 OFL-JetBrainsMono.txt jetbrainsmono/OFL.txt b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d
 "
-FONT_CACHE="$HOME/.cache/kozo/android-fonts-v1"
+FONT_CACHE="$NATIVE_CACHE/android-fonts-v1"
 mkdir -p "$FONT_CACHE" "$WORK/assets/fonts"
 fonts() {
   while read -r name path sha; do
@@ -170,7 +172,7 @@ for abi in arm64-v8a x86_64; do
   for sym in JNI_OnLoad invar_main Java_surf_afk_kozo_Bridge_nativeInstall; do
     grep -q " $sym\$" <<< "$exported" || { echo "build-android-apk: $abi lacks $sym" >&2; exit 1; }
   done
-  printf '  %-10s %8s KB  NEEDED %s\n' "$abi" "$(( $(stat -c %s "$so") / 1024 ))" "$needed"
+  printf '  %-10s %8s KB  NEEDED %s\n' "$abi" "$(( $(wc -c < "$so") / 1024 ))" "$needed"
 done
-printf '  %s: %s KB (%s), signed with %s, %ss\n' "$(basename "$OUT")" "$(( $(stat -c %s "$OUT") / 1024 ))" \
+printf '  %s: %s KB (%s), signed with %s, %ss\n' "$(basename "$OUT")" "$(( $(wc -c < "$OUT") / 1024 ))" \
   "$KOZO_VERSION" "$SIGNED_WITH" "$SECONDS"

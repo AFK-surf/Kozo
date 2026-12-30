@@ -319,13 +319,35 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
 }
 
 - (KozoResponse *)request:(NSString *)method path:(NSString *)path body:(NSString *)jsonBody {
+  return [self request:method path:path body:jsonBody headers:nil];
+}
+
+- (KozoResponse *)request:(NSString *)method path:(NSString *)path body:(NSString *)jsonBody headers:(NSDictionary *)headers {
   NSData *b = jsonBody.length ? [jsonBody dataUsingEncoding:NSUTF8StringEncoding] : nil;
-  return [self send:method path:path body:b ? [KozoClient bytes:b] : nil contentType:b ? @"application/json" : nil];
+  return [self send:method path:path body:b ? [KozoClient bytes:b] : nil contentType:b ? @"application/json" : nil headers:headers];
+}
+
+- (KozoResponse *)sendOnce:(NSString *)method path:(NSString *)path body:(id<KozoBody>)body
+               contentType:(NSString *)contentType headers:(NSDictionary *)headers {
+  NSString *origin = self.origin;
+  if (!origin.length || ![path hasPrefix:@"/"] || [path hasPrefix:@"//"]) {
+    return [[KozoResponse alloc] initWithStatus:0 body:[KozoClient offline:@"no server"]];
+  }
+  KozoStream *s = [self once:origin method:method path:path body:body contentType:contentType headers:headers
+                  readTimeoutMs:kReadTimeoutMs token:[_creds token] error:NULL];
+  NSData *data = [s readAll];
+  [s close];
+  return [[KozoResponse alloc] initWithStatus:data ? s.status : 0 body:data ?: [KozoClient offline:@"unreachable"]];
 }
 
 - (KozoResponse *)send:(NSString *)method path:(NSString *)path body:(id<KozoBody>)body contentType:(NSString *)contentType {
+  return [self send:method path:path body:body contentType:contentType headers:nil];
+}
+
+- (KozoResponse *)send:(NSString *)method path:(NSString *)path body:(id<KozoBody>)body
+           contentType:(NSString *)contentType headers:(NSDictionary *)headers {
   NSError *e = nil;
-  KozoStream *s = [self exchange:method path:path body:body contentType:contentType headers:nil readTimeoutMs:kReadTimeoutMs error:&e];
+  KozoStream *s = [self exchange:method path:path body:body contentType:contentType headers:headers readTimeoutMs:kReadTimeoutMs error:&e];
   if (!s) return [[KozoResponse alloc] initWithStatus:0 body:[KozoClient offline:e.localizedDescription ?: @"unreachable"]];
   NSData *all = [s readAll];
   [s close];
@@ -349,6 +371,7 @@ static NSError *io_error(NSString *why) {
            readTimeoutMs:(int)readTimeoutMs
                    error:(NSError **)error {
   NSString *o = self.origin;
+  uint64_t generation = _jar.generation;
   if (!o.length) {
     if (error) *error = io_error(@"no server is chosen");
     return nil;
@@ -370,6 +393,7 @@ static NSError *io_error(NSString *why) {
       return s;
     }
     if (attempt > 0 || [path hasPrefix:@"/auth/"]) return s;
+    if (generation != _jar.generation || ![o isEqualToString:self.origin]) return s;
     KozoRenewal how = [self refresh:seen];
     if (how == KozoEnded) return s;
     [s close];
@@ -389,6 +413,11 @@ static NSError *io_error(NSString *why) {
        readTimeoutMs:(int)readTimeoutMs
                token:(NSString *)token
                error:(NSError **)error {
+  uint64_t generation = _jar.generation;
+  if (![o isEqualToString:self.origin]) {
+    if (error) *error = io_error(@"server changed");
+    return nil;
+  }
   NSURL *url = [NSURL URLWithString:[o stringByAppendingString:path]];
   if (!url) {
     if (error) *error = io_error([@"not a URL: " stringByAppendingString:path]);
@@ -429,9 +458,11 @@ static NSError *io_error(NSString *why) {
   KozoStream *s = [KozoStream new];
   s.body = body;
   KozoCookieJar *jar = _jar;
+  __weak KozoClient *weakSelf = self;
   s.onResponse = ^(NSHTTPURLResponse *res) {
+    if (![o isEqualToString:weakSelf.origin]) return;
     for (NSString *c in [KozoCookieJar splitSetCookie:[res valueForHTTPHeaderField:@"Set-Cookie"]]) {
-      [jar take:c requestPath:path now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
+      [jar take:c requestPath:path now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0) generation:generation];
     }
   };
   s.task = [_session dataTaskWithRequest:r];

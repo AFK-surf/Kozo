@@ -1,0 +1,165 @@
+import "json"
+
+fn audience_fixture() -> (Sync, WorkspaceReplica, MockStore) {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let store = MockStore::new()
+  let device = Sync::new(owner)
+  device.unlocked = "fixture-generation"
+  device.ready = true
+  device.online = false
+  let r = new_replica("ws_review", "ws_review", "Audience")
+  r.token = "device_fixture"
+  r.cursor = Some(SyncCursor::{ epoch: "e1", seq: 2L, commit_id: "start" })
+  r.members_rev = 2L
+  r.members_expanded_rev = 2L
+  r.pull = false
+  device.replicas.set(r.id, r)
+  (device, r, store)
+}
+
+fn audience_fixture_draft(device : Sync, r : WorkspaceReplica, id : String, text : String) -> Entry {
+  let e = device.internal_entry(r.id, id, id + ".md", "doc")
+  e.published_path = e.path
+  e.base_body = "Published before the review."
+  e.base_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  e.content_rev = 2L
+  e.local_body = text
+  device.queue_text(r, e)
+  device.touch(e)
+  e
+}
+
+fn audience_fixture_roster(r : WorkspaceReplica, revision : Int64, rows : String) -> Unit {
+  let body = "{\"members_rev\":\{revision},\"members\":[" + rows + "]}"
+  let summary = must(account_snapshot(ApiCmd::ListMembers(r.id), 200, body, 0L))
+  r.account_summaries.set(summary.kind, account_members_snapshot(summary, r.account_summaries.get(summary.kind)))
+}
+
+fn audience_fixture_member(id : String, name : String, role : String) -> String {
+  "{\"user_id\":\{q(id)},\"name\":\{q(name)},\"role\":\{q(role)}}"
+}
+
+test "audience proven narrowing keeps the original versions and unknown boundaries require review" {
+  let (device, r, _) = audience_fixture()
+  let entry = audience_fixture_draft(device, r, "draft", "Retain the original intent.")
+  let intent = entry.pending[0]
+  r.members_rev = 4L
+  r.members_expanded_rev = 2L
+  entry.share_rev = 5L
+  entry.share_expanded_rev = 0L
+  assert(!audience_requires_review(r, entry, intent))
+  assert(intent.members_rev == 2L && intent.share_rev == 0L)
+  assert(!audience_allows(6L, 5L, 0L))
+  r.members_expanded_rev = r.members_rev
+  assert(audience_requires_review(r, entry, intent))
+  assert(!device.freeze_entry(r, entry))
+}
+
+test "audience one review covers only its shown drafts, refreshes staged proof and separates public expansion" {
+  let (device, r, store) = audience_fixture()
+  let first = audience_fixture_draft(device, r, "first", "Original private note.")
+  let hash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let staged = ReplicaAsset::{ hash, ext: "png", size: 11L, upload_id: "11111111111111111111111111111111", sealed: true, published: false }
+  let second = audience_fixture_draft(device, r, "second", "Original image\n\n![](" + staged.src() + ")")
+  second.media.push(staged)
+  let third = audience_fixture_draft(device, r, "members", "This note has a new public link.")
+  third.share_rev = 5L
+  third.share_expanded_rev = 5L
+  r.shares.push(BoundShare::{
+    summary: Share::{ token: "fixture-link", path: third.path, url: "", markdown_url: "", created_at: 0L },
+    object_id: third.object_id, generation: third.generation, share_rev: third.share_rev,
+  })
+  audience_fixture_roster(r, 2L, [
+    audience_fixture_member("usr_lin", "Lin", "member"),
+    audience_fixture_member("usr_gone", "Removed member", "admin"),
+  ].join(","))
+  r.members_rev = 4L
+  r.members_expanded_rev = 4L
+  r.cursor = Some(SyncCursor::{ epoch: "e1", seq: 5L, commit_id: "expanded" })
+  for _ in 0..<3 { apply_local_outputs(device, store) }
+  let groups = device.audience_review_items(r.id)
+  assert(groups.length() == 2)
+  let shared = if device.audience_targets(r.id, groups[0].id).length() == 2 { groups[0].id } else { groups[1].id }
+  let public = if groups[0].id == shared { groups[1].id } else { groups[0].id }
+  let targets = device.audience_targets(r.id, shared)
+  assert(targets[0].body == Some(first.local_body) && targets[1].body == Some(second.local_body))
+  assert(targets[1].attachments[0] == staged.src())
+  assert(device.audience_targets(r.id, public)[0].path == third.path)
+  assert(device.audience_targets(r.id, public)[0].change.contains("already public"))
+  assert(!device.audience_roster(r.id, shared).known)
+  assert(groups[0].actions.length() == 0 && groups[1].actions.length() == 0)
+  let current = [
+    audience_fixture_member("usr_lin", "Lin", "admin"),
+    audience_fixture_member("usr_mei", "Mei", "member"),
+  ].join(",")
+  audience_fixture_roster(r, 4L, current)
+  let roster = device.audience_roster(r.id, shared)
+  assert(roster.known && roster.changes_known && roster.current.length() == 2 && roster.added == roster.current)
+  assert(roster.current[0].name == "Lin" && roster.current[0].role == "admin")
+  audience_fixture_roster(r, 4L, current)
+  assert(device.audience_roster(r.id, shared) == roster)
+  let snapshot = must(r.account_summaries.get("workspace.members.list"))
+  let restarted = match json::parse(snapshot.encode()) {
+    Ok(encoded) => must(account_snapshot_of(encoded))
+    Err(_) => panic("the authorized roster was not durable JSON")
+  }
+  r.account_summaries.set(restarted.kind, restarted)
+  assert(device.audience_roster(r.id, shared) == roster)
+  let old_server = must(account_snapshot(ApiCmd::ListMembers(r.id), 200, "{\"members\":[]}", 0L))
+  let preserved = account_members_snapshot(old_server, Some(restarted))
+  assert(preserved.payload == restarted.payload)
+  assert(account_members_snapshot(old_server, None).payload == old_server.payload)
+
+  // Changes after display invalidate the entire reviewed group.
+  second.pending[0].text = "Edited again\n\n![](" + staged.src() + ")"
+  second.local_body = second.pending[0].text
+  device.touch(second)
+  assert(device.audience_targets(r.id, shared).length() == 0)
+  device.online = true
+  device.action(r.id, shared, SyncAction::Confirm)
+  assert(first.pending[0].members_rev == 2L && second.pending[0].members_rev == 2L)
+  for _ in 0..<3 { apply_local_outputs(device, store) }
+  let refreshed = device.audience_review_items(r.id)
+  let after = if device.audience_targets(r.id, refreshed[0].id).length() == 2 { refreshed[0].id } else { refreshed[1].id }
+  device.action(r.id, after, SyncAction::Confirm)
+  assert(first.pending[0].members_rev == 4L && second.pending[0].members_rev == 4L)
+  assert(third.pending[0].members_rev == 2L && third.pending[0].share_rev == 0L)
+  assert(second.media[0].hash == hash && second.media[0].size == 11L)
+  assert(second.media[0].upload_id == "" && !second.media[0].sealed)
+  assert(second.pending[0].text == second.local_body)
+}
+
+test "audience unknown original batch cannot be confirmed; verified rejection preserves its draft" {
+  let (device, r, store) = audience_fixture()
+  let e = audience_fixture_draft(device, r, "draft", "Never publish without review.")
+  let at = must(r.cursor)
+  let batch = SyncBatch::{
+    number: 1L, base: at, operations: "", digest: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    object_id: e.object_id, text: e.local_body, intent: e.pending[0].number, consumed: 0L,
+    receipt: None, outcome: "", kind: "doc.write", op_id: "write", args: "", result_token: "", reason: "", cancel: false,
+  }
+  r.frozen = Some(batch)
+  r.members_rev = 3L
+  r.members_expanded_rev = 3L
+  audience_fixture_roster(r, 3L, audience_fixture_member("usr_lin", "Lin", "admin"))
+  let review = device.audience_review_items(r.id)[0]
+  assert(device.audience_roster(r.id, review.id).known && !device.audience_roster(r.id, review.id).changes_known)
+  assert(review.actions.length() == 0)
+  device.online = true
+  device.action(r.id, review.id, SyncAction::Confirm)
+  assert(!device.preserve_audience_rejection(r, e, batch))
+  assert(r.frozen is Some(_) && e.pending[0].members_rev == 2L)
+  assert(e.local_body == "Never publish without review.")
+
+  batch.receipt = Some(at)
+  batch.outcome = "rejected"
+  batch.reason = "workspace audience changed"
+  assert(device.preserve_audience_rejection(r, e, batch))
+  assert(e.pending[0].awaiting_confirmation && e.pending[0].number == batch.intent)
+  assert(e.local_body == batch.text)
+  assert(device.audience_review_items(r.id)[0].actions.length() == 0)
+  r.frozen = None
+  device.online = false
+  for _ in 0..<3 { apply_local_outputs(device, store) }
+  assert(device.audience_review_items(r.id)[0].actions.length() == 1)
+}

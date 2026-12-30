@@ -1,0 +1,211 @@
+import "json"
+
+fn availability_fixture_json(body : String) -> json::Json {
+  match json::parse(body) {
+    Ok(v) => v
+    Err(_) => panic("invalid availability fixture")
+  }
+}
+
+test "availability unknown estimates differ from known empty and capacity can be exhausted" {
+  let old = availability_fixture_json("{}")
+  assert(availability_inventory(old) is None)
+  assert(!availability_restore(old).complete())
+  let missing = availability_fixture_json("{\"inventory\":{\"documents\":0,\"folders\":0,\"bytes\":0}}")
+  assert(availability_inventory(missing) is None)
+  let invalid = availability_fixture_json("{\"inventory\":{\"documents\":-1,\"folders\":0,\"assets\":0,\"bytes\":0}}")
+  assert(availability_inventory(invalid) is None)
+  let empty = availability_fixture_json("{\"inventory\":{\"documents\":0,\"folders\":0,\"assets\":0,\"bytes\":0}}")
+  assert(availability_empty().expect(availability_inventory(empty)).complete())
+  assert(availability_capacity(availability_fixture_json("{\"ok\":true,\"usage\":0,\"quota\":0}")) is None)
+  assert(availability_capacity(availability_fixture_json("{\"ok\":true,\"usage\":17,\"quota\":12}")) == Some(0L))
+  assert(availability_capacity(availability_fixture_json("{\"ok\":true,\"usage\":9,\"quota\":12}")) == Some(3L))
+  assert(availability_capacity(availability_fixture_json("{\"ok\":true,\"available_bytes\":0}")) == Some(0L))
+  assert(availability_capacity(availability_fixture_json("{\"ok\":false,\"available_bytes\":91}")) is None)
+}
+
+test "availability counts verified originals, retained media and trash but excludes private records" {
+  let doc = new_entry(1, "workspace", ".trash/a.md")
+  doc.object_id = "document"
+  doc.published_path = "a.md"
+  doc.published_trashed = true
+  doc.offline_body_bytes = Some(6L)
+  doc.body_present = false // The clean original is on disk and has a cold head.
+  let n = availability_entry(Some(doc))
+  assert(n.documents == 1L && n.bytes == 6L)
+  let rewritten = OfflineInventory::{ documents: 1L, folders: 0L, assets: 0L, bytes: 19L }
+  let blank = availability_zero()
+  let saved = availability_empty().replace(blank, n)
+  assert(saved.replace(n, rewritten).downloaded == rewritten)
+  assert(saved.replace(n, blank).downloaded == blank)
+  assert(!saved.replace(rewritten, n).coherent)
+  let max = OfflineInventory::{ documents: 0L, folders: 0L, assets: 1L, bytes: 9223372036854775807L }
+  assert(!availability_empty().replace(blank, max).replace(blank, n).coherent)
+  doc.conflict = true
+  assert(availability_entry(Some(doc)) == blank)
+
+  let original = new_entry(2, "workspace", "assets/dd/published.png")
+  original.object_id = "asset:fixture"
+  original.entry_kind = "asset"
+  original.asset_meta = Some(ReplicaAssetMeta::{ size: 11L, width: 1, height: 1, available: true, state: ReplicaAssetState::Staged })
+  assert(availability_entry(Some(original)) == blank)
+  original.asset_meta = Some(ReplicaAssetMeta::{ size: 11L, width: 1, height: 1, available: true, state: ReplicaAssetState::Retained })
+  let retained = availability_entry(Some(original))
+  assert(retained.assets == 1L && retained.bytes == 11L)
+  original.asset_meta = Some(ReplicaAssetMeta::{ size: 11L, width: 1, height: 1, available: false, state: ReplicaAssetState::Retained })
+  assert(availability_entry(Some(original)) == blank)
+}
+
+fn availability_fixture_host(device : Sync, name : String) -> Int {
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, op, _))) if op == name => return id
+      _ => ()
+    }
+  }
+  panic("availability test expected a host request for " + name)
+}
+
+fn availability_fixture_commit(device : Sync, step : String) -> LocalCmd {
+  device.commit()
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(cmd)) if cmd is LocalCmd::Commit(_, _, _) || cmd is LocalCmd::Guarded(_, _) => return cmd
+      _ => ()
+    }
+  }
+  panic("availability test expected a local write after " + step)
+}
+
+fn availability_fixture_reopen(owner : String, store : MockStore) -> Sync {
+  let device = Sync::new(owner)
+  device.unlocked = "availability-generation"
+  device.online = false
+  device.set_shell_ready(true)
+  for reply in store.handle("availability-device", LocalCmd::OpenBook(owner)) {
+    match reply {
+      LocalEvent::Book(_, works, records, folders) => device.book(works, records, folders)
+      _ => ()
+    }
+  }
+  for _ in 0..<4 { apply_local_outputs(device, store) }
+  device
+}
+
+test "availability keeps acknowledged snapshot progress across restart and quota failure" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let ws = "ws_inventory"
+  let store = MockStore::new()
+  let device = availability_fixture_reopen(owner, store)
+  device.configure_workspace(ws, ws, "sync_v1")
+  let r = must(device.replicas.get(ws))
+  r.token = "replica_inventory"
+  r.selected = true
+  let binding = availability_fixture_commit(device, "saving the replica binding")
+  for reply in store.handle("availability-device", binding) { device.store_said(reply) }
+  let at = "{\"epoch\":\"e1\",\"seq\":4,\"commit_id\":\"c4\"}"
+  let fixed = "\"status\":\"ok\",\"snapshot\":" + at + ",\"members_rev\":1,\"workspace_revision\":1," +
+  "\"inventory\":{\"documents\":1,\"folders\":1,\"assets\":1,\"bytes\":17},"
+  let digest = "bb71529ba1997a170b244c3e94bac84478ddf9c359c4c1d192023fa83e7852df"
+  let ack = "{\"ok\":true,\"owner\":\{q(owner)},\"ws\":\{q(ws)},\"generation\":\"availability-generation\""
+  let first = "{" + fixed + "\"next_page_token\":\"rest\",\"entries\":[{\"kind\":\"doc\",\"object_id\":\"a\",\"generation\":1," +
+  "\"name\":\"a.md\",\"path\":\"a.md\",\"deleted\":true,\"content_rev\":4,\"body\":{\"sha256\":\{q(digest)},\"size\":6,\"text\":\"# 一\\n\"}}]}"
+  device.replica_answer(r, SyncRpc::Snapshot, 200, first)
+  let verify = availability_fixture_host(device, "sha256")
+  test_host_reply(device, verify, "sha256", ack + "}")
+  assert(must(device.storage_status(ws).total).bytes == 17L)
+  assert(device.storage_status(ws).downloaded.bytes == 0L)
+  let first_write = availability_fixture_commit(device, "the first page")
+  for reply in store.handle("availability-device", first_write) { device.store_said(reply) }
+  assert(device.storage_status(ws).downloaded.bytes == 6L && !device.storage_status(ws).ready)
+
+  let resumed = availability_fixture_reopen(owner, store)
+  let restored = must(resumed.replicas.get(ws))
+  assert(restored.snapshot_page_token == "rest")
+  assert(resumed.storage_status(ws).downloaded.bytes == 6L)
+  assert(must(resumed.storage_status(ws).total).assets == 1L)
+  let hash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let url = "/api/v1/workspaces/" + ws + "/assets/" + hash + ".png?epoch=e1&seq=4&commit_id=c4"
+  let final_page = "{" + fixed + "\"entries\":[{\"kind\":\"folder\",\"object_id\":\"folder\",\"generation\":1,\"name\":\"notes\",\"path\":\"notes\"}," +
+  "{\"kind\":\"asset\",\"retained\":true,\"sha256\":\{q(hash)},\"ext\":\"png\",\"size\":11,\"url\":\{q(url)}}]}"
+  resumed.replica_answer(restored, SyncRpc::Snapshot, 200, final_page)
+  let stage = availability_fixture_host(resumed, "asset_stage")
+  assert(resumed.storage_status(ws).downloaded.bytes == 6L)
+  test_host_reply(resumed, stage, "asset_stage", ack + ",\"asset\":{\"hash\":\{q(hash)},\"ext\":\"png\",\"size\":11}}")
+  let blocked = availability_fixture_commit(resumed, "the final page")
+  store.broken = true
+  for reply in store.handle("availability-device", blocked) { resumed.store_said(reply) }
+  store.broken = false
+  assert(!resumed.storage_status(ws).ready)
+  assert(resumed.storage_status(ws).downloaded.bytes == 6L)
+  let again = availability_fixture_reopen(owner, store)
+  assert(must(again.replicas.get(ws)).snapshot_page_token == "rest" && !again.storage_status(ws).ready)
+
+  resumed.offer()
+  let retry = availability_fixture_commit(resumed, "retrying quota failure")
+  for reply in store.handle("availability-device", retry) { resumed.store_said(reply) }
+  let complete = availability_fixture_reopen(owner, store)
+  let status = complete.storage_status(ws)
+  assert(status.downloaded.documents == 1L && status.downloaded.folders == 1L && status.downloaded.assets == 1L)
+  assert(status.downloaded.bytes == 17L && status.ready)
+
+  ignore(complete.local_asset_url(ws, replica_asset_path(hash, "png")))
+  let opening = availability_fixture_host(complete, "asset_open")
+  test_host_reply(complete, opening, "asset_open",
+    "{\"ok\":false,\"owner\":\{q(owner)},\"ws\":\{q(ws)},\"generation\":\"availability-generation\",\"error\":\"missing\"}")
+  let missing = availability_fixture_commit(complete, "loss of a saved original")
+  for reply in store.handle("availability-device", missing) { complete.store_said(reply) }
+  let partial = complete.storage_status(ws)
+  assert(partial.downloaded.documents == 1L && partial.downloaded.assets == 0L)
+  assert(partial.downloaded.bytes == 6L && !partial.ready)
+
+  let latest = must(complete.replicas.get(ws))
+  let next = "{\"epoch\":\"e1\",\"seq\":5,\"commit_id\":\"c5\"}"
+  let pull = "{\"status\":\"ok\",\"through\":\{next},\"cursor\":\{next},\"commits\":[{\"cursor\":\{next},\"parent_commit_id\":\"c4\"," +
+  "\"inventory\":{\"documents\":0,\"folders\":1,\"assets\":0,\"bytes\":0},\"changes\":[{\"kind\":\"purged\",\"object_id\":\"a\"}," +
+  "{\"kind\":\"asset_removed\",\"sha256\":\{q(hash)},\"ext\":\"png\"}]}]}"
+  complete.replica_answer(latest, SyncRpc::Pull, 200, pull)
+  latest.reading = Some(latest.pending_commits[0])
+  arr_remove(latest.pending_commits, 0)
+  complete.fetch_next(latest)
+  assert(complete.storage_status(ws).downloaded.bytes == 6L)
+  let removal = availability_fixture_commit(complete, "the pull removal")
+  for reply in store.handle("availability-device", removal) { complete.store_said(reply) }
+  let after = complete.storage_status(ws)
+  assert(after.downloaded.folders == 1L && after.downloaded.documents == 0L && after.downloaded.assets == 0L)
+  assert(after.downloaded.bytes == 0L && after.ready)
+  complete.set_shell_ready(false)
+  assert(!complete.storage_status(ws).ready)
+}
+
+test "availability capacity replies are scoped to the currently unlocked account" {
+  let owner = owner_of("https://kozo.example", "usr_fixture")
+  let ws = "ws_inventory"
+  let device = Sync::new(owner)
+  device.configure_workspace(ws, ws, "sync_v1")
+  device.unlocked = "availability-generation"
+  device.refresh_storage_capacity()
+  let first = availability_fixture_host(device, "storage")
+  test_host_reply(device, first, "storage",
+    "{\"ok\":true,\"owner\":\{q(owner)},\"ws\":\"\",\"generation\":\"old-generation\",\"available_bytes\":23}")
+  assert(device.storage_status(ws).available_bytes is None)
+
+  device.refresh_storage_capacity()
+  device.refresh_storage_capacity()
+  let replies : Array[Int] = []
+  for out in device.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "storage", args))) => {
+        assert(args.contains("\"owner\":\{q(owner)}") && args.contains("\"generation\":\"availability-generation\""))
+        replies.push(id)
+      }
+      _ => ()
+    }
+  }
+  assert(replies.length() == 1)
+  test_host_reply(device, replies[0], "storage",
+    "{\"ok\":true,\"owner\":\{q(owner)},\"ws\":\"\",\"generation\":\"availability-generation\",\"usage\":71,\"quota\":73}")
+  assert(device.storage_status(ws).available_bytes == Some(2L))
+  device.lock()
+  assert(device.storage_status(ws).available_bytes is None)
+}

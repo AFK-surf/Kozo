@@ -1,0 +1,875 @@
+import "json"
+
+fn command_workspace(cmd : ApiCmd) -> String {
+  match cmd {
+    ApiCmd::GetWorkspace(ws) | ApiCmd::DeleteWorkspace(ws) | ApiCmd::UpdateMemberRole(ws, _, _) | ApiCmd::RenameWorkspace(ws, _) | ApiCmd::ListMembers(ws) | ApiCmd::RemoveMember(ws, _) | ApiCmd::ListInvites(ws) |
+    ApiCmd::CreateInvite(ws, _) | ApiCmd::RevokeInvite(ws, _) | ApiCmd::ListDocs(ws) | ApiCmd::ListFolder(ws, _, _, _) |
+    ApiCmd::CreateFolder(ws, _, _) | ApiCmd::MoveFolder(ws, _, _, _) | ApiCmd::DeleteFolder(ws, _, _) |
+    ApiCmd::ListTrash(ws) | ApiCmd::OpenDoc(ws, _, _) | ApiCmd::WriteDoc(ws, _, _, _, _, _) |
+    ApiCmd::CreateDoc(ws, _, _, _) | ApiCmd::MoveDoc(ws, _, _, _) | ApiCmd::TrashDoc(ws, _) |
+    ApiCmd::RestoreDoc(ws, _) | ApiCmd::Search(ws, _) | ApiCmd::AssetInfo(ws, _) | ApiCmd::UploadAsset(ws, _, _, _, _) |
+    ApiCmd::Import(ws, _, _) | ApiCmd::Export(ws, _, _) | ApiCmd::ListShares(ws) | ApiCmd::CreateShare(ws, _) |
+    ApiCmd::RevokeShare(ws, _) | ApiCmd::Subscribe(ws) => ws
+    _ => ""
+  }
+}
+
+pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
+  let ws = command_workspace(cmd)
+  let replica = self.replicas.get(ws)
+  if replica is Some(r) && r.reason == "workspace_access_lost" {
+    let why = "This account no longer has access to this workspace."
+    match cmd {
+      ApiCmd::OpenDoc(_, path, request) => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, request, why)))
+      _ => self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), why)))
+    }
+    return true
+  }
+  if self.account_command(cmd) { return true }
+  let r = match replica { Some(r) => r; None => return false }
+  if self.unlocked == "" {
+    let why = "Unlock this workspace to use its local copy."
+    match cmd {
+      ApiCmd::OpenDoc(_, path, request) => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, request, why)))
+      _ => self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), why)))
+    }
+    return true
+  }
+  match cmd {
+    ApiCmd::ListDocs(_) => self.out.push(SyncOut::Event(ApiEvent::Docs(ws, self.local_docs(ws))))
+    ApiCmd::ListFolder(_, path, page, limit) => self.local_folder(ws, path, page, limit)
+    ApiCmd::OpenDoc(_, path, id) => self.local_open(ws, path, id)
+    ApiCmd::CreateDoc(_, path, title, id) =>
+    if self.known_parent(ws, path) {
+      let e = self.make(ws, path, title, "")
+      self.out.push(SyncOut::Event(ApiEvent::DocCreated(ws, e.meta(), id)))
+    } else {
+      self.out.push(SyncOut::Say("The parent folder is unavailable on this device."))
+    }
+    ApiCmd::CreateFolder(_, path, id) => self.make_local_folder(r, path, id)
+    ApiCmd::MoveDoc(_, from, to, id) | ApiCmd::MoveFolder(_, from, to, id) =>
+    self.require_local(r, from, LocalEdit::Move(to, id))
+    ApiCmd::TrashDoc(_, path) => self.require_local(r, path, LocalEdit::Delete(false))
+    ApiCmd::DeleteFolder(_, path, recursive) => self.require_local(r, path, LocalEdit::Delete(recursive))
+    ApiCmd::RestoreDoc(_, id) => self.restore_local(r, id)
+    ApiCmd::ListTrash(_) => self.local_trash(ws)
+    ApiCmd::Search(_, query) => self.begin_search(ws, query)
+    ApiCmd::AssetInfo(_, src) => self.local_asset_info(ws, src)
+    ApiCmd::Import(_, name, content) if !ascii_lower(name).ends_with(".zip") =>
+    if self.unlocked != "" {
+      let e = self.make(ws, "", stem_of(name), content)
+      self.out.push(SyncOut::Event(ApiEvent::Imported([e.path], [])))
+    }
+    ApiCmd::Export(_, path, ExportFormat::Markdown) =>
+    match self.find(ws, path) {
+      Some(e) if e.entry_kind == "doc" => self.export_entry_markdown(e)
+      _ => self.out.push(SyncOut::Say("The selected document is unavailable."))
+    }
+    ApiCmd::Export(_, path, ExportFormat::Zip) =>
+    match self.target_at(ws, path) {
+      Some((id, generation)) => self.request_archive_export(ws, ArchiveScope::Document(id, generation))
+      None => self.out.push(SyncOut::Event(ApiEvent::Failed("export.doc", "The selected document is unavailable.")))
+    }
+    ApiCmd::Subscribe(_) => {
+      if !r.selected {
+        r.selected = true
+        r.changed = true
+      }
+      self.refresh_replica(ws)
+      if r.server_id != "" && self.unlocked != "" {
+        self.remote_send(r, ApiCmd::Subscribe(r.server_id))
+      }
+    }
+    ApiCmd::ListShares(_) => self.list_local_shares(r)
+    ApiCmd::CreateShare(_, path) => self.require_local(r, path, LocalEdit::Share)
+    ApiCmd::RevokeShare(_, token) => self.queue_share_revocation(r, token)
+    ApiCmd::WriteDoc(_, _, _, _, _, _) =>
+    self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), "This document must be edited through its local copy.")))
+    _ => self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), "This operation has not taken effect.")))
+  }
+  true
+}
+
+fn Sync::local_docs(self : Sync, ws : String) -> Array[DocMeta] {
+  let docs : Array[DocMeta] = []
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws && e.object_id != "" && !e.conflict && e.entry_kind == "doc" && !self.trashed_on_device(e) => docs.push(e.meta())
+      _ => ()
+    }
+  }
+  docs
+}
+
+fn Sync::local_folder(self : Sync, ws : String, path : String, page : String, limit : Int) -> Unit {
+  let paths : Array[String] = []
+  for key in self.stable_paths.keys() {
+    let (space, child) = split_inner(key)
+    if space == ws && folder_of(child) == path && child > page { paths.push(child) }
+  }
+  paths.sort()
+  let folders : Array[FolderMeta] = []
+  let docs : Array[DocMeta] = []
+  let budget = if limit > 0 { limit } else { 100 }
+  let count = if paths.length() < budget { paths.length() } else { budget }
+  for i in 0..<count {
+    match self.find(ws, paths[i]) {
+      Some(e) if e.entry_kind == "folder" => folders.push(FolderMeta::{ path: e.path, name: base_of(e.path) })
+      Some(e) => docs.push(e.meta())
+      None => ()
+    }
+  }
+  let more = paths.length() > count
+  let next = if more { paths[count - 1] } else { "" }
+  self.out.push(SyncOut::Event(ApiEvent::FolderPage(ws, path, page, folders, docs, next, more)))
+}
+
+fn Sync::local_open(self : Sync, ws : String, path : String, id : Int) -> Unit {
+  match self.find(ws, path) {
+    Some(e) if e.entry_kind == "doc" =>
+    if e.body_present {
+      self.out.push(SyncOut::Event(ApiEvent::SyncDocOpened(e, id)))
+    } else {
+      let key = self.owner + "/" + e.key()
+      let waiting = self.stable_reads.get(key).unwrap_or([])
+      waiting.push(id)
+      self.stable_reads.set(key, waiting)
+      self.request_entry_body(e)
+    }
+    _ => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, id, "This document is not available on the device.")))
+  }
+}
+
+fn Sync::index_local(self : Sync, e : Entry, previous : String) -> Unit {
+  let old = inner_key(e.ws, previous)
+  if self.stable_paths.get(old) == Some(e.key()) { self.stable_paths.remove(old) }
+  if (e.object_id != "" || e.sync_created) && !e.object_id.contains(":") && !e.conflict && !self.trashed_on_device(e) {
+    self.stable_paths.set(inner_key(e.ws, e.path), e.key())
+  }
+}
+
+///| True for a local tombstone and for a child hidden by a trashed folder.
+pub fn Sync::trashed_on_device(self : Sync, entry : Entry) -> Bool {
+  entry.trashed || (entry.parent_id != "" && self.project_path(entry, []) is None)
+}
+
+///| A repeated confirmation can offer the same unkept delete to storage.
+pub fn Sync::retry_local_delete(self : Sync, ws : String, object_id : String, generation : Int) -> Bool {
+  match self.find_object(ws, object_id) {
+    Some(e) if e.generation == generation && e.trashed && !e.kept() && self.has_intent(e, "delete") => {
+      self.offer()
+      true
+    }
+    _ => false
+  }
+}
+
+fn Sync::known_parent(self : Sync, ws : String, path : String) -> Bool {
+  path == "" || match self.find(ws, path) {
+    Some(e) => e.object_id != "" && e.entry_kind == "folder"
+    None => false
+  }
+}
+
+fn Sync::make_local_folder(self : Sync, r : WorkspaceReplica, path : String, id : Int) -> Unit {
+  if path == "" || !self.known_parent(r.id, folder_of(path)) || self.find(r.id, path) is Some(_) {
+    self.out.push(SyncOut::Say("The folder name or destination is unavailable."))
+    return
+  }
+  let e = self.entry(r.id, path)
+  let object_id = self.next_uuid()
+  if object_id == "" {
+    self.out.push(SyncOut::Say("The device is preparing local storage. Try again shortly."))
+    return
+  }
+  e.object_id = object_id
+  e.generation = 1
+  e.entry_kind = "folder"
+  e.title = base_of(path)
+  e.parent_id = self.parent_id(r.id, folder_of(path))
+  e.draft_members = r.members_rev
+  e.pending_create = true
+  e.dirty = true
+  self.docs.set(e.key(), e)
+  self.index_local(e, path)
+  self.queue_intent(r, e, "folder.create", "")
+  e.local_events.push(ApiEvent::FolderCreated(r.id, FolderMeta::{ path, name: e.title }, id))
+  self.touch(e)
+}
+
+enum LocalEdit {
+  AcceptInvite(String)
+  Move(String, Int)
+  Delete(Bool)
+  Restore
+  Purge(Int64)
+  Share
+  Revoke(String)
+}
+
+struct LocalMutation {
+  object_id : String
+  generation : Int
+  parent : String
+  parent_generation : Int
+  members_rev : Int64
+  share_rev : Int64
+  location_rev : Int64
+  content_rev : Int64
+  tree_rev : Int64
+  edit : LocalEdit
+}
+
+fn Sync::require_local(self : Sync, r : WorkspaceReplica, path : String, edit : LocalEdit) -> Unit {
+  match self.find(r.id, path) {
+    Some(e) if e.object_id != "" => self.with_local_body(r, e, edit)
+    _ => self.out.push(SyncOut::Say("The selected object is no longer available."))
+  }
+}
+
+fn Sync::with_local_body(self : Sync, r : WorkspaceReplica, e : Entry, edit : LocalEdit) -> Unit {
+  let folder = match edit {
+    LocalEdit::Move(to, _) => folder_of(to)
+    LocalEdit::Restore => folder_of(e.path)
+    _ => ""
+  }
+  let (parent, parent_generation) = if folder == "" { ("", 0) } else {
+    match self.find(r.id, folder) {
+      Some(parent) if parent.entry_kind == "folder" && parent.object_id != "" => (parent.object_id, parent.generation)
+      _ => {
+        self.out.push(SyncOut::Say("The selected destination is unavailable."))
+        return
+      }
+    }
+  }
+  let change = LocalMutation::{
+    object_id: e.object_id, generation: e.generation, parent, parent_generation,
+    members_rev: r.members_rev, share_rev: e.share_rev, location_rev: e.location_rev,
+    content_rev: e.content_rev, tree_rev: e.tree_rev, edit,
+  }
+  if e.body_present {
+    self.apply_local_edit(r, e, change)
+  } else {
+    let key = self.owner + "/" + e.key()
+    let edits = self.local_edits.get(key).unwrap_or([])
+    edits.push(change)
+    self.local_edits.set(key, edits)
+    self.request_entry_body(e)
+  }
+}
+
+fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change : LocalMutation) -> Unit {
+  if !e.body_present || e.object_id != change.object_id || e.generation != change.generation {
+    self.out.push(SyncOut::Say("The selected object is no longer available."))
+    return
+  }
+  let same_audience = audience_allows(change.members_rev, r.members_rev, r.members_expanded_rev) &&
+  audience_allows(change.share_rev, e.share_rev, e.share_expanded_rev)
+  let current = match change.edit {
+    LocalEdit::Move(_, _) => same_audience && change.location_rev == e.location_rev && !e.trashed
+    LocalEdit::Delete(_) => change.location_rev == e.location_rev && change.content_rev == e.content_rev && change.tree_rev == e.tree_rev && !e.trashed
+    LocalEdit::Restore => same_audience && e.trashed
+    LocalEdit::Share => same_audience && change.content_rev == e.content_rev && !e.trashed
+    LocalEdit::Revoke(_) => change.share_rev == e.share_rev
+    LocalEdit::Purge(tree_rev) => tree_rev == e.tree_rev && e.trashed
+    LocalEdit::AcceptInvite(_) => r.id == account_space_id && e.object_id == account_control_id
+  }
+  if !current {
+    self.out.push(SyncOut::Say("The selected target changed. Review its current version."))
+    return
+  }
+  let from = e.path
+  let folder = if change.parent == "" { Some("") } else { self.target_path(r.id, change.parent, change.parent_generation) }
+  match change.edit {
+    LocalEdit::AcceptInvite(args) => {
+      self.queue_invite_acceptance(r, e, args)
+      return
+    }
+    LocalEdit::Move(requested, id) => {
+      let to = match folder {
+        Some(path) => in_folder(path, base_of(requested))
+        None => {
+          self.out.push(SyncOut::Say("The selected destination is unavailable."))
+          return
+        }
+      }
+      if to.starts_with(from + "/") || self.find(r.id, to) is Some(_) {
+        self.out.push(SyncOut::Say("The move destination is unavailable."))
+        return
+      }
+      e.path = to
+      e.parent_id = change.parent
+      self.queue_intent(r, e, "move", "")
+      e.local_events.push(if e.entry_kind == "folder" { ApiEvent::FolderMoved(r.id, from, to, id) } else { ApiEvent::DocMoved(r.id, from, to, id) })
+      self.out.push(SyncOut::Renamed(e, from, to))
+    }
+    LocalEdit::Delete(recursive) => {
+      if e.entry_kind == "folder" && !recursive {
+        let children = inner_key(r.id, from + "/")
+        for key in self.stable_paths.keys() {
+          if key.starts_with(children) {
+            self.out.push(SyncOut::Event(ApiEvent::Failed("folder.delete", "The folder is not empty.")))
+            return
+          }
+        }
+      }
+      e.trashed = true
+      self.queue_intent(r, e, "delete", if recursive { "true" } else { "false" })
+      e.local_events.push(ApiEvent::SyncTrashApplied(r.id, e.object_id, e.generation))
+      if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
+    }
+    LocalEdit::Restore => {
+      let destination = match folder {
+        Some(path) => in_folder(path, base_of(from))
+        None => {
+          self.out.push(SyncOut::Say("The original location is unavailable."))
+          return
+        }
+      }
+      if self.find(r.id, destination) is Some(_) {
+        self.out.push(SyncOut::Say("The original location is unavailable."))
+        return
+      }
+      let retained : Array[SyncIntent] = []
+      for i in 0..<e.pending.length() {
+        let intent = e.pending[i]
+        let frozen = match r.frozen {
+          Some(batch) => batch.object_id == e.object_id && batch.intent == intent.number
+          None => r.flight == -1 && i == 0
+        }
+        if intent.kind != "purge" || frozen { retained.push(intent) }
+      }
+      e.pending = retained
+      e.stuck = ""
+      e.path = destination
+      e.parent_id = change.parent
+      e.trashed = false
+      self.queue_intent(r, e, "restore", "")
+      e.local_events.push(ApiEvent::WorkspaceChanged(r.id))
+      if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
+    }
+    LocalEdit::Purge(tree_rev) => {
+      self.queue_purge_entry(r, e, tree_rev)
+      return
+    }
+    LocalEdit::Share => {
+      let nonce = self.next_uuid().replace("-", "")
+      if nonce == "" {
+        self.out.push(SyncOut::Event(ApiEvent::ShareFailed(r.id, from, true, "The device is preparing local storage.")))
+        return
+      }
+      let confirm = !self.online || r.cursor is None || e.pending.length() > 0
+      self.queue_intent(r, e, "share.create", nonce, confirm=confirm)
+      if confirm {
+        e.local_events.push(ApiEvent::SharePending(r.id, e.object_id, e.generation))
+      }
+    }
+    LocalEdit::Revoke(token) => {
+      self.queue_intent(r, e, "share.revoke", token)
+      let last = e.pending.length() - 1
+      let revoke = e.pending[last]
+      let keep = match r.frozen { Some(batch) if batch.object_id == e.object_id => 1; _ => 0 }
+      if last > keep && r.flight != -1 {
+        arr_remove(e.pending, last)
+        e.pending.insert(keep, revoke)
+      }
+      self.out.push(SyncOut::Say("Revocation is pending. The old link may still work."))
+    }
+  }
+  self.index_local(e, from)
+  self.touch(e)
+}
+
+fn Sync::restore_local(self : Sync, r : WorkspaceReplica, id : String) -> Unit {
+  match self.find_object(r.id, id) {
+    Some(e) if visible_trash(e) => self.with_local_body(r, e, LocalEdit::Restore)
+    _ => self.out.push(SyncOut::Say("The original location is unavailable."))
+  }
+}
+
+fn Sync::local_trash(self : Sync, ws : String) -> Unit {
+  let trashed : Array[Trashed] = []
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws && visible_trash(e) => trashed.push(Trashed::{
+        name: e.object_id, original_path: e.path, size: e.local_body.length().to_int64(), deleted_at: e.updated_at,
+      })
+      _ => ()
+    }
+  }
+  self.out.push(SyncOut::Event(ApiEvent::Trash(ws, trashed)))
+}
+
+pub fn Sync::set_shell_ready(self : Sync, ready : Bool) -> Unit {
+  if self.shell_ready != ready {
+    self.shell_ready = ready
+    self.state_changed = true
+  }
+}
+
+pub fn Sync::set_download_paused(self : Sync, ws : String, paused : Bool) -> Unit {
+  match self.replicas.get(ws) {
+    Some(r) => {
+      if r.paused != paused {
+        r.paused = paused
+        r.changed = true
+        self.state_changed = true
+      }
+      if !paused { r.selected = true; r.pull = true }
+    }
+    None => ()
+  }
+}
+
+pub fn Sync::storage_status(self : Sync, ws : String) -> SyncStorageStatus {
+  let mut pending = 0
+  let mut unkept = false
+  for key in self.active.keys() {
+    match self.active.get(key) {
+      Some(e) if e.ws == ws => {
+        if e.dirty { pending += 1 }
+        if !e.kept() { unkept = true }
+      }
+      _ => ()
+    }
+  }
+  match self.replicas.get(ws) {
+    Some(r) => {
+      let local_space = r.server_id == "" && r.name != ""
+      let complete = local_space || (r.cursor is Some(_) && r.kept_availability.complete())
+      let ready = self.shell_ready && complete && r.stored && self.keeps && !self.sync_store_failed && r.reason == ""
+      SyncStorageStatus::{
+        ready,
+        preparing: !ready && !r.paused && r.reason == "" &&
+        (if local_space { !r.stored } else { r.selected && !complete }),
+        unkept: unkept || !r.stored, pending, last_synced_at: r.synced_at, reason: r.reason,
+        total: r.available_inventory, downloaded: r.kept_availability.downloaded, available_bytes: self.available_bytes, paused: r.paused,
+      }
+    }
+    None => SyncStorageStatus::{
+      ready: false, preparing: false, unkept, pending, last_synced_at: 0L, reason: "",
+      total: None, downloaded: availability_zero(), available_bytes: self.available_bytes, paused: false,
+    }
+  }
+}
+
+pub fn Sync::action_items(self : Sync, ws : String) -> Array[SyncActionItem] {
+  let issues = self.account_recovery_items(ws)
+  if ws == "" && self.unlocked != "" && !self.owner.ends_with("/local") {
+    for id in self.replicas.keys() {
+      if self.replicas.get(id) is Some(r) && r.private_archive_only() && self.has_private_archive(id) {
+        issues.push(SyncActionItem::{
+          id: "private-workspace:" + id, ws: "", path: if r.name != "" { r.name } else { r.server_id },
+          actions: [SyncAction::ExportArchive], comparison_loaded: false, local_body: "", base_body: "",
+          reason: "Export unpublished work saved on this device.",
+        })
+      }
+    }
+  }
+  issues.extend(self.audience_review_items(ws))
+  self.import_action_items(ws, issues)
+  let record_ws = if ws == "" { account_space_id } else { ws }
+  for key in self.active.keys() {
+    match self.active.get(key) {
+      Some(e) if e.ws == record_ws && !e.conflict => {
+        for intent in e.pending {
+          if self.replicas.get(record_ws) is Some(r) && audience_requires_review(r, e, intent) { continue }
+          if intent.awaiting_confirmation || intent.kind == "share.revoke" || intent.kind == "share.create" ||
+          intent.kind == "purge" || intent.kind == "asset.remove" || e.entry_kind == "workspace_control" {
+            let reason = match intent.kind {
+              "share.create" => if intent.awaiting_confirmation { "Confirm this document's public link online." } else { "Public link pending." }
+              "share.revoke" => "Revocation pending. The old link may still work."
+              "purge" | "asset.remove" => cleanup_label(intent.kind)
+              kind => {
+                let label = account_intent_label(kind, intent.args)
+                if e.stuck == "" { label } else { label + ". " + e.stuck }
+              }
+            }
+            let actions : Array[SyncAction] = []
+            if intent.awaiting_confirmation { actions.push(SyncAction::Confirm) }
+            if !intent.issued { actions.push(SyncAction::Cancel) }
+            issues.push(SyncActionItem::{
+              id: intent_id(e, intent), ws, actions, comparison_loaded: false,
+              path: if e.entry_kind == "workspace_control" { "" } else { e.path }, reason,
+              local_body: "", base_body: "",
+            })
+          }
+        }
+      }
+      _ => ()
+    }
+  }
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == ws && e.entry_kind == "doc" && e.conflict =>
+      issues.push(SyncActionItem::{
+        id: e.object_id, ws, actions: [SyncAction::Compare, SyncAction::KeepCopy, SyncAction::Export, SyncAction::ExportArchive],
+        comparison_loaded: e.body_present, path: e.path, reason: e.recovery_reason,
+        local_body: e.local_body, base_body: e.base_body,
+      })
+      Some(e) if e.ws == ws && e.entry_kind == "doc" && e.stuck != "" && e.pending.length() > 0 =>
+      issues.push(SyncActionItem::{
+        id: e.object_id, ws, actions: [SyncAction::Export], comparison_loaded: false, path: e.path, reason: e.stuck,
+        local_body: "", base_body: "",
+      })
+      _ => ()
+    }
+  }
+  match self.replicas.get(ws) {
+    Some(r) if r.reason != "" => {
+      let actions = if retryable_workspace(r.reason) { [SyncAction::Retry] } else { [] }
+      issues.push(SyncActionItem::{ id: r.id, ws, actions, comparison_loaded: false, path: "", reason: r.reason, local_body: "", base_body: "" })
+    }
+    _ => ()
+  }
+  issues
+}
+
+fn intent_id(e : Entry, intent : SyncIntent) -> String {
+  "intent:" + e.object_id + ":" + intent.number.to_string()
+}
+
+fn Sync::set_intent_confirmation(self : Sync, r : WorkspaceReplica, id : String, confirm : Bool) -> Bool {
+  for key in self.active.keys() {
+    let e = match self.active.get(key) { Some(e) if e.ws == r.id => e; _ => continue }
+    for at in 0..<e.pending.length() {
+      let intent = e.pending[at]
+      if intent_id(e, intent) != id { continue }
+      if confirm {
+        ignore(self.confirm_sync_intent(r, e, intent))
+        return true
+      } else {
+        match r.frozen {
+          Some(batch) if batch.object_id == e.object_id && batch.intent == intent.number => {
+            if batch.receipt is None {
+              batch.cancel = true
+              r.changed = true
+              r.batch_changed = true
+            }
+            return true
+          }
+          _ => ()
+        }
+        if intent.issued || (at == 0 && r.flight == -1) {
+          self.out.push(SyncOut::Say("Check the original request's outcome before canceling."))
+          return true
+        }
+        arr_remove(e.pending, at)
+        e.stuck = ""
+        e.dirty = e.pending_create || e.pending.length() > 0 || e.local_body != e.base_body
+        if intent.kind == "share.create" { e.local_events.push(ApiEvent::SharePending(r.id, e.object_id, e.generation)) }
+      }
+      self.touch(e)
+      return true
+    }
+  }
+  false
+}
+
+fn Sync::confirm_sync_intent(self : Sync, r : WorkspaceReplica, e : Entry, intent : SyncIntent) -> Bool {
+  if !intent.awaiting_confirmation { return true }
+  if !self.online || self.unlocked == "" || r.held_for_confirmation() {
+    self.out.push(SyncOut::Say("Connect and let this workspace catch up before confirming."))
+    return false
+  }
+  let account = e.entry_kind == "workspace_control"
+  let compatible = if account {
+    e.ws == account_space_id || (intent.revision == r.revision && intent.cursor is Some(_))
+  } else {
+    intent.generation == e.generation &&
+    audience_allows(intent.members_rev, r.members_rev, r.members_expanded_rev) &&
+    audience_allows(intent.share_rev, e.share_rev, e.share_expanded_rev) &&
+    intent.content_rev == e.content_rev && cleanup_compatible(e, intent) &&
+    (intent.kind != "share.create" || (!e.trashed && e.base_body == intent.text))
+  }
+  if !compatible {
+    self.out.push(SyncOut::Say("The target changed. Cancel this request and review the current version."))
+    return false
+  }
+  intent.awaiting_confirmation = false
+  self.touch(e)
+  true
+}
+
+fn WorkspaceReplica::held_for_confirmation(self : WorkspaceReplica) -> Bool {
+  self.paused || self.reason != "" || !self.stored || self.changed ||
+  (self.id != account_space_id && (self.cursor is None || self.pull || self.reading is Some(_)))
+}
+
+fn WorkspaceReplica::private_archive_only(self : WorkspaceReplica) -> Bool {
+  self.reason == "workspace_access_lost" || self.reason == "workspace_removed" ||
+  self.reason == "forked" || self.replacement != ""
+}
+
+pub fn Sync::action(self : Sync, ws : String, id : String, choice : SyncAction) -> Unit {
+  let private_prefix = "private-workspace:"
+  if ws == "" && id.starts_with(private_prefix) {
+    let local = id.slice(private_prefix.length(), id.length())
+    if choice is SyncAction::ExportArchive && self.unlocked != "" && !self.owner.ends_with("/local") &&
+    self.replicas.get(local) is Some(r) && r.private_archive_only() && self.has_private_archive(local) {
+      self.request_archive_export(local, ArchiveScope::PrivateDrafts)
+    }
+    return
+  }
+  if self.account_recovery_action(ws, id, choice) || self.audience_review_action(ws, id, choice) ||
+  self.import_action(ws, id, choice) { return }
+  let replica_id = if ws == "" { account_space_id } else { ws }
+  match (choice, self.replicas.get(replica_id)) {
+    (SyncAction::Confirm, Some(r)) => ignore(self.set_intent_confirmation(r, id, true))
+    (SyncAction::Retry, Some(r)) if id == r.id => {
+      if retryable_workspace(r.reason) {
+        r.reason = ""
+        r.retry_at = 0L
+        r.changed = true
+      }
+    }
+    (SyncAction::Cancel, Some(r)) =>
+    if !self.set_intent_confirmation(r, id, false) { match r.frozen {
+      Some(batch) if batch.object_id == id && batch.receipt is None && r.flight == 0 => {
+        batch.cancel = true
+        r.changed = true
+        r.batch_changed = true
+      }
+      _ => ()
+    } }
+    (SyncAction::ExportArchive, _) =>
+    match self.find_object(ws, id) {
+      Some(e) if e.conflict && e.entry_kind == "doc" => self.request_archive_export(ws, ArchiveScope::Recovery(id, e.generation))
+      _ => self.out.push(SyncOut::Say("The selected recovery record is unavailable."))
+    }
+    (SyncAction::Export, _) =>
+    match self.find_object(ws, id) {
+      Some(e) if e.entry_kind == "doc" => self.export_entry_markdown(e)
+      _ => self.out.push(SyncOut::Say("The selected recovery record is unavailable."))
+    }
+    (SyncAction::KeepCopy, _) | (SyncAction::Compare, _) =>
+    match self.find_object(ws, id) {
+      Some(e) if e.conflict && e.entry_kind == "doc" => self.use_recovery(e, choice)
+      _ => self.out.push(SyncOut::Say("The selected recovery record is unavailable."))
+    }
+    _ => ()
+  }
+}
+
+fn retryable_workspace(reason : String) -> Bool {
+  reason != "" && reason != "forked" && reason != "rebuild_required" && reason != "receipt_ancestor_unverified" &&
+  reason != "workspace_removed" && reason != "unsupported_sync_mode" && reason != "workspace_binding_unverified"
+}
+
+fn Sync::use_recovery(self : Sync, entry : Entry, choice : SyncAction) -> Unit {
+  if self.unlocked == "" { return }
+  if !entry.body_present {
+    let key = self.owner + "/" + entry.key()
+    if entry.seq <= 0 {
+      self.out.push(SyncOut::Say("The selected recovery record is not saved on this device."))
+      return
+    }
+    match self.recovery_reads.get(key) {
+      Some((seq, waiting)) if seq == entry.seq => if !waiting.contains(choice) { waiting.push(choice) }
+      _ => {
+        self.recovery_reads.set(key, (entry.seq, [choice]))
+        self.local_command(entry.ws, LocalCmd::GetAt(key, entry.seq))
+      }
+    }
+    return
+  }
+  if choice is SyncAction::Compare {
+    self.out.push(SyncOut::Event(ApiEvent::DocumentHistoryChanged(entry.ws, entry.object_id, entry.generation)))
+    return
+  }
+  let id = self.next_uuid()
+  if id == "" {
+    self.out.push(SyncOut::Say("The device is preparing local storage. Try again shortly."))
+    return
+  }
+  let copy = self.internal_entry(entry.ws, entry.object_id + ":copy:" + id, entry.path, "doc")
+  copy.conflict = true
+  copy.title = entry.title
+  copy.base_title = entry.base_title
+  copy.base_rev = entry.base_rev
+  copy.base_body = entry.base_body
+  copy.local_body = entry.local_body
+  copy.media = entry.media.copy()
+  copy.pending = entry.pending.copy()
+  copy.updated_at = self.now
+  copy.recovery_reason = "Private copy kept on this device."
+  copy.local_events.push(ApiEvent::DocumentHistoryChanged(entry.ws, copy.object_id, copy.generation))
+  self.touch(copy)
+}
+
+fn Sync::recovery_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  let choices = match self.recovery_reads.get(key) {
+    Some((version, choices)) if version == seq => choices
+    _ => return
+  }
+  self.recovery_reads.remove(key)
+  match record {
+    Some(row) if row.seq == seq => {
+      let (ws, kind) = match reserved_record(self.owner, key) { Some(pair) => pair; None => return }
+      match self.docs.get(reserved_key(ws, kind)) {
+        Some(entry) if entry.seq == seq && entry.conflict => {
+          ignore(self.replica_record(row))
+          match self.docs.get(entry.key()) {
+            Some(exact) if exact.body_present && exact.seq == seq && exact.conflict =>
+            { for choice in choices { self.use_recovery(exact, choice) } }
+            _ => self.out.push(SyncOut::Say("The selected recovery record could not be read."))
+          }
+          return
+        }
+        _ => ()
+      }
+    }
+    _ => ()
+  }
+  self.out.push(SyncOut::Say("The selected recovery record changed or is no longer available."))
+}
+
+pub fn Sync::history(self : Sync, ws : String, object_id : String) -> Array[SyncActionItem] {
+  let out : Array[SyncActionItem] = []
+  for item in self.action_items(ws) {
+    if item.id.starts_with("recovery:" + object_id + ":") { out.push(item) }
+  }
+  out
+}
+
+struct GuestSpace {
+  id : String
+  name : String
+  seq : Int
+}
+
+fn Sync::note_guests(self : Sync, v : json::Json) -> Unit {
+  self.guests.clear()
+  for row in items(v, "guests") {
+    let id = s(row, "ws")
+    let name = s(row, "name")
+    let seq = n(row, "seq")
+    if id != "" && name != "" && seq > 0 {
+      self.guests.set(id, GuestSpace::{ id, name, seq })
+    }
+  }
+}
+
+pub fn Sync::guest_workspaces(self : Sync) -> Array[Workspace] {
+  let out : Array[Workspace] = []
+  if self.owner.ends_with("/local") {
+    for ws in self.replicas.keys() {
+      match self.replicas.get(ws) {
+        Some(r) if r.stored && r.server_id == "" && r.name != "" =>
+        out.push(Workspace::{ id: ws, name: self.account_workspace_title(ws, r.name), role: "owner", created_at: 0L })
+        _ => ()
+      }
+    }
+  } else {
+    for ws in self.guests.keys() {
+      match self.guests.get(ws) {
+        Some(draft) =>
+        out.push(Workspace::{ id: draft.id, name: draft.name, role: "owner", created_at: 0L })
+        None => ()
+      }
+    }
+  }
+  out
+}
+
+pub fn Sync::claim_guest_workspace(self : Sync, ws : String) -> Unit {
+  if self.unlocked == "" || self.owner.ends_with("/local") { return }
+  match self.guests.get(ws) {
+    Some(draft) => self.host("guest_claim", self.scope_args(ws) + ",\"seq\":\{draft.seq}", SyncHostWait::GuestClaim(ws))
+    None => self.out.push(SyncOut::Say("The selected local workspace is no longer available to claim."))
+  }
+}
+
+fn Sync::export_entry_markdown(self : Sync, e : Entry) -> Unit {
+  if e.body_present {
+    self.save_unkept_markdown(e.ws, base_of(e.path), e.local_body)
+  } else if e.seq > 0 {
+    let key = self.owner + "/" + e.key()
+    self.exports_at.set(key, e.seq)
+    self.local_command(e.ws, LocalCmd::GetAt(key, e.seq))
+  } else {
+    self.out.push(SyncOut::Say("The selected Markdown could not be read."))
+  }
+}
+
+pub fn Sync::save_unkept_markdown(self : Sync, ws : String, name : String, text : String) -> Unit {
+  if self.unlocked == "" || ws == "" {
+    self.out.push(SyncOut::Say("Unlock this workspace to save the Markdown."))
+    return
+  }
+  self.host("text_save", self.scope_args(ws) + ",\"name\":\{q(name)},\"text\":\{q(text)}", SyncHostWait::SaveText(ws))
+}
+
+pub fn Sync::backup_workspace(self : Sync, ws : String) -> Unit {
+  self.request_archive_export(ws, ArchiveScope::Backup)
+}
+
+pub fn Sync::local_asset_url(self : Sync, ws : String, src : String) -> String {
+  let key = inner_key(ws, src)
+  let known = self.media_urls.get(key).unwrap_or("")
+  let hash = asset_hash(src)
+  let name = base_of(src)
+  if !self.media_requested.contains(key) && self.unlocked != "" && is_digest(hash) && name.length() > 65 {
+    self.media_requested.set(key, true)
+    self.host("asset_open", self.scope_args(ws) + ",\"hash\":\{q(hash)},\"ext\":\{q(name.slice(65, name.length()))}", SyncHostWait::OpenAsset(ws, src))
+  }
+  known
+}
+
+///| Reserve an identity for the picker. Only the archive's atomic commit
+///| creates the visible workspace.
+pub fn Sync::ensure_upload_target(self : Sync, e : Entry) -> Option[(String, Int)] {
+  if self.unlocked == "" || !self.lives(e) || e.trashed { return None }
+  if e.object_id == "" && e.sync_created { self.assign_object(e) }
+  if e.object_id == "" { None } else { Some((e.object_id, e.generation)) }
+}
+
+pub fn Sync::prepare_restore(self : Sync) -> Option[(SyncScope, Int)] {
+  if self.unlocked == "" || !self.ready || !self.keeps { return None }
+  let id = self.next_uuid()
+  if id == "" { return None }
+  let ws = "local_" + id
+  let uid = self.number()
+  self.restore_picks.clear()
+  self.restore_picks.set(ws, uid)
+  Some((SyncScope::{ owner: self.owner, ws, generation: self.unlocked, server_ws: "" }, uid))
+}
+
+pub fn Sync::picked(self : Sync, value : String) -> Unit {
+  let v = match json::parse(value) { Ok(v) => v; Err(_) => return }
+  let ws = s(v, "ws")
+  let source = s(v, "source")
+  let name = s(v, "name")
+  let id = s(v, "object_id")
+  let kind = s(v, "kind")
+  let error = s(v, "error")
+  let restore = b(v, "restore")
+  if !self.host_scope(ws, v) { return }
+  if error != "" && kind == "asset" {
+    self.asset_pick_failed(ws, n(v, "uid"), id, n(v, "object_generation"), error)
+    return
+  }
+  if source == "" || name == "" { return }
+  if restore {
+    if kind != "zip" || self.restore_picks.get(ws) != Some(n(v, "uid")) { return }
+    self.restore_picks.remove(ws)
+  } else if !self.is_sync(ws) || self.restore_picks.contains(ws) {
+    return
+  }
+  let request_scope = self.scope_args(ws) + ",\"source\":\{q(source)}"
+  if kind == "asset" {
+    let generation = n(v, "object_generation")
+    let uid = n(v, "uid")
+    if generation < 1 || id == "" {
+      self.asset_pick_failed(ws, uid, id, generation, "Open the document before choosing an attachment.")
+      return
+    }
+    // Save the original even if the target vanished since the picker opened.
+    let target = ",\"object_id\":\{q(id)},\"object_generation\":\{generation},\"uid\":\{uid}"
+    self.host("asset_stage", request_scope + target, SyncHostWait::StageAsset(ws, id, generation, uid, name))
+  } else if kind == "markdown" {
+    self.host("text_read", request_scope, SyncHostWait::ReadMarkdown(ws, name))
+  } else if kind == "zip" {
+    self.request_archive_import(ws, source, restore)
+  }
+}

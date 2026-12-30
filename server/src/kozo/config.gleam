@@ -28,7 +28,8 @@ pub type Config {
     /// `AWS_ENDPOINT_URL`), `KOZO_S3_REGION` (else `AWS_REGION`,
     /// `AWS_DEFAULT_REGION`), `KOZO_S3_ACCESS_KEY_ID`,
     /// `KOZO_S3_SECRET_ACCESS_KEY`, `KOZO_S3_SESSION_TOKEN` (else their
-    /// `AWS_*` names), `KOZO_S3_PATH_STYLE` and `KOZO_S3_PART_SIZE`.
+    /// `AWS_*` names), `KOZO_S3_PATH_STYLE`, `KOZO_S3_PART_SIZE` and
+    /// `KOZO_S3_PUBLICATION` (`head` or `append` for verified endpoints).
     s3: s3.Settings,
     /// `KOZO_PUBLIC_URL`, default `http://<bind>:<port>`: where browsers
     /// reach this server (the OAuth redirect URI is derived from it).
@@ -98,6 +99,7 @@ pub fn load() -> Config {
       session_token: first_of(["KOZO_S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"]),
       path_style: optional("KOZO_S3_PATH_STYLE"),
       part_size: optional("KOZO_S3_PART_SIZE"),
+      publication: optional("KOZO_S3_PUBLICATION"),
     ),
     public_url: env(
       "KOZO_PUBLIC_URL",

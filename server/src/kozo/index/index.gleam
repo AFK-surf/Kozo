@@ -112,6 +112,10 @@ pub fn state_key(ws: String) -> String {
   ws_key(ws, "state")
 }
 
+pub fn sync_cursor_key(ws: String) -> String {
+  ws_key(ws, "sync_cursor")
+}
+
 pub fn reconciled_key(ws: String) -> String {
   ws_key(ws, "reconciled_at")
 }
@@ -767,6 +771,7 @@ pub fn purge(index: Index, ws: String) -> Result(Nil, String) {
         all_dirs_key(ws),
         assets_key(ws),
         state_key(ws),
+        sync_cursor_key(ws),
         reconciled_key(ws),
         cooldown_key(ws),
         gen_key(ws),

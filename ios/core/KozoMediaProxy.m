@@ -3,14 +3,18 @@
 #import <Security/Security.h>
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #import "KozoServerUrl.h"
+#import "KozoReplica.h"
 
 @implementation KozoMediaProxy {
   KozoClient *_client;
+  KozoReplica *_replica;
   NSString * (^_workspace)(void);
   NSString *_secret;
   int _fd;        // the listening socket (-1: none: being opened again)
@@ -72,10 +76,16 @@ static int listen_on(int port, int *bound) {
   return [NSString stringWithFormat:@"http://127.0.0.1:%d/%@/media", _port, _secret];
 }
 
+- (void)setReplica:(KozoReplica *)replica {
+  _replica = replica;
+}
+
 - (NSString *)serverPath:(NSString *)url {
   NSString *prefix = [self.root stringByAppendingString:@"/"];
   if (![url hasPrefix:prefix]) return nil;
-  return [KozoPaths media:_workspace() src:[KozoMediaProxy decode:[url substringFromIndex:prefix.length]]];
+  NSString *resource = [KozoMediaProxy decode:[url substringFromIndex:prefix.length]];
+  if ([resource hasPrefix:@"_kozo_local_media/"]) return nil;
+  return [KozoPaths media:_workspace() src:resource];
 }
 
 - (long)reopens {
@@ -224,6 +234,61 @@ static NSString *read_line(int fd) {
   return [[NSString alloc] initWithData:b encoding:NSISOLatin1StringEncoding];
 }
 
+- (void)serveLocal:(int)fd token:(NSString *)token method:(NSString *)method range:(NSString *)range {
+  NSDictionary *media = [_replica media:token];
+  if (!media) {
+    answer(fd, 404, @"Not Found");
+    return;
+  }
+  int file = open([media[@"path"] fileSystemRepresentation], O_RDONLY | O_CLOEXEC);
+  if (file < 0) {
+    answer(fd, 404, @"Not Found");
+    return;
+  }
+  struct stat st;
+  if (fstat(file, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(file);
+    answer(fd, 404, @"Not Found");
+    return;
+  }
+  long long size = st.st_size, first = 0, end = size - 1;
+  if (range) {
+    BOOL valid = [range rangeOfString:@"^bytes=[0-9]*-[0-9]*$" options:NSRegularExpressionSearch].location != NSNotFound;
+    if (valid) {
+      NSArray<NSString *> *bounds = [[range substringFromIndex:6] componentsSeparatedByString:@"-"];
+      if (bounds[0].length) {
+        first = bounds[0].longLongValue;
+        if (bounds[1].length) end = MIN(end, bounds[1].longLongValue);
+      } else {
+        valid = bounds[1].length > 0;
+        first = MAX(0, size - bounds[1].longLongValue);
+      }
+      valid = valid && first <= end;
+    }
+    if (!valid) {
+      close(file);
+      send_text(fd, [NSString stringWithFormat:@"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */%lld\r\n"
+        "Content-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", size]);
+      return;
+    }
+  }
+  long long left = end - first + 1;
+  NSString *status = range ? [NSString stringWithFormat:@"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes %lld-%lld/%lld\r\n",
+                              first, end, size] : @"HTTP/1.1 200 OK\r\n";
+  NSString *head = [NSString stringWithFormat:@"%@Content-Type: %@\r\nContent-Length: %lld\r\n"
+    "Accept-Ranges: bytes\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n", status, media[@"mime"], left];
+  if ([_replica media:token] && send_text(fd, head) && [method isEqualToString:@"GET"] && lseek(file, first, SEEK_SET) >= 0) {
+    uint8_t bytes[64 * 1024];
+    while (left > 0 && [_replica media:token]) {
+      ssize_t n = read(file, bytes, (size_t)MIN(left, (long long)sizeof bytes));
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0 || !send_all(fd, bytes, (size_t)n)) break;
+      left -= n;
+    }
+  }
+  close(file);
+}
+
 - (void)serve:(int)fd {
   @autoreleasepool {
     NSString *request = read_line(fd);
@@ -243,9 +308,13 @@ static NSString *read_line(int fd) {
       return;
     }
     NSString *prefix = [NSString stringWithFormat:@"/%@/media/", _secret];
-    NSString *path = [parts[1] hasPrefix:prefix]
-                         ? [KozoPaths media:_workspace() src:[KozoMediaProxy decode:[parts[1] substringFromIndex:prefix.length]]]
-                         : nil;
+    NSString *resource = [parts[1] hasPrefix:prefix] ? [KozoMediaProxy decode:[parts[1] substringFromIndex:prefix.length]] : @"";
+    NSString *local = @"_kozo_local_media/";
+    if ([resource hasPrefix:local]) {
+      [self serveLocal:fd token:[resource substringFromIndex:local.length] method:parts[0] range:heads[@"range"]];
+      return;
+    }
+    NSString *path = [KozoPaths media:_workspace() src:resource];
     if (!path) {
       answer(fd, 404, @"Not Found");
       return;

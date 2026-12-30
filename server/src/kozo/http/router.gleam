@@ -30,21 +30,27 @@ import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/tokens
 import kozo/auth/users
+import kozo/doc/published
 import kozo/doc/service
 import kozo/events/hubs
 import kozo/events/sse
 import kozo/http/transport.{type In, type Reply}
 import kozo/http/web
 import kozo/mcp
+import kozo/media/asset
 import kozo/media/http as media_http
+import kozo/media/stage
 import kozo/openapi
 import kozo/ops.{type Op}
 import kozo/share/html
 import kozo/share/http as share_http
 import kozo/share/share
 import kozo/share/store as share_store
+import kozo/storage/port.{type Storage}
 import kozo/store/control
 import kozo/store/model
+import kozo/sync/model as sync_model
+import kozo/sync/state
 import kozo/workspace/access
 
 pub type Infra {
@@ -61,6 +67,9 @@ pub type Infra {
   /// Raw media bytes, streamed both ways.
   AssetUpload
   AssetDownload
+  StagePart
+  ContentDownload
+  ExportDownload
   /// Server-sent events of a workspace.
   Events
   /// The public share routes.
@@ -90,6 +99,21 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Post, "/auth/logout", Logout),
     #(Put, "/api/v1/workspaces/{workspace_id}/assets", AssetUpload),
     #(Get, "/api/v1/workspaces/{workspace_id}/assets/{hash}", AssetDownload),
+    #(
+      Put,
+      "/api/v1/workspaces/{workspace_id}/stages/{upload_id}/parts/{offset}",
+      StagePart,
+    ),
+    #(
+      Get,
+      "/api/v1/workspaces/{workspace_id}/sync/content/{object_id}/{sha256}",
+      ContentDownload,
+    ),
+    #(
+      Get,
+      "/api/v1/workspaces/{workspace_id}/export/snapshots/{export_id}",
+      ExportDownload,
+    ),
     #(Get, "/api/v1/workspaces/{workspace_id}/events", Events),
     #(Get, "/s/{token}", SharePage),
     #(Get, "/s/{token}/assets/{hash}", ShareAsset),
@@ -167,31 +191,41 @@ fn arg(args: List(#(String, String)), name: String) -> String {
 
 /// A workspace the caller may use with `scope`, for the streamed routes: the
 /// same credentials and the same roles as the operations.
-fn streaming(
+fn scoped_credential(
   req: In,
   services: Services,
-  args: List(#(String, String)),
   scope: model.Scope,
-  next: fn(service.Workspace) -> Reply,
+  next: fn(AuthContext) -> Reply,
 ) -> Reply {
-  let ws_id = arg(args, "workspace_id")
   let allowed = {
     use ctx <- result.try(identify(req, services))
-    use _ <- result.try(
+    use _ <- result.map(
       context.check(ctx, context.Authenticated(scope))
       |> result.map_error(refusal),
     )
-    access.storage(ctx, ws_id, model.Member) |> result.map_error(refusal)
+    ctx
   }
   case allowed {
-    Ok(storage) ->
-      next(service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) }))
+    Ok(ctx) -> next(ctx)
     Error(Refusal(status:, code:, message:, headers:)) ->
       list.fold(
         headers,
         media_http.problem(status, code, message),
         fn(resp, header) { response.set_header(resp, header.0, header.1) },
       )
+  }
+}
+
+fn workspace_stream(
+  ctx: AuthContext,
+  ws_id: String,
+  next: fn(Storage, option.Option(state.View)) -> Reply,
+) -> Reply {
+  case access.resolve(ctx, ws_id, model.Member) {
+    Error(p) -> op_error(ops.from_problem(p))
+    Ok(access.Ordinary(storage)) -> next(storage, None)
+    Ok(access.Synced(view)) ->
+      next(context.workspace_storage(ctx.services.storage, ws_id), Some(view))
   }
 }
 
@@ -202,31 +236,305 @@ fn refusal(problem: auth_problem.Problem) -> Refusal {
 
 /// A public share: no credentials, the token is the capability.
 fn shared(req: In, services: Services, found: share.Route) -> Reply {
-  share_http.handle(
-    req,
-    share_store.shares(services.control),
-    fn(ws_id) {
-      // A deleted workspace keeps its files but shares nothing.
-      use _ <- result.map(
-        access.read(services.control, ws_id)
-        |> result.map_error(fn(e) {
-          case e {
-            auth_problem.Missing(_) -> share.NotFound
-            other -> share.Store(string.inspect(other))
-          }
-        }),
-      )
+  let published_open = fn(view) {
+    let ws_id = state.workspace(view).id
+    let storage = context.workspace_storage(services.storage, ws_id)
+    Ok(
       service.workspace(
         ws_id,
-        context.workspace_storage(services.storage, ws_id),
+        published.files(view, storage),
         fn(_) { Nil },
         fn(_) { Ok(Nil) },
-      )
-    },
+      ),
+    )
+  }
+  share_http.handle_resolved(
+    req,
+    share_store.resolve_public(services.control, _, published_open),
     // The share page uses the same self-hosted fonts as the app.
     share.Site(origin: services.public_url, fonts_href: web.fonts_css),
     found,
   )
+}
+
+fn op_error(failure: ops.Failure) -> Reply {
+  let #(status, _, _) = ops.failure_status(failure)
+  respond(status, ops.failure_json(failure))
+}
+
+fn published_asset(
+  req: In,
+  ctx: AuthContext,
+  current: state.View,
+  cursor: option.Option(sync_model.Cursor),
+  raw: Storage,
+  name: String,
+) -> Reply {
+  let found = {
+    use actor <- result.try(context.sync_actor(ctx))
+    use view <- result.try(case cursor {
+      None -> Ok(current)
+      Some(at) -> state.checked_view(current, at)
+    })
+    use found <- result.map(case string.split_once(name, ".") {
+      Ok(#(hash, ext)) -> state.asset(view, hash, ext)
+      Error(_) -> state.asset_by_hash(view, name)
+    })
+    #(actor, state.cursor(view), found)
+  }
+  case found {
+    Error(p) -> op_error(ops.from_problem(p))
+    Ok(#(actor, at, found)) -> {
+      let authorize = fn() {
+        let same = {
+          use current <- result.try(published.authorize_cursor(
+            ctx.services.storage,
+            state.workspace(current).id,
+            actor,
+            at,
+          ))
+          case cursor {
+            Some(_) -> Ok(Nil)
+            None -> {
+              use still <- result.try(state.asset(
+                current,
+                found.sha256,
+                found.ext,
+              ))
+              case
+                still.payload_path == found.payload_path
+                && still.size == found.size
+              {
+                True -> Ok(Nil)
+                False ->
+                  Error(auth_problem.Missing("No matching published asset."))
+              }
+            }
+          }
+        }
+        result.map_error(same, published.storage_error)
+      }
+      asset.serve_published(
+        raw,
+        found.payload_path,
+        found.sha256,
+        found.ext,
+        media_http.header(req, "range"),
+        media_http.header(req, "if-none-match"),
+      )
+      |> asset.with_authorized_read(authorize)
+      |> media_http.send
+    }
+  }
+}
+
+fn content_download(
+  req: In,
+  ctx: AuthContext,
+  ws_id: String,
+  id: String,
+  hash: String,
+) -> Reply {
+  let found = {
+    use at <- result.try(query_cursor(req))
+    use _ <- result.try(access.valid_id(ws_id))
+    use actor <- result.try(context.sync_actor(ctx))
+    use view <- result.try(state.historical(
+      ctx.services.storage,
+      ws_id,
+      actor,
+      at,
+    ))
+    use object <- result.try(state.object(view, id))
+    case object.kind, object.body_hash == hash && asset.is_hash(hash) {
+      sync_model.Document, True -> Ok(#(view, object, actor, at))
+      _, _ -> Error(auth_problem.Missing("No matching document version."))
+    }
+  }
+  case found {
+    Error(p) -> op_error(ops.from_problem(p))
+    Ok(#(view, object, actor, at)) -> {
+      let authorize = fn() {
+        published.authorize_cursor(ctx.services.storage, ws_id, actor, at)
+        |> result.map(fn(_) { Nil })
+        |> result.replace_error(Nil)
+      }
+      send_content(req, view, object, authorize)
+    }
+  }
+}
+
+fn query_cursor(req: In) -> Result(sync_model.Cursor, auth_problem.Problem) {
+  optional_query_cursor(req)
+  |> result.try(option.to_result(_, incomplete_cursor()))
+}
+
+fn incomplete_cursor() -> auth_problem.Problem {
+  auth_problem.Invalid("A complete commit cursor is required.")
+}
+
+fn optional_query_cursor(
+  req: In,
+) -> Result(option.Option(sync_model.Cursor), auth_problem.Problem) {
+  use params <- result.try(
+    request.get_query(req) |> result.replace_error(incomplete_cursor()),
+  )
+  case
+    list.key_find(params, "epoch"),
+    list.key_find(params, "seq"),
+    list.key_find(params, "commit_id")
+  {
+    Error(_), Error(_), Error(_) -> Ok(None)
+    Ok(epoch), Ok(seq), Ok(commit_id) if epoch != "" && commit_id != "" ->
+      case int.parse(seq) {
+        Ok(seq) if seq > 0 -> Ok(Some(sync_model.Cursor(epoch, seq, commit_id)))
+        _ -> Error(incomplete_cursor())
+      }
+    _, _, _ -> Error(incomplete_cursor())
+  }
+}
+
+fn send_content(
+  req: In,
+  view: state.View,
+  object: sync_model.Object,
+  authorize: fn() -> Result(Nil, Nil),
+) -> Reply {
+  ranged(
+    req,
+    object.size,
+    [
+      #("content-type", "text/markdown; charset=utf-8"),
+      #("etag", "\"" <> object.body_hash <> "\""),
+    ],
+    asset.guard_read(
+      fn(offset, length) {
+        state.body_range(view, object.id, object.body_hash, offset, length)
+        |> result.replace_error(Nil)
+      },
+      authorize,
+    ),
+  )
+}
+
+fn export_download(
+  req: In,
+  ctx: AuthContext,
+  ws_id: String,
+  id: String,
+) -> Reply {
+  let root = ctx.services.storage
+  let found = {
+    use _ <- result.try(
+      case
+        string.length(id) == 32
+        && list.all(string.to_graphemes(id), string.contains(
+          "0123456789abcdef",
+          _,
+        ))
+      {
+        True -> Ok(Nil)
+        False -> Error(ops.NotFound("No such export."))
+      },
+    )
+    use at <- result.try(
+      query_cursor(req) |> result.map_error(ops.from_problem),
+    )
+    use _ <- result.try(
+      access.valid_id(ws_id) |> result.map_error(ops.from_problem),
+    )
+    use actor <- result.try(
+      context.sync_actor(ctx) |> result.map_error(ops.from_problem),
+    )
+    use _ <- result.try(
+      state.historical(root, ws_id, actor, at)
+      |> result.map_error(ops.from_problem),
+    )
+    use scope <- result.try(
+      stage.make(root, ws_id, actor.user_id)
+      |> result.map_error(ops.stage_failure),
+    )
+    let storage = stage.export_storage(scope)
+    let path = at.commit_id <> "/" <> id <> ".zip"
+    use stat <- result.try(
+      storage.stat(path)
+      |> result.map_error(auth_problem.storage_problem)
+      |> result.map_error(ops.from_problem),
+    )
+    case stat.is_dir {
+      True -> Error(ops.NotFound("No such export."))
+      False ->
+        Ok(ranged(
+          req,
+          stat.size,
+          [
+            #("content-type", "application/zip"),
+            #(
+              "content-disposition",
+              "attachment; filename=\"kozo-workspace.zip\"",
+            ),
+          ],
+          asset.guard_read(
+            fn(offset, length) {
+              storage.read_range(path, offset, length)
+              |> result.replace_error(Nil)
+            },
+            fn() {
+              published.authorize_cursor(root, ws_id, actor, at)
+              |> result.map(fn(_) { Nil })
+              |> result.replace_error(Nil)
+            },
+          ),
+        ))
+    }
+  }
+  case found {
+    Ok(reply) -> reply
+    Error(error) -> op_error(error)
+  }
+}
+
+fn ranged(
+  req: In,
+  size: Int,
+  headers: List(#(String, String)),
+  read: fn(Int, Int) -> Result(BitArray, Nil),
+) -> Reply {
+  let wanted =
+    media_http.header(req, "range")
+    |> option.map(asset.parse_range)
+    |> option.unwrap(asset.Whole)
+  let total = int.to_string(size)
+  let headers = [
+    #("x-content-type-options", "nosniff"),
+    #("cache-control", "no-store"),
+    #("accept-ranges", "bytes"),
+    ..headers
+  ]
+  let stream = fn(offset, size) {
+    transport.Pieces(size, fn(start, count) { read(offset + start, count) })
+  }
+  let reply = case wanted, asset.resolve_range(wanted, size) {
+    asset.Whole, _ -> response.new(200) |> response.set_body(stream(0, size))
+    _, Ok(#(first, count)) if count > 0 ->
+      response.new(206)
+      |> response.set_header(
+        "content-range",
+        "bytes "
+          <> int.to_string(first)
+          <> "-"
+          <> int.to_string(first + count - 1)
+          <> "/"
+          <> total,
+      )
+      |> response.set_body(stream(first, count))
+    _, _ ->
+      empty(416)
+      |> response.set_header("content-range", "bytes */" <> total)
+  }
+  list.fold(headers, reply, fn(reply, header) {
+    response.set_header(reply, header.0, header.1)
+  })
 }
 
 /// Answer a request.  Media, events and shares stream (`transport.Pieces`,
@@ -262,16 +570,83 @@ fn length(reply: Reply, size: Int) -> Reply {
 fn dispatch(req: In, services: Services) -> Reply {
   case route(req.method, segments(req)) {
     InfraRoute(AssetUpload, args) -> {
-      use ws <- streaming(req, services, args, model.ScopeWrite)
-      media_http.upload(req, ws.storage, services.max_asset_bytes)
+      use ctx <- scoped_credential(req, services, model.ScopeWrite)
+      let ws_id = arg(args, "workspace_id")
+      use storage, view <- workspace_stream(ctx, ws_id)
+      case view {
+        Some(_) ->
+          op_error(
+            ops.from_problem(auth_problem.PreconditionRequired(
+              "Stage the original and publish its reference in a sync batch.",
+            )),
+          )
+        None -> media_http.upload(req, storage, services.max_asset_bytes)
+      }
     }
     InfraRoute(AssetDownload, args) -> {
-      use ws <- streaming(req, services, args, model.ScopeRead)
-      media_http.download(req, ws.storage, arg(args, "hash"))
+      use ctx <- scoped_credential(req, services, model.ScopeRead)
+      let ws_id = arg(args, "workspace_id")
+      let name = arg(args, "hash")
+      use raw, view <- workspace_stream(ctx, ws_id)
+      case view, optional_query_cursor(req) {
+        _, Error(error) -> op_error(ops.from_problem(error))
+        None, Ok(None) -> media_http.download(req, raw, name)
+        None, Ok(Some(_)) ->
+          op_error(ops.from_problem(auth_problem.Conflict("sync_not_enabled")))
+        Some(view), Ok(cursor) ->
+          published_asset(req, ctx, view, cursor, raw, name)
+      }
+    }
+    InfraRoute(StagePart, args) -> {
+      use ctx <- scoped_credential(req, services, model.ScopeWrite)
+      let id = arg(args, "upload_id")
+      let reply = {
+        use offset <- result.try(
+          int.parse(arg(args, "offset"))
+          |> result.replace_error(ops.InvalidArgument(
+            "Invalid upload part offset.",
+          )),
+        )
+        use #(scope, authorize) <- result.try(ops.stage_scope(
+          ctx,
+          arg(args, "workspace_id"),
+        ))
+        use status <- result.map(ops.stage_result(
+          ctx,
+          arg(args, "workspace_id"),
+          stage.put_part(scope, id, offset, req.body, authorize),
+        ))
+        ops.stage_json(id, status)
+      }
+      case reply {
+        Ok(body) -> respond(200, body)
+        Error(failure) -> op_error(failure)
+      }
+    }
+    InfraRoute(ContentDownload, args) -> {
+      use ctx <- scoped_credential(req, services, model.ScopeRead)
+      content_download(
+        req,
+        ctx,
+        arg(args, "workspace_id"),
+        arg(args, "object_id"),
+        arg(args, "sha256"),
+      )
+    }
+    InfraRoute(ExportDownload, args) -> {
+      use ctx <- scoped_credential(req, services, model.ScopeRead)
+      export_download(
+        req,
+        ctx,
+        arg(args, "workspace_id"),
+        arg(args, "export_id"),
+      )
     }
     InfraRoute(Events, args) -> {
-      use _ <- streaming(req, services, args, model.ScopeRead)
-      case hubs.listen(services.events, arg(args, "workspace_id")) {
+      use ctx <- scoped_credential(req, services, model.ScopeRead)
+      let ws_id = arg(args, "workspace_id")
+      use _, _ <- workspace_stream(ctx, ws_id)
+      case hubs.listen(services.events, ws_id) {
         Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
         Error(_) ->
           media_http.problem(503, "unavailable", "events are not available")
@@ -289,7 +664,7 @@ fn dispatch(req: In, services: Services) -> Reply {
     InfraRoute(OpenApi, _) -> respond(200, openapi.document())
     InfraRoute(Mcp, _) -> {
       use ctx <- authenticated(req, services)
-      use body <- string_body(req, transport.default_max_body_bytes)
+      use body <- string_body(req, services.max_op_body_bytes)
       case mcp.handle(body, ctx) {
         #(status, Some(answer)) -> respond(status, answer)
         #(status, None) -> empty(status)
@@ -359,6 +734,25 @@ fn identify(
   req: request.Request(body),
   services: Services,
 ) -> Result(AuthContext, Refusal) {
+  use ctx <- result.try(identify_credential(req, services))
+  case request.get_header(req, "x-kozo-expected-user"), ctx.user {
+    Ok(expected), Some(user) if expected != user.id ->
+      Error(
+        Refusal(
+          409,
+          "account_changed",
+          "The authenticated account changed.",
+          [],
+        ),
+      )
+    _, _ -> Ok(ctx)
+  }
+}
+
+fn identify_credential(
+  req: request.Request(body),
+  services: Services,
+) -> Result(AuthContext, Refusal) {
   let anonymous = context.anonymous(services)
   case presented(req) {
     Nothing -> Ok(anonymous)
@@ -393,18 +787,23 @@ fn identify(
           case session.check_access(services.keys, token) {
             Error(_) -> Ok(anonymous)
             Ok(access) ->
-              case users.get(services.control, access.user_id) {
-                Ok(user) ->
-                  Ok(
+              case users.read(services.control, access.user_id) {
+                Ok(Some(user)) -> {
+                  let ctx =
                     AuthContext(
                       ..anonymous,
                       user: Some(user),
                       via: context.WebSession(access.sid),
                       token_scopes: context.all_scopes,
-                    ),
-                  )
-                Error(auth_problem.Missing(_)) -> Ok(anonymous)
-                Error(e) -> Error(refusal(e))
+                    )
+                  case context.revalidate(ctx) {
+                    Ok(_) -> Ok(ctx)
+                    Error(auth_problem.Unauthenticated(_)) -> Ok(anonymous)
+                    Error(p) -> Error(refusal(p))
+                  }
+                }
+                Ok(None) -> Ok(anonymous)
+                Error(p) -> Error(refusal(p))
               }
           }
       }
@@ -730,21 +1129,7 @@ fn run_op(
         })
       case ops.execute(op, ctx, args) {
         Ok(value) -> respond(200, value)
-        Error(failure) -> {
-          let #(status, code, message) = ops.failure_status(failure)
-          case ops.failure_details(failure) {
-            None -> problem(status, code, message)
-            Some(details) ->
-              respond(
-                status,
-                json.object([
-                  #("code", json.string(code)),
-                  #("message", json.string(message)),
-                  #("details", details),
-                ]),
-              )
-          }
-        }
+        Error(failure) -> op_error(failure)
       }
     }
   }

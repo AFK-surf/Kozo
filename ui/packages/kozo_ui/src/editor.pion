@@ -1222,8 +1222,10 @@ fn media_block(
     ignore(ui::doc_atom(frame, pane.doc_surface, pane.key(id), radius=lg::r_block))
     frame
     .width_share(1.0)
+    .height(fn() { if audio_media(media_src(b.get().block)) { Some(lg::button_h * 3.0) } else { None } })
     .aspect(fn() {
       let src = media_src(b.get().block)
+      if audio_media(src) { return 0.0 }
       match app.media_size(src) {
         Some((w, h)) => if h > 0 { w.to_double() / h.to_double() } else { 16.0 / 9.0 }
         None => 16.0 / 9.0
@@ -1240,12 +1242,15 @@ fn media_block(
         }
       },
       fn(f : view::View, video : Bool) -> Unit {
-        // The picture covers the frame, whose size is known before it loads.
+        // Fit older originals inside the frame while their intrinsic size is unknown.
         f.over(true)
         if video {
           video_poster(f, app, b)
         } else {
-          f.image_covers(true).image(fn() { Some((media_url(app, media_src(b.get().block)), "", 2400)) })
+          f.image_covers(false).image(fn() {
+            let url = media_url(app, media_src(b.get().block))
+            if url == "" { None } else { Some((url, "", 2400)) }
+          })
         }
       },
       at_once=true,
@@ -1266,6 +1271,16 @@ fn media_src(block : kozo_core::Block) -> String {
 
 ///| Where a document's media file is fetched from: workspace assets are served by the server.
 pub fn media_url(app : App, src : String) -> String {
+  let ws = app.workspace.get()
+  if app.sync.v.is_sync(ws) {
+    ignore(app.sized.get())
+    let url = app.sync.v.local_asset_url(ws, src)
+    if url == "" && app.sync.v.generation() != "" && !app.media_requests.v {
+      app.media_requests.v = true
+      ui::wake_frame()
+    }
+    return url
+  }
   if app.media_root != "" && !src.starts_with("http://") && !src.starts_with("https://") && !src.starts_with("/") {
     "\{app.media_root}/\{src}"
   } else {

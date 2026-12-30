@@ -13,13 +13,8 @@ import kozo/store/id
 import kozo/store/model.{type Identity, type User, Identity, IdentityLink, User}
 
 pub fn get(c: Control, user_id: String) -> Result(User, Problem) {
-  let gone = problem.Missing("no such user")
-  use path <- result.try(model.user_path(user_id) |> result.replace_error(gone))
-  case control.read(c, path, model.user_decoder()) {
-    Ok(Some(u)) -> Ok(u)
-    Ok(None) -> Error(gone)
-    Error(e) -> Error(problem.storage_problem(e))
-  }
+  use found <- result.try(read(c, user_id))
+  option.to_result(found, problem.Missing("no such user"))
 }
 
 /// The user who makes a request, as stored now.
@@ -31,7 +26,21 @@ pub fn current(c: Control, user_id: String) -> Result(User, Problem) {
   }
 }
 
-/// Change an existing user under the entity lock.
+/// A missing account and an unavailable account lookup have different
+/// meanings for discovery and when authorizing a sync request.
+pub fn read(
+  c: Control,
+  user_id: String,
+) -> Result(option.Option(User), Problem) {
+  use path <- result.try(
+    model.user_path(user_id)
+    |> result.replace_error(problem.Missing("no such user")),
+  )
+  control.read(c, path, model.user_decoder())
+  |> result.map_error(problem.storage_problem)
+}
+
+/// Change an existing user against the version that supplied its indexes.
 pub fn update(
   c: Control,
   user_id: String,
@@ -51,8 +60,11 @@ pub fn update(
       case found {
         None -> Error(problem.Missing("no such user"))
         Some(u) -> {
-          use u <- result.map(change(u))
-          #(Put(u), u)
+          use next <- result.map(change(u))
+          case next == u {
+            True -> #(Keep, u)
+            False -> #(Put(next), next)
+          }
         }
       }
     },
@@ -62,11 +74,11 @@ pub fn update(
 /// The user a provider account signs in as, `#(user, is_new)`.  The first
 /// sign-in of an account makes a new user (`usr_<random>`) and links the
 /// account to it; later ones refresh the profile fields the provider still
-/// gives.  Holding the identity's lock makes two first sign-ins of one
-/// account on this node one user.
+/// gives. Competing first sign-ins publish only one identity link.
 pub fn sign_in(
   c: Control,
   p: ExternalProfile,
+  prepare: fn(User) -> Result(Nil, Problem),
 ) -> Result(#(User, Bool), Problem) {
   use path <- result.try(
     model.identity_path(p.provider, p.subject)
@@ -87,8 +99,16 @@ pub fn sign_in(
         Ok(u) -> Ok(#(Keep, #(u, False)))
         // New, or linked to a user that is gone: a new user.
         Error(problem.Missing(_)) -> {
-          use u <- result.map(create(c, p))
-          #(Put(IdentityLink(u.id, p.provider, p.subject)), #(u, True))
+          use u <- result.try(create(c, p))
+          use _ <- result.try(prepare(u))
+          use ready <- result.map(
+            read(c, u.id)
+            |> result.try(option.to_result(
+              _,
+              problem.Unavailable("new account could not be read"),
+            )),
+          )
+          #(Put(IdentityLink(u.id, p.provider, p.subject)), #(ready, True))
         }
         Error(e) -> Error(e)
       }
@@ -112,7 +132,7 @@ fn create(c: Control, p: ExternalProfile) -> Result(User, Problem) {
   // The user file is written before the link to it, so a crash in between
   // leaves an unreachable user, never a link to nothing.
   let assert Ok(path) = model.user_path(u.id)
-  control.write(c, path, model.user_to_json(u))
+  control.create(c, path, model.user_decoder(), model.user_to_json, u)
   |> result.map_error(problem.storage_problem)
   |> result.replace(u)
 }

@@ -197,7 +197,7 @@ static NSString *mime_of(NSString *name) {
   if (md) [types addObject:md];
   if (markdown && ![types containsObject:markdown]) [types addObject:markdown];
   [types addObjectsFromArray:@[ UTTypeZIP, UTTypePlainText ]];
-  if (!p.importOnly) [types addObjectsFromArray:@[ UTTypeImage, UTTypeMovie ]];
+  if (!p.importOnly) [types addObjectsFromArray:@[ UTTypeImage, UTTypeMovie, UTTypeMP3, UTTypeMPEG4Audio ]];
   UIDocumentPickerViewController *d = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
   d.allowsMultipleSelection = YES;
   d.delegate = p;
@@ -217,7 +217,9 @@ static NSString *mime_of(NSString *name) {
                                           PHPickerConfiguration *c = [PHPickerConfiguration new];
                                           c.filter = [PHPickerFilter anyFilterMatchingSubfilters:@[ PHPickerFilter.imagesFilter, PHPickerFilter.videosFilter ]];
                                           c.selectionLimit = 0;
-                                          c.preferredAssetRepresentationMode = PHPickerConfigurationAssetRepresentationModeCompatible;
+                                          c.preferredAssetRepresentationMode = [workspace hasPrefix:@"{"]
+                                              ? PHPickerConfigurationAssetRepresentationModeCurrent
+                                              : PHPickerConfigurationAssetRepresentationModeCompatible;
                                           PHPickerViewController *ph = [[PHPickerViewController alloc] initWithConfiguration:c];
                                           ph.delegate = p;
                                           [KozoPlatform.front presentViewController:ph animated:YES completion:nil];
@@ -248,6 +250,34 @@ static NSString *mime_of(NSString *name) {
     UIViewController *front = KozoPlatform.front;
     if (!front) return;
     [front presentViewController:[self filesFor:[self pickFor:workspace uid:0 importOnly:YES]] animated:YES completion:nil];
+  });
+}
+
+- (void)saveFile:(NSString *)path name:(NSString *)name type:(NSString *)type done:(void (^)(BOOL ok))done {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSURL *dir = own_folder(@"kozo-export");
+    NSURL *file = [dir URLByAppendingPathComponent:[KozoCore fileName:name]];
+    if (![NSFileManager.defaultManager copyItemAtURL:[NSURL fileURLWithPath:path] toURL:file error:NULL]) {
+      [NSFileManager.defaultManager removeItemAtURL:dir error:NULL];
+      done(NO);
+      return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+      UIViewController *front = KozoPlatform.front;
+      if (!front) {
+        [NSFileManager.defaultManager removeItemAtURL:dir error:NULL];
+        done(NO);
+        return;
+      }
+      [self->_save end:NO];
+      KozoSave *save = [KozoSave new];
+      save.dir = dir;
+      save.done = done;
+      self->_save = save;
+      UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForExportingURLs:@[file] asCopy:YES];
+      picker.delegate = save;
+      [front presentViewController:picker animated:YES completion:nil];
+    });
   });
 }
 

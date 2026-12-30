@@ -1,0 +1,161 @@
+import "json"
+
+///| Exact counts and original byte lengths for a published workspace.
+#derive(Eq)
+pub struct OfflineInventory {
+  pub documents : Int64
+  pub folders : Int64
+  pub assets : Int64
+  pub bytes : Int64
+}
+
+fn availability_zero() -> OfflineInventory {
+  OfflineInventory::{ documents: 0L, folders: 0L, assets: 0L, bytes: 0L }
+}
+
+fn availability_nonnegative(v : json::Json, field : String) -> Option[Int64] {
+  match v.get_i64(field) {
+    Some(n) if n >= 0L => Some(n)
+    _ => None
+  }
+}
+
+fn availability_count(v : json::Json, field : String) -> Option[OfflineInventory] {
+  let row = match v.get(field) { Some(row) => row; None => return None }
+  match (
+    availability_nonnegative(row, "documents"),
+    availability_nonnegative(row, "folders"),
+    availability_nonnegative(row, "assets"),
+    availability_nonnegative(row, "bytes"),
+  ) {
+    (Some(documents), Some(folders), Some(assets), Some(bytes)) => Some(OfflineInventory::{ documents, folders, assets, bytes })
+    _ => None
+  }
+}
+
+fn availability_inventory(v : json::Json) -> Option[OfflineInventory] {
+  availability_count(v, "inventory")
+}
+
+fn OfflineInventory::encode(self : OfflineInventory) -> String {
+  "{\"documents\":\{self.documents},\"folders\":\{self.folders},\"assets\":\{self.assets},\"bytes\":\{self.bytes}}"
+}
+
+///| Stored with the same transaction as the replica cursor and its objects.
+struct ReplicaAvailability {
+  total : Option[OfflineInventory]
+  downloaded : OfflineInventory
+  coherent : Bool
+}
+
+fn availability_empty() -> ReplicaAvailability {
+  ReplicaAvailability::{ total: None, downloaded: availability_zero(), coherent: true }
+}
+
+fn ReplicaAvailability::encode(self : ReplicaAvailability) -> String {
+  let total = match self.total { Some(total) => total.encode(); None => "null" }
+  "{\"inventory\":\{total},\"downloaded\":\{self.downloaded.encode()},\"coherent\":\{self.coherent}}"
+}
+
+fn availability_restore(v : json::Json) -> ReplicaAvailability {
+  let row = match v.get("availability") { Some(row) => row; None => return availability_empty() }
+  let total = availability_inventory(row)
+  match availability_count(row, "downloaded") {
+    Some(downloaded) => ReplicaAvailability::{ total, downloaded, coherent: b(row, "coherent") }
+    None => ReplicaAvailability::{ total, downloaded: availability_zero(), coherent: false }
+  }
+}
+
+fn ReplicaAvailability::expect(self : ReplicaAvailability, total : Option[OfflineInventory]) -> ReplicaAvailability {
+  ReplicaAvailability::{ total, downloaded: self.downloaded, coherent: self.coherent }
+}
+
+///| All four totals must correspond to verified material in the fixed replica.
+fn ReplicaAvailability::complete(self : ReplicaAvailability) -> Bool {
+  self.coherent && self.total == Some(self.downloaded)
+}
+
+fn availability_replace_count(count : Int64, before : Int64, after : Int64) -> Option[Int64] {
+  if before > count { return None }
+  let base = count - before
+  if after > 9223372036854775807L - base { return None }
+  Some(base + after)
+}
+
+///| Account once for replacement of a published object under its stable key.
+fn ReplicaAvailability::replace(self : ReplicaAvailability, before : OfflineInventory, after : OfflineInventory) -> ReplicaAvailability {
+  if before == after || !self.coherent { return self }
+  let count = self.downloaded
+  match (
+    availability_replace_count(count.documents, before.documents, after.documents),
+    availability_replace_count(count.folders, before.folders, after.folders),
+    availability_replace_count(count.assets, before.assets, after.assets),
+    availability_replace_count(count.bytes, before.bytes, after.bytes),
+  ) {
+    (Some(documents), Some(folders), Some(assets), Some(bytes)) =>
+    ReplicaAvailability::{ total: self.total, downloaded: OfflineInventory::{ documents, folders, assets, bytes }, coherent: true }
+    _ => ReplicaAvailability::{ total: self.total, downloaded: availability_zero(), coherent: false }
+  }
+}
+
+fn availability_bytes_json(bytes : Option[Int64]) -> String {
+  match bytes { Some(bytes) => bytes.to_string(); None => "null" }
+}
+
+fn availability_body_bytes(v : json::Json) -> Option[Int64] {
+  availability_nonnegative(v, "offline_body_bytes")
+}
+
+fn availability_verified_body(row : RemoteObject) -> Option[Int64] {
+  if row.kind == "doc" && row.text is Some(_) && is_digest(row.body_hash) && row.body_size >= 0L {
+    Some(row.body_size)
+  } else {
+    None
+  }
+}
+
+fn availability_entry(local : Option[Entry]) -> OfflineInventory {
+  let e = match local { Some(e) => e; None => return availability_zero() }
+  if e.object_id == "" || e.conflict { return availability_zero() }
+  match e.entry_kind {
+    "doc" if e.published_path != "" =>
+    match e.offline_body_bytes {
+      Some(bytes) => OfflineInventory::{ documents: 1L, folders: 0L, assets: 0L, bytes }
+      None => availability_zero()
+    }
+    "folder" if e.published_path != "" =>
+    OfflineInventory::{ documents: 0L, folders: 1L, assets: 0L, bytes: 0L }
+    "asset" =>
+    match e.asset_meta {
+      Some(asset) if asset.available && (asset.state is ReplicaAssetState::Published || asset.state is ReplicaAssetState::Retained) =>
+      OfflineInventory::{ documents: 0L, folders: 0L, assets: 1L, bytes: asset.size }
+      _ => availability_zero()
+    }
+    _ => availability_zero()
+  }
+}
+
+fn availability_capacity(v : json::Json) -> Option[Int64] {
+  if !b(v, "ok") { return None }
+  match availability_nonnegative(v, "available_bytes") {
+    Some(available) => Some(available)
+    None =>
+    match (availability_nonnegative(v, "usage"), availability_nonnegative(v, "quota")) {
+      (Some(usage), Some(quota)) if quota > 0L => Some(if quota > usage { quota - usage } else { 0L })
+      _ => None
+    }
+  }
+}
+
+///| Query the unlocked host once on demand. Capacity remains an estimate.
+pub fn Sync::refresh_storage_capacity(self : Sync) -> Unit {
+  if self.unlocked == "" { return }
+  for id in self.host_requests.keys() {
+    if self.host_requests.get(id) is Some(SyncHostWait::StorageCapacity) { return }
+  }
+  self.host("storage", self.scope_args(""), SyncHostWait::StorageCapacity)
+}
+
+fn Sync::storage_capacity_reply(self : Sync, v : json::Json) -> Unit {
+  self.available_bytes = availability_capacity(v)
+}

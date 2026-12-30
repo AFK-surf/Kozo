@@ -1,0 +1,286 @@
+import "json"
+
+let stage_owner : String = "stage-owner"
+let stage_workspace : String = "ws_stage"
+
+fn stage_test_json(raw : String) -> json::Json {
+  match json::parse(raw) {
+    Ok(value) => value
+    Err(_) => panic("stage test received invalid JSON")
+  }
+}
+
+fn stage_test_row(id : String, size : Int64, text : Option[String]) -> RemoteObject {
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  match remote_object(stage_test_json(
+    "{\"kind\":\"doc\",\"object_id\":\{q(id)},\"path\":\"Archive/A.md\",\"generation\":1," +
+    "\"location_rev\":3,\"content_rev\":7,\"body\":{\"sha256\":\{q(hash)},\"size\":\{size}}}",
+  )) {
+    Some(row) => { row.text = text; row }
+    None => panic("missing stage fixture row")
+  }
+}
+
+test "replica stage keeps ordinary pages small and notices multiple large bodies in one page" {
+  assert(!replica_stage_required(false, [stage_test_row("a", 4000L, None), stage_test_row("b", 4096L, None)]))
+  assert(replica_stage_required(true, [stage_test_row("a", 1L, None)]))
+  assert(replica_stage_required(false, [stage_test_row("a", 750000L, None), stage_test_row("b", 750000L, None)]))
+}
+
+test "replica stage serialization updates the captured seq without changing the live entry" {
+  let old = new_entry(1, stage_workspace, "A.md")
+  old.object_id = "a"
+  old.generation = 1
+  old.seq = 11
+  old.kept_n = old.n
+  old.local_body = "old"
+  old.base_body = "old"
+  old.published_path = old.path
+  old.offline_body_bytes = Some(3L)
+  old.next_intent = 5L
+  let remote = stage_test_row("a", 7L, Some("new!!\r\n"))
+  let projected = match stage_object(stage_owner, stage_workspace, remote, Some(old), None) {
+    Some(value) => value
+    None => panic("clean stored document should be eligible")
+  }
+  assert(projected.record.seq == 11)
+  assert(projected.before.bytes == 3L && projected.after.bytes == 7L)
+  assert(old.path == "A.md" && old.local_body == "old" && old.search_terms is None)
+  let adopted = match entry_of(stage_owner, 0, projected.record) {
+    Some(entry) => entry
+    None => panic("stage must use the ordinary object serializer")
+  }
+  assert(adopted.path == "Archive/A.md" && adopted.local_body == "new!!\r\n" && adopted.next_intent == 5L)
+  old.open = true
+  assert(stage_object(stage_owner, stage_workspace, remote, Some(old), None) is None)
+  old.open = false
+  old.dirty = true
+  assert(stage_object(stage_owner, stage_workspace, remote, Some(old), None) is None)
+  old.dirty = false
+  old.n += 1
+  assert(stage_object(stage_owner, stage_workspace, remote, Some(old), None) is None)
+}
+
+test "replica stage passes exactly one guarded archive descriptor after part acknowledgement" {
+  let cursor = SyncCursor::{ epoch: "epoch", seq: 9L, commit_id: "commit" }
+  let stage = new_replica_stage(cursor, availability_empty())
+  let scope_json = ",\"owner\":\"stage-owner\",\"ws\":\"ws_stage\",\"generation\":\"owner-1\""
+  assert(stage.begin_args(scope_json).contains("\"records\":true"))
+  assert(stage.accept_begin(stage_test_json("{\"ok\":true,\"manifest\":\"zip:received\",\"workspace_version\":6}")))
+  let row = stage_test_row("a", 7L, Some("leaves\n"))
+  let record = match stage_object(stage_owner, stage_workspace, row, None, None) {
+    Some(value) => value
+    None => panic("new verified document should be eligible")
+  }
+  let request = match stage.record_args(scope_json, [record]) {
+    Some(value) => stage_test_json("{" + value.slice(1, value.length()) + "}")
+    None => panic("archive part could not be encoded")
+  }
+  assert(s(request, "manifest") == "zip:received" && n(request, "part") == 0)
+  assert(stage.record_args(scope_json, [record]) is None)
+  assert(stage.availability.downloaded.documents == 0L)
+  assert(stage.commit(42, [], []) is None)
+  assert(!stage.accept_record(stage_test_json("{\"ok\":true,\"next_part\":2}")))
+  assert(stage.accept_record(stage_test_json("{\"ok\":true,\"next_part\":1}")))
+  assert(stage.availability.downloaded.documents == 1L)
+  assert(!stage.accept_record(stage_test_json("{\"ok\":true,\"next_part\":1}")))
+  assert(stage.commit(42, [], []) is Some(LocalCmd::CommitArchive(42, _, _, "zip:received", 1, 6)))
+}
+
+fn stage_test_take_host(engine : Sync, expected : String) -> (Int, String) {
+  let mut found : Option[(Int, String)] = None
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(k, op, args))) => {
+        assert(op == expected)
+        assert(found is None)
+        found = Some((k, args))
+      }
+      SyncOut::Send(ApiCmd::Local(_)) => panic("unexpected device command during staging")
+      _ => ()
+    }
+  }
+  match found {
+    Some(value) => value
+    None => panic("expected stage host command: " + expected)
+  }
+}
+
+fn stage_test_reply(engine : Sync, id : Int, op : String, fields : String) -> Unit {
+  engine.store_said(LocalEvent::HostReply(
+    id,
+    op,
+    stage_test_json("{\"ok\":true,\"owner\":\"stage-owner\",\"ws\":\"ws_stage\",\"generation\":\"owner-1\"" + fields + "}"),
+  ))
+}
+
+fn stage_test_change(id : String, size : Int) -> String {
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let path = id + ".md"
+  let body_url = "/api/v1/workspaces/ws_stage/sync/content/" + id + "/" + hash + "?epoch=e&seq=41&commit_id=c41"
+  "{\"kind\":\"doc\",\"object_id\":\{q(id)},\"path\":\{q(path)},\"generation\":1,\"content_rev\":41," +
+  "\"body\":{\"sha256\":\{q(hash)},\"size\":\{size},\"url\":\{q(body_url)}}}"
+}
+
+test "replica stage downloads multiple large bodies in one page separately and discards on CAS conflict" {
+  let engine = Sync::new(stage_owner)
+  engine.ready = true
+  engine.unlocked = "owner-1"
+  engine.configure_workspace(stage_workspace, stage_workspace, "sync_v1")
+  let r = match engine.replicas.get(stage_workspace) {
+    Some(r) => r
+    None => panic("stage fixture workspace missing")
+  }
+  let base = SyncCursor::{ epoch: "e", seq: 40L, commit_id: "c40" }
+  let at = SyncCursor::{ epoch: "e", seq: 41L, commit_id: "c41" }
+  r.cursor = Some(base)
+  r.selected = true
+  r.token = "fixture-device"
+  r.seq = 3
+  r.changed = false
+  r.stored = true
+  ignore(engine.take_out())
+  let words = StringBuilder::new()
+  for _ in 0..<12000 {
+    words.write_string("01234567890123456789012345678901234567890123456789012345678901234567890123456789")
+  }
+  let body = words.to_string()
+  let page = "{\"status\":\"ok\",\"cursor\":\{at.encode()},\"through\":\{at.encode()},\"next_page_token\":null," +
+  "\"commits\":[{\"cursor\":\{at.encode()},\"parent_commit_id\":\"c40\",\"changes\":[" +
+  stage_test_change("a", body.length()) + "," + stage_test_change("b", body.length()) + "]}]}"
+  engine.pull_answer(r, stage_test_json(page), "ok")
+  engine.drive_replica(stage_workspace)
+  let (begin, begin_args) = stage_test_take_host(engine, "zip_begin")
+  assert(begin_args.contains("\"records\":true"))
+  stage_test_reply(engine, begin, "zip_begin", ",\"manifest\":\"zip:fixture\",\"workspace_version\":3")
+
+  for part in 0..<2 {
+    let (get, _) = stage_test_take_host(engine, "body_fetch")
+    stage_test_reply(engine, get, "body_fetch", ",\"text\":\{q(body)}")
+    let (write, args) = stage_test_take_host(engine, "zip_add")
+    let payload = stage_test_json("{" + args.slice(1, args.length()) + "}")
+    assert(n(payload, "part") == part)
+    assert(items(payload, "records").length() == 1)
+    assert(r.cursor == Some(base))
+    assert(engine.find_object(stage_workspace, "a") is None)
+    stage_test_reply(engine, write, "zip_add", ",\"next_part\":\{part + 1}")
+  }
+
+  let mut commit = 0
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, "zip:fixture", 2, 3)))) => {
+        assert(puts.length() == 1)
+        assert(puts[0].body.contains("\"seq\":41"))
+        commit = k
+      }
+      SyncOut::Send(ApiCmd::Local(_)) => panic("expected the single staged CAS")
+      _ => ()
+    }
+  }
+  assert(commit > 0)
+  assert(r.cursor == Some(base))
+  engine.store_said(LocalEvent::NotKept(commit, "view_changed"))
+  let mut discarded = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(_, "zip_discard", args))) =>
+      discarded = args.contains("\"manifest\":\"zip:fixture\"")
+      _ => ()
+    }
+  }
+  assert(discarded && r.cursor == Some(base))
+  assert(engine.find_object(stage_workspace, "a") is None)
+  assert(engine.find_object(stage_workspace, "b") is None)
+}
+
+test "replica stage loads an exact cold import seq before settling the original receipt" {
+  let engine = Sync::new(stage_owner)
+  engine.ready = true
+  engine.unlocked = "owner-1"
+  engine.configure_workspace(stage_workspace, stage_workspace, "sync_v1")
+  let r = match engine.replicas.get(stage_workspace) {
+    Some(r) => r
+    None => panic("stage fixture workspace missing")
+  }
+  r.token = "fixture-device"
+  let base = SyncCursor::{ epoch: "e", seq: 40L, commit_id: "c40" }
+  let at = SyncCursor::{ epoch: "e", seq: 41L, commit_id: "c41" }
+  r.cursor = Some(base)
+  let receipt = SyncBatch::{
+    number: 1L, base, operations: "[]", digest: "", object_id: "",
+    text: "", intent: 0L, consumed: 0L, receipt: Some(at), outcome: "committed",
+    kind: "import.manifest", op_id: "import-one", args: "", result_token: "", reason: "", cancel: false,
+  }
+
+  let original = new_entry(1, stage_workspace, "Archive/A.md")
+  original.object_id = "a"
+  original.generation = 1
+  original.seq = 21
+  original.kept_n = original.n
+  original.local_body = "leaves\n"
+  original.base_body = original.local_body
+  original.kept_body = original.local_body
+  original.kept_body_known = true
+  original.pending.push(SyncIntent::{
+    number: 1L, kind: "import.wait", awaiting_confirmation: false, issued: false, operation_id: receipt.op_id,
+    revision: 0L, cursor: None, generation: 1, parent: "", parent_generation: 0, name: "A.md",
+    members_rev: 1L, share_rev: 0L, location_rev: 0L, content_rev: 0L, tree_rev: 0L,
+    text: "", args: receipt.op_id,
+  })
+  let original_record = original.stored(stage_owner)
+  let cold = match entry_of(stage_owner, 1, StoredDoc::{ ..original_record, body: "" }) {
+    Some(entry) => entry
+    None => panic("fixture should be a saved head-only import")
+  }
+  assert(!cold.body_present && cold.archive_waiting == receipt.op_id)
+  engine.docs.set(cold.key(), cold)
+  let row = stage_test_row("a", 7L, Some("leaves\n"))
+  let read = ReplicaRead::{
+    cursor: at, members_rev: 1L, members_expanded_rev: 1L, revision: 1L, inventory: None,
+    rows: [row], at: 0, receipt: Some(receipt), final_page: true,
+  }
+  assert(engine.stage_import_object(r, read, stage_test_row("a", 8L, Some("changed\n")), original) is None)
+  assert(engine.stage_import_object(r, read, RemoteObject::{ ..row, generation: 2 }, original) is None)
+  assert(engine.stage_import_object(r, read, RemoteObject::{ ..row, path: "wrong.md" }, original) is None)
+
+  let stage = new_replica_stage(at, availability_empty())
+  assert(stage.accept_begin(stage_test_json("{\"ok\":true,\"manifest\":\"zip:cold\",\"workspace_version\":21}")))
+  r.stage = Some(stage)
+  r.reading = Some(read)
+  ignore(engine.take_out())
+  engine.fetch_next(r)
+  let mut fetching = false
+  for output in engine.take_out() {
+    match output {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, 21)))) =>
+      fetching = key == original_record.key
+      _ => ()
+    }
+  }
+  assert(fetching && !cold.body_present)
+  engine.store_said(LocalEvent::At(original_record.key, 20, Some(original_record)))
+  assert(engine.take_out().length() == 0)
+  engine.store_said(LocalEvent::At(original_record.key, 21, Some(original_record)))
+  let (_, args) = stage_test_take_host(engine, "zip_add")
+  let payload = stage_test_json("{" + args.slice(1, args.length()) + "}")
+  let records = items(payload, "records")
+  assert(records.length() == 1 && n(records[0], "seq") == 21)
+  let stored_body = stage_test_json(s(records[0], "body"))
+  assert(items(stored_body, "pending").length() == 0 && s(stored_body, "local_body") == "leaves\n")
+  assert(!b(records[0], "dirty"))
+  assert(!cold.body_present && cold.archive_waiting == receipt.op_id && r.cursor == Some(base))
+
+  // A local replacement between GetAt and its reply must keep the checkpoint.
+  let replaced = new_replica_stage(at, availability_empty())
+  assert(replaced.accept_begin(stage_test_json("{\"ok\":true,\"manifest\":\"zip:replaced\",\"workspace_version\":21}")))
+  r.stage = Some(replaced)
+  engine.fetch_next(r)
+  assert(replaced.original == Some((original_record.key, 21)))
+  ignore(engine.take_out())
+  cold.seq = 22
+  engine.store_said(LocalEvent::At(original_record.key, 21, Some(original_record)))
+  let (_, discard) = stage_test_take_host(engine, "zip_discard")
+  assert(discard.contains("zip:replaced") && r.stage is None && r.cursor == Some(base))
+  assert(cold.seq == 22 && !cold.body_present)
+}

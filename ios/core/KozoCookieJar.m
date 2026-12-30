@@ -12,6 +12,7 @@
   // in the order first set (a LinkedHashMap's): a header lists cookies of one path length in that order
   NSMutableArray<KozoCookie *> *_cookies;
   void (^_changed)(void);
+  uint64_t _generation;
 }
 
 - (instancetype)init {
@@ -115,9 +116,17 @@ static NSDate *http_date(NSString *v) {
 }
 
 - (void)take:(NSString *)setCookie requestPath:(NSString *)requestPath now:(int64_t)now {
+  [self take:setCookie requestPath:requestPath now:now generation:self.generation];
+}
+
+- (uint64_t)generation {
+  @synchronized(self) { return _generation; }
+}
+
+- (void)take:(NSString *)setCookie requestPath:(NSString *)requestPath now:(int64_t)now generation:(uint64_t)generation {
   void (^after)(void);
   @synchronized(self) {
-    if (![self takeLocked:setCookie requestPath:requestPath now:now]) return;
+    if (generation != _generation || ![self takeLocked:setCookie requestPath:requestPath now:now]) return;
     after = _changed;
   }
   [self changedNow:after];
@@ -156,6 +165,7 @@ static NSDate *http_date(NSString *v) {
 - (void)clear {
   void (^after)(void);
   @synchronized(self) {
+    _generation++;
     if (!_cookies.count) return;
     [_cookies removeAllObjects];
     after = _changed;
@@ -173,6 +183,7 @@ static NSDate *http_date(NSString *v) {
 
 - (void)load:(NSString *)saved now:(int64_t)now {
   @synchronized(self) {
+    _generation++;
     [_cookies removeAllObjects];
     if (!saved) return;
     for (NSString *line in [saved componentsSeparatedByString:@"\n"]) {

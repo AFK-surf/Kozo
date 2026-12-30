@@ -1,0 +1,316 @@
+import "json"
+
+fn inventory_owner() -> String { "https%3A%2F%2Fkozo.example/usr_assets" }
+
+fn inventory_json(text : String) -> json::Json {
+  match json::parse(text) {
+    Ok(v) => v
+    Err(_) => panic("bad inventory fixture")
+  }
+}
+
+fn inventory_row(hash : String, ext : String, kind : String, retained : Bool) -> RemoteObject {
+  must(remote_object(inventory_json(
+    "{\"kind\":\{q(kind)},\"sha256\":\{q(hash)},\"ext\":\{q(ext)},\"retained\":\{retained},\"size\":9}"
+  )))
+}
+
+test "sync asset retains a reset unpublished upload when reopening a draft" {
+  let owner = inventory_owner()
+  let sync = Sync::new(owner)
+  let draft = sync.internal_entry("space", "doc_1", "Draft.md", "doc")
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let reset = ReplicaAsset::{ hash, ext: "png", size: 2420L, upload_id: "", sealed: false, published: false }
+  let old = ReplicaAsset::{ ..reset, upload_id: "123456789abcdef0123456789abcdef0", sealed: true }
+  draft.media = [reset, old]
+  let reopened = must(entry_of(owner, draft.id, draft.stored(owner)))
+  assert(reopened.media.length() == 2)
+  assert(reopened.media[0].hash == hash && reopened.media[0].ext == "png" && reopened.media[0].size == 2420L)
+  assert(reopened.media[0].upload_id == "" && !reopened.media[0].sealed && !reopened.media[0].published)
+  assert(reopened.media[1].upload_id == old.upload_id && reopened.media[1].sealed)
+  draft.media = [ReplicaAsset::{ ..reset, sealed: true }]
+  assert(entry_of(owner, draft.id, draft.stored(owner)) is None)
+}
+
+test "sync asset inventory uses verified originals, exact retained paths and persistent heads" {
+  let engine = Sync::new(inventory_owner())
+  let r = new_replica("one", "s1", "One")
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let c = SyncCursor::{ epoch: "e", seq: 8L, commit_id: "c8" }
+  let png = must(remote_object(inventory_json(
+    "{\"kind\":\"asset\",\"sha256\":\{q(h)},\"ext\":\"png\",\"size\":9,\"width\":37,\"height\":19}"
+  )))
+  let jpg = inventory_row(h, "jpg", "asset", true)
+  let dimensions = inventory_json("{\"width\":37,\"height\":19}")
+  assert(engine.apply_asset_row(r, png, c, None))
+  assert(availability_entry(engine.find_object(r.id, asset_entry_id(h, "png"))).assets == 0L)
+  png.text = Some(downloaded_asset_text(png, json::Json::Null))
+  jpg.text = Some(downloaded_asset_text(jpg, dimensions))
+  assert(engine.apply_asset_row(r, png, c, None))
+  assert(engine.apply_asset_row(r, jpg, c, None))
+  let first = engine.workspace_assets(r.id)
+  assert(first.length() == 1 && !first[0].available)
+  assert(first[0].asset.src == replica_asset_path(h, "png"))
+  let current = Sync::new(inventory_owner())
+  let loaded_replica = new_replica(r.id, r.server_id, r.name)
+  current.replicas.set(r.id, loaded_replica)
+  for ext in ["png", "jpg"] {
+    let e = must(engine.find_object(r.id, asset_entry_id(h, ext)))
+    let stored = e.stored(inventory_owner())
+    let loaded = must(entry_of(inventory_owner(), e.id, StoredDoc::{
+      key: stored.key, seq: 1, dirty: false, updated: 0L, head: stored.head, body: "",
+    }))
+    current.docs.set(loaded.key(), loaded)
+    let contribution = availability_entry(Some(loaded))
+    assert(contribution.assets == 1L && contribution.bytes == 9L)
+    loaded_replica.availability = loaded_replica.availability.replace(availability_entry(None), contribution)
+  }
+  loaded_replica.availability = loaded_replica.availability.expect(Some(OfflineInventory::{
+    assets: 2L, bytes: 18L, documents: 0L, folders: 0L,
+  }))
+  assert(loaded_replica.availability.complete())
+  assert(current.workspace_assets("two").length() == 0)
+  current.local_asset_info(r.id, h)
+  current.local_asset_info(r.id, replica_asset_path(h, "jpg"))
+  let png_src = replica_asset_path(h, "png")
+  let jpg_src = replica_asset_path(h, "jpg")
+  assert(current.asset_dimensions(r.id, png_src) == Some((37, 19)))
+  assert(current.asset_dimensions(r.id, jpg_src) == Some((37, 19)))
+  assert(current.asset_dimensions("two", png_src) is None)
+  assert(current.asset_dimensions(r.id, h) is None)
+  assert(asset_pixel_dimensions(inventory_json("{\"width\":0,\"height\":10}")) is None)
+  let mut found_png = false
+  let mut found_jpg = false
+  for event in current.take_out() {
+    match event {
+      SyncOut::Event(ApiEvent::AssetSized(a)) => {
+        assert(a.width == 37 && a.height == 19)
+        if a.src == png_src { found_png = true }
+        if a.src == jpg_src { found_jpg = true }
+      }
+      _ => ()
+    }
+  }
+  assert(found_png && found_jpg)
+  loaded_replica.changed = false
+  current.asset_file_missing(r.id, jpg_src)
+  assert(!loaded_replica.availability.complete())
+  assert(loaded_replica.changed)
+  assert(current.apply_asset_row(r, inventory_row(h, "jpg", "asset_removed", false), c, None))
+  let e = must(current.find_object(r.id, asset_entry_id(h, "jpg")))
+  e.kept_n = e.n
+  assert(availability_entry(Some(e)).assets == 0L)
+  assert(current.asset_dimensions(r.id, jpg_src) is None)
+  current.local_asset_info(r.id, jpg_src)
+  let mut unavailable = false
+  for event in current.take_out() {
+    if event is SyncOut::Event(ApiEvent::Failed("asset.info", _)) { unavailable = true }
+  }
+  assert(unavailable)
+}
+
+test "sync asset cleanup queues only the selected revisions through existing intents" {
+  let engine = Sync::new(inventory_owner())
+  engine.unlocked = "fixture-generation"
+  let r = new_replica("w", "w", "Workspace")
+  let c = SyncCursor::{ epoch: "e", seq: 8L, commit_id: "c8" }
+  r.cursor = Some(c)
+  engine.replicas.set(r.id, r)
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let row = inventory_row(h, "png", "asset", false)
+  assert(engine.apply_asset_row(r, row, c, None))
+  let src = replica_asset_path(h, "png")
+  assert(!engine.remove_workspace_asset(r.id, src, 7L))
+  assert(engine.remove_workspace_asset(r.id, src, 8L))
+  let asset = must(engine.find_object(r.id, asset_entry_id(h, "png")))
+  assert(asset.pending[0].awaiting_confirmation)
+  assert(must(cleanup_command(asset, asset.pending[0])) == "[\"asset.remove\",\{q(h)},\"png\",false]")
+  asset.content_rev += 1L
+  assert(cleanup_command(asset, asset.pending[0]) is None)
+  let selected = engine.internal_entry(r.id, "selected", "Selected.md", "doc")
+  selected.trashed = true
+  selected.published_trashed = true
+  selected.generation = 3
+  selected.tree_rev = 9L
+  let visible = engine.trash_purge_targets(r.id)
+  let newer = engine.internal_entry(r.id, "newer", "Newer.md", "doc")
+  newer.trashed = true
+  newer.published_trashed = true
+  selected.tree_rev += 1L
+  assert(!engine.purge_trash(r.id, visible))
+  assert(selected.pending.length() == 0)
+  selected.tree_rev = 9L
+  assert(engine.purge_trash(r.id, visible))
+  assert(newer.pending.length() == 0)
+  assert(selected.pending.length() == 1 && selected.pending[0].awaiting_confirmation)
+  assert(must(cleanup_command(selected, selected.pending[0])) == "[\"purge\",[\"selected\",3],9]")
+  let chosen = visible[0]
+  let newer_target = must(purge_target(newer))
+  assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::Reading)
+  assert(selected.pending[0].awaiting_confirmation)
+  selected.kept_n = selected.n
+  let offline = engine.confirm_trash_purge(r.id, [chosen, newer_target])
+  assert(offline[0] is SyncPurgeStatus::AwaitingConnection)
+  assert(offline[1] is SyncPurgeStatus::Changed)
+  engine.online = true
+  r.pull = false
+  selected.generation += 1
+  assert(cleanup_command(selected, selected.pending[0]) is None)
+  assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::Changed)
+  selected.generation = chosen.generation
+  r.stored = false
+  r.changed = true
+  assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::AwaitingConnection)
+  assert(selected.pending[0].awaiting_confirmation)
+  r.stored = true
+  r.changed = false
+  assert(engine.confirm_trash_purge(r.id, [chosen])[0] is SyncPurgeStatus::Confirmed)
+  let gone = must(remote_object(inventory_json("{\"kind\":\"purged\",\"object_id\":\"selected\"}")))
+  engine.apply_purged_row(r, gone, c, None)
+  assert(engine.trash_purge_status(r.id, chosen) is SyncPurgeStatus::Reading)
+  selected.kept_n = selected.n
+  assert(engine.trash_purge_status(r.id, chosen) is SyncPurgeStatus::Removed)
+  assert(engine.purge_trash(r.id, [newer_target]))
+  newer.kept_n = newer.n
+  assert(engine.confirm_trash_purge(r.id, [newer_target])[0] is SyncPurgeStatus::Confirmed)
+  let refused = SyncBatch::{
+    number: 1L, base: c, operations: "[]", digest: h, object_id: newer.object_id, text: "",
+    intent: newer.pending[0].number, consumed: 0L, receipt: Some(c), outcome: "rejected",
+    kind: "purge", op_id: "refused", args: "", result_token: "", reason: "trash tree changed", cancel: false,
+  }
+  assert(engine.settle_cleanup_failure(r, newer, refused))
+  assert(engine.trash_purge_status(r.id, newer_target) is SyncPurgeStatus::Reading)
+  newer.kept_n = newer.n
+  assert(engine.trash_purge_status(r.id, newer_target) is SyncPurgeStatus::Rejected("trash tree changed"))
+}
+
+test "sync asset removal only changes visibility after a committed replica row" {
+  let engine = Sync::new(inventory_owner())
+  engine.unlocked = "fixture-generation"
+  let r = new_replica("w", "w", "Workspace")
+  let initial = SyncCursor::{ epoch: "e", seq: 8L, commit_id: "c8" }
+  let rejected = SyncCursor::{ epoch: "e", seq: 9L, commit_id: "c9" }
+  let committed = SyncCursor::{ epoch: "e", seq: 10L, commit_id: "c10" }
+  r.cursor = Some(initial)
+  engine.replicas.set(r.id, r)
+  let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let add = inventory_row(h, "png", "asset", false)
+  add.text = Some(downloaded_asset_text(add, json::Json::Null))
+  engine.apply_object(r, add, initial, None)
+  let src = replica_asset_path(h, "png")
+  let entry = must(engine.find_object(r.id, asset_entry_id(h, "png")))
+  entry.kept_n = entry.n
+  assert(engine.remove_workspace_asset(r.id, src, initial.seq))
+  assert(engine.workspace_assets(r.id).length() == 1)
+  let failed = SyncBatch::{
+    number: 1L, base: initial, operations: "[]", digest: h, object_id: entry.object_id, text: "",
+    intent: entry.pending[0].number, consumed: 0L, receipt: Some(rejected), outcome: "rejected",
+    kind: "asset.remove", op_id: "refused", args: "", result_token: "", reason: "asset is still referenced", cancel: false,
+  }
+  assert(engine.settle_cleanup_failure(r, entry, failed))
+  assert(entry.pending.length() == 0)
+  assert(engine.workspace_assets(r.id).length() == 1)
+  assert(engine.remove_workspace_asset(r.id, src, initial.seq))
+  let receipt = SyncBatch::{
+    number: 2L, base: rejected, operations: "[]", digest: h, object_id: entry.object_id, text: "",
+    intent: entry.pending[0].number, consumed: 1L, receipt: Some(committed), outcome: "committed",
+    kind: "asset.remove", op_id: "committed", args: "", result_token: "", reason: "", cancel: false,
+  }
+  let remove = inventory_row(h, "png", "asset_removed", false)
+  engine.apply_object(r, remove, committed, Some(receipt))
+  assert(entry.pending.length() == 0)
+  assert(engine.workspace_assets(r.id).length() == 0)
+}
+
+test "sync asset cleanup keeps a cold Trash original while its purge awaits confirmation" {
+  let owner = inventory_owner()
+  let store = MockStore::new()
+  let doc = new_entry(1, "w", "Kept.md")
+  doc.object_id = "tombstone"
+  doc.generation = 2
+  doc.tree_rev = 15L
+  doc.trashed = true
+  doc.published_trashed = true
+  doc.published_path = doc.path
+  doc.local_body = "# Keep these bytes\r\n\r\n原稿\n"
+  doc.base_body = doc.local_body
+  ignore(store.handle("seed", LocalCmd::Commit(1, [doc.stored(owner)], [])))
+  let engine = Sync::new(owner)
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace("w", "w", "sync_v1")
+  for ev in store.handle("same-window", LocalCmd::OpenBook(owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => engine.book(works, records, folders); _ => () }
+  }
+  let r = must(engine.replicas.get("w"))
+  r.cursor = Some(SyncCursor::{ epoch: "e", seq: 15L, commit_id: "c15" })
+  let cold = must(engine.find_object("w", doc.object_id))
+  assert(!cold.body_present)
+  assert(engine.purge_trash("w", engine.trash_purge_targets("w")))
+  assert(cold.pending.length() == 0)
+  apply_local_outputs(engine, store)
+  apply_local_outputs(engine, store)
+  let restored = Sync::new(owner)
+  restored.configure_workspace("w", "w", "sync_v1")
+  for ev in store.handle("same-window", LocalCmd::OpenBook(owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => restored.book(works, records, folders); _ => () }
+  }
+  let kept = must(restored.find_object("w", doc.object_id))
+  assert(kept.local_body == doc.local_body)
+  assert(kept.pending.length() == 1 && kept.pending[0].awaiting_confirmation)
+  assert(must(cleanup_command(kept, kept.pending[0])) == "[\"purge\",[\"tombstone\",2],15]")
+}
+
+test "sync asset repair uses the durable pinned cursor after restart and an empty pull" {
+  let owner = inventory_owner()
+  let store = MockStore::new()
+  let original = Sync::new(owner)
+  let r = new_replica("w", "ws_server", "Workspace")
+  let cursor = SyncCursor::{ epoch: "epoch", seq: 18L, commit_id: "c18" }
+  r.token = "fixture-device"
+  r.cursor = Some(cursor)
+  r.availability = r.availability.expect(Some(OfflineInventory::{ assets: 1L, bytes: 9L, folders: 0L, documents: 0L }))
+  original.replicas.set(r.id, r)
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let retained = inventory_row(hash, "png", "asset", true)
+  assert(original.apply_asset_row(r, retained, cursor, None))
+  let kept = must(original.find_object(r.id, asset_entry_id(hash, "png")))
+  ignore(store.handle("seed", LocalCmd::Commit(1, [r.stored_record(owner), kept.stored(owner)], [])))
+  let engine = Sync::new(owner)
+  engine.unlocked = "fixture-generation"
+  engine.online = false
+  for ev in store.handle("same-window", LocalCmd::OpenBook(owner)) {
+    match ev { LocalEvent::Book(_, works, records, folders) => engine.book(works, records, folders); _ => () }
+  }
+  apply_local_outputs(engine, store)
+  apply_local_outputs(engine, store)
+  let replica = must(engine.replicas.get(r.id))
+  assert(replica.stored && replica.cursor == Some(cursor))
+  assert(replica.asset_repairs_pending)
+  assert(!replica.kept_availability.complete())
+  let response = inventory_json("{\"cursor\":\{cursor.encode()},\"through\":\{cursor.encode()},\"commits\":[]}")
+  engine.pull_answer(replica, response, "ok")
+  assert(!replica.pull)
+  let repair = must(engine.next_asset_repair(replica))
+  assert(repair.remote_args(replica.server_id).contains("/assets/" + hash + ".png?epoch=epoch&seq=18&commit_id=c18"))
+  let wrong = inventory_json("{\"hash\":\{q(hash)},\"ext\":\"png\",\"size\":10}")
+  let right = inventory_json("{\"hash\":\{q(hash)},\"ext\":\"png\",\"size\":9}")
+  assert(!engine.finish_asset_repair(replica, repair, true, wrong))
+  assert(!engine.finish_asset_repair(replica, repair, false, right))
+  let media_key = inner_key(r.id, repair.src)
+  engine.media_urls.set(media_key, "")
+  engine.online = true
+  engine.drive_replica(r.id)
+  let flight = replica.flight
+  assert(flight > 0 && engine.host_requests.get(flight) is Some(SyncHostWait::RepairAsset(_, _)))
+  let response = "{\"ok\":true,\"owner\":\{q(owner)},\"ws\":\{q(r.id)},\"generation\":\"fixture-generation\"," +
+  "\"asset\":{\"hash\":\{q(hash)},\"ext\":\"png\",\"size\":9}}"
+  test_host_reply(engine, flight, "asset_stage", response)
+  assert(!engine.media_urls.contains(media_key))
+  assert(replica.availability.complete())
+  assert(!replica.kept_availability.complete())
+  engine.commit()
+  apply_local_outputs(engine, store)
+  assert(replica.kept_availability.complete())
+  assert(engine.next_asset_repair(replica) is None)
+  assert(!replica.asset_repairs_pending)
+}

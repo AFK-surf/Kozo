@@ -15,6 +15,10 @@ pub type Problem {
   Missing(message: String)
   /// 409
   Conflict(message: String)
+  /// 428: a sync mutation lacked a required identity or version.
+  PreconditionRequired(message: String)
+  /// 504: the request may have published; consult its original receipt.
+  OutcomeUnknown(message: String)
   /// 502/503: a dependency (a sign-in provider, an SSH server) failed.
   Unavailable(message: String)
 }
@@ -33,6 +37,10 @@ pub fn storage_problem(e: StorageError) -> Problem {
         <> ", server offered "
         <> actual,
       )
+    port.PreconditionFailed -> Conflict("the storage version changed")
+    port.OutcomeUnknown(m) -> OutcomeUnknown(m)
+    port.UnsupportedPublication ->
+      Unavailable("this storage does not support conditional publication")
     port.IoError(m) -> Unavailable(m)
   }
 }

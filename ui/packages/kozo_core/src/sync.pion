@@ -19,7 +19,10 @@
 
 ///| What the app should do, in order.
 pub enum SyncOut {
+  StateChanged
   Send(ApiCmd)
+  ///| An API-shaped event produced by the authenticated local view.
+  Event(ApiEvent)
   ///| The entry's words changed other than by its editor, which should show them.
   Text(Entry)
   ///| The first entry's document is the second's: shown instead.
@@ -51,6 +54,8 @@ struct Mark {
   n : Int
   body : String
   rev : String
+  local_events : Array[ApiEvent]
+  seq : Int
 }
 
 pub struct Sync {
@@ -64,6 +69,7 @@ pub struct Sync {
   ///| Unix milliseconds, as the app last said.
   pub mut now : Int64
   docs : Map[String, Entry]
+  active : Map[Int, Entry]
   ///| The documents the device has, by inner key.
   cached : Map[String, Bool]
   folders : Map[String, FolderSnap]
@@ -78,8 +84,40 @@ pub struct Sync {
   marks : Map[Int, Array[Mark]]
   dropped : Map[Int, Array[LocalDel]]
   mut touched : Array[Entry]
+  touched_ids : Map[Int, Bool]
   mut dels : Array[LocalDel]
   mut out : Array[SyncOut]
+  replicas : Map[String, WorkspaceReplica]
+  replica_marks : Map[Int, Array[ReplicaMark]]
+  stable_reads : Map[String, Array[Int]]
+  dirty_reads : Map[String, Bool]
+  local_edits : Map[String, Array[LocalMutation]]
+  host_requests : Map[Int, SyncHostWait]
+  media_urls : Map[String, String]
+  stable_paths : Map[String, String]
+  guests : Map[String, GuestSpace]
+  view_reads : Map[String, WorkspaceRead]
+  mut search_read : Option[WorkspaceRead]
+  exports_at : Map[String, Int]
+  restore_picks : Map[String, Int]
+  account_calls : Map[Int, AccountCall]
+  account_first : Map[String, Bool]
+  mut offline_workspace_fallback : Option[Array[Workspace]]
+  history_state : HistoryState
+  mut available_bytes : Option[Int64]
+  book_counts : Map[String, ReplicaAvailability]
+  recovery_reads : Map[String, (Int, Array[SyncAction])]
+  stable_read_seq : Map[String, Int]
+  local_views : Map[String, LocalReplicaView]
+  media_requested : Map[String, Bool]
+  mut shell_ready : Bool
+  mut unlocked : String
+  mut sync_store_failed : Bool
+  mut stage_commit : Int
+  mut state_changed : Bool
+  mut uuid_pending : Bool
+  mut uuids : Array[String]
+  mut new_spaces : Array[String]
 }
 
 ///| How long another page's words are left to it to send (its page may be gone: then they are sent from here).
@@ -101,6 +139,7 @@ pub fn Sync::new(owner : String) -> Sync {
     keeps: true,
     now: 0L,
     docs: Map::new(),
+    active: Map::new(),
     cached: Map::new(),
     folders: Map::new(),
     seen: Map::new(),
@@ -111,14 +150,63 @@ pub fn Sync::new(owner : String) -> Sync {
     marks: Map::new(),
     dropped: Map::new(),
     touched: [],
+    touched_ids: Map::new(),
     dels: [],
     out: [],
+    replicas: Map::new(),
+    replica_marks: Map::new(),
+    stable_reads: Map::new(),
+    dirty_reads: Map::new(),
+    local_edits: Map::new(),
+    host_requests: Map::new(),
+    media_urls: Map::new(),
+    stable_paths: Map::new(),
+    guests: Map::new(),
+    view_reads: Map::new(),
+    search_read: None,
+    exports_at: Map::new(),
+    restore_picks: Map::new(),
+    account_calls: Map::new(),
+    account_first: Map::new(),
+    offline_workspace_fallback: None,
+    history_state: new_history_state(),
+    available_bytes: None,
+    book_counts: Map::new(),
+    recovery_reads: Map::new(),
+    stable_read_seq: Map::new(),
+    local_views: Map::new(),
+    media_requested: Map::new(),
+    shell_ready: false,
+    unlocked: "",
+    sync_store_failed: false,
+    stage_commit: 0,
+    state_changed: false,
+    uuid_pending: false,
+    uuids: [],
+    new_spaces: [],
   }
 }
 
 ///| What there is to do, each once.
 pub fn Sync::take_out(self : Sync) -> Array[SyncOut] {
+  self.drive_replicas()
   self.commit()
+  for ws in self.replicas.keys() {
+    match self.replicas.get(ws) {
+      Some(replica) => {
+        let ready = self.online && self.unlocked != "" && self.keeps && !replica.held_for_confirmation()
+        if ready != replica.confirmation_ready {
+          replica.confirmation_ready = ready
+          self.state_changed = true
+        }
+      }
+      None => ()
+    }
+  }
+  if self.state_changed {
+    self.out.push(SyncOut::StateChanged)
+    self.state_changed = false
+  }
   let out = self.out
   self.out = []
   out
@@ -142,41 +230,65 @@ fn Sync::entry(self : Sync, ws : String, path : String) -> Entry {
   new_entry(self.ids, ws, path)
 }
 
+///| Device-only entries use identities outside the server's ID grammar.
+fn Sync::internal_entry(self : Sync, ws : String, id : String, path : String, kind : String) -> Entry {
+  self.ids += 1
+  let entry = new_entry(self.ids, ws, path)
+  entry.object_id = id
+  entry.generation = 1
+  entry.entry_kind = kind
+  self.docs.set(entry.key(), entry)
+  entry
+}
+
 ///| Its entries, the oldest first.
 fn Sync::all(self : Sync) -> Array[Entry] {
-  let out : Array[Entry] = []
-  for k in self.docs.keys() {
-    match self.docs.get(k) {
-      Some(e) => {
-        out.push(e)
-        let mut i = out.length() - 1
-        while i > 0 && out[i - 1].id > out[i].id {
-          out.swap(i, i - 1)
-          i -= 1
-        }
-      }
-      None => ()
+  let entries : Array[Entry] = []
+  let ids = self.active.keys()
+  ids.sort()
+  for id in ids {
+    match self.active.get(id) {
+      Some(e) if self.lives(e) => entries.push(e)
+      _ => self.active.remove(id)
     }
   }
-  out
+  entries
+}
+
+fn Sync::track(self : Sync, e : Entry) -> Unit {
+  if e.dirty || e.open || !e.kept() { self.active.set(e.id, e) }
+  else { self.active.remove(e.id) }
 }
 
 // --- what is asked of it ------------------------------------------------------------
 
 ///| The entry of a document that is open or has unsent words.
 pub fn Sync::find(self : Sync, ws : String, path : String) -> Option[Entry] {
+  if self.is_sync(ws) {
+    match self.stable_paths.get(inner_key(ws, path)) {
+      Some(key) => return self.docs.get(key)
+      None => return None
+    }
+  }
   self.docs.get(inner_key(ws, path))
 }
 
 ///| Whether a document can be opened with no server in reach.
 pub fn Sync::has(self : Sync, ws : String, path : String) -> Bool {
+  if self.is_sync(ws) {
+    return match self.find(ws, path) {
+      Some(e) => self.unlocked != "" && e.entry_kind == "doc" && (e.body_present || e.seq > 0)
+      None => false
+    }
+  }
   let k = inner_key(ws, path)
   self.docs.contains(k) || self.cached.contains(k)
 }
 
 ///| A document's key in the host's store.
 pub fn Sync::store_key(self : Sync, ws : String, path : String) -> String {
-  "\{self.owner}/\{inner_key(ws, path)}"
+  let key = match self.find(ws, path) { Some(e) => e.key(); None => inner_key(ws, path) }
+  "\{self.owner}/\{key}"
 }
 
 ///| How many documents have words the server does not have.
@@ -221,8 +333,10 @@ pub fn Sync::waits(self : Sync) -> Bool {
 ///| The documents of `folder` the server does not list (made here, not there yet).
 pub fn Sync::made_in(self : Sync, ws : String) -> Array[DocMeta] {
   let out : Array[DocMeta] = []
+  let synchronized = self.is_sync(ws)
   for e in self.all() {
-    if e.ws == ws && e.pending_create {
+    if e.ws == ws && e.pending_create &&
+    (!synchronized || (e.entry_kind == "doc" && !e.conflict && !self.trashed_on_device(e))) {
       out.push(e.meta())
     }
   }
@@ -294,6 +408,10 @@ pub fn Sync::listed(self : Sync, ws : String, folder : String, snap : FolderSnap
 
 ///| The editor's words of `e` are `body`.
 pub fn Sync::edited(self : Sync, e : Entry, body : String, title : String) -> Unit {
+  if self.is_sync(e.ws) && !e.dirty {
+    match self.replicas.get(e.ws) { Some(r) => e.draft_members = r.members_rev; None => () }
+    e.draft_share = e.share_rev
+  }
   e.title = title
   if body == e.local_body {
     return
@@ -308,7 +426,11 @@ pub fn Sync::edited(self : Sync, e : Entry, body : String, title : String) -> Un
     self.out.push(SyncOut::Listed(e.ws, e.meta()))
   }
   // (back to what the server had, but a write of other words may have landed: still to be said again)
-  e.dirty = e.pending_create || body != e.base_body || e.sent.length() > 0
+  match self.replicas.get(e.ws) {
+    Some(r) => self.queue_text(r, e)
+    None => ()
+  }
+  e.dirty = e.pending_create || body != e.base_body || e.sent.length() > 0 || e.pending.length() > 0
   e.updated_at = self.now
   e.conflict = false
   e.stuck = ""
@@ -325,9 +447,26 @@ pub fn Sync::make(self : Sync, ws : String, folder : String, title : String, bod
   e.local_body = body
   e.dirty = true
   e.pending_create = true
-  e.auto_named = true
+  e.auto_named = !self.is_sync(ws)
+  match self.replicas.get(ws) {
+    Some(r) => {
+      e.draft_members = r.members_rev
+      e.parent_id = self.parent_id(ws, folder)
+      e.sync_created = true
+      e.generation = 1
+      e.object_id = self.next_uuid()
+    }
+    None => ()
+  }
   e.updated_at = self.now
   self.place(e, wanted)
+  if e.sync_created {
+    self.index_local(e, e.path)
+    match self.replicas.get(ws) {
+      Some(r) => self.queue_intent(r, e, "doc.create", "")
+      None => ()
+    }
+  }
   self.touch(e)
   self.out.push(SyncOut::Listed(ws, e.meta()))
   e
@@ -370,9 +509,10 @@ pub fn Sync::loaded(self : Sync, r : StoredDoc) -> Option[Entry] {
       self.ids += 1
       ignore(self.first_heard(t.key(), t.seq))
       match self.docs.get(t.key()) {
-        Some(e) => Some(e)
-        None => {
+        Some(e) if e.body_present => Some(e)
+        _ => {
           self.docs.set(t.key(), t)
+          self.track(t)
           Some(t)
         }
       }
@@ -384,6 +524,7 @@ pub fn Sync::loaded(self : Sync, r : StoredDoc) -> Option[Entry] {
 ///| Shown in the editor from now on, or no longer.
 pub fn Sync::show(self : Sync, e : Entry, on : Bool) -> Unit {
   e.open = on
+  self.track(e)
   if !on {
     self.release(e)
   }
@@ -393,9 +534,20 @@ pub fn Sync::show(self : Sync, e : Entry, on : Bool) -> Unit {
 ///| then memory is all there is).
 fn Sync::release(self : Sync, e : Entry) -> Unit {
   if !e.open && !e.dirty && e.kept() && !self.sending(e) {
-    match self.docs.get(e.key()) {
-      Some(x) => if x.id == e.id { self.docs.remove(e.key()) }
-      None => ()
+    self.active.remove(e.id)
+    if self.is_sync(e.ws) {
+      if e.entry_kind == "doc" && !e.conflict && e.seq > 0 {
+        e.body_present = false
+        e.local_body = ""
+        e.base_body = ""
+        e.kept_body = ""
+        e.kept_body_known = false
+      }
+    } else {
+      match self.docs.get(e.key()) {
+        Some(x) => if x.id == e.id { self.docs.remove(e.key()) }
+        None => ()
+      }
     }
   }
 }
@@ -447,6 +599,11 @@ pub fn Sync::push(self : Sync, e : Entry) -> Unit {
   if !e.dirty {
     return
   }
+  if self.is_sync(e.ws) {
+    e.due = true
+    self.drive_replica(e.ws)
+    return
+  }
   if self.flight is Some(_) || !self.online || !self.ready {
     e.due = true
     return
@@ -479,8 +636,9 @@ pub fn Sync::push(self : Sync, e : Entry) -> Unit {
 ///| Sends the next document with unsent words, unless one is out. The one in the editor waits for its moment (a pause
 ///| in the typing: the app's `push`).
 pub fn Sync::pump(self : Sync) -> Unit {
+  self.drive_replicas()
   for e in self.all() {
-    if self.flight is None && e.dirty && e.stuck == "" && e.hold <= self.now && (!e.open || e.due || e.tries > 0) {
+    if !self.is_sync(e.ws) && self.flight is None && e.dirty && e.stuck == "" && e.hold <= self.now && (!e.open || e.due || e.tries > 0) {
       self.push(e)
     }
   }
@@ -488,8 +646,17 @@ pub fn Sync::pump(self : Sync) -> Unit {
 
 ///| Words the device could not keep are offered to it again.
 pub fn Sync::offer(self : Sync) -> Unit {
+  if self.sync_store_failed {
+    self.sync_store_failed = false
+    for ws in self.replicas.keys() {
+      match self.replicas.get(ws) {
+        Some(r) if r.reason == "local_transaction_failed" => { r.reason = ""; r.changed = true }
+        _ => ()
+      }
+    }
+  }
   for e in self.all() {
-    if e.dirty && !e.kept() && !self.committing(e) {
+    if (e.dirty || e.object_id != "") && !e.kept() && !self.committing(e) {
       self.touch(e, changed=false)
     }
   }
@@ -764,6 +931,12 @@ pub fn Sync::lost(self : Sync) -> Unit {
     None => ()
   }
   self.flight = None
+  for ws in self.replicas.keys() {
+    match self.replicas.get(ws) {
+      Some(r) => { r.flight = 0; r.queried = false; r.binding = false; r.pull = true }
+      None => ()
+    }
+  }
   for e in self.all() {
     e.asking = false
   }
@@ -782,7 +955,7 @@ pub fn Sync::hurry(self : Sync) -> Unit {
 ///| Sends the single document `(ws, path)` now, clearing only its refusal, backoff or cross-tab hold without
 ///| disturbing any other document's backoff or cross-tab hold.
 pub fn Sync::hurry_one(self : Sync, ws : String, path : String) -> Unit {
-  match self.docs.get(inner_key(ws, path)) {
+  match self.find(ws, path) {
     Some(e) => {
       e.stuck = ""
       e.hold = 0L
@@ -824,8 +997,11 @@ pub fn Sync::cached_count(self : Sync) -> Int {
 ///| The server answers again: everything unsent may go.
 pub fn Sync::back(self : Sync) -> Unit {
   self.online = true
+  for ws in self.replicas.keys() {
+    match self.replicas.get(ws) { Some(r) => { r.pull = true; r.retry_at = 0L }; None => () }
+  }
   for e in self.all() {
-    e.stuck = ""
+    if !self.is_sync(e.ws) { e.stuck = "" }
     e.tries = 0
     e.hold = 0L
     e.due = e.dirty
@@ -837,6 +1013,10 @@ pub fn Sync::back(self : Sync) -> Unit {
 
 ///| `doc.changed`: the file of an open document is at `rev` now. Asked for again, unless it is ours.
 pub fn Sync::heard(self : Sync, ws : String, path : String, rev : String) -> Unit {
+  if self.is_sync(ws) {
+    self.refresh_replica(ws)
+    return
+  }
   match self.find(ws, path) {
     Some(e) => {
       e.heard = rev
@@ -850,6 +1030,10 @@ pub fn Sync::heard(self : Sync, ws : String, path : String, rev : String) -> Uni
 
 ///| Asks for the open document's file again (its answer: `reread`), after the answer that is on its way if one is.
 pub fn Sync::ask(self : Sync, e : Entry) -> Unit {
+  if self.is_sync(e.ws) {
+    self.refresh_replica(e.ws)
+    return
+  }
   if e.pending_create || !self.online {
     return
   }
@@ -914,6 +1098,7 @@ pub fn Sync::unread_one(self : Sync, n : Int) -> Unit {
 
 ///| A document moved: its words follow it, sent or not.
 pub fn Sync::moved(self : Sync, ws : String, from : String, to : String) -> Unit {
+  if self.is_sync(ws) { self.refresh_replica(ws); return }
   if from == to {
     return
   }
@@ -931,6 +1116,7 @@ pub fn Sync::moved(self : Sync, ws : String, from : String, to : String) -> Unit
 
 ///| A folder moved with everything in it.
 pub fn Sync::folder_moved(self : Sync, ws : String, from : String, to : String) -> Unit {
+  if self.is_sync(ws) { self.refresh_replica(ws); return }
   for e in self.all() {
     if e.ws == ws && e.path.starts_with(from + "/") {
       self.follow(e, rebase_path(e.path, from, to))
@@ -982,6 +1168,7 @@ fn Sync::uncache(self : Sync, ws : String, path : String) -> Unit {
 
 ///| A document went to the trash. True when words of it the server may not have are kept, in a new document.
 pub fn Sync::deleted(self : Sync, ws : String, path : String) -> Bool {
+  if self.is_sync(ws) { self.refresh_replica(ws); return false }
   match self.find(ws, path) {
     Some(e) =>
     if e.pending_create {
@@ -1003,6 +1190,7 @@ pub fn Sync::deleted(self : Sync, ws : String, path : String) -> Bool {
 }
 
 pub fn Sync::folder_deleted(self : Sync, ws : String, folder : String) -> Unit {
+  if self.is_sync(ws) { self.refresh_replica(ws); return }
   for e in self.all() {
     if e.ws == ws && e.path.starts_with(folder + "/") {
       ignore(self.deleted(ws, e.path))
@@ -1093,100 +1281,227 @@ fn Sync::rekeyed(self : Sync, e : Entry, old : String, seq : Int) -> Unit {
 fn Sync::touch(self : Sync, e : Entry, changed~ : Bool = true) -> Unit {
   if changed {
     e.n += 1
+    self.state_changed = self.state_changed || self.is_sync(e.ws)
   }
-  for x in self.touched {
-    if x.id == e.id {
-      return
-    }
+  self.track(e)
+  if !self.touched_ids.contains(e.id) {
+    self.touched_ids.set(e.id, true)
+    self.touched.push(e)
   }
-  self.touched.push(e)
 }
 
 fn Sync::commit(self : Sync) -> Unit {
   // (what the device has of this person is read first: an older record of it may hold words)
-  if (self.touched.length() == 0 && self.dels.length() == 0) || !self.ready || self.owner == "" {
+  if !self.ready || self.owner == "" || self.stage_commit != 0 || self.replica_marks.keys().length() > 0 {
     return
   }
-  let k = self.number()
+  let allow_replica = self.unlocked != "" && !self.sync_store_failed && self.local_views.keys().length() == 0
   let puts : Array[StoredDoc] = []
+  let replica_marks = if allow_replica { self.replica_puts(puts) } else { [] }
+  let waiting : Array[Entry] = []
   let marks : Array[Mark] = []
   for e in self.touched {
+    if !allow_replica && self.is_sync(e.ws) { waiting.push(e); continue }
+    // A pending UUID keeps a new document in memory. Its first write uses the stable key.
+    if e.sync_created && e.object_id == "" { waiting.push(e); continue }
+    if !e.body_present { continue }
     puts.push(e.stored(self.owner))
-    marks.push(Mark::{ entry: e, key: e.key(), n: e.n, body: e.local_body, rev: e.base_rev })
+    marks.push(Mark::{ entry: e, key: e.key(), n: e.n, body: e.local_body, rev: e.base_rev, local_events: e.local_events.copy(), seq: e.seq })
   }
+  let eligible_dels : Array[LocalDel] = []
+  let waiting_dels : Array[LocalDel] = []
+  for del in self.dels {
+    if !allow_replica && reserved_record(self.owner, del.key) is Some(_) { waiting_dels.push(del) }
+    else { eligible_dels.push(del) }
+  }
+  if puts.length() == 0 && eligible_dels.length() == 0 { return }
+  let k = self.number()
+  if replica_marks.length() > 0 { self.replica_marks.set(k, replica_marks) }
+  self.capture_history(k, puts, marks)
   // A key written in this very commit is not let go of by it.
+  let put_keys : Map[String, Bool] = Map::new()
+  for put in puts { put_keys.set(put.key, true) }
   let dels : Array[LocalDel] = []
-  for d in self.dels {
-    let mut live = false
-    for p in puts {
-      live = live || p.key == d.key
-    }
-    if !live {
-      dels.push(d)
-    }
+  for d in eligible_dels {
+    if !put_keys.contains(d.key) { dels.push(d) }
   }
   self.marks.set(k, marks)
   self.dropped.set(k, dels)
-  self.touched = []
-  self.dels = []
-  self.out.push(SyncOut::Send(ApiCmd::Local(LocalCmd::Commit(k, puts, dels))))
+  self.touched = waiting
+  self.touched_ids.clear()
+  for entry in waiting { self.touched_ids.set(entry.id, true) }
+  self.dels = waiting_dels
+  let cmd = LocalCmd::Commit(k, puts, dels)
+  let mut guarded = replica_marks.length() > 0
+  for p in puts { guarded = guarded || reserved_record(self.owner, p.key) is Some(_) }
+  for d in dels { guarded = guarded || reserved_record(self.owner, d.key) is Some(_) }
+  if guarded {
+    self.local_command("", cmd)
+  } else {
+    self.out.push(SyncOut::Send(ApiCmd::Local(cmd)))
+  }
 }
 
 ///| Whether the answer to commit `k` is this one's.
 pub fn Sync::awaits(self : Sync, k : Int) -> Bool {
-  self.marks.contains(k)
+  k == self.stage_commit || self.marks.contains(k) || self.history_awaits(k) || self.host_requests.get(k) is Some(SyncHostWait::ZipImportCommit(_))
 }
 
 ///| What the device's store said.
 pub fn Sync::store_said(self : Sync, ev : LocalEvent) -> Unit {
+  if self.history_store_said(ev) { return }
   match ev {
     LocalEvent::Kept(k, seqs) => {
+      let replicas = self.replica_marks.get(k).unwrap_or([])
+      let entries = self.marks.get(k).unwrap_or([])
+      let offset = replicas.length() + entries.length()
+      if seqs.length() != offset + self.history_capture_count(k) {
+        self.store_said(LocalEvent::NotKept(k, "invalid_store_receipt"))
+        return
+      }
+      for i in 0..<replicas.length() {
+        if seqs[i] <= replicas[i].seq { self.store_said(LocalEvent::NotKept(k, "invalid_store_receipt")); return }
+      }
+      for i in 0..<entries.length() {
+        if seqs[i + replicas.length()] <= entries[i].seq { self.store_said(LocalEvent::NotKept(k, "invalid_store_receipt")); return }
+      }
+      for i in offset..<seqs.length() {
+        if seqs[i] <= 0 { self.store_said(LocalEvent::NotKept(k, "invalid_store_receipt")); return }
+      }
+      if replicas.length() > 0 { self.state_changed = true }
+      for m in entries {
+        self.state_changed = self.state_changed || self.is_sync(m.entry.ws)
+      }
+      let replica_offset = self.replica_kept(k, seqs)
+      self.history_capture_kept(k, seqs, offset)
       self.keeps = true
       let marks = self.marks.get(k).unwrap_or([])
       self.settled(k)
       for i in 0..<marks.length() {
         let m = marks[i]
         let e = m.entry
+        let seq = seqs[i + replica_offset]
+        let current = m.key == e.key() && seq >= e.seq && self.lives(e)
         // (it may be another document by now, of which this says nothing)
-        if m.key == e.key() && m.n > e.kept_n {
+        if current && m.n > e.kept_n {
           e.kept_n = m.n
           e.kept_body = m.body
+          e.kept_body_known = true
           e.kept_rev = m.rev
           e.kin = true
         }
-        if i < seqs.length() && self.first_heard(m.key, seqs[i]) && m.key == e.key() {
-          e.seq = seqs[i]
+        if self.first_heard(m.key, seq) && current {
+          e.seq = seq
         }
         match self.docs.get(e.key()) {
           Some(x) => if x.id == e.id { self.cached.set(e.key(), true) }
           None => ()
         }
+        if current {
+          for event in m.local_events { self.out.push(SyncOut::Event(event)) }
+          for _ in 0..<m.local_events.length() {
+            if e.local_events.length() > 0 { arr_remove(e.local_events, 0) }
+          }
+        }
         self.release(e)
       }
     }
     LocalEvent::NotKept(k, _) => {
-      // In memory still, and offered again with the next change (or `offer`).
+      if self.replica_stage_failed(k) { return }
+      if self.host_requests.get(k) is Some(SyncHostWait::ZipImportCommit(_)) {
+        self.archive_commit_failed(k)
+        return
+      }
+      let replica = self.replica_marks.contains(k)
+      let entries = self.marks.get(k).unwrap_or([])
+      let dels = self.dropped.get(k).unwrap_or([])
+      let mut durable = replica
+      for m in entries { durable = durable || self.is_sync(m.entry.ws) }
+      for d in dels { durable = durable || reserved_record(self.owner, d.key) is Some(_) }
+      if durable {
+        self.sync_store_failed = true
+        self.state_changed = true
+        for m in entries {
+          if self.lives(m.entry) { self.touch(m.entry, changed=false) }
+        }
+        self.dels.extend(dels)
+      }
+      self.replica_failed(k)
       self.keeps = false
       self.settled(k)
     }
     LocalEvent::Clash(k, theirs) => {
+      if self.replica_stage_failed(k) { return }
+      if self.host_requests.get(k) is Some(SyncHostWait::ZipImportCommit(_)) {
+        self.archive_commit_failed(k)
+        return
+      }
+      self.replica_failed(k)
       let marks = self.marks.get(k).unwrap_or([])
       let dels = self.dropped.get(k).unwrap_or([])
       self.settled(k)
+      let sync_conflicts : Map[String, Int] = Map::new()
       for r in theirs {
-        self.other_page(r, refused=true)
+        match reserved_record(self.owner, r.key) {
+          Some((ws, _)) => {
+            sync_conflicts.set(r.key, r.seq)
+            self.read_local_view(ws, r.seq)
+          }
+          None => self.other_page(r, refused=true)
+        }
       }
-      // None of the commit was written: all of it again, made on what is there now.
+      // None of the commit was written. Retry against the refreshed view.
       for m in marks {
         if !m.entry.kept() && self.lives(m.entry) {
           self.touch(m.entry, changed=false)
         }
       }
-      self.dels.extend(dels)
+      for d in dels {
+        // This precondition belonged to a version the host has superseded.
+        if sync_conflicts.get(d.key).unwrap_or(d.seq) == d.seq { self.dels.push(d) }
+      }
     }
-    LocalEvent::Changed(r) => self.other_page(r)
+    LocalEvent::Changed(r) =>
+    match reserved_record(self.owner, r.key) {
+      Some((ws, _)) => self.read_local_view(ws, r.seq)
+      None => self.other_page(r)
+    }
     LocalEvent::Gone(key, to, seq) => self.other_page_gone(key, to, seq)
-    LocalEvent::Session(_, _) | LocalEvent::Book(_, _, _, _) | LocalEvent::Doc(_, _) => ()
+    LocalEvent::HostReply(k, op, reply) => self.sync_host_reply(k, op, reply)
+    LocalEvent::ReadFailed(key, reason) => {
+      self.sync_read_failed(key, reason)
+      self.finish_offline_workspace_list(key)
+    }
+    LocalEvent::Doc(key, record) => {
+      self.sync_read(key, record)
+      self.finish_offline_workspace_list(key)
+    }
+    LocalEvent::WorkspaceChanged(owner, ws, seq) => if owner == self.owner { self.read_local_view(ws, seq) }
+    LocalEvent::WorkspaceBook(owner, ws, ok, records) => if owner == self.owner { self.local_view_book(ws, ok, records) }
+    LocalEvent::At(key, seq, record) => {
+      if self.stage_receive_import_source(key, seq, record) { return }
+      self.sync_entry_at(key, seq, record)
+      self.history_at(key, seq, record)
+      self.recovery_at(key, seq, record)
+      self.local_view_record(key, seq, record)
+      self.archive_at(key, seq, record)
+      if self.exports_at.get(key) == Some(seq) {
+        self.exports_at.remove(key)
+        let e = match record {
+          Some(r) if r.seq == seq => entry_of(self.owner, 0, r)
+          _ => None
+        }
+        match e {
+          Some(e) if e.body_present => self.save_unkept_markdown(e.ws, base_of(e.path), e.local_body)
+          _ => self.out.push(SyncOut::Say("The selected recovery record could not be read."))
+        }
+      }
+    }
+    LocalEvent::ArchiveCommitted(k, manifest, version) => self.archive_committed(k, manifest, version)
+    LocalEvent::ReplicaCommitted(k, manifest, version, seqs) =>
+    if k == self.stage_commit { self.replica_stage_committed(k, manifest, version, seqs) }
+    else { self.archive_committed(k, manifest, version) }
+    LocalEvent::Session(_, _) | LocalEvent::Book(_, _, _, _) => ()
   }
 }
 
@@ -1202,6 +1517,7 @@ fn Sync::first_heard(self : Sync, key : String, seq : Int) -> Bool {
 fn Sync::settled(self : Sync, k : Int) -> Unit {
   self.marks.remove(k)
   self.dropped.remove(k)
+  self.history_capture_clear(k)
 }
 
 fn Sync::lives(self : Sync, e : Entry) -> Bool {
@@ -1213,6 +1529,7 @@ fn Sync::lives(self : Sync, e : Entry) -> Bool {
 
 ///| Everything the device has of this person, read once as they sign in (or the app starts offline).
 pub fn Sync::book(self : Sync, works : Bool, docs : Array[StoredDoc], folders : Array[(String, String)]) -> Unit {
+  self.state_changed = true
   self.keeps = works
   self.ready = true
   for f in folders {
@@ -1223,7 +1540,29 @@ pub fn Sync::book(self : Sync, works : Bool, docs : Array[StoredDoc], folders : 
       }
     }
   }
+  self.book_counts.clear()
   for r in docs {
+    match reserved_record(self.owner, r.key) {
+      Some((ws, "space")) => {
+        ignore(self.replica_record(r))
+        self.book_counts.set(ws, availability_empty())
+      }
+      _ => ()
+    }
+  }
+  for r in docs {
+    if reserved_record(self.owner, r.key) is Some((_, "space")) { continue }
+    if self.replica_record(r) {
+      match reserved_record(self.owner, r.key) {
+        Some((ws, kind)) if kind.starts_with("object/") => {
+          let counted = self.book_counts.get(ws).unwrap_or(availability_empty())
+          let local = entry_of(self.owner, 0, r)
+          self.book_counts.set(ws, counted.replace(availability_zero(), availability_entry(local)))
+        }
+        _ => ()
+      }
+      continue
+    }
     if r.key.starts_with(self.owner + "/") {
       let k = r.key.slice(self.owner.length() + 1, r.key.length())
       self.cached.set(k, true)
@@ -1236,6 +1575,27 @@ pub fn Sync::book(self : Sync, works : Bool, docs : Array[StoredDoc], folders : 
       }
     }
   }
+  for ws in self.replicas.keys() {
+    match self.replicas.get(ws) {
+      Some(r) if r.stored => self.reconcile_book_inventory(r)
+      _ => ()
+    }
+    self.rebuild_projection(ws)
+    self.capture_legacy_drafts(ws)
+  }
+  if self.owner.ends_with("/local") {
+    self.out.push(SyncOut::Event(ApiEvent::Workspaces(self.guest_workspaces())))
+  }
+
+}
+
+fn Sync::reconcile_book_inventory(self : Sync, r : WorkspaceReplica) -> Unit {
+  let counted = match self.book_counts.get(r.id) { Some(counted) => counted; None => return }
+  self.book_counts.remove(r.id)
+  let known = r.kept_availability
+  let verified = ReplicaAvailability::{ total: known.total, downloaded: counted.downloaded, coherent: known.coherent && counted.coherent }
+  if !r.changed { r.availability = verified }
+  r.kept_availability = verified
 }
 
 ///| Another page of this browser has `r`: its words and ours become one, as a write's refusal makes them.
@@ -1263,6 +1623,7 @@ fn Sync::other_page(self : Sync, r : StoredDoc, refused~ : Bool = false) -> Unit
         // That page sends it; this one does if it does not.
         t.hold = self.now + other_page_ms
         self.docs.set(k, t)
+        self.track(t)
         if t.pending_create {
           self.out.push(SyncOut::Listed(t.ws, t.meta()))
         }
@@ -1294,6 +1655,7 @@ fn Sync::other_page(self : Sync, r : StoredDoc, refused~ : Bool = false) -> Unit
     e.kept_body = t.local_body
     e.kept_rev = t.base_rev
     e.kin = true
+    self.track(e)
     self.release(e)
     return
   }
@@ -1356,7 +1718,7 @@ fn Sync::base_from(self : Sync, e : Entry, t : Entry) -> Unit {
 
 ///| Another page let go of `key`: renamed (`to`), or its document is gone.
 fn Sync::other_page_gone(self : Sync, key : String, to : String, seq : Int) -> Unit {
-  if !key.starts_with(self.owner + "/") {
+  if !key.starts_with(self.owner + "/") || reserved_record(self.owner, key) is Some(_) {
     return
   }
   let k = key.slice(self.owner.length() + 1, key.length())

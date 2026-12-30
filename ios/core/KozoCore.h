@@ -11,6 +11,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class KozoReplica;
+
 /// What only the system can do, and what is kept between starts.
 @protocol KozoPlatform <NSObject>
 /// A frame wanted: an answer is waiting.
@@ -28,6 +30,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)pickImport:(NSString *)workspace;
 /// Saves an export where the person says (done(YES) once written, NO where they declined).
 - (void)save:(NSString *)name type:(NSString *)type data:(NSData *)data done:(void (^)(BOOL ok))done;
+@optional
+/// Delivers a staged local file through the system picker.
+- (void)saveFile:(NSString *)path name:(NSString *)name type:(NSString *)type done:(void (^)(BOOL ok))done;
+@required
 /// The server's sign-in page at `url` in a login screen, back with its cookies (signedIn:).
 - (void)openLogin:(NSString *)url;
 /// Bytes of a video read for the program (`kozo.media_read`): handed to it on the channel `kozo.media`.
@@ -56,6 +62,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)setMediaPath:(nullable NSString *_Nullable (^)(NSString *url))mediaPath;
 - (void)setFontsDir:(NSString *)dir;
 - (void)setStore:(nullable KozoLocalStore *)store;
+- (void)setReplica:(KozoReplica *)replica;
 
 /// Something of the host's the program should know: the network is there (online) or gone (offline).
 - (void)host:(NSString *)what;
@@ -66,8 +73,6 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// The login screen came back from the server's sign-in with its cookies (name, value, path each).
 - (void)signedIn:(NSArray<NSArray<NSString *> *> *)cookies;
-/// An invite link the app was opened with (KozoServerUrl invite:).
-- (void)invited:(NSString *)secret;
 /// A link the system opened the app with: its invite taken, its server chosen where none was yet. NO: not Kozo's, or
 /// an invite of another server than the one in use (its secret is never sent to this one; said as `invite_elsewhere`).
 - (BOOL)openLink:(NSString *)link;

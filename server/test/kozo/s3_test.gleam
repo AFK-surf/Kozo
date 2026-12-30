@@ -6,6 +6,7 @@
 //// control plane and documents (Chinese paths, moves, trash, media) on it.
 
 import gleam/bit_array
+import gleam/erlang/process
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
@@ -466,3 +467,68 @@ pub fn folders_test() {
 
 @external(erlang, "erlang", "unique_integer")
 fn unique_int() -> Int
+
+pub fn conditional_put_wins_once_and_recovers_lost_reply_test() {
+  let #(lb, storage) = fresh("conditional")
+  let other = s3.storage(lb.cfg)
+  let assert Ok(Nil) = storage.publish("head", port.Absent, <<"parent">>)
+  let assert Ok(first) = storage.read_head("head")
+  let assert Ok(second) = other.read_head("head")
+  assert second == first
+
+  let results = process.new_subject()
+  let start = fn(storage: port.Storage, bytes: BitArray) {
+    let go = process.new_subject()
+    process.send(results, Ok(#(go, bytes)))
+    let assert Ok(Nil) = process.receive(go, 1000)
+    process.send(
+      results,
+      Error(storage.publish("head", port.Matching(first.version), bytes)),
+    )
+  }
+  let _ = process.spawn(fn() { start(storage, <<"a">>) })
+  let _ = process.spawn(fn() { start(other, <<"b">>) })
+  let assert Ok(Ok(#(a, _))) = process.receive(results, 1000)
+  let assert Ok(Ok(#(b, _))) = process.receive(results, 1000)
+  process.send(a, Nil)
+  process.send(b, Nil)
+  let assert Ok(Error(one)) = process.receive(results, 1000)
+  let assert Ok(Error(two)) = process.receive(results, 1000)
+  case one, two {
+    Ok(Nil), Error(port.PreconditionFailed) -> Nil
+    Error(port.PreconditionFailed), Ok(Nil) -> Nil
+    _, _ -> panic as "exactly one conditional PUT must win"
+  }
+
+  let assert Ok(current) = other.read_head("head")
+  s3_loopback.fail_next(lb.server, 1)
+  let assert Error(port.OutcomeUnknown(_)) =
+    storage.publish("head", port.Matching(current.version), <<"throttled">>)
+  assert other.read_head("head") == Ok(current)
+
+  s3_loopback.drop_next_put(lb.server)
+  let requests_before = s3_loopback.stats(lb.server).requests
+  let assert Error(port.OutcomeUnknown(_)) =
+    storage.publish("head", port.Matching(current.version), <<
+      "durable receipt",
+    >>)
+  assert s3_loopback.stats(lb.server).requests == requests_before + 1
+  let assert Ok(recovered) = other.read_head("head")
+  assert recovered.bytes == <<"durable receipt">>
+  assert storage.publish("head", port.Matching(current.version), <<
+      "durable receipt",
+    >>)
+    == Error(port.PreconditionFailed)
+  assert s3_loopback.stats(lb.server).bad_signatures == 0
+  s3_loopback.stop(lb.server)
+}
+
+pub fn s3_publication_probe_detects_ignored_conditions_test() {
+  let #(lb, storage) = fresh("probe")
+  let assert Ok(Nil) = port.verify_publication(storage, ".kozo/probes/good")
+  s3_loopback.ignore_conditions(lb.server)
+  let assert Error(port.IoError(_)) =
+    port.verify_publication(storage, ".kozo/probes/invalid")
+  assert s3_loopback.keys(lb.server) == []
+  s3_loopback.stop(lb.server)
+}

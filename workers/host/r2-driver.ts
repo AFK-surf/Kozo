@@ -64,9 +64,11 @@ interface Call {
 type State = Put | Upload | Call | { kind: 'new' };
 
 class NotFound extends Error {}
+class PreconditionFailed extends Error {}
 
 function reasonOf(error: unknown): [string, string] {
   if (error instanceof NotFound) return ['not_found', error.message];
+  if (error instanceof PreconditionFailed) return ['precondition_failed', error.message];
   return ['io', error instanceof Error ? error.message : String(error)];
 }
 
@@ -135,8 +137,18 @@ export function r2Driver(): HostDriver<any> {
       ? await bucket.get(key)
       : await bucket.get(key, { range: length < 0 ? { offset } : { offset, length } });
     if (!object) throw new NotFound(key);
-    if (!('body' in object) || !object.body) return pump(port, state, singleChunk(new Uint8Array()));
-    return pump(port, state, object.body);
+    const body = 'body' in object && object.body
+      ? object.body
+      : singleChunk(new Uint8Array());
+    if (args.has('versioned')) {
+      // Metadata and body come from the same GET even as other replicas write.
+      const meta = new FrameWriter().u8(REPLY).kv([['etag', object.httpEtag]]).finish();
+      if (!port.deliver(meta)) {
+        await body.cancel();
+        return;
+      }
+    }
+    return pump(port, state, body);
   }
 
   async function list(port: PortHandle<any>, state: Call, bucket: R2Bucket, args: Map<string, string>) {
@@ -183,7 +195,14 @@ export function r2Driver(): HostDriver<any> {
     const stream = streamFromGuest(port);
     const body = size === 0 ? new Uint8Array() : fixed(stream.readable, size);
     if (size === 0) stream.readable.cancel().catch(() => undefined);
-    bucket.put(key, body).then(() => reply(port), error => fail(port, error));
+    const condition = args.get('condition');
+    const options = condition === undefined
+      ? undefined
+      : { onlyIf: new Headers([[condition, args.get('version') ?? '']]) };
+    bucket.put(key, body, options).then(object => {
+      if (object === null) throw new PreconditionFailed(key);
+      reply(port);
+    }).catch(error => fail(port, error));
     return { kind: 'put', push: stream.push, end: stream.end };
   }
 

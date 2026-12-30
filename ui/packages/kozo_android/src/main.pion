@@ -2,14 +2,12 @@
 // android_host.c) instead of WebGL2. The app's Java side (ui/packages/kozo_android/android, surf.afk.kozo.Bridge)
 // does what the web page's kozo.js does, on its own threads: the program never waits for it.
 //
-//   tell kozo.request    { id, method, path, body, save }   as on the web (HTTP on a background pool, the session's
-//                                                       cookies or the API token; an export is saved with the
-//                                                       system's file picker, answering `{ name }` only)
-//   tell kozo.store      { id, op, … }                the device's store, as on the web: files of the app's own
-//   tell kozo.subscribe  workspace id                 its SSE stream, on a thread of its own
-//   tell kozo.pick       workspace id + "\n" + uid    the system's document picker: media streamed to `PUT …/assets`,
-//                                                     .md / .zip imported
-//   tell kozo.pick_import workspace id                import-only picker: only .md / .markdown / .zip accepted
+//   tell kozo.request    HTTP through the native pool, with frozen owner, ws, generation, server_ws for sync
+//   tell kozo.store      device store and original byte ranges, with frozen owner, ws, generation
+//   tell kozo.subscribe  workspace ID or scoped JSON; an empty string cancels
+//   tell kozo.pick       media picker, carrying either frozen local JSON or the ordinary workspace and uid
+//   tell kozo.pick_import Markdown/ZIP picker, carrying the same target rules as kozo.pick
+//   tell kozo.pick_context frozen local drop target, or an empty string
 //   tell kozo.sign_in    login_url                    the server's sign-in page in a login screen, its cookies kept
 //   tell kozo.server     origin                       the server chosen (kept for the next start)
 //   tell kozo.token      token                        the API token to sign in with ("": none)
@@ -54,13 +52,8 @@ pub fn main() -> Unit {
     media_root=hostapi::app_said("kozo.media_root"),
     choose_server=true,
   )
-  app.pick_media.v = fn() {
-    let uid = app.begin_upload()
-    hostapi::app_tell("kozo.pick", "\{app.workspace.untracked()}\n\{uid}")
-  }
-  app.pick_import.v = fn() {
-    hostapi::app_tell("kozo.pick_import", app.workspace.untracked())
-  }
+  transport.bind_app(app)
+  app.host_said("shell_ready", value="1")
   app.sign_in.v = fn(url : String) { hostapi::app_tell("kozo.sign_in", url) }
   app.use_server.v = fn(origin : String) { hostapi::app_tell("kozo.server", origin) }
   app.use_token.v = fn(token : String) { hostapi::app_tell("kozo.token", token) }
@@ -69,14 +62,10 @@ pub fn main() -> Unit {
     match name {
       // The login screen came back with a session: who it is.
       "signed_in" => app.start()
-      // An invite link opened while running: taken now if signed in, else once signed in.
-      "invite" =>
-      if app.auth.untracked() == kozo_ui::AuthState::SignedIn {
-        app.send(kozo_core::ApiCmd::AcceptInvite(value))
-      } else {
-        app.pending_invite.v = value
-      }
-      _ => app.host_said(name)
+      // Review on the current unlocked account, or when its device book opens.
+      "invite" => app.receive_host_invite(hostapi::app_said("kozo.origin"), hostapi::app_said("kozo.invite"), value)
+      "invite_elsewhere" => app.notice.set("This invite is for \{value}: change server to accept it.")
+      _ => app.host_said(name, value~)
     }
   })
   ui::run(

@@ -11,6 +11,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+@class KozoReplica;
+
 @interface KozoMediaProxy : NSObject
 /// Media of the workspace `workspace` says (the one followed), read through `client`; nil (and `error`) where no
 /// loopback port could be had.
@@ -19,6 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
                                   error:(NSError *_Nullable *_Nullable)error;
 /// App::media_root: a document's `src` is read at root + "/" + src.
 - (NSString *)root;
+- (void)setReplica:(KozoReplica *)replica;
 /// The server's path of a URL under `root`, or nil (another URL, or not a media file of the workspace).
 - (nullable NSString *)serverPath:(NSString *)url;
 /// Listening again if it is not (an app the system suspended may find its socket taken back): checked by connecting to

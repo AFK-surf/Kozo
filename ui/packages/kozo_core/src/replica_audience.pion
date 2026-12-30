@@ -1,0 +1,309 @@
+import "json"
+
+///| The draft and destination that a user is asked to approve now.
+pub struct SyncAudienceTarget {
+  pub path : String
+  pub change : String
+  pub body : Option[String]
+  pub attachments : Array[String]
+}
+
+#derive(Eq)
+pub struct SyncAudienceMember {
+  pub name : String
+  pub role : String
+}
+
+#derive(Eq)
+pub struct SyncAudienceRoster {
+  pub known : Bool
+  pub changes_known : Bool
+  pub current : Array[SyncAudienceMember]
+  pub added : Array[SyncAudienceMember]
+}
+
+fn audience_allows(original : Int64, current : Int64, expanded : Int64) -> Bool {
+  original >= 0L && original >= expanded && original <= current
+}
+
+fn audience_command(kind : String) -> Bool {
+  kind == "doc.write" || kind == "doc.create" || kind == "folder.create" ||
+  kind == "move" || kind == "restore" || kind == "share.create"
+}
+
+fn audience_rejection(reason : String) -> Bool {
+  reason == "workspace audience changed" || reason == "share audience changed" ||
+  reason == "staged object audience differs"
+}
+
+fn audience_requires_review(r : WorkspaceReplica, e : Entry, intent : SyncIntent) -> Bool {
+  audience_command(intent.kind) &&
+  (!audience_allows(intent.members_rev, r.members_rev, r.members_expanded_rev) ||
+    !audience_allows(intent.share_rev, e.share_rev, e.share_expanded_rev) ||
+    intent.awaiting_confirmation && audience_rejection(e.stuck))
+}
+
+///| Only a verified terminal rejection can return an original issued draft to review.
+fn Sync::preserve_audience_rejection(self : Sync, r : WorkspaceReplica, e : Entry, batch : SyncBatch) -> Bool {
+  ignore(r)
+  if batch.outcome != "rejected" || batch.receipt is None || !audience_rejection(batch.reason) ||
+  e.pending.length() == 0 { return false }
+  let intent = e.pending[0]
+  if e.object_id != batch.object_id || intent.number != batch.intent || !audience_command(intent.kind) { return false }
+  e.stuck = batch.reason
+  intent.awaiting_confirmation = true
+  self.touch(e)
+  true
+}
+
+struct AudienceDraft {
+  entry : Entry
+  intent : SyncIntent
+  public_changed : Bool
+}
+
+struct AudienceReview {
+  id : String
+  drafts : Array[AudienceDraft]
+}
+
+fn audience_draft_id(draft : AudienceDraft) -> String {
+  let e = draft.entry
+  let i = draft.intent
+  "\{e.object_id}:\{i.number}:\{e.seq}:\{e.n}:\{e.generation}:\{e.share_rev}:\{e.content_rev}:\{e.location_rev}:\{url_encode(e.path)}"
+}
+
+fn Sync::audience_reviews(self : Sync, r : WorkspaceReplica) -> Array[AudienceReview] {
+  let groups : Map[String, Array[AudienceDraft]] = Map::new()
+  let ids = self.active.keys()
+  ids.sort()
+  for id in ids {
+    let e = match self.active.get(id) {
+      Some(e) if e.ws == r.id && !e.conflict && e.object_id != "" && e.pending.length() > 0 => e
+      _ => continue
+    }
+    let intent = e.pending[0]
+    if !audience_requires_review(r, e, intent) { continue }
+    let public_changed = !audience_allows(intent.share_rev, e.share_rev, e.share_expanded_rev) ||
+    e.stuck == "share audience changed" || intent.kind == "share.create"
+    let subject = if public_changed { "document:" + e.object_id } else { "workspace" }
+    let key = intent.members_rev.to_string() + ":" + subject
+    let drafts = groups.get(key).unwrap_or([])
+    drafts.push(AudienceDraft::{ entry: e, intent, public_changed })
+    groups.set(key, drafts)
+  }
+  let reviews : Array[AudienceReview] = []
+  let keys = groups.keys()
+  keys.sort()
+  for key in keys {
+    let drafts = match groups.get(key) { Some(drafts) => drafts; None => continue }
+    let subjects : Array[String] = []
+    for draft in drafts { subjects.push(audience_draft_id(draft)) }
+    let id = "audience:" + key + ":" + r.members_rev.to_string() + ":" + subjects.join("/")
+    reviews.push(AudienceReview::{ id, drafts })
+  }
+  reviews
+}
+
+fn audience_summary(r : WorkspaceReplica, draft : AudienceDraft) -> String {
+  let membership = if draft.intent.members_rev < r.members_expanded_rev {
+    "Workspace access increased or the earlier audience could not be verified."
+  } else {
+    "Review the current audience before sharing this change."
+  }
+  if draft.public_changed && draft.intent.kind == "share.create" {
+    membership + " This request creates a public link."
+  } else if draft.public_changed {
+    membership + " The document's public access changed."
+  } else {
+    membership
+  }
+}
+
+fn Sync::audience_review_items(self : Sync, ws : String) -> Array[SyncActionItem] {
+  let out : Array[SyncActionItem] = []
+  if self.unlocked == "" { return out }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return out }
+  let roster_known = audience_current_roster(r) is Some(_)
+  for review in self.audience_reviews(r) {
+    let draft = review.drafts[0]
+    let count = review.drafts.length()
+    let reason = "\{count} " + (if count == 1 { "draft. " } else { "drafts. " }) + audience_summary(r, draft)
+    let available = roster_known && r.frozen is None && r.flight != -1 && !draft.intent.issued
+    out.push(SyncActionItem::{
+      id: review.id, ws, actions: if available { [SyncAction::Confirm] } else { [] },
+      comparison_loaded: false, path: "", reason, local_body: "", base_body: "",
+    })
+  }
+  out
+}
+
+fn Sync::audience_find(self : Sync, r : WorkspaceReplica, id : String) -> Option[AudienceReview] {
+  if !id.starts_with("audience:") || self.unlocked == "" { return None }
+  for review in self.audience_reviews(r) {
+    if review.id == id { return Some(review) }
+  }
+  None
+}
+
+fn audience_public_scope(r : WorkspaceReplica, draft : AudienceDraft) -> String {
+  let e = draft.entry
+  if draft.intent.kind == "share.create" { return "Anyone with the new public link can read this." }
+  if e.entry_kind != "doc" || e.share_rev == 0L { return "Visible to workspace members." }
+  for link in r.shares {
+    if link.object_id == e.object_id && link.generation == e.generation && link.share_rev == e.share_rev {
+      return "This document is already public to anyone with its link."
+    }
+  }
+  "Workspace members and anyone with an active public link can read this. The current link status could not be verified."
+}
+
+fn audience_target(r : WorkspaceReplica, draft : AudienceDraft) -> SyncAudienceTarget {
+  let e = draft.entry
+  let i = draft.intent
+  let body = match i.kind {
+    "doc.write" | "doc.create" | "share.create" => Some(i.text)
+    "move" | "restore" if e.entry_kind == "doc" && e.body_present => Some(e.base_body)
+    _ => None
+  }
+  let operation = match i.kind {
+    "doc.write" => "Publish the draft"
+    "doc.create" => "Create a document"
+    "folder.create" => "Create a folder"
+    "move" => "Move"
+    "restore" => "Restore"
+    _ => "Create a public link"
+  }
+  let change = operation + ". " + audience_public_scope(r, draft)
+  let path = if i.kind == "move" || i.kind == "restore" {
+    if e.published_path != "" && e.published_path != e.path { e.published_path + " → " + e.path } else { e.path }
+  } else {
+    e.path
+  }
+  let attachments = match body { Some(text) => referenced_media(text); None => [] }
+  SyncAudienceTarget::{ path, change, body, attachments }
+}
+
+pub fn Sync::audience_targets(self : Sync, ws : String, id : String) -> Array[SyncAudienceTarget] {
+  let out : Array[SyncAudienceTarget] = []
+  if !id.starts_with("audience:") { return out }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return out }
+  let review = match self.audience_find(r, id) { Some(review) => review; None => return out }
+  for draft in review.drafts { out.push(audience_target(r, draft)) }
+  out
+}
+
+fn audience_current_roster(r : WorkspaceReplica) -> Option[json::Json] {
+  if r.reason != "" { return None }
+  let snapshot = match r.account_summaries.get("workspace.members.list") { Some(s) => s; None => return None }
+  match json::parse(snapshot.payload) {
+    Ok(value) if value.get_i64("members_rev") == Some(r.members_rev) => Some(value)
+    _ => None
+  }
+}
+
+fn audience_role_level(role : String) -> Int {
+  match role { "owner" => 3; "admin" => 2; "member" => 1; _ => 0 }
+}
+
+pub fn Sync::audience_roster(self : Sync, ws : String, id : String) -> SyncAudienceRoster {
+  let unknown = SyncAudienceRoster::{ known: false, changes_known: false, current: [], added: [] }
+  if !id.starts_with("audience:") { return unknown }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return unknown }
+  let review = match self.audience_find(r, id) { Some(review) => review; None => return unknown }
+  let value = match audience_current_roster(r) { Some(value) => value; None => return unknown }
+  let original = review.drafts[0].intent.members_rev
+  let previous : Map[String, String] = Map::new()
+  let changes_known = match obj(value, "previous") {
+    Some(snapshot) if snapshot.get_i64("members_rev") == Some(original) => {
+      for member in items(snapshot, "members") { previous.set(s(member, "user_id"), s(member, "role")) }
+      true
+    }
+    _ => original == r.members_rev
+  }
+  let current : Array[SyncAudienceMember] = []
+  let added : Array[SyncAudienceMember] = []
+  for item in items(value, "members") {
+    let member = member_of(item)
+    let name = member.display()
+    let row = SyncAudienceMember::{ name: if name == "" { "Unnamed workspace member" } else { name }, role: member.role }
+    current.push(row)
+    if changes_known && original != r.members_rev &&
+    audience_role_level(member.role) > audience_role_level(previous.get(member.user_id).unwrap_or("")) {
+      added.push(row)
+    }
+  }
+  SyncAudienceRoster::{ known: true, changes_known, current, added }
+}
+
+fn Sync::audience_target_matches(self : Sync, draft : AudienceDraft) -> Bool {
+  let e = draft.entry
+  let i = draft.intent
+  if !e.body_present || !e.kept() || i.issued || i.generation != e.generation ||
+  i.content_rev != e.content_rev { return false }
+  match i.kind {
+    "doc.write" => !e.trashed
+    "share.create" => !e.trashed && i.text == e.base_body
+    "folder.create" | "doc.create" | "move" | "restore" => {
+      if (i.kind == "restore") != e.published_trashed { return false }
+      if i.kind == "move" && i.location_rev != e.location_rev { return false }
+      if i.parent == "" { return i.parent_generation == 0 }
+      match self.find_object(e.ws, i.parent) {
+        Some(parent) => parent.entry_kind == "folder" && !parent.trashed && parent.generation == i.parent_generation
+        None => false
+      }
+    }
+    _ => false
+  }
+}
+
+fn Sync::approve_audience(self : Sync, r : WorkspaceReplica, draft : AudienceDraft) -> Unit {
+  let e = draft.entry
+  let i = draft.intent
+  if i.kind == "doc.write" || i.kind == "doc.create" {
+    let references = referenced_media(i.text)
+    for pos in 0..<e.media.length() {
+      let old = e.media[pos]
+      if !old.published && references.contains(old.src()) {
+        e.media[pos] = ReplicaAsset::{ hash: old.hash, ext: old.ext, size: old.size, upload_id: "", sealed: false, published: false }
+      }
+    }
+  }
+  e.pending[0] = SyncIntent::{
+    number: i.number, kind: i.kind, awaiting_confirmation: false, issued: false, operation_id: "",
+    cursor: r.cursor, revision: r.revision, generation: i.generation, parent: i.parent,
+    parent_generation: i.parent_generation, name: i.name, members_rev: r.members_rev, share_rev: e.share_rev,
+    location_rev: i.location_rev, content_rev: i.content_rev, tree_rev: i.tree_rev, text: i.text, args: i.args,
+  }
+  if audience_rejection(e.stuck) { e.stuck = "" }
+  self.touch(e)
+}
+
+fn Sync::audience_review_action(self : Sync, ws : String, id : String, choice : SyncAction) -> Bool {
+  if !id.starts_with("audience:") { return false }
+  if !(choice is SyncAction::Confirm) { return true }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return true }
+  let review = match self.audience_find(r, id) {
+    Some(review) => review
+    None => {
+      self.out.push(SyncOut::Say("The draft or audience changed. Review the current details again."))
+      return true
+    }
+  }
+  if !self.online || r.held_for_confirmation() || !r.stored || r.changed || r.flight != 0 || r.frozen is Some(_) {
+    self.out.push(SyncOut::Say("Let this workspace catch up before confirming the audience."))
+    return true
+  }
+  if audience_current_roster(r) is None {
+    self.out.push(SyncOut::Say("Load the current authorized members before confirming."))
+    return true
+  }
+  for draft in review.drafts {
+    if !self.audience_target_matches(draft) {
+      self.out.push(SyncOut::Say("A draft or destination changed. Review the current details again."))
+      return true
+    }
+  }
+  for draft in review.drafts { self.approve_audience(r, draft) }
+  true
+}

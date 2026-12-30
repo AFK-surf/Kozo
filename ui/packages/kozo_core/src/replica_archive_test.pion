@@ -1,0 +1,943 @@
+import "json"
+
+let archive_owner : String = "https%3A%2F%2Fkozo.example/usr_archive"
+let archive_ws : String = "local_archive"
+let archive_hash : String = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+let archive_image : String = "assets/ba/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.png"
+
+fn new_archive_test_sync() -> Sync {
+  let engine = Sync::new(archive_owner)
+  engine.unlocked = "archive-generation"
+  engine.configure_workspace(archive_ws, "ws_archive", "sync_v1")
+  engine.uuids.push("ea237263-23f6-4f99-b8ec-7dd0b5af0f4a")
+  engine
+}
+
+fn archive_fixture_entry(engine : Sync, path : String, id : String, kind : String, body : String) -> Entry {
+  let entry = engine.entry(archive_ws, path)
+  entry.object_id = id
+  entry.generation = 1
+  entry.seq = 1
+  entry.kept_n = entry.n
+  entry.entry_kind = kind
+  entry.local_body = body
+  entry.base_body = body
+  engine.docs.set(entry.key(), entry)
+  engine.index_local(entry, path)
+  entry
+}
+
+fn archive_fixture_json(text : String) -> json::Json {
+  match json::parse(text) { Ok(v) => v; Err(_) => panic("archive fixture is not JSON") }
+}
+
+fn archive_answer(engine : Sync, id : Int, op : String, more : String, ws~ : String = archive_ws) -> Unit {
+  let reply = "{\"ok\":true,\"owner\":\{q(archive_owner)},\"ws\":\{q(ws)},\"generation\":\"archive-generation\"\{more}}"
+  engine.store_said(LocalEvent::HostReply(id, op, archive_fixture_json(reply)))
+}
+
+fn archive_paths(selected : ArchiveScope, extra_originals~ : Bool = false, pending_zip~ : Bool = false) -> Map[String, String] {
+  let engine = new_archive_test_sync()
+  let cold : Map[String, StoredDoc] = Map::new()
+  let body = "\u{feff}# A\r\n\r\n![original](\{archive_image}?start=1)\r\n"
+  ignore(archive_fixture_entry(engine, "A.md", "doc_a", "doc", body))
+  ignore(archive_fixture_entry(engine, "B.md", "doc_b", "doc", "# B\n"))
+  ignore(archive_fixture_entry(engine, "empty", "folder", "folder", ""))
+  let secret = archive_fixture_entry(engine, "private.md", "private", "doc", "Unshared draft\n")
+  engine.index_local(secret, secret.path)
+  secret.conflict = true
+  engine.index_local(secret, secret.path)
+  if selected is ArchiveScope::Recovery(_, _) {
+    secret.local_body += "\n![retained](\{archive_image})\n"
+    let other = archive_fixture_entry(engine, "other.md", "private_other", "doc", "Another private draft\n")
+    other.conflict = true
+    engine.index_local(other, other.path)
+  }
+  if selected is ArchiveScope::PrivateDrafts {
+    must(engine.replicas.get(archive_ws)).reason = "workspace_access_lost"
+    secret.local_body += "\n![retained](\{archive_image})\n"
+    let edited = archive_fixture_entry(engine, "Edited.md", "edited", "doc", "A previous shared baseline.\n")
+    edited.local_body = "\u{feff}# Only the new words\r\n"
+    let renamed = archive_fixture_entry(engine, "Renamed.md", "renamed", "doc", "A formerly shared original.\n")
+    renamed.sync_created = true
+    renamed.published_path = "Shared-before-move.md"
+    renamed.dirty = true
+    let saved = renamed.stored(archive_owner)
+    cold.set(saved.key, saved)
+    renamed.body_present = false
+    renamed.local_body = ""
+    renamed.base_body = ""
+    let published = archive_fixture_entry(engine, "Published.md", "published", "doc", "Already published local creation.\n")
+    published.sync_created = true
+    published.published_path = published.path
+    let created = archive_fixture_entry(engine, "Local creation.md", "creation", "doc", "# Not yet published\n")
+    created.sync_created = true
+    created.pending_create = true
+    let imported = archive_fixture_entry(engine, "New.md", "imported", "doc", "# Locally imported\n")
+    imported.archive_waiting = "original_one"
+  }
+  if extra_originals {
+    for row in [
+      ("png", ReplicaAssetState::Published),
+      ("webm", ReplicaAssetState::Published),
+      ("jpeg", ReplicaAssetState::Retained),
+      ("mp4", ReplicaAssetState::Staged),
+      ("gif", ReplicaAssetState::Removed),
+    ] {
+      let path = replica_asset_path(archive_hash, row.0)
+      let original = archive_fixture_entry(engine, path, asset_entry_id(archive_hash, row.0), "asset", "")
+      original.asset_meta = Some(ReplicaAssetMeta::{ size: 3L, width: 0, height: 0, available: true, state: row.1 })
+      original.body_present = false
+    }
+  }
+  if pending_zip {
+    let replica = must(engine.replicas.get(archive_ws))
+    for id in ["original_one", "original_two"] {
+      replica.imports.set(id, ReplicaImport::{
+        op_id: id, manifest: "zip:fixture", hash: archive_hash, size: 105L, members_rev: 2L, seq: 1,
+        upload_id: "archive_upload", blocked: "", cancelled: false, changed: false,
+      })
+    }
+  }
+  archive_collect_paths(engine, selected, cold)
+}
+
+fn archive_collect_paths(engine : Sync, selected : ArchiveScope, cold : Map[String, StoredDoc]) -> Map[String, String] {
+  let result : Map[String, String] = Map::new()
+  engine.request_archive_export(archive_ws, selected)
+  let mut saved = false
+  while !saved {
+    let actions = engine.take_out()
+    assert(actions.length() > 0)
+    for action in actions {
+      match action {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_begin", args))) => {
+          assert(b(archive_fixture_json("{\"test\":0\{args}}"), "backup") == archive_backup_format(selected))
+          archive_answer(engine, id, "zip_begin", ",\"manifest\":\"export:fixture\"")
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+          let json = archive_fixture_json("{\"test\":0\{args}}")
+          for row in items(json, "entries") {
+            let path = s(row, "path")
+            assert(!result.contains(path))
+            if archive_original_hash(path) is Some(_) {
+              match json::stringify(row) { Ok(text) => result.set(path, text); Err(_) => panic("invalid export row") }
+            } else {
+              result.set(path, s(row, "text"))
+            }
+          }
+          archive_answer(engine, id, "zip_add", ",\"next_part\":\{n(json, "part") + 1}")
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_save", _))) => {
+          archive_answer(engine, id, "zip_save", "")
+          saved = true
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, version)))) => {
+          assert(cold.get(key) is Some(record) && record.seq == version)
+          engine.store_said(LocalEvent::At(key, version, cold.get(key)))
+        }
+        SyncOut::Say(message) => panic(message)
+        _ => ()
+      }
+    }
+  }
+  result
+}
+
+fn archive_fixture_old_subtree(engine : Sync) -> (Entry, Entry, Entry) {
+  let root = archive_fixture_entry(engine, "notes", "old_folder", "folder", "")
+  let nested = archive_fixture_entry(engine, "notes/inner", "old_nested", "folder", "")
+  nested.parent_id = root.object_id
+  let old = archive_fixture_entry(engine, "notes/inner/old.md", "a_old", "doc", "\u{feff}# archive needle\r\n")
+  old.parent_id = nested.object_id
+  old.published_path = old.path
+  (root, nested, old)
+}
+
+test "archive ZIP keeps inherited trash in Backup and puts no shared old text at an ordinary path" {
+  let engine = new_archive_test_sync()
+  let (root, nested, old) = archive_fixture_old_subtree(engine)
+  let private = archive_fixture_entry(engine, "notes/inner/private.md", "private_old", "doc", "# private draft\r\n")
+  private.parent_id = nested.object_id
+  private.conflict = true
+  assert(engine.workspace_command(ApiCmd::DeleteFolder(archive_ws, root.path, true)))
+  assert(root.trashed && !old.trashed && engine.trashed_on_device(old))
+  root.kept_n = root.n
+  ignore(engine.take_out())
+  assert(engine.workspace_command(ApiCmd::CreateFolder(archive_ws, root.path, 42)))
+  let replacement = must(engine.find(archive_ws, root.path))
+  assert(replacement.object_id != root.object_id)
+  replacement.kept_n = replacement.n
+  ignore(engine.take_out())
+
+  assert(engine.workspace_read(archive_ws, ArchiveRead::Zip("export:ordinary", ArchiveScope::Document(old.object_id, old.generation))).entries.length() == 0)
+  let empty : Map[String, StoredDoc] = Map::new()
+  let library = archive_collect_paths(engine, ArchiveScope::Library, empty)
+  assert(library.keys() == ["notes"])
+  let recovery = archive_collect_paths(engine, ArchiveScope::Recovery(private.object_id, private.generation), empty)
+  assert(recovery.keys() == ["private.md"] && recovery.get("private.md") == Some(private.local_body))
+  let backup = archive_collect_paths(engine, ArchiveScope::Backup, empty)
+  assert(backup.contains("notes") && !backup.contains("notes/inner") && !backup.contains(old.path))
+  let mut archived : Option[String] = None
+  for path in backup.keys() {
+    if path.starts_with("kozo-backup/records/") {
+      let content = must(backup.get(path))
+      let row = archive_fixture_json(content)
+      if s(row, "path") == old.path {
+        assert(b(row, "trashed") && !b(row, "private"))
+        assert(s(row, "local_body") == old.local_body && s(row, "base_body") == old.base_body)
+        archived = Some(content)
+      }
+    }
+  }
+
+  let restored = new_archive_test_sync()
+  restored.request_archive_import("local_restored_trash", "picker:restore", true)
+  let actions = restored.take_out()
+  let job = match actions[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", _))) =>
+    match restored.host_requests.get(id) {
+      Some(SyncHostWait::ZipStage(job)) => job
+      _ => panic("restore must keep its staged state")
+    }
+    _ => panic("restore must start with the host")
+  }
+  let staged : Array[StoredDoc] = []
+  assert(restored.archive_restore_record(job, must(archived), staged))
+  assert(staged.length() == 1)
+  let loaded = must(entry_of(archive_owner, 1, staged[0]))
+  assert(loaded.trashed && !loaded.conflict && loaded.local_body == old.local_body && loaded.base_body == old.base_body)
+  restored.replicas.set(job.ws, new_replica(job.ws, "", "Restored backup"))
+  restored.read_local_view(job.ws, 1)
+  ignore(restored.take_out())
+  let persisted = StoredDoc::{ ..staged[0], seq: 1 }
+  restored.store_said(LocalEvent::WorkspaceBook(archive_owner, job.ws, true, [persisted]))
+  ignore(restored.take_out())
+  assert(restored.find(job.ws, old.path) is None)
+  assert(restored.workspace_command(ApiCmd::ListTrash(job.ws)))
+  let trash = restored.take_out()
+  assert(trash.length() == 1)
+  match trash[0] {
+    SyncOut::Event(ApiEvent::Trash(_, entries)) => assert(entries.length() == 1 && entries[0].original_path == old.path)
+    _ => panic("restored draft should remain in Trash")
+  }
+
+  must(engine.replicas.get(archive_ws)).reason = "workspace_access_lost"
+  let private_zip = archive_collect_paths(engine, ArchiveScope::PrivateDrafts, empty)
+  let drafts : Array[String] = []
+  for path in private_zip.keys() {
+    if path.starts_with("kozo-backup/records/") { drafts.push(s(archive_fixture_json(must(private_zip.get(path))), "local_body")) }
+  }
+  assert(drafts == [private.local_body])
+}
+
+test "archive ZIP ranges separate a document, a library and an explicit private backup" {
+  let body = "\u{feff}# A\r\n\r\n![original](\{archive_image}?start=1)\r\n"
+  let only = archive_paths(ArchiveScope::Document("doc_a", 1))
+  let names = only.keys()
+  names.sort()
+  assert(names == ["A.md", archive_image])
+  assert(only.get("A.md") == Some(body))
+  let library = archive_paths(ArchiveScope::Library)
+  let names = library.keys()
+  names.sort()
+  assert(names == ["A.md", "B.md", archive_image, "empty"])
+  let backup = archive_paths(ArchiveScope::Backup)
+  let names = backup.keys()
+  names.sort()
+  assert(names == [
+    "A.md", "B.md", archive_image, "empty", "kozo-backup/manifest.json",
+    "kozo-backup/records/1.json", "kozo-backup/records/2.json", "kozo-backup/records/3.json", "kozo-backup/records/4.json",
+  ])
+  assert(!backup.contains("private.md"))
+  let secret = backup.get("kozo-backup/records/4.json").unwrap_or("")
+  assert(b(archive_fixture_json(secret), "private"))
+  assert(s(archive_fixture_json(secret), "local_body") == "Unshared draft\n")
+  let recovery = archive_paths(ArchiveScope::Recovery("private", 1))
+  let names = recovery.keys()
+  names.sort()
+  assert(names == [archive_image, "private.md"])
+  assert(recovery.get("private.md") == Some("Unshared draft\n\n![retained](\{archive_image})\n"))
+}
+
+test "archive ZIP backup includes unreferenced published retained and staged originals exactly once" {
+  let backup = archive_paths(ArchiveScope::Backup, extra_originals=true)
+  for ext in ["png", "webm", "jpeg", "mp4"] {
+    assert(backup.contains(replica_asset_path(archive_hash, ext)))
+  }
+  assert(!backup.contains(replica_asset_path(archive_hash, "gif")))
+  let library = archive_paths(ArchiveScope::Library, extra_originals=true)
+  let names = library.keys()
+  names.sort()
+  assert(names == ["A.md", "B.md", archive_image, "empty"])
+}
+
+test "archive ZIP backup streams a pending original only once and hides it from every other export" {
+  let path = archive_original_path(archive_hash)
+  let backup = archive_paths(ArchiveScope::Backup, pending_zip=true)
+  let file = archive_fixture_json(backup.get(path).unwrap_or(""))
+  let original = obj(file, "asset").unwrap_or(json::Json::Null)
+  assert(s(original, "hash") == archive_hash && s(original, "ext") == "zip" && original.get_i64("size") == Some(105L))
+  for selected in [ArchiveScope::Library, ArchiveScope::Document("doc_a", 1), ArchiveScope::Recovery("private", 1)] {
+    assert(!archive_paths(selected, pending_zip=true).contains(path))
+  }
+}
+
+test "archive ZIP private drafts exclude unchanged shared bytes and keep only their direct source data" {
+  let paths = archive_paths(ArchiveScope::PrivateDrafts, extra_originals=true, pending_zip=true)
+  let names = paths.keys()
+  assert(names.length() == 7)
+  assert(paths.contains("kozo-backup/manifest.json") && paths.contains(archive_original_path(archive_hash)) && paths.contains(archive_image))
+  let drafts : Map[String, String] = Map::new()
+  for name in names {
+    if name.starts_with("kozo-backup/records/") {
+      let row = archive_fixture_json(paths.get(name).unwrap_or(""))
+      assert(b(row, "private") && s(row, "base_body") == "" && items(row, "pending").length() == 0)
+      drafts.set(s(row, "path"), s(row, "local_body"))
+    }
+  }
+  assert(drafts.get("Edited.md") == Some("\u{feff}# Only the new words\r\n"))
+  assert(drafts.get("Local creation.md") == Some("# Not yet published\n"))
+  assert(drafts.get("New.md") == Some("# Locally imported\n"))
+  assert(drafts.get("private.md") == Some("Unshared draft\n\n![retained](\{archive_image})\n"))
+}
+
+fn archive_fixture_cold(engine : Sync, entry : Entry, legacy~ : Bool = false) -> StoredDoc {
+  let saved = entry.stored(archive_owner)
+  let head = if legacy {
+    let field = saved.head.index_of(",\"stored_body_bytes\":")
+    assert(field >= 0)
+    saved.head.slice(0, field) + "}"
+  } else { saved.head }
+  let row = StoredDoc::{ ..saved, head }
+  let cold = must(entry_of(archive_owner, entry.id, StoredDoc::{ ..row, body: "" }))
+  engine.docs.set(cold.key(), cold)
+  row
+}
+
+test "archive ZIP exports 10000 cold documents in bounded pages with legacy and oversized entries alone" {
+  let engine = new_archive_test_sync()
+  let source : Map[String, StoredDoc] = Map::new()
+  let seen : Map[String, Bool] = Map::new()
+  let oversized = StringBuilder::new()
+  assert(archive_encoded_entry_bytes(q("树🌳")) == 10L)
+  for i in 0..<(replica_stage_body_budget.to_int() / 7 + 400) {
+    ignore(i)
+    oversized.write_string("树🌳")
+  }
+  let large = oversized.to_string()
+  for id in 0..<10000 {
+    let path = "draft-\{id}.md"
+    let text = if id == 45 { large } else { "\u{feff}# Draft \{id}\r\n" }
+    let entry = archive_fixture_entry(engine, path, "export_\{id}", "doc", text)
+    let stored = archive_fixture_cold(engine, entry, legacy=id == 6000)
+    source.set(stored.key, stored)
+  }
+  let order = source.keys()
+  order.sort()
+  let mut reads = 0
+  let mut read_pages = 0
+  let mut long_reads = 0
+  let mut old_reads = 0
+  let mut written = 0
+  let mut pages = 0
+  let mut long_pages = 0
+  let mut saved = false
+  engine.begin_archive_export(archive_ws, "export:scale", ArchiveScope::Library)
+  while !saved {
+    let actions = engine.take_out()
+    assert(actions.length() > 0)
+    let requested : Array[StoredDoc] = []
+    for action in actions {
+      match action {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(owned, LocalCmd::GetAt(key, seq)))) => {
+          let record = must(source.get(key))
+          assert(record.seq == seq && key == order[reads])
+          assert(owned.owner == archive_owner && owned.ws == archive_ws && owned.generation == "archive-generation")
+          requested.push(record)
+          reads += 1
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+          let payload = archive_fixture_json("{\"test\":0\{args}}")
+          let rows = items(payload, "entries")
+          assert(n(payload, "part") == pages && rows.length() > 0 && rows.length() <= archive_page_limit)
+          if args.to_bytes().length().to_int64() > replica_stage_body_budget + 256L {
+            assert(rows.length() == 1 && s(rows[0], "path") == "draft-45.md")
+            long_pages += 1
+          }
+          for row in rows {
+            let path = s(row, "path")
+            assert(!seen.contains(path))
+            assert(s(archive_fixture_json(must(source.get(order[written])).head), "path") == path)
+            written += 1
+            let name = path.slice(6, path.length() - 3)
+            let expected = if name == "45" { large } else { "\u{feff}# Draft \{name}\r\n" }
+            assert(s(row, "text") == expected)
+            seen.set(path, true)
+          }
+          pages += 1
+          archive_answer(engine, id, "zip_add", ",\"next_part\":\{pages}")
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_save", args))) => {
+          assert(n(archive_fixture_json("{\"test\":0\{args}}"), "parts") == pages)
+          archive_answer(engine, id, "zip_save", "")
+          saved = true
+        }
+        SyncOut::Say(message) => panic(message)
+        _ => ()
+      }
+    }
+    if requested.length() > 0 {
+      assert(actions.length() == requested.length() && requested.length() <= archive_page_limit)
+      read_pages += 1
+      let mut bytes = 0L
+      for offset in 0..<requested.length() {
+        let row = requested[requested.length() - 1 - offset]
+        if row.key.ends_with("%2Fexport_45") { long_reads += 1; assert(requested.length() == 1) }
+        if row.key.ends_with("%2Fexport_6000") { old_reads += 1; assert(requested.length() == 1) }
+        bytes += stored_read_wire_bytes(row.key, row.head, row.body.to_bytes().length().to_int64())
+        engine.store_said(LocalEvent::At(row.key, row.seq, Some(row)))
+        if offset + 1 < requested.length() { assert(engine.take_out().length() == 0) }
+      }
+      if requested.length() > 1 { assert(bytes <= replica_stage_body_budget) }
+    }
+  }
+  assert(reads == 10000 && written == 10000 && pages == 158 && long_pages == 1)
+  assert(read_pages == 160 && old_reads == 1 && long_reads == 1)
+}
+
+test "archive ZIP reads a workspace with only old cold heads one record at a time" {
+  let engine = new_archive_test_sync()
+  let a = archive_fixture_cold(engine, archive_fixture_entry(engine, "A.md", "a", "doc", "first"), legacy=true)
+  let b = archive_fixture_cold(engine, archive_fixture_entry(engine, "B.md", "b", "doc", "second"), legacy=true)
+  engine.begin_archive_export(archive_ws, "export:legacy", ArchiveScope::Library)
+  for row in [a, b] {
+    let actions = engine.take_out()
+    assert(actions.length() == 1)
+    match actions[0] {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => assert(key == row.key && seq == row.seq)
+      _ => panic("one old record must be read alone")
+    }
+    engine.store_said(LocalEvent::At(row.key, row.seq, Some(row)))
+  }
+  let actions = engine.take_out()
+  assert(actions.length() == 1)
+  match actions[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(_, "zip_add", args))) => {
+      let rows = items(archive_fixture_json("{\"test\":0\{args}}"), "entries")
+      assert(rows.length() == 2 && s(rows[0], "text") == "first" && s(rows[1], "text") == "second")
+    }
+    _ => panic("the old records should be exported together")
+  }
+}
+
+test "archive ZIP uses the UTF-8 read budget before issuing another large cold read" {
+  let engine = new_archive_test_sync()
+  let builder = StringBuilder::new()
+  for i in 0..<16000 { ignore(i); builder.write_string("树🌳") }
+  let text = builder.to_string()
+  let a = archive_fixture_cold(engine, archive_fixture_entry(engine, "A.md", "a", "doc", text))
+  let b = archive_fixture_cold(engine, archive_fixture_entry(engine, "B.md", "b", "doc", text))
+  let max = replica_stage_body_budget
+  let a_bytes = stored_read_wire_bytes(a.key, a.head, a.body.to_bytes().length().to_int64())
+  let b_bytes = stored_read_wire_bytes(b.key, b.head, b.body.to_bytes().length().to_int64())
+  assert(a_bytes <= max && b_bytes <= max && a_bytes + b_bytes > max)
+  engine.begin_archive_export(archive_ws, "export:read-budget", ArchiveScope::Library)
+  let first = engine.take_out()
+  assert(first.length() == 1)
+  match first[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => assert(key == a.key && seq == a.seq)
+    _ => panic("only the first record fits in the read budget")
+  }
+  engine.store_said(LocalEvent::At(a.key, a.seq, Some(a)))
+  let second = engine.take_out()
+  assert(second.length() == 1)
+  match second[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, seq)))) => assert(key == b.key && seq == b.seq)
+    _ => panic("the second record should be read after the first")
+  }
+}
+
+test "archive ZIP stops the entire cold page on failure or access loss, and ignores late replies" {
+  for scenario in ["failed", "missing", "too large", "changed", "revoked", "locked"] {
+    let engine = new_archive_test_sync()
+    let a = archive_fixture_cold(engine, archive_fixture_entry(engine, "A.md", "a", "doc", "first"))
+    let b = archive_fixture_cold(engine, archive_fixture_entry(engine, "B.md", "b", "doc", "second"))
+    let c = archive_fixture_cold(engine, archive_fixture_entry(engine, "C.md", "c", "doc", "third"))
+    engine.begin_archive_export(archive_ws, "export:failure", ArchiveScope::Library)
+    assert(engine.take_out().length() == 3)
+    engine.store_said(LocalEvent::At(c.key, c.seq + 1, None))
+    engine.sync_read(c.key, Some(c))
+    assert(engine.take_out().length() == 0 && engine.view_reads.contains(c.key))
+    engine.store_said(LocalEvent::At(b.key, b.seq, Some(b)))
+    assert(engine.take_out().length() == 0)
+    match scenario {
+      "failed" => engine.store_said(LocalEvent::ReadFailed(a.key, "io_error"))
+      "missing" => engine.store_said(LocalEvent::At(a.key, a.seq, None))
+      "too large" => engine.store_said(LocalEvent::At(a.key, a.seq, Some(StoredDoc::{ ..a, body: a.body + " " })))
+      "changed" => {
+        must(engine.find_object(archive_ws, "a")).n += 1
+        engine.store_said(LocalEvent::At(a.key, a.seq, Some(a)))
+      }
+      "revoked" => {
+        must(engine.replicas.get(archive_ws)).replacement = "replacement_ws"
+        engine.store_said(LocalEvent::At(a.key, a.seq, Some(a)))
+      }
+      _ => engine.lock()
+    }
+    for action in engine.take_out() {
+      assert(!(action is SyncOut::Send(ApiCmd::Local(LocalCmd::Host(_, "zip_add", _)))))
+      assert(!(action is SyncOut::Send(ApiCmd::Local(LocalCmd::Host(_, "zip_save", _)))))
+    }
+    assert(engine.view_reads.keys().length() == 0)
+    for row in [a, b, c] { engine.store_said(LocalEvent::At(row.key, row.seq, Some(row))) }
+    assert(engine.take_out().length() == 0)
+  }
+}
+
+test "archive ZIP and search share a pending page row without blocking either reader" {
+  let engine = new_archive_test_sync()
+  let a = archive_fixture_cold(engine, archive_fixture_entry(engine, "A.md", "a", "doc", "first"))
+  let b = archive_fixture_cold(engine, archive_fixture_entry(engine, "B.md", "b", "doc", "needle"))
+  engine.begin_archive_export(archive_ws, "export:shared-page", ArchiveScope::Library)
+  assert(engine.take_out().length() == 2)
+  engine.begin_search(archive_ws, "needle")
+  assert(engine.take_out().length() == 0)
+  engine.store_said(LocalEvent::At(b.key, b.seq, Some(b)))
+  let results = engine.take_out()
+  assert(results.length() == 1)
+  match results[0] {
+    SyncOut::Event(ApiEvent::Found("needle", hits)) => assert(hits.length() == 1 && hits[0].doc.path == "B.md")
+    _ => panic("the shared cold reply did not finish search")
+  }
+  engine.store_said(LocalEvent::At(a.key, a.seq, Some(a)))
+  let output = engine.take_out()
+  assert(output.length() == 1)
+  match output[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(_, "zip_add", args))) => {
+      let rows = items(archive_fixture_json("{\"test\":0\{args}}"), "entries")
+      assert(rows.length() == 2 && s(rows[0], "path") == "A.md" && s(rows[1], "path") == "B.md")
+    }
+    _ => panic("the shared cold replies did not finish the ZIP page")
+  }
+}
+
+test "archive ZIP blocks ordinary starts and discards in-progress exports after workspace access loss" {
+  let engine = new_archive_test_sync()
+  ignore(archive_fixture_entry(engine, "Shared.md", "public_doc", "doc", "# Shared body\n"))
+  let replica = must(engine.replicas.get(archive_ws))
+  engine.request_archive_export(archive_ws, ArchiveScope::Library)
+  let wait = engine.take_out()
+  let begin = match wait[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_begin", _))) => id
+    _ => panic("the archive should start before access changes")
+  }
+  replica.reason = "workspace_access_unconfirmed"
+  archive_answer(engine, begin, "zip_begin", ",\"manifest\":\"export:late\"")
+  replica.reason = "workspace_access_lost"
+  engine.request_archive_export(archive_ws, ArchiveScope::Document("public_doc", 1))
+  let refused = engine.take_out()
+  assert(refused.length() == 2)
+  for out in refused { assert(out is SyncOut::Say(_)) }
+
+  replica.reason = ""
+  engine.begin_archive_export(archive_ws, "export:before-loss", ArchiveScope::Library)
+  let output = engine.take_out()
+  let add = match output[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", _))) => id
+    _ => panic("the archive should stage the original page")
+  }
+  replica.replacement = "replacement_ws"
+  archive_answer(engine, add, "zip_add", ",\"next_part\":1")
+  let stopped = engine.take_out()
+  assert(stopped.length() == 1 && stopped[0] is SyncOut::Say(_))
+}
+
+test "archive ZIP fixed cold search reads one exact record without retaining its body" {
+  let engine = new_archive_test_sync()
+  let entry = archive_fixture_entry(engine, "A.md", "obj_a", "doc", "# title\r\n\r\na needle\n")
+  let saved = entry.stored(archive_owner)
+  entry.body_present = false
+  entry.local_body = ""
+  engine.begin_search(archive_ws, "needle")
+  let commands = engine.take_out()
+  assert(commands.length() == 1)
+  match commands[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::GetAt(key, version)))) => {
+      assert(key == saved.key && version == saved.seq)
+      engine.store_said(LocalEvent::At(key, version, Some(saved)))
+    }
+    _ => panic("cold search did not use a fixed point read")
+  }
+  assert(!entry.body_present)
+  let results = engine.take_out()
+  assert(results.length() == 1)
+  match results[0] {
+    SyncOut::Event(ApiEvent::Found(query, hits)) => {
+      assert(query == "needle" && hits.length() == 1)
+      assert(hits[0].doc.path == "A.md")
+    }
+    _ => panic("cold search did not return its hit")
+  }
+}
+
+fn archive_import_fixture_id(i : Int) -> String {
+  let num = "0000" + i.to_string()
+  "obj_" + archive_hash.slice(0, 60) + num.slice(num.length() - 4, num.length())
+}
+
+fn archive_import_fixture_row(i : Int, metadata : Bool, body : String) -> String {
+  let name = if i == 0 { "notes/Entry-\{i}.markdown" } else { "notes/Entry-\{i}.md" }
+  let path = "notes/Entry-\{i}.md"
+  let folder_id = "obj_" + archive_hash
+  let content = if metadata { "" } else { ",\"content\":\{q(body)}" }
+  "{\"path\":\{q(name)},\"target_path\":\{q(path)},\"kind\":\"doc\",\"object_id\":\{q(archive_import_fixture_id(i))}," +
+  "\"parents\":[{\"path\":\"notes\",\"object_id\":\{q(folder_id)}}]\{content}}"
+}
+
+fn archive_test_import(count : Int) -> Unit {
+  let engine = new_archive_test_sync()
+  let body = "\u{feff}# Raw\r\n\r\n# keep \u{5408} exact\r\n"
+  let stage = "{\"manifest\":\"zip:fixture\",\"remaining\":\{count},\"workspace_version\":17,\"restore\":false," +
+  "\"source\":{\"sha256\":\{q(archive_hash)},\"size\":105,\"ext\":\"zip\"}}"
+  let mut position = 0
+  let mut metadata_at = 0
+  let mut body_at = 0
+  let mut metadata_reads = 0
+  let mut body_reads = 0
+  let mut staged_records = 0
+  let mut staged_documents = 0
+  let mut commits = 0
+  let mut finished = false
+  let mut sample : Option[StoredDoc] = None
+  let mut descriptor : Option[StoredDoc] = None
+  engine.request_archive_import(archive_ws, "picker:1", false)
+  while !finished {
+    let actions = engine.take_out()
+    assert(actions.length() > 0)
+    for action in actions {
+      assert(engine.docs.keys().length() == 0)
+      match action {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", _))) => {
+          archive_answer(engine, id, "zip_stage", "," + stage.slice(1, stage.length() - 1))
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
+          let query = archive_fixture_json("{\"test\":0\{args}}")
+          let metadata = b(query, "metadata")
+          let limit = n(query, "limit")
+          assert(limit == 64 && query.get_i64("max_bytes") == Some(1048576L))
+          let start = if metadata { metadata_at } else { body_at }
+          assert(s(query, "after") == (if start == 0 { "" } else { start.to_string() }))
+          let until = if start + limit < count { start + limit } else { count }
+          let rows : Array[String] = []
+          for i in start..<until { rows.push(archive_import_fixture_row(i, metadata, body)) }
+          let next = if until == count { "" } else { until.to_string() }
+          if metadata { metadata_reads += 1; metadata_at = until }
+          else { body_reads += 1; body_at = until }
+          archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}")
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+          let page = archive_fixture_json("{\"test\":0\{args}}")
+          assert(n(page, "part") == position)
+          let records = items(page, "records")
+          let folder_count = if position == 0 { 1 } else { 0 }
+          assert(records.length() == body_at - staged_documents + folder_count)
+          if folder_count == 1 {
+            let folder = must(entry_of(archive_owner, 0, stored_of(records[0])))
+            assert(folder.entry_kind == "folder" && folder.path == "notes")
+          }
+          for i in folder_count..<records.length() {
+            let doc = stored_of(records[i])
+            let entry = must(entry_of(archive_owner, staged_documents + 1, doc))
+            assert(entry.local_body == body && entry.base_body == body)
+            assert(entry.path == "notes/Entry-\{staged_documents}.md" && entry.object_id == archive_import_fixture_id(staged_documents))
+            assert(entry.pending.length() == 1 && entry.pending[0].kind == "import.wait")
+            assert(!entry.dirty && entry.archive_waiting == entry.pending[0].operation_id)
+            if count == 2 && staged_documents == 0 { sample = Some(doc) }
+            staged_documents += 1
+          }
+          staged_records += records.length()
+          position += 1
+          archive_answer(engine, id, "zip_add", ",\"next_part\":\{position}")
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, manifest, parts, version)))) => {
+          assert(puts[0].key.contains("%00sync%2Fimport"))
+          let expected_pages = (count + 63) / 64
+          assert(parts == expected_pages && version == 17 && staged_records == count + 1)
+          assert(metadata_reads == expected_pages && body_reads == expected_pages)
+          assert(metadata_at == count && body_at == count && staged_documents == count)
+          if count == 2 { descriptor = Some(puts[0]) }
+          commits += 1
+          engine.store_said(LocalEvent::ArchiveCommitted(k, manifest, 18))
+        }
+        SyncOut::Event(ApiEvent::Imported(paths, warnings)) => {
+          assert(paths.length() == count && commits == 1)
+          assert(warnings == ["notes/Entry-0.markdown → notes/Entry-0.md"])
+          finished = true
+        }
+        SyncOut::Say(message) => panic(message)
+        _ => ()
+      }
+    }
+  }
+  if count == 2 { archive_test_resume(must(descriptor), must(sample), body) }
+}
+
+fn archive_test_resume(descriptor : StoredDoc, saved : StoredDoc, body : String) -> Unit {
+  let restarted = new_archive_test_sync()
+  restarted.uuids.clear()
+  let r = must(restarted.replicas.get(archive_ws))
+  let job = archive_fixture_json(descriptor.body)
+  let op = s(job, "op_id")
+  let upload = op.replace("-", "")
+  let (_, kind) = must(reserved_record(archive_owner, descriptor.key))
+  let cursor = SyncCursor::{ epoch: "epoch_import", seq: 5L, commit_id: "commit_import" }
+  r.cursor = Some(cursor)
+  r.members_rev = n64(job, "members_rev")
+  for output in restarted.take_out() { assert(output is SyncOut::StateChanged) }
+  restarted.record_import(archive_ws, kind, descriptor)
+  assert(restarted.drive_import(r))
+  let stage = restarted.take_out()
+  assert(stage.length() == 1)
+  let request = match stage[0] {
+    SyncOut::Send(ApiCmd::Scoped(access, ApiCmd::MediaStage("ws_archive", "", no, plan))) => {
+      assert(access.ws == archive_ws && access.generation == "archive-generation")
+      let json = archive_fixture_json(plan)
+      assert(s(json, "upload_id") == upload && s(json, "sha256") == archive_hash && n64(json, "size") == 105L)
+      no
+    }
+    _ => panic("cold restart did not resume the original archive upload")
+  }
+  restarted.upload_reply(archive_ws, request, 200, "{\"upload_id\":\{q(upload)},\"sha256\":\{q(archive_hash)},\"size\":105,\"next_offset\":105,\"sealed\":true}")
+  let actions = restarted.take_out()
+  assert(actions.length() == 1)
+  let prepare = match actions[0] {
+    SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::PrepareImport("ws_archive", same_upload, id))) => {
+      assert(same_upload == upload)
+      id
+    }
+    _ => panic("the resumed upload did not prepare its manifest")
+  }
+  restarted.import_prepared("ws_archive", prepare, 200,
+    "{\"manifest\":{\"upload_id\":\{q(upload)},\"key\":\"import/prepared\",\"sha256\":\{q(archive_hash)}}}")
+  let hashed = restarted.take_out()
+  assert(hashed.length() == 1)
+  let batch = match hashed[0] {
+    SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "sha256", _))) =>
+    match restarted.host_requests.get(id) {
+      Some(SyncHostWait::Hash(_, batch)) => batch
+      _ => panic("the archive publication did not freeze")
+    }
+    _ => panic("the archive publication did not hash its command")
+  }
+  let expected = "[[\"\{op}\",[],[\"import.manifest\",\"\{upload}\",\"import/prepared\",\"\{archive_hash}\",[\"\",0],[\{r.members_rev},0]]]]"
+  assert(batch.operations == expected)
+  let entry = must(entry_of(archive_owner, 1, saved))
+  let identity = entry.object_id
+  assert(entry.archive_waiting == op && entry.local_body == body)
+  entry.local_body += "\nSaved after importing.\n"
+  restarted.queue_text(r, entry)
+  assert(entry.pending.length() == 2 && entry.pending[0].kind == "import.wait")
+  batch.outcome = "committed"
+  batch.receipt = Some(cursor)
+  assert(restarted.is_imported_row(entry, Some(batch), cursor))
+  entry.content_rev = cursor.seq
+  restarted.settle_imported_row(r, entry, body, cursor)
+  assert(entry.archive_waiting == "" && entry.object_id == identity)
+  assert(entry.pending.length() == 1 && entry.pending[0].kind == "doc.write" && entry.pending[0].content_rev == cursor.seq)
+  assert(entry.local_body.ends_with("Saved after importing.\n"))
+}
+
+test "archive ZIP import keeps raw bytes, synthesizes a folder and publishes once" {
+  archive_test_import(2)
+}
+
+test "archive scale 10000 Markdown documents are staged in bounded pages and published once" {
+  archive_test_import(10000)
+}
+
+test "archive ZIP explicit restore commits a local-only workspace and retains a private draft" {
+  let engine = new_archive_test_sync()
+  let restored_ws = "local_restored"
+  let secret = "\u{feff}# Secret\r\n"
+  let marker = "{\"format\":\"kozo-local-backup\",\"version\":1}"
+  let draft = "{\"path\":\"Private.md\",\"kind\":\"doc\",\"title\":\"Secret\",\"local_body\":\{q(secret)}," +
+  "\"base_body\":\"old\\n\",\"private\":true,\"trashed\":false,\"pending\":[{\"kind\":\"workspace.invites.accept\"," +
+  "\"number\":1,\"text\":\"\",\"operation_id\":\"invite_original\",\"requires_input\":true,\"args\":\"fixture-secret-should-not-return\"}]}"
+  let mut saw_private = false
+  let mut retained : Option[StoredDoc] = None
+  let mut completed = false
+  engine.request_archive_import(restored_ws, "picker:restore", true)
+  while !completed {
+    let actions = engine.take_out()
+    assert(actions.length() > 0)
+    for action in actions {
+      match action {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", args))) => {
+          assert(b(archive_fixture_json("{\"test\":0\{args}}"), "restore"))
+          archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:restore\",\"remaining\":4,\"restore\":true,\"workspace_version\":0", ws=restored_ws)
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
+          let query = archive_fixture_json("{\"test\":0\{args}}")
+          let after = s(query, "after")
+          let metadata = b(query, "metadata")
+          assert(n(query, "limit") == 64 && query.get_i64("max_bytes") == Some(1048576L))
+          assert(if metadata { after == "" } else { after == "" || after == "2" })
+          let header = "{\"kind\":\"backup\",\"path\":\"kozo-backup/manifest.json\",\"content\":\{q(marker)}}"
+          let record = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1.json\"" +
+          (if metadata { "}" } else { ",\"content\":\{q(draft)}}" })
+          let asset = "{\"kind\":\"asset\",\"path\":\{q(archive_image)},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"png\",\"size\":3}}"
+          let original = "{\"kind\":\"original\",\"path\":\{q(archive_original_path(archive_hash))},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"zip\",\"size\":105}}"
+          let rows = if metadata { [header, record, asset, original] }
+          else if after == "" { [header, record] } else { [asset, original] }
+          let next = if !metadata && after == "" { "2" } else { "" }
+          archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}", ws=restored_ws)
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
+          let payload = archive_fixture_json("{\"test\":0\{args}}")
+          let rows = items(payload, "records")
+          let part = n(payload, "part")
+          assert(engine.find(restored_ws, "Private.md") is None)
+          assert(engine.exact_asset_entry(restored_ws, archive_image) is None)
+          match part {
+            0 => {
+              assert(rows.length() == 2)
+              let evidence = must(entry_of(archive_owner, 1, stored_of(rows[0])))
+              let doc = must(entry_of(archive_owner, 2, stored_of(rows[1])))
+              assert(doc.ws == restored_ws && doc.conflict && !doc.trashed)
+              assert(doc.local_body == secret && doc.base_body == "old\n")
+              assert(doc.pending.length() == 0)
+              assert(evidence.conflict && evidence.pending.length() == 0)
+              assert(evidence.local_body.contains("invite_original") && evidence.local_body.contains("Enter authorization"))
+              assert(!evidence.local_body.contains("fixture-secret-should-not-return"))
+              saw_private = true
+            }
+            1 => {
+              assert(rows.length() == 2)
+              let asset = must(entry_of(archive_owner, 3, stored_of(rows[0])))
+              assert(asset.entry_kind == "asset" && asset.path == archive_image && asset.pending.length() == 0)
+              assert(asset.asset_meta is Some(a) && a.available && a.state is ReplicaAssetState::Staged)
+              let record = stored_of(rows[1])
+              let original = must(entry_of(archive_owner, 3, record))
+              assert(original.entry_kind == "archive_original" && original.conflict && !original.dirty)
+              assert(original.path == archive_original_path(archive_hash) && original.offline_body_bytes == Some(105L))
+              assert(original.pending.length() == 0 && original.asset_meta is None)
+              retained = Some(record)
+            }
+            _ => panic("the restore must stage exactly two parts")
+          }
+          archive_answer(engine, id, "zip_add", ",\"next_part\":\{part + 1}", ws=restored_ws)
+        }
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, manifest, 2, 0)))) => {
+          assert(saw_private && retained is Some(_) && !engine.is_sync(restored_ws))
+          assert(puts.length() == 1)
+          let local = archive_fixture_json(puts[0].body)
+          assert(b(local, "local_only") && s(local, "server_id") == "")
+          engine.store_said(LocalEvent::ArchiveCommitted(k, manifest, 1))
+        }
+        SyncOut::Event(ApiEvent::WorkspaceCreated(ws)) => {
+          assert(ws.id == restored_ws && saw_private)
+          completed = true
+        }
+        SyncOut::Say(message) => panic(message)
+        _ => ()
+      }
+    }
+  }
+  let original = must(entry_of(archive_owner, 1, must(retained)))
+  original.body_present = false
+  engine.docs.set(original.key(), original)
+  assert(engine.archive_originals(restored_ws) == Some([(archive_hash, 105L)]))
+  assert(engine.find(restored_ws, original.path) is None)
+}
+
+test "archive ZIP rejects reordered and incomplete pages without staging any returned records" {
+  for problem in ["reordered", "missing middle", "missing tail"] {
+    let engine = new_archive_test_sync()
+    engine.request_archive_import(archive_ws, "picker:page", false)
+    let source = "{\"ext\":\"zip\",\"sha256\":\{q(archive_hash)},\"size\":4}"
+    let mut declined = false
+    while !declined {
+      let actions = engine.take_out()
+      assert(actions.length() == 1)
+      match actions[0] {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", _))) =>
+        archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:page\",\"remaining\":3,\"workspace_version\":6,\"source\":\{source}")
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
+          let query = archive_fixture_json("{\"test\":0\{args}}")
+          let metadata = b(query, "metadata")
+          assert(s(query, "after") == "" && n(query, "limit") == 64 && query.get_i64("max_bytes") == Some(1048576L))
+          let order = if metadata { [0, 1, 2] } else {
+            match problem { "reordered" => [0, 2, 1]; "missing middle" => [0, 2]; _ => [0, 1] }
+          }
+          let rows : Array[String] = []
+          for i in order { rows.push(archive_import_fixture_row(i, metadata, "unchanged text")) }
+          let next = if !metadata && problem == "missing middle" { "2" } else { "" }
+          archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}")
+        }
+        SyncOut::Say(reason) => {
+          assert(reason.contains(if problem == "missing tail" { "incomplete page" } else { "entry changed" }))
+          declined = true
+        }
+        _ => panic("invalid page reached staging or publication")
+      }
+    }
+    assert(engine.docs.keys().length() == 0 && engine.take_out().length() == 0)
+  }
+}
+
+test "archive ZIP rejects a normalized collision before any candidate is written" {
+  let engine = new_archive_test_sync()
+  ignore(archive_fixture_entry(engine, "A.md", "existing_a", "doc", "keep"))
+  engine.request_archive_import(archive_ws, "picker:collision", false)
+  let mut declined = false
+  while !declined {
+    let actions = engine.take_out()
+    assert(actions.length() == 1)
+    match actions[0] {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", _))) => {
+        let source = "{\"ext\":\"zip\",\"sha256\":\{q(archive_hash)},\"size\":4}"
+        archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:collision\",\"remaining\":1,\"workspace_version\":6,\"source\":\{source}")
+      }
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", _))) => {
+        let row = "{\"path\":\"a.markdown\",\"target_path\":\"a.md\",\"kind\":\"doc\",\"object_id\":\{q("obj_" + archive_hash)},\"parents\":[]}"
+        archive_answer(engine, id, "zip_page", ",\"items\":[\{row}],\"next\":\"\"")
+      }
+      SyncOut::Say(reason) => {
+        assert(reason.contains("a.markdown") && reason.contains("A.md"))
+        declined = true
+      }
+      _ => panic("collision was allowed to reach staging or publication")
+    }
+  }
+  assert(must(engine.find(archive_ws, "A.md")).local_body == "keep")
+}
+
+test "archive ZIP backups keep original receipt identity and redact bearer arguments" {
+  let engine = new_archive_test_sync()
+  let replica = must(engine.replicas.get(archive_ws))
+  replica.token = "replica_original"
+  let cursor = SyncCursor::{ epoch: "epoch_original", seq: 31L, commit_id: "commit_original" }
+  let control = archive_fixture_entry(engine, "workspace_control", "control_archive", "workspace_control", "account-body-is-private")
+  let rename = must(account_intent(ApiCmd::RenameWorkspace("ws_archive", "Safe name")))
+  engine.queue_intent(replica, control, rename.kind, rename.args)
+  let invite = must(account_intent(ApiCmd::AcceptInvite("fixture-bearer-only")))
+  engine.queue_intent(replica, control, invite.kind, invite.args, confirm=true)
+  let safe = archive_backup_record(control, engine.trashed_on_device(control))
+  assert(safe.contains("Safe name") && safe.contains("requires_input"))
+  assert(!safe.contains("fixture-bearer-only") && !safe.contains("account-body-is-private"))
+  replica.frozen = Some(SyncBatch::{
+    number: 7L, base: cursor, operations: "unsafe-wire-payload", digest: archive_hash,
+    object_id: "doc_a", text: "", intent: 4L, consumed: 6L, receipt: Some(cursor),
+    outcome: "committed", kind: "share.create", op_id: "op_original",
+    args: "private-sharing-salt", result_token: "fixture-access-token", reason: "", cancel: false,
+  })
+  replica.imports.set("original_archive", ReplicaImport::{
+    op_id: "original_archive", manifest: "zip:local-handle", hash: archive_hash, size: 580L, members_rev: 2L, seq: 73,
+    upload_id: "archive_upload", blocked: "fixture-private-error", cancelled: false, changed: false,
+  })
+  let state = archive_backup_state(replica)
+  assert(state.contains("op_original") && state.contains("original_archive") && state.contains("commit_original") && state.contains("archive_upload"))
+  assert(!state.contains("unsafe-wire-payload") && !state.contains("private-sharing-salt"))
+  assert(!state.contains("fixture-access-token") && !state.contains("zip:local-handle") && !state.contains("fixture-private-error"))
+}

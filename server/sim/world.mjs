@@ -12,6 +12,7 @@ export const replica = (network, module, { ip, clock = 0, env = {} }) => new Nod
   ip, clock, seed: network.random(), env: {
     KOZO_BIND: '0.0.0.0', KOZO_PORT: '8080', KOZO_PUBLIC_URL: 'http://10.0.0.1:8080', KOZO_PASSWORD: PASSWORD, KOZO_STORAGE: 's3://store/kozo',
     KOZO_S3_ENDPOINT: 'http://10.0.0.200:9000', KOZO_S3_ACCESS_KEY_ID: 'id', KOZO_S3_SECRET_ACCESS_KEY: 'secret', KOZO_S3_PART_SIZE: '5242880',
+    KOZO_S3_PUBLICATION: 'head',
     KOZO_GITHUB_CLIENT_ID: 'client', KOZO_GITHUB_CLIENT_SECRET: 'secret', KOZO_GITHUB_AUTHORIZE_URL: 'http://10.0.0.202/login/oauth/authorize',
     KOZO_GITHUB_TOKEN_URL: 'http://10.0.0.202/login/oauth/access_token', KOZO_GITHUB_API_URL: 'http://10.0.0.202/api', ...env } });
 
@@ -72,16 +73,17 @@ const http = (ms) => new Date(ms).toUTCString();
 const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
 
 /**
- * S3 as Kozo uses it: whole objects, ranges, `ListObjectsV2`, copies and multipart uploads. Times have whole seconds, as
+ * S3 as Kozo uses it: whole and conditional writes, ranges, `ListObjectsV2`, copies and multipart uploads. Times have whole seconds, as
  * in S3. `world.trouble` breaks some requests.
  */
 export function objectStore(world) {
   const { network } = world;
   const objects = new Map(), uploads = new Map();
   const put = (key, body, by) => {
+    const etag = '"' + sha(body).slice(0, 32) + '"';
     world.stored?.(key, body, by);
-    objects.set(key, { body, at: Math.floor((EPOCH + network.now) / 1000) * 1000 });
-    return { ETag: `"${sha(body).slice(0, 32)}"` };
+    objects.set(key, { body, etag, at: Math.floor((EPOCH + network.now) / 1000) * 1000 });
+    return { ETag: etag };
   };
   const wrong = (status, code) => [status, Buffer.from(`<Error><Code>${code}</Code><Message>${code}</Message></Error>`)];
   const list = (query) => {
@@ -100,7 +102,7 @@ export function objectStore(world) {
     const last = [contents.at(-1) ?? '', prefixes.at(-1) ?? ''].sort(byBytes)[1];
     return [200, Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<ListBucketResult><Name>store</Name><Prefix>${xml(prefix)}</Prefix><KeyCount>${contents.length + prefixes.length}</KeyCount>` +
       `<MaxKeys>${max}</MaxKeys><IsTruncated>${Boolean(next)}</IsTruncated>${next ? `<NextContinuationToken>${xml(last)}</NextContinuationToken>` : ''}` +
-      contents.map((k) => `<Contents><Key>${xml(k)}</Key><LastModified>${new Date(objects.get(k).at).toISOString()}</LastModified><ETag>&quot;x&quot;</ETag><Size>${objects.get(k).body.length}</Size></Contents>`).join('') +
+      contents.map((k) => `<Contents><Key>${xml(k)}</Key><LastModified>${new Date(objects.get(k).at).toISOString()}</LastModified><ETag>${xml(objects.get(k).etag)}</ETag><Size>${objects.get(k).body.length}</Size></Contents>`).join('') +
       prefixes.map((p) => `<CommonPrefixes><Prefix>${xml(p)}</Prefix></CommonPrefixes>`).join('') + '</ListBucketResult>')];
   };
   const answer = ({ method, url, head, body, by }) => {
@@ -129,6 +131,10 @@ export function objectStore(world) {
       return [200, Buffer.from('<CompleteMultipartUploadResult></CompleteMultipartUploadResult>')];
     }
     if (method === 'PUT') {
+      const ifNoneMatch = /^if-none-match:[ \t]*([^\r\n]+)/im.exec(head)?.[1].trim();
+      const ifMatch = /^if-match:[ \t]*([^\r\n]+)/im.exec(head)?.[1].trim();
+      if (ifNoneMatch !== undefined && ifNoneMatch !== '*') return wrong(400, 'InvalidRequest');
+      if ((ifNoneMatch === '*' && have) || (ifMatch !== undefined && ifMatch !== have?.etag)) return wrong(412, 'PreconditionFailed');
       const from = /^x-amz-copy-source: *\/store\/(\S+)/im.exec(head);
       if (!from) return [200, undefined, put(key, body, by)];
       const source = objects.get(decodeURIComponent(from[1]));
@@ -139,7 +145,7 @@ export function objectStore(world) {
     if (method === 'DELETE') { world.stored?.(key, null, by); objects.delete(key); return [204]; }
     if (method !== 'GET' && method !== 'HEAD') { world.problems.push(`the object store does not know ${method} ${url}`); return wrong(501, 'NotImplemented'); }
     if (!have) return wrong(404, 'NoSuchKey');
-    const range = /^range: *bytes=(\d+)-(\d+)/im.exec(head), meta = { 'Last-Modified': http(have.at) };
+    const range = /^range: *bytes=(\d+)-(\d+)/im.exec(head), meta = { 'Last-Modified': http(have.at), ETag: have.etag };
     if (!range) return [200, have.body, meta];
     const part = have.body.subarray(Number(range[1]), Number(range[2]) + 1);
     return part.length ? [206, part, { ...meta, 'Content-Range': `bytes ${range[1]}-${Number(range[1]) + part.length - 1}/${have.body.length}` }] : wrong(416, 'InvalidRange');

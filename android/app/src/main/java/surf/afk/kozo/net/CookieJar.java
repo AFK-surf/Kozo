@@ -28,6 +28,7 @@ public final class CookieJar {
     }
 
     private final Map<String, Cookie> cookies = new LinkedHashMap<>();
+    private long generation;
     private Runnable changed = () -> {};
 
     /** What runs (on the caller's thread) after the jar changed: the app saves it. */
@@ -37,9 +38,15 @@ public final class CookieJar {
 
     /** Takes one {@code Set-Cookie} header of an answer to a request for {@code requestPath}. */
     public void take(String setCookie, String requestPath, long now) {
+        take(setCookie, requestPath, now, generation());
+    }
+
+    synchronized long generation() { return generation; }
+
+    void take(String setCookie, String requestPath, long now, long sentGeneration) {
         Runnable after;
         synchronized (this) {
-            if (!takeLocked(setCookie, requestPath, now)) return;
+            if (sentGeneration != generation || !takeLocked(setCookie, requestPath, now)) return;
             after = changed;
         }
         after.run();
@@ -114,6 +121,7 @@ public final class CookieJar {
     public void clear() {
         Runnable after;
         synchronized (this) {
+            generation++;
             if (cookies.isEmpty()) return;
             cookies.clear();
             after = changed;
@@ -132,6 +140,7 @@ public final class CookieJar {
 
     /** Puts back what {@link #save()} wrote, dropping what has expired since. */
     public synchronized void load(String saved, long now) {
+        generation++;
         cookies.clear();
         if (saved == null) return;
         for (String line : saved.split("\n")) {

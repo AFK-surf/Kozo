@@ -1,0 +1,236 @@
+///| A durably staged ordinary archive remains local until its one manifest
+///| command is published. Its original and upload ID survive retries.
+import "json"
+
+struct ReplicaImport {
+  op_id : String
+  manifest : String
+  hash : String
+  size : Int64
+  mut members_rev : Int64
+  mut seq : Int
+  mut upload_id : String
+  mut blocked : String
+  mut cancelled : Bool
+  mut changed : Bool
+}
+
+fn Sync::record_import(self : Sync, ws : String, kind : String, record : StoredDoc) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  let id = kind.slice(7, kind.length())
+  if record.body == "" {
+    self.local_command(ws, LocalCmd::GetDoc(record.key))
+    return
+  }
+  let v = match json::parse(record.body) { Ok(v) => v; Err(_) => json::Json::Null }
+  let manifest = s(v, "manifest")
+  let hash = s(v, "sha256")
+  let size = v.get_i64("size").unwrap_or(-1L)
+  let members_rev = v.get_i64("members_rev").unwrap_or(-1L)
+  if s(v, "op_id") != id || !sync_id(id) || id.replace("-", "").length() != 32 ||
+  manifest == "" || !is_digest(hash) || size < 0L || members_rev < 0L {
+    self.sync_read_failed(record.key, "invalid_pending_import")
+    return
+  }
+  let upload = v.get_str("upload_id").unwrap_or(id.replace("-", ""))
+  if upload.length() != 32 || !sync_id(upload) {
+    self.sync_read_failed(record.key, "invalid_pending_import")
+    return
+  }
+  match r.imports.get(id) {
+    Some(previous) if previous.seq >= record.seq => ()
+    _ => r.imports.set(id, ReplicaImport::{
+      op_id: id, manifest, hash, size, members_rev, seq: record.seq, upload_id: upload,
+      blocked: s(v, "blocked"), cancelled: b(v, "cancelled"), changed: false,
+    })
+  }
+}
+
+fn Sync::drive_import(self : Sync, r : WorkspaceReplica) -> Bool {
+  for id in r.imports.keys() {
+    let pending = match r.imports.get(id) { Some(value) => value; None => continue }
+    if pending.blocked != "" || pending.cancelled || pending.changed { continue }
+    if r.owner_genesis_verified && pending.members_rev == 0L {
+      pending.members_rev = 1L
+      pending.changed = true
+      return true
+    }
+    if !audience_allows(pending.members_rev, r.members_rev, r.members_expanded_rev) {
+      pending.blocked = "The membership changed after this archive was imported locally."
+      pending.changed = true
+      continue
+    }
+    let original = ReplicaAsset::{ hash: pending.hash, ext: "zip", size: pending.size, upload_id: pending.upload_id, sealed: false, published: false }
+    self.begin_staged_upload(r, UploadTarget::Archive(pending.op_id), original, "zip", pending.members_rev, "")
+    return true
+  }
+  false
+}
+
+fn Sync::prepare_import(self : Sync, r : WorkspaceReplica, op_id : String) -> Unit {
+  let pending = match r.imports.get(op_id) { Some(value) => value; None => return }
+  let request = self.number()
+  r.flight = request
+  r.preparing_import = op_id
+  self.remote_send(r, ApiCmd::PrepareImport(r.server_id, pending.upload_id, request))
+}
+
+fn Sync::import_prepared(self : Sync, server : String, request : Int, status : Int, body : String) -> Unit {
+  let r = match self.local_replica(server) {
+    Some(r) if r.flight == request && r.preparing_import != "" => r
+    _ => return
+  }
+  let op_id = r.preparing_import
+  r.preparing_import = ""
+  r.flight = 0
+  if status == 0 || status == 408 || status == 429 || status >= 500 {
+    r.retry_at = self.now + pause_ms
+    return
+  }
+  let pending = match r.imports.get(op_id) { Some(value) => value; None => return }
+  let base = match r.cursor { Some(value) => value; None => return }
+  let v = match json::parse(body) { Ok(v) => v; Err(_) => json::Json::Null }
+  let reference = obj(v, "manifest").unwrap_or(json::Json::Null)
+  let upload = s(reference, "upload_id")
+  let key = s(reference, "key")
+  let digest = s(reference, "sha256")
+  if status < 200 || status >= 300 || upload != pending.upload_id || key == "" || !is_digest(digest) {
+    self.block_import(r, op_id, "The original archive is saved locally. The server could not prepare its manifest.")
+    return
+  }
+  let command = "[\"import.manifest\",\{q(upload)},\{q(key)},\{q(digest)},[\"\",0],[\{pending.members_rev},0]]"
+  let operations = digest_operations(op_id, command)
+  let batch = SyncBatch::{
+    number: r.consumed + 1L, base, operations, digest: "", object_id: "import:" + op_id, text: "", intent: 0L,
+    consumed: self.consumed_floor(r), receipt: None, outcome: "", kind: "import.manifest", op_id,
+    args: pending.manifest, result_token: "", reason: "", cancel: false,
+  }
+  r.flight = -1
+  self.host("sha256", self.scope_args(r.id) + ",\"text\":\{q(operations)}", SyncHostWait::Hash(r.id, batch))
+}
+
+fn Sync::settle_import(self : Sync, r : WorkspaceReplica, batch : SyncBatch) -> Unit {
+  if batch.kind != "import.manifest" { return }
+  let pending = match r.imports.get(batch.op_id) { Some(value) => value; None => return }
+  if batch.outcome != "committed" {
+    self.block_import(r, batch.op_id, if batch.reason == "" {
+      "The server did not publish this archive. Its original and local documents are preserved."
+    } else { batch.reason })
+    return
+  }
+  let key = self.owner + "/" + reserved_key(r.id, "import/" + batch.op_id)
+  self.dels.push(LocalDel::{ key, to: "", seq: pending.seq })
+  r.imports.remove(batch.op_id)
+}
+
+fn ReplicaImport::record(self : ReplicaImport, owner : String, ws : String, now : Int64) -> StoredDoc {
+  let key = owner + "/" + reserved_key(ws, "import/" + self.op_id)
+  let body = "{\"op_id\":\{q(self.op_id)},\"manifest\":\{q(self.manifest)},\"sha256\":\{q(self.hash)},\"size\":\{self.size}," +
+  "\"members_rev\":\{self.members_rev},\"upload_id\":\{q(self.upload_id)},\"blocked\":\{q(self.blocked)},\"cancelled\":\{self.cancelled}}"
+  StoredDoc::{ key, seq: self.seq, dirty: !self.cancelled, updated: now, head: "{\"kind\":\"import\"}", body }
+}
+
+fn Sync::block_import(self : Sync, r : WorkspaceReplica, id : String, reason : String) -> Unit {
+  ignore(self)
+  match r.imports.get(id) {
+    Some(pending) => {
+      pending.blocked = reason
+      pending.changed = true
+    }
+    None => ()
+  }
+}
+
+fn Sync::import_action_items(self : Sync, ws : String, out : Array[SyncActionItem]) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  for id in r.imports.keys() {
+    match r.imports.get(id) {
+      Some(pending) if !pending.cancelled => {
+        let reason = if pending.blocked == "" { "Archive upload pending." } else {
+          pending.blocked + " Original membership revision " + pending.members_rev.to_string() +
+          ", current " + r.members_rev.to_string() + "."
+        }
+        out.push(SyncActionItem::{
+          id: "import:" + id, ws, comparison_loaded: false,
+          actions: if pending.blocked == "" { [SyncAction::Cancel] } else { [SyncAction::Confirm, SyncAction::Cancel] },
+          path: "Imported archive", reason, local_body: "", base_body: "",
+        })
+      }
+      _ => ()
+    }
+  }
+}
+
+fn Sync::import_action(self : Sync, ws : String, id : String, choice : SyncAction) -> Bool {
+  if !id.starts_with("import:") { return false }
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return false }
+  let key = id.slice(7, id.length())
+  let pending = match r.imports.get(key) { Some(value) => value; None => return false }
+  if self.unlocked == "" || pending.cancelled { return true }
+  match r.frozen {
+    Some(batch) if batch.kind == "import.manifest" && batch.op_id == key => {
+      if choice is SyncAction::Cancel && batch.receipt is None {
+        batch.cancel = true
+        r.batch_changed = true
+        r.changed = true
+      }
+      return true
+    }
+    _ => ()
+  }
+  match choice {
+    SyncAction::Cancel => {
+      if r.flight != 0 {
+        self.out.push(SyncOut::Say("Wait for the original request to finish before canceling."))
+      } else {
+        pending.cancelled = true
+        pending.changed = true
+      }
+    }
+    SyncAction::Confirm if pending.blocked != "" => {
+      if !self.online || r.held_for_confirmation() {
+        self.out.push(SyncOut::Say("Connect and review the current workspace before confirming the import."))
+        return true
+      }
+      let upload = self.next_uuid().replace("-", "")
+      if upload.length() != 32 {
+        self.out.push(SyncOut::Say("The device is preparing local storage. Try again shortly."))
+        return true
+      }
+      pending.members_rev = r.members_rev
+      pending.upload_id = upload
+      pending.blocked = ""
+      pending.changed = true
+    }
+    _ => ()
+  }
+  true
+}
+
+fn Sync::is_imported_row(self : Sync, entry : Entry, receipt : Option[SyncBatch], at : SyncCursor) -> Bool {
+  ignore(self)
+  let expected = if entry.pending.length() > 0 && entry.pending[0].kind == "import.wait" {
+    entry.pending[0].operation_id
+  } else { entry.archive_waiting }
+  match receipt {
+    Some(batch) => expected != "" && batch.outcome == "committed" && batch.kind == "import.manifest" &&
+    batch.receipt == Some(at) && batch.op_id == expected
+    None => false
+  }
+}
+
+fn Sync::settle_imported_row(self : Sync, r : WorkspaceReplica, entry : Entry, remote : String, at : SyncCursor) -> Unit {
+  ignore(r)
+  entry.archive_waiting = ""
+  if entry.pending.length() > 0 && entry.pending[0].kind == "import.wait" { arr_remove(entry.pending, 0) }
+  for intent in entry.pending {
+    if intent.generation != entry.generation {
+      self.isolate_replica_intents(entry, at, "Publication changed the imported document's identity.")
+      entry.local_body = remote
+      return
+    }
+    intent.content_rev = entry.content_rev
+    intent.location_rev = entry.location_rev
+    intent.tree_rev = entry.tree_rev
+  }
+}

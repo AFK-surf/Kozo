@@ -901,17 +901,36 @@ fn ordered_item_range(src : String, a : Int, b : Int, width : Int) -> Option[Sta
   Some(Start::Item(width, width + i + 2, 3, number, trim_slice(src, a + i + 2, b)))
 }
 
-let video_extensions : Array[String] = [".mp4", ".m4v", ".mov", ".webm"]
-
-///| Whether a media source names a video (by its extension, any case).
-pub fn is_video_src(src : String) -> Bool {
-  let path = ascii_lower(src)
-  for ext in video_extensions {
-    if path.ends_with(ext) {
-      return true
-    }
+///| The existing playable block uses the original source's media extension.
+pub fn playable_mime(src : String) -> String {
+  let mut end = src.length()
+  let query = src.index_of("?")
+  let fragment = src.index_of("#")
+  if query >= 0 && query < end {
+    end = query
   }
-  false
+  if fragment >= 0 && fragment < end {
+    end = fragment
+  }
+  let path = ascii_lower(src.slice(0, end))
+  if path.ends_with(".mp3") {
+    "audio/mpeg"
+  } else if path.ends_with(".m4a") {
+    "audio/mp4"
+  } else if path.ends_with(".mp4") || path.ends_with(".m4v") {
+    "video/mp4"
+  } else if path.ends_with(".mov") {
+    "video/quicktime"
+  } else if path.ends_with(".webm") {
+    "video/webm"
+  } else {
+    ""
+  }
+}
+
+///| Compatibility predicate for the playable Markdown block.
+pub fn is_video_src(src : String) -> Bool {
+  playable_mime(src) != ""
 }
 
 fn is_media_range(src : String, a : Int, b : Int) -> Bool {
