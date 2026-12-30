@@ -147,17 +147,15 @@ pub fn main() -> Unit {
     match name {
       // The login screen came back with a session: who it is.
       "signed_in" => app.start()
-      // An invite link opened while running: taken now if signed in, else once signed in. Opened before any server
+      // An invite link opened while running: review on the current unlocked account. Opened before any server
       // was chosen, its server is the one (the bridge chose it): asked how to sign in there.
       "invite" => {
         let chosen = hostapi::app_said("kozo.origin")
         if app.origin == "" && chosen != "" {
           app.pending_invite.v = value
           app.connect(chosen)
-        } else if app.auth.untracked() == kozo_ui::AuthState::SignedIn {
-          app.send(kozo_core::ApiCmd::AcceptInvite(value))
         } else {
-          app.pending_invite.v = value
+          app.receive_invite(value)
         }
       }
       // An invite of another server than the one in use: its secret stays on the device, never sent here.

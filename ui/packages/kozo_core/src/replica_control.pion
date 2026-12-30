@@ -38,10 +38,43 @@ fn Sync::queue_workspace_intent(self : Sync, ws : String, kind : String, args : 
     }
     return
   }
+  if kind == "workspace.invites.accept" {
+    let e = match self.find_object(r.id, account_control_id) {
+      Some(e) => e
+      None => match self.account_control_entry(r) { Some(e) => e; None => return }
+    }
+    self.with_local_body(r, e, LocalEdit::AcceptInvite(args))
+    return
+  }
   let e = match self.account_control_entry(r) { Some(e) => e; None => return }
   let awaiting_binding = kind == "workspace.update" && r.server_id == "" && r.id.starts_with("local_")
   let input = if awaiting_binding { account_body_field(args, "after_creation", q(r.id)) } else { args }
   self.queue_intent(r, e, kind, input, confirm=confirm)
+  self.touch(e)
+}
+
+fn Sync::queue_invite_acceptance(self : Sync, r : WorkspaceReplica, e : Entry, args : String) -> Unit {
+  let kind = "workspace.invites.accept"
+  let invite = match account_pending_cmd(kind, "", args) {
+    Some(ApiCmd::AcceptInvite(invite)) => invite
+    _ => return
+  }
+  let event = ApiEvent::InviteSaved(invite)
+  for pending in e.pending {
+    if pending.kind != kind || pending.args != args { continue }
+    if e.kept() {
+      self.out.push(SyncOut::Event(event))
+    } else {
+      for pending_event in e.local_events {
+        if pending_event is ApiEvent::InviteSaved(existing) && existing == invite { return }
+      }
+      e.local_events.push(event)
+      self.touch(e, changed=false)
+    }
+    return
+  }
+  self.queue_intent(r, e, kind, args, confirm=true)
+  e.local_events.push(event)
   self.touch(e)
 }
 

@@ -62,13 +62,8 @@ pub fn main() -> Unit {
     match name {
       // The login screen came back with a session: who it is.
       "signed_in" => app.start()
-      // An invite link opened while running: taken now if signed in, else once signed in.
-      "invite" =>
-      if app.auth.untracked() == kozo_ui::AuthState::SignedIn {
-        app.send(kozo_core::ApiCmd::AcceptInvite(value))
-      } else {
-        app.pending_invite.v = value
-      }
+      // Review on the current unlocked account, or when its device book opens.
+      "invite" => app.receive_invite(value)
       _ => app.host_said(name, value~)
     }
   })

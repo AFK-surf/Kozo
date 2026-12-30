@@ -1163,6 +1163,10 @@ int main(void) {
       CHECK([core openLink:@"kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=x3"] && [[core said:@"kozo.invite"] isEqualToString:@"x3"],
             @"the same server's invite is taken");
       CHECK([core openLink:@"kozo://invite?invite=x4"] && [[core said:@"kozo.invite"] isEqualToString:@"x4"], @"one naming no server: this one's");
+      [core tell:@"kozo.invite_taken" arg:@"x3"];
+      CHECK([[core said:@"kozo.invite"] isEqualToString:@"x4"], @"an older acknowledgement leaves the new invite available");
+      [core tell:@"kozo.invite_taken" arg:@"x4"];
+      CHECK([core said:@"kozo.invite"].length == 0, @"a matching acknowledgement consumes the current invite");
       CHECK(![core openLink:@"https://example.com/page"] && ![core openLink:@"mailto:lin@example.com"], @"not Kozo's");
       [core close];
     });

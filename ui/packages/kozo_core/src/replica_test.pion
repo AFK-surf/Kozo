@@ -768,3 +768,53 @@ fn genesis_fixture_rpc(engine : Sync, expected_scope : SyncScope, rpc : SyncRpc)
   }
   panic("the expected sync request was not sent: " + rpc.segment())
 }
+
+test "sync invite carries its original link only after durable acceptance queueing and skips a saved duplicate" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.unlocked = "fixture-generation"
+  device.online = false
+  let first = ApiCmd::AcceptInvite("invite-fixture-a")
+  let second = ApiCmd::AcceptInvite("invite-fixture-b")
+  assert(device.workspace_command(first) && device.workspace_command(first) && device.workspace_command(second))
+  let control = must(device.find_object(account_space_id, account_control_id))
+  assert(control.pending.length() == 2 && control.pending[0].awaiting_confirmation && control.pending[1].awaiting_confirmation)
+
+  store.broken = true
+  apply_local_outputs(device, store)
+  assert(saved_invites(device.take_out()).length() == 0)
+  store.broken = false
+  device.offer()
+  apply_local_outputs(device, store)
+  assert(saved_invites(device.take_out()) == ["invite-fixture-a", "invite-fixture-b"])
+  assert(control.kept())
+
+  let reopened = Sync::new(replica_owner)
+  reopened.unlocked = "fixture-generation"
+  reopened.online = false
+  for event in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
+    if event is LocalEvent::Book(_, works, records, folders) {
+      let heads : Array[StoredDoc] = []
+      for record in records {
+        heads.push(if record.key == replica_owner + "/" + control.key() { StoredDoc::{ ..record, body: "" } } else { record })
+      }
+      reopened.book(works, heads, folders)
+    }
+  }
+  let cold = must(reopened.find_object(account_space_id, account_control_id))
+  assert(!cold.body_present)
+  assert(reopened.workspace_command(first))
+  apply_local_outputs(reopened, store)
+  assert(saved_invites(reopened.take_out()) == ["invite-fixture-a"])
+  let loaded = must(reopened.find_object(account_space_id, account_control_id))
+  assert(loaded.pending.length() == 2 && loaded.seq == control.seq)
+}
+
+fn saved_invites(events : Array[SyncOut]) -> Array[String] {
+  let invites : Array[String] = []
+  for event in events {
+    if event is SyncOut::Event(ApiEvent::InviteSaved(invite)) { invites.push(invite) }
+  }
+  invites
+}

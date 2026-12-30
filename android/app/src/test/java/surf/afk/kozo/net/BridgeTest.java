@@ -522,6 +522,23 @@ public final class BridgeTest {
             check(ServerUrl.invite("https://kozo.example.com/") == null, "no invite");
         });
 
+        test("core: taking an earlier invite cannot clear a newer invite", () -> {
+            KozoCore core = new KozoCore(new FakePlatform(), "", "", "");
+            try {
+                core.invited("invite-a");
+                core.invited("invite-b");
+                core.tell("kozo.invite_taken", "invite-a");
+                check(core.said("kozo.invite").equals("invite-b"), "new invite remains available");
+                core.tell("kozo.invite_taken", "invite-b");
+                check(core.said("kozo.invite").isEmpty(), "matching invite is consumed");
+                core.invited("invite-c");
+                core.tell("kozo.invite_taken", "");
+                check(core.said("kozo.invite").isEmpty(), "legacy acknowledgement still consumes");
+            } finally {
+                core.close();
+            }
+        });
+
         test("Sse: names, multi-line data, comments, a blank line ends a message", () -> {
             Sse s = new Sse();
             check(s.line(": keep-alive") == null && s.line("") == null, "comment");

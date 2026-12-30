@@ -102,6 +102,28 @@ const doc = (key, words, more = {}) => ({ key, seq: 0, dirty: true, updated: 1, 
 const lin = 'https%3A%2F%2Fkozo.example/usr_1';
 const mira = 'https%3A%2F%2Fkozo.example/usr_10';
 
+// --- An invitation is removed only from the URL carrying that invitation. ---
+{
+  const initial = 'fixture-first';
+  const replacement = 'fixture-second';
+  const p = pageOf({ search: '?invite=' + initial });
+  check('first invitation was handed to the application', p.said('kozo.invite') === initial);
+  const later = new URL('/w/ws_2/note.md?invite=' + replacement + '&from=notes#part', p.location.origin);
+  Object.assign(p.location, { href: later.href, pathname: later.pathname, search: later.search, hash: later.hash });
+  p.tell('kozo.invite_taken', initial);
+  check('late reception leaves the newer invitation and URL untouched', p.location.href === later.href && p.replaced.length === 0);
+  p.tell('kozo.invite_taken', replacement);
+  check('matching reception removes just the current invitation',
+    p.location.href === new URL('/w/ws_2/note.md?from=notes#part', later).href && p.replaced.length === 1);
+  p.tell('kozo.invite_taken', replacement);
+  check('replayed invitation reception is harmless', p.replaced.length === 1);
+
+  const legacy = pageOf({ pathname: '/w/ws_2', search: '?from=notes&invite=' + initial, hash: '#part' });
+  legacy.tell('kozo.invite_taken');
+  check('legacy bare invitation reception still clears the parameter',
+    legacy.location.search === '?from=notes' && legacy.location.hash === '#part');
+}
+
 // --- clean path-based route ---
 {
   const p = pageOf({ pathname: '/w/ws_1/notes/paper%20and%20ink.md', search: '?invite=abc' });

@@ -132,11 +132,12 @@
   // It stays in the address until it is used (a sign-in on the way brings it back by return_to).
   const params = new URLSearchParams(location.search);
   const invite = params.get('invite') || '';
-  const inviteTaken = () => {
-    if (!params.has('invite')) return;
-    params.delete('invite');
-    const rest = params.toString();
-    history.replaceState(null, '', location.pathname + (rest ? `?${rest}` : '') + location.hash);
+  const inviteTaken = (expected) => {
+    const current = new URL(location.href);
+    const pending = current.searchParams.get('invite');
+    if (pending === null || (expected && pending !== expected)) return;
+    current.searchParams.delete('invite');
+    history.replaceState(history.state, '', current);
   };
   // Clean path-based URL for the open workspace and focused document: `/w/<workspace>/<doc-path>`.
   const safeDecode = (s) => { try { return decodeURIComponent(s); } catch (_) { return s; } };
@@ -988,7 +989,7 @@
       if (name === 'kozo.pick_import') return pickImport(arg);
       if (name === 'kozo.pick_context') { pickContext = arg.startsWith('{') ? JSON.parse(arg) : null; return; }
       if (name === 'kozo.sign_in') return signIn(arg);
-      if (name === 'kozo.invite_taken') return inviteTaken();
+      if (name === 'kozo.invite_taken') return inviteTaken(arg);
       if (name === 'kozo.route') return setRoute(arg);
       if (name === 'kozo.unsaved') { unsaved = arg === '1'; return; }
       if (name === 'kozo.font') { fontFaces = new Set(String(arg).split(',').map(Number)); return; }

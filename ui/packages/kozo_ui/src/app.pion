@@ -1,6 +1,7 @@
 // The app's state and what changes it. Everything the server does goes through `worker` as a typed `ApiCmd`; its
 // answers come back as `ApiEvent`s on the render thread (ui::Worker::bind), never blocking it.
 
+import "hostapi"
 import "kozo_core"
 import "signals"
 import "ui"
@@ -2539,18 +2540,29 @@ fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
   }
 }
 
+pub fn App::receive_invite(self : App, secret : String) -> Unit {
+  if secret != "" {
+    self.pending_invite.v = secret
+    self.review_pending_invite()
+  }
+}
+
+fn App::review_pending_invite(self : App) -> Unit {
+  let invite = self.pending_invite.v
+  if invite == "" || self.auth.untracked() != AuthState::SignedIn ||
+  !self.sync.v.ready || self.sync.v.generation() == "" { return }
+  self.request_account_change(kozo_core::ApiCmd::AcceptInvite(invite), review=true)
+}
+
 ///| What the device has of the person is known: their workspaces, from the server or as last known.
 fn App::book_open(self : App) -> Unit {
   if self.offline.untracked() {
     self.enter_workspaces()
+    self.review_pending_invite()
     return
   }
   self.sync.v.back()
-  let invite = self.pending_invite.v
-  if invite != "" {
-    self.pending_invite.v = ""
-    self.send(kozo_core::ApiCmd::AcceptInvite(invite))
-  }
+  self.review_pending_invite()
   self.send(kozo_core::ApiCmd::ListWorkspaces)
   // Words kept from a session that ended (`forget`): their workspace followed again and they are written.
   let ws = self.workspace.get()
@@ -3485,8 +3497,12 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     }
     kozo_core::ApiEvent::WorkspaceMode(_, _) | kozo_core::ApiEvent::WorkspaceSyncReply(_, _, _, _, _) | kozo_core::ApiEvent::SyncWorkspaceCreated(_, _, _) | kozo_core::ApiEvent::MediaStageReply(_, _, _, _) | kozo_core::ApiEvent::AccountReply(_, _, _) => ()
     kozo_core::ApiEvent::Workspaces(list) => {
+      let reviewing_account = self.workspace.untracked() == "" && self.sheet.untracked() == SheetKind::NeedsAttention
       self.workspaces.set(list)
       self.enter_workspaces()
+      if reviewing_account && self.sheet.untracked() == SheetKind::NoSheet {
+        self.open_sheet(SheetKind::NeedsAttention)
+      }
       self.keep_session()
     }
     kozo_core::ApiEvent::WorkspaceCreated(w) | kozo_core::ApiEvent::Joined(w) => {
@@ -3525,6 +3541,10 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       }
     }
     kozo_core::ApiEvent::Invites(ws, list) => if ws == self.workspace.get() && list != self.invites.get() { self.invites.set(list) }
+    kozo_core::ApiEvent::InviteSaved(invite) => {
+      if self.pending_invite.v == invite { self.pending_invite.v = "" }
+      hostapi::app_tell("kozo.invite_taken", invite)
+    }
     kozo_core::ApiEvent::InviteCreated(_, secret) => {
       // As a token's: the pending list is asked for again as the members sheet comes back.
       self.invite_link.set(self.invite_url(secret))

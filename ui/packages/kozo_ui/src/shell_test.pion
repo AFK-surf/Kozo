@@ -146,6 +146,26 @@ test "signing in opens the writing app; signing out goes back to the sign-in pag
   t.dispose()
 }
 
+test "invite review remains open when the first workspace arrives" {
+  let (t, app) = tester(390.0, 844.0)
+  let spaces = app.workspaces.untracked()
+  debug_assert(spaces.length() > 0, "the account has a workspace to arrive in the later list")
+  app.workspaces.set([])
+  app.clear_desk()
+  app.receive_invite("isolated-invite-for-review")
+  t.frames(20)
+  debug_assert(app.workspace.untracked() == "" && app.sheet.untracked() == SheetKind::NeedsAttention, "an empty list has the same account review")
+  let before = app.attention_items("")
+  debug_assert(before.length() == 1 && before[0].actions.contains(kozo_core::SyncAction::Confirm), "awaiting confirmation without joining")
+  app.on_event(kozo_core::ApiEvent::Workspaces(spaces))
+  t.frames(20)
+  debug_assert(app.workspace.untracked() != "" && app.sheet.untracked() == SheetKind::NeedsAttention, "the review survives its first workspace selection")
+  let after = app.attention_items(app.workspace.untracked())
+  debug_assert(after.length() == 1 && after[0].id == before[0].id, "still the original waiting invite")
+  lg::assert_apple_ui(t, label="kozo_invite_review_after_workspace_list", allow_large_overlay=true)
+  t.dispose()
+}
+
 test "a token is issued once, listed by its prefix, and revoked" {
   let (t, app) = tester(1440.0, 900.0)
   app.open_sheet(SheetKind::Tokens)

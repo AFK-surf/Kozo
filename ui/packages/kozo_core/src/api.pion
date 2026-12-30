@@ -378,6 +378,8 @@ pub enum ApiEvent {
   InviteCreated(Invite, String)
   ///| Workspace, invite id.
   InviteRevoked(String, String)
+  ///| The original link, sent only to the local UI after the queued acceptance is durable.
+  InviteSaved(String)
   ///| The workspace joined.
   Joined(Workspace)
   ///| Workspace, docs.

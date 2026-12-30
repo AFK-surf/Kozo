@@ -183,6 +183,7 @@ fn Sync::make_local_folder(self : Sync, r : WorkspaceReplica, path : String, id 
 }
 
 enum LocalEdit {
+  AcceptInvite(String)
   Move(String, Int)
   Delete(Bool)
   Restore
@@ -256,6 +257,7 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
     LocalEdit::Share => same_audience && change.content_rev == e.content_rev && !e.trashed
     LocalEdit::Revoke(_) => change.share_rev == e.share_rev
     LocalEdit::Purge(tree_rev) => tree_rev == e.tree_rev && e.trashed
+    LocalEdit::AcceptInvite(_) => r.id == account_space_id && e.object_id == account_control_id
   }
   if !current {
     self.out.push(SyncOut::Say("The selected target changed. Review its current version."))
@@ -264,6 +266,10 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
   let from = e.path
   let folder = if change.parent == "" { Some("") } else { self.target_path(r.id, change.parent, change.parent_generation) }
   match change.edit {
+    LocalEdit::AcceptInvite(args) => {
+      self.queue_invite_acceptance(r, e, args)
+      return
+    }
     LocalEdit::Move(requested, id) => {
       let to = match folder {
         Some(path) => in_folder(path, base_of(requested))

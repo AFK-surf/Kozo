@@ -249,7 +249,11 @@ public final class KozoCore {
             case "kozo.sign_in": signIn(arg); break;
             case "kozo.server": useServer(arg); break;
             case "kozo.token": useToken(arg); break;
-            case "kozo.invite_taken": invite = ""; break;
+            case "kozo.invite_taken":
+                synchronized (lock) {
+                    if (arg == null || arg.isEmpty() || arg.equals(invite)) invite = "";
+                }
+                break;
             default: break;
         }
     }
@@ -544,7 +548,9 @@ public final class KozoCore {
 
     /** An invite link the app was opened with ({@link ServerUrl#invite}). */
     public void invited(String secret) {
-        invite = secret;
+        synchronized (lock) {
+            invite = secret;
+        }
         answer(Json.object("host", "invite", "value", secret));
     }
 

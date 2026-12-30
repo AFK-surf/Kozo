@@ -237,7 +237,7 @@ static const NSUInteger kMediaPiece = 256u << 10;
     [self useToken:arg];
   } else if ([name isEqualToString:@"kozo.invite_taken"]) {
     @synchronized(_lock) {
-      _invite = @"";
+      if (!arg.length || [arg isEqualToString:_invite]) _invite = @"";
     }
   } else if ([name isEqualToString:@"kozo.link"]) {
     [self openLink:arg];
