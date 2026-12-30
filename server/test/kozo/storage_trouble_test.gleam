@@ -301,11 +301,38 @@ pub fn a_share_half_changed_is_mended_test() {
   let assert Ok(_) = control.remove(c, model.share_path(made.token))
   assert share.revoke(shares, "ws1", made.token) == Ok(Nil)
   assert share.of_workspace(shares, "ws1") == Ok([])
-  // And one that is listed without its link gets it when shared again.
+  // Shared again, one that is listed without its link gives way to a new one.
   let assert Ok(made) = share.create(shares, ws, "ws1", "plan.md", "u")
   let assert Ok(_) = control.remove(c, model.share_path(made.token))
-  assert share.create(shares, ws, "ws1", "plan.md", "u") == Ok(made)
-  assert shares.get(made.token) == Ok(made)
+  let assert Ok(new) = share.create(shares, ws, "ws1", "plan.md", "u")
+  assert new.token != made.token
+  assert shares.get(made.token) == Error(share.NotFound)
+  assert share.of_workspace(shares, "ws1") == Ok([new])
+}
+
+/// Another replica wrote the list as it was before the revocation: nothing
+/// that is done with the document later makes the old link work again.
+pub fn a_revoked_share_back_in_the_list_stays_revoked_test() {
+  let #(_, storage) = mem_storage.new()
+  let c = control.new(storage)
+  let shares = share_store.shares(c)
+  let #(files, ws) = docs(fn(_) { False })
+  mem_storage.plant(files, "plan.md", "# Plan\n")
+  mem_storage.plant(files, "other.md", "# Other\n")
+  let assert Ok(old) = share.create(shares, ws, "ws1", "plan.md", "u")
+  let assert Ok(kept) = share.create(shares, ws, "ws1", "other.md", "u")
+  let list = model.workspace_shares_path("ws1")
+  let assert Ok(before) = storage.read_all(list)
+  assert share.revoke(shares, "ws1", old.token) == Ok(Nil)
+  let assert Ok(_) = storage.write_atomic(list, before)
+  assert share.follow_moves(shares, "ws1")([
+      #("plan.md", "a/plan.md"),
+      #("other.md", "a/other.md"),
+    ])
+    == Ok(Nil)
+  assert shares.get(old.token) == Error(share.NotFound)
+  assert share.of_workspace(shares, "ws1")
+    == Ok([model.Share(..kept, path: "a/other.md")])
 }
 
 pub fn a_move_never_brings_a_revoked_share_back_test() {

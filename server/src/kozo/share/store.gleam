@@ -75,17 +75,34 @@ fn write_token(c: Control, share: Share) -> Result(Nil, ShareError) {
   |> result.map_error(failed)
 }
 
+/// Those of the listed shares whose links work.  A share is over when its own
+/// entity is gone, whatever the list says: a revocation that stopped halfway,
+/// or another replica that wrote the list at the same time, leaves it there.
+/// To write its entity again would bring a revoked link back.
+fn living(c: Control, listed: List(Share)) -> Result(List(Share), ShareError) {
+  list.try_fold(listed, [], fn(live, s) {
+    case get(c, s.token) {
+      Ok(_) -> Ok([s, ..live])
+      Error(NotFound) -> Ok(live)
+      Error(e) -> Error(e)
+    }
+  })
+  |> result.map(list.reverse)
+}
+
 pub fn shares(c: Control) -> Shares {
   Shares(
     // Listed first: a crash in between leaves a listed share that answers
     // 404 and can be revoked, never a live link that nobody can see.
     add: fn(new) {
       use all <- change(c, new.workspace_id)
-      case list.find(all, fn(s) { s.path == new.path }) {
-        // Its own entity again: the change before may have stopped halfway.
-        Ok(existing) -> write_token(c, existing) |> result.replace(existing)
-        Error(_) -> {
-          use _ <- result.try(write_list(c, new.workspace_id, [new, ..all]))
+      let #(same, others) = list.partition(all, fn(s) { s.path == new.path })
+      use live <- result.try(living(c, same))
+      case live {
+        // Its entity at the listed path again: a move may have stopped halfway.
+        [existing, ..] -> write_token(c, existing) |> result.replace(existing)
+        [] -> {
+          use _ <- result.try(write_list(c, new.workspace_id, [new, ..others]))
           write_token(c, new) |> result.replace(new)
         }
       }
@@ -121,22 +138,18 @@ pub fn shares(c: Control) -> Shares {
     follow: fn(workspace_id, moves) {
       let to = dict.from_list(moves)
       use all <- change(c, workspace_id)
-      let moved =
-        list.map(all, fn(s) {
-          case dict.get(to, s.path) {
-            Ok(dest) -> Share(..s, path: dest)
-            Error(_) -> s
-          }
-        })
-      case moved == all {
-        True -> Ok(Nil)
-        False -> {
-          use _ <- result.try(
-            list.zip(all, moved)
-            |> list.filter(fn(pair) { pair.0 != pair.1 })
-            |> list.try_each(fn(pair) { write_token(c, pair.1) }),
-          )
-          write_list(c, workspace_id, moved)
+      let #(going, staying) =
+        list.partition(all, fn(s) { dict.has_key(to, s.path) })
+      case going {
+        [] -> Ok(Nil)
+        _ -> {
+          use live <- result.try(living(c, going))
+          let moved =
+            list.map(live, fn(s) {
+              Share(..s, path: dict.get(to, s.path) |> result.unwrap(s.path))
+            })
+          use _ <- result.try(list.try_each(moved, write_token(c, _)))
+          write_list(c, workspace_id, list.append(moved, staying))
         }
       }
     },
