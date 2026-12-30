@@ -20,6 +20,7 @@ import kozo/doc/service
 import kozo/http/router
 import kozo/index/index
 import kozo/index/reconcile
+import kozo/index/redis
 import kozo/media/asset
 import kozo/mem_storage.{type Tree}
 import kozo/redis_mock
@@ -399,6 +400,7 @@ pub fn the_index_waits_for_a_storage_in_trouble_test() {
   let assert Ok([#(ws, _)]) = workspace.list_mine(support.ctx(services, lin))
   let #(services, mock) = support.with_index(services, "plain")
   let assert Some(idx) = services.index
+  connected(idx.client, 300)
   mem_storage.plant(tree, "workspaces/" <> ws.id <> "/plan.md", "# Title\n")
   let files =
     service.workspace(
@@ -417,4 +419,16 @@ pub fn the_index_waits_for_a_storage_in_trouble_test() {
   // Nor is the workspace taken for one that is gone.
   reconcile.sweep(idx, fn(_) { Error(Nil) })
   assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "plan.md"))
+}
+
+/// The client connects beside its caller.
+fn connected(client: redis.Client, tries: Int) -> Nil {
+  case redis.command(client, ["GET", "kozo:none"]) {
+    Ok(_) -> Nil
+    Error(_) if tries > 0 -> {
+      process.sleep(20)
+      connected(client, tries - 1)
+    }
+    Error(why) -> panic as why
+  }
 }
