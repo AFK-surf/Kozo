@@ -1505,10 +1505,12 @@ fn trash_file(ws: Workspace, at: String) -> Result(Trashed, DocError) {
   let base = utc_stamp(ws.now_ms()) <> "-" <> path.stem(at)
   use name <- result.try(free_trash_name(ws, base, 1))
   use _ <- result.try(io(ws.storage.mkdir_p(path.trash)))
-  use _ <- result.try(io(ws.storage.write_atomic(trash_path(name), bytes)))
+  // Where it was first: cut off in between, no file is in the trash that
+  // nobody knows where to put back.
   use _ <- result.try(
     io(ws.storage.write_atomic(origin_path(name), <<at:utf8>>)),
   )
+  use _ <- result.try(io(ws.storage.write_atomic(trash_path(name), bytes)))
   use _ <- result.map(io(ws.storage.delete(at)))
   ws.index.drop([at])
   Trashed(name, Some(at), bit_array.byte_size(bytes), ws.now_ms())
