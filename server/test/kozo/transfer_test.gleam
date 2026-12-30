@@ -21,7 +21,7 @@ fn world() -> #(Tree, Workspace) {
       "transfer-" <> int.to_string(unique()),
       storage,
       fn(_) { Nil },
-      fn(_) { Nil },
+      fn(_) { Ok(Nil) },
     ),
   )
 }

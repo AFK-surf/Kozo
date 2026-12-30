@@ -185,7 +185,7 @@ fn streaming(
   }
   case allowed {
     Ok(storage) ->
-      next(service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Nil }))
+      next(service.workspace(ws_id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) }))
     Error(Refusal(status:, code:, message:, headers:)) ->
       list.fold(
         headers,
@@ -208,13 +208,19 @@ fn shared(req: In, services: Services, found: share.Route) -> Reply {
     fn(ws_id) {
       // A deleted workspace keeps its files but shares nothing.
       use _ <- result.map(
-        access.read(services.control, ws_id) |> result.replace_error(Nil),
+        access.read(services.control, ws_id)
+        |> result.map_error(fn(e) {
+          case e {
+            auth_problem.Missing(_) -> share.NotFound
+            other -> share.Store(string.inspect(other))
+          }
+        }),
       )
       service.workspace(
         ws_id,
         context.workspace_storage(services.storage, ws_id),
         fn(_) { Nil },
-        fn(_) { Nil },
+        fn(_) { Ok(Nil) },
       )
     },
     // The share page uses the same self-hosted fonts as the app.
@@ -367,15 +373,14 @@ fn identify(
               token_scopes: token.scopes,
             ),
           )
-        Error(_) ->
+        Error(auth_problem.Unauthenticated(message)) ->
           Error(
-            Refusal(
-              401,
-              "unauthenticated",
-              "unknown, expired or revoked token",
-              [#("www-authenticate", "Bearer")],
-            ),
+            Refusal(401, "unauthenticated", message, [
+              #("www-authenticate", "Bearer"),
+            ]),
           )
+        // The storage could not say: the token may well be good.
+        Error(e) -> Error(refusal(e))
       }
     AccessCookie(token) ->
       case
@@ -398,7 +403,8 @@ fn identify(
                       token_scopes: context.all_scopes,
                     ),
                   )
-                Error(_) -> Ok(anonymous)
+                Error(auth_problem.Missing(_)) -> Ok(anonymous)
+                Error(e) -> Error(refusal(e))
               }
           }
       }
@@ -678,12 +684,23 @@ fn logout(req: In, services: Services) -> Reply {
     Ok(secret) -> session.sign_out(services.control, secret)
     Error(_) -> Ok(None)
   }
-  case user {
-    Ok(Some(user_id)) ->
-      control.audit(services.control, tokens.event("auth.logout", user_id, []))
-    _ -> Nil
+  let done = fn() {
+    respond(200, json.object([#("ok", json.bool(True))])) |> clear_pair
   }
-  respond(200, json.object([#("ok", json.bool(True))])) |> clear_pair
+  case user {
+    Ok(Some(user_id)) -> {
+      control.audit(services.control, tokens.event("auth.logout", user_id, []))
+      done()
+    }
+    Ok(None) -> done()
+    // Still signed in, and told so: with its cookies the browser can ask
+    // again.
+    Error(e) -> {
+      let #(status, code, message) =
+        ops.failure_status(ops.from_problem(auth_problem.storage_problem(e)))
+      problem(status, code, message)
+    }
+  }
 }
 
 // ---------------------------------------------------------------- operations

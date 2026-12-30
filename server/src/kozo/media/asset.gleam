@@ -396,7 +396,21 @@ pub fn serve(
           ])
       }
     }
+    True, Error(e) -> failure(missing(e))
     _, _ -> not_found()
+  }
+}
+
+/// Why there is no file to send: it is not there, or the storage failed.
+pub fn failure(error: MediaError) -> Reply {
+  case error {
+    Storage(_) ->
+      Reply(
+        502,
+        [#("content-type", "text/plain; charset=utf-8")],
+        Bytes(<<"storage unavailable":utf8>>),
+      )
+    _ -> not_found()
   }
 }
 
@@ -407,13 +421,7 @@ fn body(
 ) -> Reply {
   case read {
     Ok(bytes) -> Reply(status, headers, Bytes(bytes))
-    Error(port.NotFound) -> not_found()
-    Error(_) ->
-      Reply(
-        502,
-        [#("content-type", "text/plain; charset=utf-8")],
-        Bytes(<<"storage unavailable":utf8>>),
-      )
+    Error(e) -> failure(missing(e))
   }
 }
 

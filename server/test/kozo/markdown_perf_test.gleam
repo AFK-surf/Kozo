@@ -144,7 +144,7 @@ pub fn parse_is_linear_in_work_and_memory_test() {
 /// Chinese, and Chinese paragraphs.
 pub fn writing_a_long_document_stays_small_test() {
   let assert Ok(storage) = local_fs.open(support.tmp_dir())
-  let ws = service.workspace("perf", storage, fn(_) { Nil }, fn(_) { Nil })
+  let ws = service.workspace("perf", storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
   use #(name, source) <- list.each([
     #("one line", repeat_to("word ", 1024 * kib)),
     #("一行中文", repeat_to("中文的字", 1024 * kib)),

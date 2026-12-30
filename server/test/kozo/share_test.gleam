@@ -62,7 +62,7 @@ fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
         fn(id) {
           case id {
             "ws1" -> Ok(w.ws)
-            _ -> Error(Nil)
+            _ -> Error(share.NotFound)
           }
         },
         site,
@@ -116,8 +116,8 @@ pub fn a_share_is_a_token_for_a_path_test() {
   assert share.create(w.shares, w.ws, "ws1", "Notes/Paper.md", "u2") == Ok(made)
   let assert Error(share.Doc(service.NotFound)) =
     share.create(w.shares, w.ws, "ws1", "Notes/Nope.md", "u1")
-  assert share.of_workspace(w.shares, "ws1") == [made]
-  assert share.of_workspace(w.shares, "ws2") == []
+  assert share.of_workspace(w.shares, "ws1") == Ok([made])
+  assert share.of_workspace(w.shares, "ws2") == Ok([])
   // Sharing wrote nothing into the document.
   assert w.ws.storage.read_all("Notes/Paper.md") == Ok(<<"# Paper\n":utf8>>)
 

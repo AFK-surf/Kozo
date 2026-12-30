@@ -150,27 +150,28 @@ pub fn within(path: String, folder: String) -> Bool {
 /// `<folder>/<slug>.md`, or with `-2`, `-3`, ... while `taken` says the path
 /// (compared without regard to case, as macOS does) is in use.
 pub fn unique(
-  taken: fn(String) -> Bool,
+  taken: fn(String) -> Result(Bool, e),
   folder: String,
   slug: String,
-) -> String {
+) -> Result(String, e) {
   unique_from(taken, folder, slug, 1)
 }
 
 fn unique_from(
-  taken: fn(String) -> Bool,
+  taken: fn(String) -> Result(Bool, e),
   folder: String,
   slug: String,
   n: Int,
-) -> String {
+) -> Result(String, e) {
   let name = case n {
     1 -> slug
     _ -> slug <> "-" <> int.to_string(n)
   }
   let path = join(folder, name <> ".md")
-  case taken(path) {
+  use is_taken <- result.try(taken(path))
+  case is_taken {
     True -> unique_from(taken, folder, slug, n + 1)
-    False -> path
+    False -> Ok(path)
   }
 }
 

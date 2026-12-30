@@ -7,7 +7,6 @@
 
 import gleam/bit_array
 import gleam/crypto
-import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -18,14 +17,19 @@ import kozo/media/asset.{type Reply, Bytes, Reply}
 import kozo/share/html
 import kozo/store/model.{type Share, Share}
 
-/// The record store, as the control plane provides it.
+/// The record store, as the control plane provides it.  Every change of a
+/// workspace's shares sees the one before it (within one instance).
 pub type Shares {
   Shares(
-    put: fn(Share) -> Result(Nil, String),
-    get: fn(String) -> Result(Share, Nil),
-    delete: fn(String) -> Result(Nil, String),
+    /// Keep a new share, unless its path has one: then that one.
+    add: fn(Share) -> Result(Share, ShareError),
+    get: fn(String) -> Result(Share, ShareError),
+    /// `#(workspace_id, token)`: `NotFound` when it is not that workspace's.
+    remove: fn(String, String) -> Result(Nil, ShareError),
+    /// The workspace's shares of each `from` now point at its `to`.
+    follow: fn(String, List(#(String, String))) -> Result(Nil, ShareError),
     /// Every share of a workspace.
-    of_workspace: fn(String) -> List(Share),
+    of_workspace: fn(String) -> Result(List(Share), ShareError),
   )
 }
 
@@ -51,25 +55,19 @@ pub fn create(
   actor: String,
 ) -> Result(Share, ShareError) {
   use doc <- result.try(service.get(ws, path) |> result.map_error(Doc))
-  case
-    list.find(shares.of_workspace(workspace_id), fn(s) { s.path == doc.path })
-  {
-    Ok(existing) -> Ok(existing)
-    Error(_) -> {
-      let share =
-        Share(
-          token: new_token(),
-          workspace_id:,
-          path: doc.path,
-          created_by: actor,
-          created_at: ws.now_ms(),
-        )
-      shares.put(share) |> result.map_error(Store) |> result.replace(share)
-    }
-  }
+  shares.add(Share(
+    token: new_token(),
+    workspace_id:,
+    path: doc.path,
+    created_by: actor,
+    created_at: ws.now_ms(),
+  ))
 }
 
-pub fn of_workspace(shares: Shares, workspace_id: String) -> List(Share) {
+pub fn of_workspace(
+  shares: Shares,
+  workspace_id: String,
+) -> Result(List(Share), ShareError) {
   shares.of_workspace(workspace_id)
 }
 
@@ -79,33 +77,21 @@ pub fn revoke(
   workspace_id: String,
   token: String,
 ) -> Result(Nil, ShareError) {
-  case shares.get(token) {
-    Ok(share) if share.workspace_id == workspace_id ->
-      shares.delete(token) |> result.map_error(Store)
-    _ -> Error(NotFound)
-  }
+  shares.remove(workspace_id, token)
 }
 
-/// The `moved` callback of a workspace: shares of each `from` now point at
-/// its `to`, so a link survives a rename (or its folder's move).  The
-/// workspace's shares are read once, however many documents moved.
+/// The `moved` callback of a workspace: a link survives a rename (or its
+/// folder's move).  The workspace's shares are read once, however many
+/// documents moved.
 pub fn follow_moves(
   shares: Shares,
   workspace_id: String,
-) -> fn(List(#(String, String))) -> Nil {
+) -> fn(List(#(String, String))) -> Result(Nil, String) {
   fn(moves) {
     case moves {
-      [] -> Nil
-      _ -> {
-        let to = dict.from_list(moves)
-        shares.of_workspace(workspace_id)
-        |> list.each(fn(s) {
-          case dict.get(to, s.path) {
-            Ok(dest) -> shares.put(Share(..s, path: dest))
-            Error(_) -> Ok(Nil)
-          }
-        })
-      }
+      [] -> Ok(Nil)
+      _ ->
+        shares.follow(workspace_id, moves) |> result.map_error(string.inspect)
     }
   }
 }
@@ -169,10 +155,11 @@ const private_headers = [
 
 /// Answer a public request.  `open` gives the workspace of a share.  An
 /// unknown token, a revoked share, a missing document and an asset the
-/// document does not use are all the same `404`.
+/// document does not use are all the same `404`; a storage that does not
+/// answer is a `503`, as the link may well be good.
 pub fn respond(
   shares: Shares,
-  open: fn(String) -> Result(Workspace, Nil),
+  open: fn(String) -> Result(Workspace, ShareError),
   site: Site,
   route: Route,
   range range: Option(String),
@@ -181,12 +168,11 @@ pub fn respond(
   let found = {
     use share <- result.try(shares.get(route.token))
     use ws <- result.try(open(share.workspace_id))
-    use doc <- result.map(
-      service.get(ws, share.path) |> result.replace_error(Nil),
-    )
+    use doc <- result.map(service.get(ws, share.path) |> result.map_error(Doc))
     #(ws, doc)
   }
   case found, route {
+    Error(Store(_)), _ | Error(Doc(service.Storage(_))), _ -> unavailable()
     Error(_), _ -> not_found()
     Ok(#(ws, doc)), Asset(token: _, name:) -> {
       let hash = case string.split_once(name, ".") {
@@ -278,6 +264,18 @@ fn conditional(
       )
     }
   }
+}
+
+fn unavailable() -> Reply {
+  Reply(
+    503,
+    [
+      #("content-type", "text/plain; charset=utf-8"),
+      #("cache-control", "no-store"),
+      #("retry-after", "5"),
+    ],
+    Bytes(<<"the storage is not available, try again":utf8>>),
+  )
 }
 
 fn not_found() -> Reply {

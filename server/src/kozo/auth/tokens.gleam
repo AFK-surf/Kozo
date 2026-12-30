@@ -25,19 +25,21 @@ pub type Issued {
 pub fn authenticate(
   ctx: AuthContext,
   secret: String,
-) -> Result(#(User, Token), Nil) {
+) -> Result(#(User, Token), Problem) {
+  let unknown = problem.Unauthenticated("unknown, expired or revoked token")
   let hash = id.sha256_hex(secret)
   use found <- result.try(
     control.read(ctx.store, model.token_path(hash), model.token_decoder())
-    |> result.replace_error(Nil),
+    |> result.map_error(problem.storage_problem),
   )
   case found {
     Some(t) if !t.revoked ->
       case t.expires_at == 0 || t.expires_at > id.now_ms() {
-        True -> users.get(ctx.store, t.user_id) |> result.map(fn(u) { #(u, t) })
-        False -> Error(Nil)
+        True ->
+          users.current(ctx.store, t.user_id) |> result.map(fn(u) { #(u, t) })
+        False -> Error(unknown)
       }
-    _ -> Error(Nil)
+    _ -> Error(unknown)
   }
 }
 
@@ -121,29 +123,22 @@ pub fn create(
 /// `token.list`: the caller's tokens, newest first, without secrets.
 pub fn list_mine(ctx: AuthContext) -> Result(List(Token), Problem) {
   use user <- result.try(context.require_user(ctx))
-  use user <- result.map(
-    users.get(ctx.store, user.id)
-    |> result.replace_error(problem.Unauthenticated("no such user")),
-  )
-  user.token_hashes
-  |> list.filter_map(fn(hash) {
-    case
+  use user <- result.try(users.current(ctx.store, user.id))
+  use found <- result.map(
+    list.try_map(user.token_hashes, fn(hash) {
       control.read(ctx.store, model.token_path(hash), model.token_decoder())
-    {
-      Ok(Some(t)) if !t.revoked -> Ok(t)
-      _ -> Error(Nil)
-    }
-  })
+      |> result.map_error(problem.storage_problem)
+    }),
+  )
+  option.values(found)
+  |> list.filter(fn(t) { !t.revoked })
   |> list.sort(fn(a, b) { int.compare(b.created_at, a.created_at) })
 }
 
 /// `token.revoke`: revoke one of the caller's own tokens at once.
 pub fn revoke(ctx: AuthContext, token_id: String) -> Result(Nil, Problem) {
   use user <- result.try(context.require_user(ctx))
-  use user <- result.try(
-    users.get(ctx.store, user.id)
-    |> result.replace_error(problem.Unauthenticated("no such user")),
-  )
+  use user <- result.try(users.current(ctx.store, user.id))
   use hash <- result.try(
     list.find(user.token_hashes, fn(h) { model.token_id(h) == token_id })
     |> result.replace_error(Missing("no such token")),
