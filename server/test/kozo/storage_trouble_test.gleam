@@ -29,6 +29,7 @@ import kozo/share/store as share_store
 import kozo/sim as simulate
 import kozo/storage/port.{type Storage, IoError}
 import kozo/store/control
+import kozo/store/id
 import kozo/store/model
 import kozo/support
 import kozo/workspace/workspace
@@ -171,6 +172,19 @@ pub fn a_trashed_document_goes_back_to_its_folder_or_stays_test() {
   trouble(tree, False)
   let assert Ok(back) = service.trash_restore(ws, gone.name, "u")
   assert back.path == "notes/plan.md"
+}
+
+pub fn nothing_is_in_the_trash_without_where_it_was_test() {
+  let #(tree, ws) = docs(string.ends_with(_, ".path"))
+  mem_storage.plant(tree, "notes/plan.md", "text\n")
+  trouble(tree, True)
+  let assert Error(service.Storage(_)) =
+    service.delete(ws, "notes/plan.md", "u")
+  trouble(tree, False)
+  assert service.trash_list(ws) == Ok([])
+  let assert Ok(_) = service.delete(ws, "notes/plan.md", "u")
+  let assert Ok([listed]) = service.trash_list(ws)
+  assert listed.original_path == Some("notes/plan.md")
 }
 
 pub fn a_folder_is_not_gone_because_the_storage_is_test() {
@@ -404,6 +418,39 @@ pub fn replicas_that_start_together_use_one_key_test() {
     })
     Nil
   })
+  let assert Ok(a) = process.receive(keys, 5000)
+  let assert Ok(b) = process.receive(keys, 5000)
+  let assert Ok(c) = process.receive(keys, 5000)
+  assert a == b && b == c
+}
+
+pub fn a_replica_that_finds_a_new_key_waits_for_the_last_one_test() {
+  let #(_, storage) = mem_storage.new()
+  let dated =
+    port.Storage(..storage, stat: fn(p) {
+      use s <- result.map(storage.stat(p))
+      port.Stat(..s, mtime_ms: id.now_ms())
+    })
+  let keys = process.new_subject()
+  let start = fn(files) {
+    process.spawn(fn() {
+      let c = control.new(files)
+      let assert Ok(_) = signing.settle(c)
+      let assert Ok(ring) = signing.load_or_create(c)
+      process.send(keys, signing.kid(ring))
+    })
+  }
+  // It finds no key, and has written its own only when the others are there.
+  start(
+    port.Storage(..dated, write_atomic: fn(p, b) {
+      process.sleep(600)
+      storage.write_atomic(p, b)
+    }),
+  )
+  process.sleep(100)
+  start(dated)
+  process.sleep(200)
+  start(dated)
   let assert Ok(a) = process.receive(keys, 5000)
   let assert Ok(b) = process.receive(keys, 5000)
   let assert Ok(c) = process.receive(keys, 5000)
