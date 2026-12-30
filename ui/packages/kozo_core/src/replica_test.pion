@@ -1043,18 +1043,22 @@ test "sync delete confirms the exact local trash event once and retries with the
   assert(!note.trashed)
   let offered = device.take_out()
   for output in offered {
-    assert(!(output is SyncOut::Event(ApiEvent::FolderDeleted(_, _)) || output is SyncOut::Event(ApiEvent::DocTrashed(_, _))))
+    assert(!(output is SyncOut::Event(ApiEvent::SyncTrashApplied(_, _, _))))
   }
   let before_retry = workspace_commit_out(offered)
   device.store_said(LocalEvent::NotKept(before_retry.0, "quota"))
-  for output in device.take_out() { assert(!(output is SyncOut::Event(ApiEvent::FolderDeleted(_, _)))) }
+  for output in device.take_out() { assert(!(output is SyncOut::Event(ApiEvent::SyncTrashApplied(_, _, _)))) }
   assert(note.local_body == "Original\r\nSecond line\r\n")
   assert(device.retry_local_delete(ws, folder.object_id, folder.generation))
   apply_local_outputs(device, store)
   let mut committed = 0
   for output in device.take_out() {
-    if output is SyncOut::Event(ApiEvent::FolderDeleted("ws_demo", "work")) { committed += 1 }
-    assert(!(output is SyncOut::Event(ApiEvent::DocTrashed(_, _)) || output is SyncOut::Event(ApiEvent::WorkspaceChanged(_))))
+    if output is SyncOut::Event(ApiEvent::SyncTrashApplied(local, id, generation)) {
+      assert(local == ws && id == folder.object_id && generation == folder.generation)
+      committed += 1
+    }
+    assert(!(output is SyncOut::Event(ApiEvent::FolderDeleted(_, _)) || output is SyncOut::Event(ApiEvent::DocTrashed(_, _)) ||
+      output is SyncOut::Event(ApiEvent::WorkspaceChanged(_))))
   }
   assert(committed == 1 && note.kept() && folder.kept())
   let stored_note = must(store.doc(replica_owner + "/" + note.key()))
@@ -1069,7 +1073,66 @@ test "sync delete confirms the exact local trash event once and retries with the
   apply_local_outputs(device, store)
   let mut direct = 0
   for output in device.take_out() {
-    if output is SyncOut::Event(ApiEvent::DocTrashed("ws_demo", "work/draft.md")) { direct += 1 }
+    if output is SyncOut::Event(ApiEvent::SyncTrashApplied(local, id, generation)) {
+      assert(local == ws && id == note.object_id && generation == note.generation)
+      direct += 1
+    }
   }
   assert(direct == 1 && note.kept() && note.trashed)
+}
+
+test "sync delete confirmation ignores a late ACK for an entry and workspace adopted from another window" {
+  let device = Sync::new(replica_owner)
+  let store = MockStore::new()
+  device.ready = true
+  device.online = false
+  device.unlocked = "fixture-generation"
+  device.uuids = ["doc_fixture"]
+  let ws = "ws_demo"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let space = must(device.replicas.get(ws))
+  space.token = "device_fixture"
+  let note = device.make(ws, "", "Draft", "Old version\r\n")
+  apply_local_outputs(device, store)
+  assert(device.workspace_command(ApiCmd::TrashDoc(ws, "draft.md")))
+  space.changed = true
+  space.local_events.push(ApiEvent::WorkspaceUpdated(Workspace::{ id: ws, name: "Old reply", role: "owner", created_at: 1L }))
+  let old = workspace_commit_out(device.take_out())
+
+  let newer = new_replica(ws, ws, "Newer workspace")
+  newer.token = space.token
+  newer.seq = 200
+  assert(device.replica_record(newer.stored_record(replica_owner)))
+  let current = new_entry(0, ws, note.path)
+  current.object_id = note.object_id
+  current.generation = note.generation
+  current.seq = 201
+  current.local_body = "Newer version\r\n"
+  current.base_body = current.local_body
+  assert(device.replica_record(current.stored(replica_owner)))
+  assert(note.local_events.length() == 0 && note.local_body == current.local_body)
+  assert(device.workspace_command(ApiCmd::TrashDoc(ws, "draft.md")))
+  assert(note.local_events.length() == 1)
+
+  let older_receipt : Array[Int] = []
+  for index in 0..<old.1.length() { older_receipt.push(100 + index) }
+  device.store_said(LocalEvent::Kept(old.0, older_receipt))
+  assert(note.local_events.length() == 1 && note.seq == 201 && !note.kept())
+  assert(must(device.replicas.get(ws)).seq == 200)
+  let next = device.take_out()
+  for output in next {
+    assert(!(output is SyncOut::Event(ApiEvent::SyncTrashApplied(_, _, _)) || output is SyncOut::Event(ApiEvent::WorkspaceUpdated(_))))
+  }
+  let new_commit = workspace_commit_out(next)
+  let receipt : Array[Int] = []
+  for index in 0..<new_commit.1.length() { receipt.push(300 + index) }
+  device.store_said(LocalEvent::Kept(new_commit.0, receipt))
+  let mut kept = 0
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::SyncTrashApplied(local, id, generation)) {
+      assert(local == ws && id == note.object_id && generation == note.generation)
+      kept += 1
+    }
+  }
+  assert(kept == 1 && note.local_events.length() == 0 && note.kept() && note.local_body == "Newer version\r\n")
 }

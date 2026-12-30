@@ -1,6 +1,7 @@
 import "json"
 
-let archive_export_page_limit : Int = 64
+// Bound the number of records read concurrently for one archive page.
+let archive_page_limit : Int = 64
 
 pub enum ArchiveScope {
   Document(String, Int)
@@ -208,7 +209,7 @@ fn Sync::begin_archive_cold_page(self : Sync, read : WorkspaceRead, first : Entr
   let page = ArchiveColdPage::{ pending: Map::new(), rows: Map::new(), left: 0, after: read.index }
   let mut bytes = 0L
   for i in read.index..<read.entries.length() {
-    if page.left == archive_export_page_limit { break }
+    if page.left == archive_page_limit { break }
     let (key, seq, _, _) = read.entries[i]
     let full = read.owner + "/" + key
     let entry = if i == read.index { first } else {
@@ -644,14 +645,14 @@ fn archive_encoded_entry_bytes(entry : String) -> Int64 {
 fn Sync::flush_archive_entries(self : Sync, read : WorkspaceRead, manifest : String, final : Bool) -> Bool {
   let pending = read.zip_pending
   if pending.length() == 0 ||
-  (!final && pending.length() < archive_export_page_limit && read.zip_bytes < replica_stage_body_budget) {
+  (!final && pending.length() < archive_page_limit && read.zip_bytes < replica_stage_body_budget) {
     return false
   }
   let page : Array[String] = []
   let mut bytes = 0L
   for entry in pending {
     let size = archive_encoded_entry_bytes(entry)
-    if page.length() == archive_export_page_limit || (page.length() > 0 && bytes + size > replica_stage_body_budget) { break }
+    if page.length() == archive_page_limit || (page.length() > 0 && bytes + size > replica_stage_body_budget) { break }
     page.push(entry)
     bytes += size
   }
@@ -750,7 +751,8 @@ fn Sync::archive_stage_reply(self : Sync, job : ArchiveImport, v : json::Json) -
 
 fn Sync::request_archive_page(self : Sync, job : ArchiveImport) -> Unit {
   let after = if job.cursor == 0 { "" } else { job.cursor.to_string() }
-  let args = self.scope_args(job.ws) + ",\"manifest\":\{q(job.manifest)},\"after\":\{q(after)},\"metadata\":\{job.metadata},\"op_id\":\{q(job.op_id)}"
+  let args = self.scope_args(job.ws) + ",\"manifest\":\{q(job.manifest)},\"after\":\{q(after)},\"metadata\":\{job.metadata},\"op_id\":\{q(job.op_id)}" +
+  ",\"limit\":\{archive_page_limit},\"max_bytes\":\{replica_stage_body_budget}"
   self.host("zip_page", args, SyncHostWait::ZipPage(job))
 }
 

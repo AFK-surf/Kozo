@@ -87,17 +87,11 @@ fn Sync::queue_invite_acceptance(self : Sync, r : WorkspaceReplica, e : Entry, a
 fn Sync::accept_saved_invites(self : Sync, local : Entry, current : Entry) -> Bool {
   if local.ws != account_space_id || local.object_id != account_control_id ||
   !current.body_present || local.local_events.length() == 0 { return false }
-  let remaining_events : Array[ApiEvent] = []
   for event in local.local_events {
-    if event is ApiEvent::InviteSaved(invite) {
-      if current.has_queued_invite("{\"secret\":\{q(invite)}}") {
-        self.out.push(SyncOut::Event(event))
-      }
-    } else {
-      remaining_events.push(event)
+    if event is ApiEvent::InviteSaved(invite) && current.has_queued_invite("{\"secret\":\{q(invite)}}") {
+      self.out.push(SyncOut::Event(event))
     }
   }
-  local.local_events = remaining_events
   let remaining : Array[SyncIntent] = []
   for pending in local.pending {
     if pending.kind != invite_accept_kind || !current.has_queued_invite(pending.args) {

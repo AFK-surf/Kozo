@@ -425,28 +425,8 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
            @"source" : @{@"sha256" : original[@"hash"], @"size" : original[@"size"], @"ext" : @"zip"}};
 }
 
-- (NSDictionary *)archivePage:(NSDictionary *)q {
-  NSString *dir = [self folder:q manifest:KozoStr(q, @"manifest") type:@"zip" create:NO];
-  unsigned long long count = [read_value([dir stringByAppendingPathComponent:@"ready"]) unsignedLongLongValue];
-  NSString *after = KozoStr(q, @"after");
-  if (after.length && [after rangeOfString:@"^[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound) {
-    fail(@"invalid_archive_page");
-  }
-  unsigned long long index = after.longLongValue;
-  if (index > count) fail(@"invalid_archive_page");
-  NSNumber *version = read_value([dir stringByAppendingPathComponent:@"import"])[@"workspace_version"];
-  if (index == count) return @{@"items" : @[], @"next" : @"", @"workspace_version" : version};
-  NSMutableDictionary *row = [read_value(part_path(dir, @"row", index)) mutableCopy];
-  NSDictionary *raw = row[@"raw"];
-  [row removeObjectForKey:@"raw"];
-  if (raw && (!KozoBool(q, @"metadata") || [KozoStr(row, @"path") isEqualToString:@"kozo-backup/manifest.json"])) {
-    NSString *file = [self original:q hash:source_name(raw) ext:ext_of(KozoStr(row, @"path"))];
-    NSData *data = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:NULL];
-    NSString *text = KozoUTF8(data);
-    if (!text || data.length != [raw[@"size"] unsignedLongLongValue]) fail(@"missing_archive");
-    row[@"content"] = text;
-  }
-  NSString *opID = KozoStr(q, @"op_id"), *kind = KozoStr(row, @"kind"), *path = KozoStr(row, @"target_path");
+static void add_archive_ids(NSMutableDictionary *row, NSString *opID) {
+  NSString *kind = KozoStr(row, @"kind"), *path = KozoStr(row, @"target_path");
   if (!path.length) path = KozoStr(row, @"path");
   if (opID.length && ![kind isEqualToString:@"original"]) {
     NSMutableArray *parents = [NSMutableArray new];
@@ -461,7 +441,62 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
       row[@"object_id"] = object_id(opID, [kind isEqualToString:@"doc"] ? @"document" : kind, path);
     }
   }
-  return @{@"items" : @[row], @"next" : index + 1 < count ? [NSString stringWithFormat:@"%llu", index + 1] : @"",
+}
+
+static long long page_bound(NSDictionary *q, NSString *key) {
+  NSNumber *number = q[key];
+  if (!number) return 0;
+  long long bound = KozoNum(q, key, 0);
+  if (bound <= 0 || [number compare:@(bound)] != NSOrderedSame) fail(@"invalid_archive_page");
+  return bound;
+}
+
+- (NSDictionary *)archivePage:(NSDictionary *)q {
+  NSString *dir = [self folder:q manifest:KozoStr(q, @"manifest") type:@"zip" create:NO];
+  unsigned long long count = [read_value([dir stringByAppendingPathComponent:@"ready"]) unsignedLongLongValue];
+  NSString *after = KozoStr(q, @"after");
+  if (after.length && [after rangeOfString:@"^[0-9]+$" options:NSRegularExpressionSearch].location == NSNotFound) {
+    fail(@"invalid_archive_page");
+  }
+  unsigned long long index = after.longLongValue;
+  if (index > count) fail(@"invalid_archive_page");
+  NSNumber *version = read_value([dir stringByAppendingPathComponent:@"import"])[@"workspace_version"];
+  long long limit = page_bound(q, @"limit"), maxBytes = page_bound(q, @"max_bytes");
+  if (!limit || !maxBytes) {
+    limit = 1;
+    maxBytes = LLONG_MAX;
+  }
+
+  NSMutableArray *items = [NSMutableArray new];
+  BOOL metadata = KozoBool(q, @"metadata");
+  NSString *opID = KozoStr(q, @"op_id");
+  while (index < count && items.count < (unsigned long long)limit) {
+    @autoreleasepool {
+      [self require:q];
+      NSMutableDictionary *row = [read_value(part_path(dir, @"row", index)) mutableCopy];
+      NSDictionary *raw = row[@"raw"];
+      [row removeObjectForKey:@"raw"];
+      NSString *path = KozoStr(row, @"path");
+      BOOL includeContent = raw && (!metadata || [path isEqualToString:backup_header]);
+      long long size = includeContent ? KozoNum(raw, @"size", -1) : 0;
+      if (size < 0) fail(@"invalid_archive_size");
+      if (items.count && size > maxBytes) break;
+      if (includeContent) {
+        NSString *file = [self original:q hash:source_name(raw) ext:ext_of(path)];
+        NSData *data = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:NULL];
+        NSString *text = KozoUTF8(data);
+        if (!text || data.length != (unsigned long long)size) fail(@"missing_archive");
+        row[@"content"] = text;
+      }
+      add_archive_ids(row, opID);
+      [items addObject:row];
+      index++;
+      if (size > maxBytes) break;
+      maxBytes -= size;
+    }
+  }
+  [self require:q];
+  return @{@"items" : items, @"next" : index < count ? [NSString stringWithFormat:@"%llu", index] : @"",
       @"workspace_version" : version};
 }
 

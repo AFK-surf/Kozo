@@ -1377,22 +1377,24 @@ pub fn Sync::store_said(self : Sync, ev : LocalEvent) -> Unit {
       for i in 0..<marks.length() {
         let m = marks[i]
         let e = m.entry
+        let seq = seqs[i + replica_offset]
+        let current = m.key == e.key() && seq >= e.seq && self.lives(e)
         // (it may be another document by now, of which this says nothing)
-        if m.key == e.key() && m.n > e.kept_n {
+        if current && m.n > e.kept_n {
           e.kept_n = m.n
           e.kept_body = m.body
           e.kept_body_known = true
           e.kept_rev = m.rev
           e.kin = true
         }
-        if i + replica_offset < seqs.length() && self.first_heard(m.key, seqs[i + replica_offset]) && m.key == e.key() {
-          e.seq = seqs[i + replica_offset]
+        if self.first_heard(m.key, seq) && current {
+          e.seq = seq
         }
         match self.docs.get(e.key()) {
           Some(x) => if x.id == e.id { self.cached.set(e.key(), true) }
           None => ()
         }
-        if m.key == e.key() && i + replica_offset < seqs.length() {
+        if current {
           for event in m.local_events { self.out.push(SyncOut::Event(event)) }
           for _ in 0..<m.local_events.length() {
             if e.local_events.length() > 0 { arr_remove(e.local_events, 0) }

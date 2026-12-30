@@ -487,6 +487,58 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
     assert.equal(p2.items[0].asset.hash, fixtureHash);
     assert.equal(p2.next, '');
 
+    const pageBodies = [
+      ['docs/alpha.markdown', '\uFEFF树🌳\r\n'],
+      ['docs/tiny.md', 'z'],
+      ['docs/large.md', '\uFEFF# 巨页\r\n' + '树🌳'.repeat(20)],
+      ['docs/end.md', 'end\r\n'],
+      ['docs/next.md', 'later\r\n'],
+      ...Array.from({ length: 61 }, (_, index) => ['extras/' + index + '.md', 'extra']),
+    ];
+    const pageZip = await a.evaluate(async (entries) => {
+      const writer = new zip.ZipWriter(new zip.Uint8ArrayWriter(), { useWebWorkers: false, level: 0 });
+      for (const [path, text] of entries) await writer.add(path, new zip.TextReader(text));
+      return Array.from(await writer.close());
+    }, pageBodies);
+    const pagePath = join(dir, 'pages.zip');
+    await writeFile(pagePath, Buffer.from(pageZip));
+    const pageChoice = await pick(a, ca, pagePath);
+    const pageStage = await ask(a, 'zip_stage', { ...ca, source: pageChoice.source });
+    assert.equal(pageStage.remaining, pageBodies.length);
+    const page = (options) => ask(a, 'zip_page', { ...ca, manifest: pageStage.manifest, op_id, ...options });
+    for (const invalid of [{ limit: 0 }, { limit: 1.5 }, { max_bytes: -1 }, { limit: '2', max_bytes: 24 }]) {
+      assert.equal((await page(invalid)).error, 'invalid_archive_page');
+    }
+    assert.equal((await page({ limit: 64 })).items.length, 1);
+    assert.equal((await page({ max_bytes: 24 })).items.length, 1);
+    const metaFirst = await page({ metadata: true, limit: 100, max_bytes: 1 });
+    assert.equal(metaFirst.next, '64');
+    assert.deepEqual(metaFirst.items.map((item) => item.path), pageBodies.slice(0, 64).map(([path]) => path));
+    assert.equal(metaFirst.items.every((item) => item.content === undefined), true);
+    assert.equal(metaFirst.items[0].target_path, 'docs/alpha.md');
+    assert.equal(metaFirst.items[0].object_id, 'obj_' + hash(op_id + '\0document\0docs/alpha.md'));
+    assert.deepEqual(metaFirst.items[0].parents, [{ path: 'docs', object_id: 'obj_' + hash(op_id + '\0folder\0docs') }]);
+    const metaTail = await page({ metadata: true, after: metaFirst.next, limit: 64, max_bytes: 1 });
+    assert.deepEqual(metaTail.items.map((item) => item.path), pageBodies.slice(64).map(([path]) => path));
+    assert.equal(metaTail.next, '');
+    const rawBytes = Buffer.byteLength(pageBodies[0][1], 'utf8');
+    for (const [start, end] of [[0, 1], [1, 2], [2, 3], [3, 5]]) {
+      const read = await page({ after: String(start), limit: 64, max_bytes: rawBytes });
+      assert.deepEqual(read.items.map((item) => [item.path, item.content]), pageBodies.slice(start, end));
+      assert.equal(read.next, String(end));
+    }
+    const twoRows = await page({ after: '3', limit: 2, max_bytes: 1024 * 1024 });
+    assert.deepEqual(twoRows.items.map((item) => [item.path, item.content]), pageBodies.slice(3, 5));
+    assert.equal(twoRows.next, '5');
+    const exhausted = await page({ after: String(pageBodies.length), limit: 64, max_bytes: 1 });
+    assert.deepEqual([exhausted.items, exhausted.next], [[], '']);
+    await a.evaluate((c) => KozoDisk.transact(['archives'], 'readwrite', async (archives) => {
+      const row = await KozoDisk.asked(archives.get(KozoDisk.importKey(c) + ':1'));
+      archives.put({ ...row, raw: { ...row.raw, hash: '0'.repeat(64) } });
+    }), { ...ca, manifest: pageStage.manifest });
+    const brokenPage = await page({ limit: 2, max_bytes: 1024 * 1024 });
+    assert.deepEqual([brokenPage.ok, brokenPage.error, brokenPage.items], [false, 'checksum_mismatch', undefined]);
+
     const putArchiveKey = owner + '/' + ws + '/%00sync%2Fdoc%2F' + importedId;
     const part = { ...ca, manifest: zipResult.manifest, part: 0, records: [record(putArchiveKey, oldBody)] };
     assert.equal((await ask(a, 'zip_add', part)).next_part, 1);
@@ -628,6 +680,16 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
       const page = await ask(a, 'zip_page', { ...restoreScope, manifest: restored.manifest, after: recovery.next, metadata, op_id });
       assert.deepEqual(page.items, [originalItem]);
       assert.equal(page.next, '');
+    }
+    for (const metadata of [true, false]) {
+      const batched = await ask(a, 'zip_page', { ...restoreScope, manifest: restored.manifest,
+        metadata, op_id, limit: 64, max_bytes: 1024 * 1024 });
+      assert.deepEqual(batched.items.map((item) => item.kind), ['backup', 'backup', 'original']);
+      assert.equal(batched.items[0].content, marker);
+      assert.equal(batched.items[1].content, metadata ? undefined : hidden);
+      assert.deepEqual(batched.items[2].asset, originalAsset);
+      assert.equal(batched.items[2].content, undefined);
+      assert.equal(batched.next, '');
     }
     const attemptedOriginalUpload = await ask(a, 'asset_send', { ...restoreScope, server_ws: ws, ext: 'zip',
       sha256: originalAsset.hash, upload_id: '1'.repeat(32), offset: 0, length: originalAsset.size });

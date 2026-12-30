@@ -769,9 +769,12 @@ static void replica_files(void) {
       request[@"manifest"] = KozoStr(KozoJsonParse([replica answer:request store:store]), @"manifest");
       request[@"op"] = @"zip_add";
       request[@"part"] = @0;
+      NSString *largeBody = [@"" stringByPaddingToLength:480000 withString:@"原😀" startingAtIndex:0];
       request[@"entries"] = @[@{@"path" : @"notes/A.markdown", @"text" : @"\uFEFF# 原稿😀\r\n"},
-                               @{@"path" : @"empty", @"kind" : @"folder"},
+                               @{@"path" : @"notes/B.md", @"text" : @"中文"},
                                @{@"path" : @"assets/test.mp4", @"asset" : asset},
+                               @{@"path" : @"notes/Large.md", @"text" : largeBody},
+                               @{@"path" : @"empty", @"kind" : @"folder"},
                                @{@"path" : @"kozo-backup/manifest.json", @"text" : @"{\"format\":\"kozo-local-backup\",\"version\":1}"},
                                @{@"path" : [NSString stringWithFormat:@"kozo-backup/originals/%@.zip", nestedAsset[@"hash"]],
                                  @"asset" : nestedAsset}];
@@ -793,7 +796,7 @@ static void replica_files(void) {
       zipEvent = KozoJsonParse([replica picked:request kind:@"zip" name:@"Kozo.zip" type:@"application/zip" source:source]);
       request[@"source"] = KozoStr(KozoJsonParse(KozoStr(zipEvent, @"value")), @"source");
       id imported = KozoJsonParse([replica answer:request store:store]);
-      CHECK(KozoNum(imported, @"remaining", -1) == 6, @"manifest %@", imported);
+      CHECK(KozoNum(imported, @"remaining", -1) == 8, @"manifest %@", imported);
       request[@"manifest"] = KozoStr(imported, @"manifest");
       request[@"op"] = @"zip_page";
       request[@"op_id"] = @"op_archive_01";
@@ -807,25 +810,71 @@ static void replica_files(void) {
       page = KozoJsonParse([replica answer:request store:store]);
       NSString *body = KozoStr(KozoList(page, @"items").firstObject, @"content");
       CHECK([body isEqualToString:@"\uFEFF# 原稿😀\r\n"], @"original BOM and CRLF");
-      NSMutableSet *folders = [NSMutableSet new];
-      BOOL backup = NO, privateZIP = NO;
-      while (KozoStr(page, @"next").length) {
-        request[@"after"] = KozoStr(page, @"next");
-        page = KozoJsonParse([replica answer:request store:store]);
-        id row = KozoList(page, @"items").firstObject;
-        if ([row[@"kind"] isEqual:@"folder"]) [folders addObject:row[@"path"]];
-        if ([row[@"kind"] isEqual:@"backup"]) backup = [KozoStr(row, @"content") containsString:@"kozo-local-backup"];
-        if ([row[@"kind"] isEqual:@"original"]) {
-          privateZIP = [row[@"asset"][@"hash"] isEqual:nestedAsset[@"hash"]] &&
-              [row[@"asset"][@"size"] isEqual:nestedAsset[@"size"]] && !row[@"content"];
-        }
-      }
+      CHECK([KozoStr(page, @"next") isEqual:@"1"], @"legacy singleton");
+      request[@"limit"] = @3;
+      request[@"max_bytes"] = @1;
+      request[@"metadata"] = @YES;
+      page = KozoJsonParse([replica answer:request store:store]);
+      NSArray *rows = KozoList(page, @"items");
+      NSArray *parents = KozoList(rows.firstObject, @"parents");
+      CHECK(rows.count == 3 && [KozoStr(page, @"next") isEqual:@"3"] &&
+            !rows[0][@"content"] && !rows[1][@"content"] && parents.count == 1 &&
+            [parents isEqual:rows[1][@"parents"]] && [parents[0][@"path"] isEqual:@"notes"] &&
+            [rows[2][@"kind"] isEqual:@"asset"], @"metadata batches stable siblings and streamed asset metadata by count");
+      request[@"metadata"] = @NO;
+      request[@"limit"] = @64;
+      request[@"max_bytes"] = @([body lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+      page = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoList(page, @"items").count == 1 && [KozoStr(page, @"next") isEqual:@"1"],
+            @"UTF-8 byte budget stops before next text");
+      request[@"after"] = @"1";
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      CHECK(rows.count == 2 && [KozoStr(page, @"next") isEqual:@"3"] &&
+            [rows[0][@"content"] isEqual:@"中文"] && [rows[1][@"kind"] isEqual:@"asset"],
+            @"asset adds no text bytes");
+
+      request[@"after"] = @"3";
+      request[@"max_bytes"] = @(1 << 20);
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      CHECK(rows.count == 1 && [KozoStr(page, @"next") isEqual:@"4"] && [rows[0][@"content"] isEqual:largeBody],
+            @"over-budget text occupies a page alone");
+      request[@"after"] = @"4";
+      request[@"metadata"] = @YES;
+      request[@"max_bytes"] = @1;
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      BOOL backup = rows.count == 1 && [KozoStr(page, @"next") isEqual:@"5"] &&
+          [KozoStr(rows[0], @"content") containsString:@"kozo-local-backup"];
+      request[@"after"] = @"5";
+      page = KozoJsonParse([replica answer:request store:store]);
+      rows = KozoList(page, @"items");
+      BOOL privateZIP = rows.count == 3 && !KozoStr(page, @"next").length && [rows[0][@"kind"] isEqual:@"original"] &&
+          [rows[0][@"asset"][@"hash"] isEqual:nestedAsset[@"hash"]] &&
+          [rows[0][@"asset"][@"size"] isEqual:nestedAsset[@"size"]] && !rows[0][@"content"] &&
+          [rows[1][@"path"] isEqual:@"empty"] && [rows[2][@"object_id"] isEqual:parents[0][@"object_id"]];
+      request[@"after"] = @"8";
+      page = KozoJsonParse([replica answer:request store:store]);
+      CHECK(KozoList(page, @"items").count == 0 && !KozoStr(page, @"next").length, @"terminal cursor returns an empty page");
+      [request removeObjectForKey:@"after"];
+      [request removeObjectForKey:@"limit"];
+      page = KozoJsonParse([replica answer:request store:store]);
+      CHECK([KozoStr(page, @"next") isEqual:@"1"], @"one missing bound preserves legacy paging");
+      request[@"limit"] = @3.5;
+      CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"invalid_archive_page"],
+            @"fractional limit rejected");
+      request[@"limit"] = @64;
+      request[@"max_bytes"] = @0;
+      CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"invalid_archive_page"],
+            @"zero byte budget rejected");
+      request[@"max_bytes"] = @1;
       request[@"op"] = @"asset_send";
       request[@"sha256"] = nestedAsset[@"hash"];
       request[@"ext"] = @"zip";
       CHECK([KozoStr(KozoJsonParse([replica answer:request store:store]), @"error") isEqual:@"private_archive"],
             @"restored private archive cannot be uploaded");
-      CHECK((backup && privateZIP && [folders isEqual:[NSSet setWithArray:@[@"notes", @"empty"]]]), @"backup and directories");
+      CHECK(backup && privateZIP, @"backup marker, private original, and directories with unchanged parent identity");
       NSString *key = [LIN stringByAppendingString:@"/ws_1/%00sync%2Fdoc%2Fobject"];
       request[@"op"] = @"zip_add";
       request[@"records"] = @[@{@"key" : key, @"seq" : @0, @"head" : @"{}", @"body" : body, @"dirty" : @YES}];

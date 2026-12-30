@@ -360,7 +360,7 @@ test "archive ZIP exports 10000 cold documents in bounded pages with legacy and 
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
           let payload = archive_fixture_json("{\"test\":0\{args}}")
           let rows = items(payload, "entries")
-          assert(n(payload, "part") == pages && rows.length() > 0 && rows.length() <= archive_export_page_limit)
+          assert(n(payload, "part") == pages && rows.length() > 0 && rows.length() <= archive_page_limit)
           if args.to_bytes().length().to_int64() > replica_stage_body_budget + 256L {
             assert(rows.length() == 1 && s(rows[0], "path") == "draft-45.md")
             long_pages += 1
@@ -388,7 +388,7 @@ test "archive ZIP exports 10000 cold documents in bounded pages with legacy and 
       }
     }
     if requested.length() > 0 {
-      assert(actions.length() == requested.length() && requested.length() <= archive_export_page_limit)
+      assert(actions.length() == requested.length() && requested.length() <= archive_page_limit)
       read_pages += 1
       let mut bytes = 0L
       for offset in 0..<requested.length() {
@@ -581,15 +581,32 @@ test "archive ZIP fixed cold search reads one exact record without retaining its
   }
 }
 
+fn archive_import_fixture_id(i : Int) -> String {
+  let num = "0000" + i.to_string()
+  "obj_" + archive_hash.slice(0, 60) + num.slice(num.length() - 4, num.length())
+}
+
+fn archive_import_fixture_row(i : Int, metadata : Bool, body : String) -> String {
+  let name = if i == 0 { "notes/Entry-\{i}.markdown" } else { "notes/Entry-\{i}.md" }
+  let path = "notes/Entry-\{i}.md"
+  let folder_id = "obj_" + archive_hash
+  let content = if metadata { "" } else { ",\"content\":\{q(body)}" }
+  "{\"path\":\{q(name)},\"target_path\":\{q(path)},\"kind\":\"doc\",\"object_id\":\{q(archive_import_fixture_id(i))}," +
+  "\"parents\":[{\"path\":\"notes\",\"object_id\":\{q(folder_id)}}]\{content}}"
+}
+
 fn archive_test_import(count : Int) -> Unit {
   let engine = new_archive_test_sync()
   let body = "\u{feff}# Raw\r\n\r\n# keep \u{5408} exact\r\n"
   let stage = "{\"manifest\":\"zip:fixture\",\"remaining\":\{count},\"workspace_version\":17,\"restore\":false," +
   "\"source\":{\"sha256\":\{q(archive_hash)},\"size\":105,\"ext\":\"zip\"}}"
   let mut position = 0
+  let mut metadata_at = 0
+  let mut body_at = 0
   let mut metadata_reads = 0
   let mut body_reads = 0
   let mut staged_records = 0
+  let mut staged_documents = 0
   let mut commits = 0
   let mut finished = false
   let mut sample : Option[StoredDoc] = None
@@ -607,40 +624,48 @@ fn archive_test_import(count : Int) -> Unit {
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
           let query = archive_fixture_json("{\"test\":0\{args}}")
           let metadata = b(query, "metadata")
-          let i = if metadata { metadata_reads } else { body_reads }
-          assert(s(query, "after") == (if i == 0 { "" } else { i.to_string() }))
-          let name = if i == 0 { "notes/Entry-\{i}.markdown" } else { "notes/Entry-\{i}.md" }
-          let path = "notes/Entry-\{i}.md"
-          let num = "0000" + i.to_string()
-          let obj_id = "obj_" + archive_hash.slice(0, 60) + num.slice(num.length() - 4, num.length())
-          let folder_id = "obj_" + archive_hash
-          let next = if i + 1 == count { "" } else { (i + 1).to_string() }
-          let content = if metadata { "" } else { ",\"content\":\{q(body)}" }
-          let row = "{\"path\":\{q(name)},\"target_path\":\{q(path)},\"kind\":\"doc\",\"object_id\":\{q(obj_id)}," +
-          "\"parents\":[{\"path\":\"notes\",\"object_id\":\{q(folder_id)}}]\{content}}"
-          if metadata { metadata_reads += 1 } else { body_reads += 1 }
-          archive_answer(engine, id, "zip_page", ",\"items\":[\{row}],\"next\":\{q(next)}")
+          let limit = n(query, "limit")
+          assert(limit == 64 && query.get_i64("max_bytes") == Some(1048576L))
+          let start = if metadata { metadata_at } else { body_at }
+          assert(s(query, "after") == (if start == 0 { "" } else { start.to_string() }))
+          let until = if start + limit < count { start + limit } else { count }
+          let rows : Array[String] = []
+          for i in start..<until { rows.push(archive_import_fixture_row(i, metadata, body)) }
+          let next = if until == count { "" } else { until.to_string() }
+          if metadata { metadata_reads += 1; metadata_at = until }
+          else { body_reads += 1; body_at = until }
+          archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}")
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
           let page = archive_fixture_json("{\"test\":0\{args}}")
           assert(n(page, "part") == position)
           let records = items(page, "records")
-          assert(records.length() == (if position == 0 { 2 } else { 1 }))
-          let doc = stored_of(records[records.length() - 1])
-          let entry = must(entry_of(archive_owner, position + 1, doc))
-          assert(entry.local_body == body)
-          assert(entry.path == "notes/Entry-\{position}.md")
-          assert(entry.pending.length() == 1 && entry.pending[0].kind == "import.wait")
-          assert(!entry.dirty && entry.archive_waiting == entry.pending[0].operation_id)
-          if count == 2 && position == 0 { sample = Some(doc) }
+          let folder_count = if position == 0 { 1 } else { 0 }
+          assert(records.length() == body_at - staged_documents + folder_count)
+          if folder_count == 1 {
+            let folder = must(entry_of(archive_owner, 0, stored_of(records[0])))
+            assert(folder.entry_kind == "folder" && folder.path == "notes")
+          }
+          for i in folder_count..<records.length() {
+            let doc = stored_of(records[i])
+            let entry = must(entry_of(archive_owner, staged_documents + 1, doc))
+            assert(entry.local_body == body && entry.base_body == body)
+            assert(entry.path == "notes/Entry-\{staged_documents}.md" && entry.object_id == archive_import_fixture_id(staged_documents))
+            assert(entry.pending.length() == 1 && entry.pending[0].kind == "import.wait")
+            assert(!entry.dirty && entry.archive_waiting == entry.pending[0].operation_id)
+            if count == 2 && staged_documents == 0 { sample = Some(doc) }
+            staged_documents += 1
+          }
           staged_records += records.length()
           position += 1
           archive_answer(engine, id, "zip_add", ",\"next_part\":\{position}")
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, manifest, parts, version)))) => {
           assert(puts[0].key.contains("%00sync%2Fimport"))
-          assert(parts == count && version == 17 && staged_records == count + 1)
-          assert(metadata_reads == count && body_reads == count)
+          let expected_pages = (count + 63) / 64
+          assert(parts == expected_pages && version == 17 && staged_records == count + 1)
+          assert(metadata_reads == expected_pages && body_reads == expected_pages)
+          assert(metadata_at == count && body_at == count && staged_documents == count)
           if count == 2 { descriptor = Some(puts[0]) }
           commits += 1
           engine.store_said(LocalEvent::ArchiveCommitted(k, manifest, 18))
@@ -753,15 +778,20 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
           archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:restore\",\"remaining\":4,\"restore\":true,\"workspace_version\":0", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
-          let after = s(archive_fixture_json("{\"test\":0\{args}}"), "after")
-          let item = match after {
-            "" => "{\"kind\":\"backup\",\"path\":\"kozo-backup/manifest.json\",\"content\":\{q(marker)}}"
-            "1" => "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1.json\",\"content\":\{q(draft)}}"
-            "2" => "{\"kind\":\"asset\",\"path\":\{q(archive_image)},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"png\",\"size\":3}}"
-            _ => "{\"kind\":\"original\",\"path\":\{q(archive_original_path(archive_hash))},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"zip\",\"size\":105}}"
-          }
-          let next = match after { "" => "1"; "1" => "2"; "2" => "3"; _ => "" }
-          archive_answer(engine, id, "zip_page", ",\"items\":[\{item}],\"next\":\{q(next)}", ws=restored_ws)
+          let query = archive_fixture_json("{\"test\":0\{args}}")
+          let after = s(query, "after")
+          let metadata = b(query, "metadata")
+          assert(n(query, "limit") == 64 && query.get_i64("max_bytes") == Some(1048576L))
+          assert(if metadata { after == "" } else { after == "" || after == "2" })
+          let header = "{\"kind\":\"backup\",\"path\":\"kozo-backup/manifest.json\",\"content\":\{q(marker)}}"
+          let record = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1.json\"" +
+          (if metadata { "}" } else { ",\"content\":\{q(draft)}}" })
+          let asset = "{\"kind\":\"asset\",\"path\":\{q(archive_image)},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"png\",\"size\":3}}"
+          let original = "{\"kind\":\"original\",\"path\":\{q(archive_original_path(archive_hash))},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"zip\",\"size\":105}}"
+          let rows = if metadata { [header, record, asset, original] }
+          else if after == "" { [header, record] } else { [asset, original] }
+          let next = if !metadata && after == "" { "2" } else { "" }
+          archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
           let payload = archive_fixture_json("{\"test\":0\{args}}")
@@ -783,24 +813,22 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
               saw_private = true
             }
             1 => {
-              assert(rows.length() == 1)
+              assert(rows.length() == 2)
               let asset = must(entry_of(archive_owner, 3, stored_of(rows[0])))
               assert(asset.entry_kind == "asset" && asset.path == archive_image && asset.pending.length() == 0)
               assert(asset.asset_meta is Some(a) && a.available && a.state is ReplicaAssetState::Staged)
-            }
-            _ => {
-              assert(rows.length() == 1)
-              let record = stored_of(rows[0])
+              let record = stored_of(rows[1])
               let original = must(entry_of(archive_owner, 3, record))
               assert(original.entry_kind == "archive_original" && original.conflict && !original.dirty)
               assert(original.path == archive_original_path(archive_hash) && original.offline_body_bytes == Some(105L))
               assert(original.pending.length() == 0 && original.asset_meta is None)
               retained = Some(record)
             }
+            _ => panic("the restore must stage exactly two parts")
           }
           archive_answer(engine, id, "zip_add", ",\"next_part\":\{part + 1}", ws=restored_ws)
         }
-        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, manifest, 3, 0)))) => {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, manifest, 2, 0)))) => {
           assert(saw_private && retained is Some(_) && !engine.is_sync(restored_ws))
           assert(puts.length() == 1)
           let local = archive_fixture_json(puts[0].body)
@@ -821,6 +849,41 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
   engine.docs.set(original.key(), original)
   assert(engine.archive_originals(restored_ws) == Some([(archive_hash, 105L)]))
   assert(engine.find(restored_ws, original.path) is None)
+}
+
+test "archive ZIP rejects reordered and incomplete pages without staging any returned records" {
+  for problem in ["reordered", "missing middle", "missing tail"] {
+    let engine = new_archive_test_sync()
+    engine.request_archive_import(archive_ws, "picker:page", false)
+    let source = "{\"ext\":\"zip\",\"sha256\":\{q(archive_hash)},\"size\":4}"
+    let mut declined = false
+    while !declined {
+      let actions = engine.take_out()
+      assert(actions.length() == 1)
+      match actions[0] {
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", _))) =>
+        archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:page\",\"remaining\":3,\"workspace_version\":6,\"source\":\{source}")
+        SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
+          let query = archive_fixture_json("{\"test\":0\{args}}")
+          let metadata = b(query, "metadata")
+          assert(s(query, "after") == "" && n(query, "limit") == 64 && query.get_i64("max_bytes") == Some(1048576L))
+          let order = if metadata { [0, 1, 2] } else {
+            match problem { "reordered" => [0, 2, 1]; "missing middle" => [0, 2]; _ => [0, 1] }
+          }
+          let rows : Array[String] = []
+          for i in order { rows.push(archive_import_fixture_row(i, metadata, "unchanged text")) }
+          let next = if !metadata && problem == "missing middle" { "2" } else { "" }
+          archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}")
+        }
+        SyncOut::Say(reason) => {
+          assert(reason.contains(if problem == "missing tail" { "incomplete page" } else { "entry changed" }))
+          declined = true
+        }
+        _ => panic("invalid page reached staging or publication")
+      }
+    }
+    assert(engine.docs.keys().length() == 0 && engine.take_out().length() == 0)
+  }
 }
 
 test "archive ZIP rejects a normalized collision before any candidate is written" {

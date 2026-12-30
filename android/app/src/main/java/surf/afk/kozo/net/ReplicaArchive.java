@@ -144,17 +144,56 @@ public final class ReplicaArchive {
         int index = cursor.isEmpty() ? 0 : Integer.parseInt(cursor);
         if (index < 0 || index > count) throw new IOException("invalid_archive_page");
         long version = Json.num(Json.parse(read(new File(dir, "import"))), "workspace_version", -1);
-        if (index == count) return ReplicaFiles.success(q, "items", new Json.Raw("[]"), "next", "", "workspace_version", version);
-        Object row = Json.parse(read(new File(dir, "row-" + index)));
+        long limit = pageBound(q, "limit");
+        long maxBytes = pageBound(q, "max_bytes");
+        if (limit == 0 || maxBytes == 0) {
+            limit = 1;
+            maxBytes = Long.MAX_VALUE;
+        }
+
+        StringBuilder items = new StringBuilder("[");
+        boolean metadata = Json.bool(q, "metadata");
+        String opId = Json.str(q, "op_id");
+        for (long added = 0; index < count && added < limit; added++) {
+            files.require(scope);
+            Object row = Json.parse(read(new File(dir, "row-" + index)));
+            String kind = Json.str(row, "kind");
+            boolean includeContent = (kind.equals("doc") || kind.equals("backup")) &&
+                    (!metadata || Json.str(row, "path").equals(BACKUP_HEADER));
+            long size = includeContent ? Json.num(row, "size", -1) : 0;
+            if (size < 0) throw new IOException("invalid_archive_size");
+            if (added > 0 && size > maxBytes) break;
+            if (added > 0) items.append(',');
+            items.append(pageItem(scope, row, opId, includeContent));
+            index++;
+            if (size > maxBytes) break;
+            maxBytes -= size;
+        }
+        files.require(scope);
+        return ReplicaFiles.success(q, "items", new Json.Raw(items.append(']').toString()),
+                "next", index < count ? Integer.toString(index) : "", "workspace_version", version);
+    }
+
+    private static long pageBound(Object q, String key) throws IOException {
+        Map<?, ?> fields = (Map<?, ?>) q;
+        if (!fields.containsKey(key)) return 0;
+        if (fields.get(key) instanceof Number number) {
+            long bound = number.longValue();
+            if (bound > 0 && (!(number instanceof Double || number instanceof Float) ||
+                    (number.doubleValue() < 0x1.0p63 && number.doubleValue() == bound))) return bound;
+        }
+        throw new IOException("invalid_archive_page");
+    }
+
+    private String pageItem(ReplicaFiles.Scope scope, Object row, String opId, boolean includeContent) throws IOException {
         String kind = Json.str(row, "kind");
         String name = Json.str(row, "path");
-        boolean metadata = Json.bool(q, "metadata");
         String target = Json.str(row, "target_path").isEmpty() ? name : Json.str(row, "target_path");
         String item = switch (kind) {
             case "folder" -> Json.object("path", name, "kind", kind);
             case "asset", "original" -> Json.encode(row);
             case "doc", "backup" -> {
-                if (metadata && !name.equals("kozo-backup/manifest.json")) yield Json.object("path", name, "target_path", target, "kind", kind);
+                if (!includeContent) yield Json.object("path", name, "target_path", target, "kind", kind);
                 String file = Json.str(row, "file");
                 if (!file.matches("[0-9a-f]{64}\\.[a-z0-9]{1,10}")) throw new IOException("invalid_archive_entry");
                 try (InputStream in = new FileInputStream(files.original(scope, file.substring(0, 64), file.substring(65)))) {
@@ -164,7 +203,6 @@ public final class ReplicaArchive {
             }
             default -> throw new IOException("invalid_archive_entry");
         };
-        String opId = Json.str(q, "op_id");
         if (!opId.isEmpty() && !kind.equals("original")) {
             List<Object> parents = new ArrayList<>();
             for (int end = target.indexOf('/'); !mediaDirectory(target) && end >= 0; end = target.indexOf('/', end + 1)) {
@@ -179,7 +217,7 @@ public final class ReplicaArchive {
                 item += "}";
             }
         }
-        return ReplicaFiles.success(q, "items", new Json.Raw("[" + item + "]"), "next", index + 1 < count ? Integer.toString(index + 1) : "", "workspace_version", version);
+        return item;
     }
 
     String begin(Object q, ReplicaFiles.Scope scope) throws IOException {

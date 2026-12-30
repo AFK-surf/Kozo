@@ -116,6 +116,7 @@ fn Sync::adopt_replica_entry(self : Sync, local : Entry, current : Entry) -> Uni
     let suffix = "local:" + current.seq.to_string() + ":" + self.number().to_string()
     self.preserve_replica_draft(local, suffix, previous, local.base_body, "Another window made a different change to this document.")
   }
+  local.local_events.clear()
   local.adopt_persisted(current)
   local.kept_n = local.n
   local.kept_body = current.local_body

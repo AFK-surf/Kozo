@@ -873,22 +873,29 @@ fn Sync::replica_puts(self : Sync, puts : Array[StoredDoc]) -> Array[ReplicaMark
   out
 }
 
+fn Sync::has_replica_mark(self : Sync, mark : ReplicaMark) -> Bool {
+  match self.replicas.get(mark.replica.id) {
+    Some(current) => current.seq == mark.replica.seq && current.token == mark.replica.token
+    None => false
+  }
+}
+
 fn Sync::replica_kept(self : Sync, id : Int, seqs : Array[Int]) -> Int {
   let marks = self.replica_marks.get(id).unwrap_or([])
   self.replica_marks.remove(id)
   for i in 0..<marks.length() {
     let m = marks[i]
-    if i >= seqs.length() {
-      m.replica.reason = "invalid_store_receipt"
-      continue
-    }
+    if !self.has_replica_mark(m) { continue }
+    let seq = seqs[i]
     if m.descriptor is Some(value) {
-      value.seq = seqs[i]
+      if m.replica.imports.get(value.op_id) is Some(active) && active.seq == value.seq {
+        active.seq = seq
+      }
     } else if m.batch {
-      m.replica.batch_seq = seqs[i]
-    } else {
+      if seq > m.replica.batch_seq { m.replica.batch_seq = seq }
+    } else if seq > m.replica.seq {
       let first = m.replica.seq == 0
-      m.replica.seq = seqs[i]
+      m.replica.seq = seq
       m.replica.stored = true
       m.replica.kept_availability = m.availability
       for ev in m.local_events { self.out.push(SyncOut::Event(ev)) }
@@ -909,7 +916,10 @@ fn Sync::replica_failed(self : Sync, id : Int) -> Unit {
   let marks = self.replica_marks.get(id).unwrap_or([])
   self.replica_marks.remove(id)
   for m in marks {
-    if m.descriptor is Some(value) { value.changed = true }
+    if !self.has_replica_mark(m) { continue }
+    if m.descriptor is Some(value) && m.replica.imports.get(value.op_id) is Some(active) && active.seq == value.seq {
+      active.changed = true
+    }
     m.replica.changed = true
     m.replica.stored = false
     if m.batch { m.replica.batch_changed = true }

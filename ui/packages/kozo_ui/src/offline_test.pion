@@ -115,6 +115,35 @@ test "offline legacy workspace list stays available until the authorized list is
   r.t.dispose()
 }
 
+test "offline startup retains the last document while its local read is pending" {
+  let a = essay_rig()
+  a.t.dispose()
+  a.server.net = false
+  let held = signals::ref_new(false)
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    match cmd {
+      kozo_core::ApiCmd::Local(kozo_core::LocalCmd::GetDoc(_)) => held.v = true
+      _ => {
+        for ev in a.server.handle(cmd, page="interrupted") { emit(ev) }
+      }
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.start()
+  let t = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(20)
+  debug_assert(held.v && app.open_path() == "", "the saved document's local read has started but has not returned")
+  match app.account_snapshot() {
+    Some(snapshot) => debug_assert(snapshot.path == essay, "the remembered document survives initialization")
+    None => panic("session missing")
+  }
+  lg::assert_apple_ui(t, label="kozo_offline_open_pending")
+  t.dispose()
+  let b = rig(server=a.server, page="restarted", first="")
+  debug_assert(b.app.open_path() == essay && b.words() == essay_body(""), "the next cold start resumes the same document")
+  b.t.dispose()
+}
+
 test "back in reach, someone changed another paragraph meanwhile: both are there, on the page and on the server" {
   let r = essay_rig()
   r.server.net = false

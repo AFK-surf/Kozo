@@ -97,9 +97,32 @@ The app and agents request synchronized creation through `POST /api/v1/sync/work
 
 Set up synchronized workspaces on a supported local volume, AWS S3 or R2. For a custom S3 endpoint, leave `KOZO_S3_PUBLICATION` unset for ordinary-file mode or explicitly declare `head` or `append`. AWS S3 defaults to `head`; native Workers R2 uses `append`. Enabling a synchronized workspace requires successful verification of exclusive creation, conditional mismatch and point-read consistency on isolated probe data. Each workspace's stored format determines how to reopen it. SSH/SFTP supports ordinary-file workspaces.
 
-Migration requires an explicit backup, a freeze on old writers, and a byte and link check before enabling the new format. Keep older offline drafts until they can be associated with a verified document. After a space is migrated, existing clients can read by path, and writes without synchronization preconditions receive HTTP 428.
+After migration, existing clients can read by path. Writes without synchronization preconditions receive HTTP 428. Keep older offline drafts until they can be associated with a verified document.
 
-Prepare a synchronized workspace on each device before going offline. Kozo shows when its original media and documents are ready and marks incomplete copies. Sharing changes, permissions and credentials need server confirmation. You can export local work while disconnected, including changes awaiting sync.
+**Administrator migration and recovery.** Stop all Kozo instances and external writers using the source storage. Set `KOZO_STORAGE` and the workspace ID for your deployment, then back up the instance to a separate directory or S3 prefix and verify the archive.
+
+```sh
+export KOZO_STORAGE=local:///srv/kozo
+archive=local:///mnt/backups/kozo-before-sync
+workspace=ws_REPLACE_WITH_YOUR_WORKSPACE_ID
+./kozo sync backup "$archive" --offline &&
+./kozo sync verify-backup "$archive" &&
+./kozo sync plan "$workspace" > kozo-sync-plan.json
+```
+
+Review the plan, including the document and attachment checks and the reported public links. After approving its `plan_digest`, run the migration and compare the result before restarting the writers.
+
+```sh
+plan_digest=$(jq -er '.plan_digest' kozo-sync-plan.json) &&
+./kozo sync migrate "$workspace" "$plan_digest" --offline &&
+./kozo sync compare "$workspace"
+```
+
+For instance recovery, use `./kozo sync restore "$archive" local:///srv/kozo-restored --offline` with an independent empty target. These administrator commands handle the instance data.
+
+**Device offline access and backups.** In the workspace switcher, open **Offline availability** and choose **Download workspace** before going offline. **Ready offline** means this device has verified the workspace's documents and original attachments. **Saved locally** means the current change is stored on this device and may still be waiting to sync. Sharing changes, permissions and credentials need server confirmation.
+
+Choose **Export offline backup** in **Offline availability** to save a device ZIP. To recover one, select **Restore offline backup…** in the workspace switcher and choose the ZIP. Kozo restores it into a separate workspace on this device. Before clearing a browser's site data, export changes awaiting sync and any private recovery drafts you need to keep.
 
 ## Search, the Redis index and live events between instances (optional)
 
@@ -149,8 +172,9 @@ curl -H "Authorization: Bearer kozo_pat_..." https://kozo.example.com/api/v1/wor
 `kozo-android.apk` (Android 8.0+, arm64 phones and x86_64 emulators) is on the same [Releases](https://github.com/AFK-surf/Kozo/releases) page and in `SHA256SUMS.txt`. It is the web app's own program drawn natively with Pion + Invar on GLES3 — no web view — and connects to any Kozo server:
 
 1. Install it: open the downloaded file on the phone, or `adb install kozo-android.apk`.
-2. Type the server's address (`kozo.example.com`, `https://kozo.example.com`, or `http://192.168.1.20:8080` on your network), or open an invite link: it is accepted once you are signed in.
+2. Type the server's address (`kozo.example.com`, `https://kozo.example.com`, or `http://192.168.1.20:8080` on your network), or open an invite link.
 3. Sign in the ways the server offers — its password or GitHub — or with an API token (`kozo_pat_…`), which works with any server.
+4. For an invitation, open **Needs attention** and choose **Confirm and send** after signing in. Reconnecting leaves the invitation pending until you confirm.
 
 Sessions and tokens are encrypted with a key from the Android Keystore. *Change server* under the sign-in buttons switches servers. Invite links open the app as `kozo://invite?server=<origin>&invite=<secret>`, or share a server's `https://…/?invite=…` link to Kozo.
 

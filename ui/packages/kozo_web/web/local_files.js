@@ -612,29 +612,46 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     }
   });
   const zipPage = scoped(async (c, signal) => {
+    for (const value of [c.limit, c.max_bytes]) {
+      if (value !== undefined && (!sizeOK(value) || value === 0)) throw fail('invalid_archive_page');
+    }
     const archive = await getArchive(c, 'import');
     const index = c.after === '' || c.after === undefined ? 0 : Number(c.after);
     if (!sizeOK(index) || index > archive.count) throw fail('invalid_archive_page');
     if (index === archive.count) return { items: [], next: '' };
-    const row = await transact(['archives', 'access'], 'readonly', async (archives, access) => {
+    const paged = c.limit !== undefined && c.max_bytes !== undefined;
+    const count = Math.min(archive.count - index, paged ? Math.min(c.limit, 64) : 1);
+    const budget = paged ? Math.min(c.max_bytes, blockSize) : Infinity;
+    const key = archiveKey(c);
+    const rows = await transact(['archives', 'access'], 'readonly', async (archives, access) => {
       await lock(access, c);
-      return asked(archives.get(archiveKey(c) + ':' + index));
+      return Promise.all(Array.from({ length: count }, (_, offset) => asked(archives.get(key + ':' + (index + offset)))));
     });
-    if (!row) throw fail('missing_archive');
-    const { path, target = path, kind, asset, raw } = row;
-    const content = raw && (!c.metadata || path === backupManifest)
-      ? await readBody(c, signal, openBlob(c, raw, signal), raw.size, raw.hash) : undefined;
-    const item = { path, kind, content, asset, ...(kind === 'doc' ? { target_path: target } : {}) };
-    if (c.op_id && (kind === 'doc' || kind === 'folder')) {
-      item.object_id = objectId(c.op_id, kind === 'doc' ? 'document' : 'folder', target);
-      item.parents = [];
-      const segments = target.split('/');
-      for (let n = 1; n < segments.length; n++) {
-        const parent = segments.slice(0, n).join('/');
-        item.parents.push({ path: parent, object_id: objectId(c.op_id, 'folder', parent) });
+    const items = [];
+    let bytes = 0;
+    for (const row of rows) {
+      if (!row) throw fail('missing_archive');
+      const { path, target = path, kind, asset, raw } = row;
+      const carry = raw && (!c.metadata || path === backupManifest);
+      const size = carry ? raw.size : 0;
+      if (items.length && bytes + size > budget) break;
+      signal.throwIfAborted();
+      const content = carry ? await readBody(c, signal, openBlob(c, raw, signal), size, raw.hash) : undefined;
+      const item = { path, kind, content, asset, ...(kind === 'doc' ? { target_path: target } : {}) };
+      if (c.op_id && (kind === 'doc' || kind === 'folder')) {
+        item.object_id = objectId(c.op_id, kind === 'doc' ? 'document' : 'folder', target);
+        item.parents = [];
+        const segments = target.split('/');
+        for (let n = 1; n < segments.length; n++) {
+          const parent = segments.slice(0, n).join('/');
+          item.parents.push({ path: parent, object_id: objectId(c.op_id, 'folder', parent) });
+        }
       }
+      items.push(item);
+      bytes += size;
     }
-    return { items: [item], next: index + 1 < archive.count ? String(index + 1) : '' };
+    const next = index + items.length;
+    return { items, next: next < archive.count ? String(next) : '' };
   });
   const zipBegin = scoped(async (c, signal) => {
     const records = c.records === true;

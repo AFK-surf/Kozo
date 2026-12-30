@@ -363,9 +363,12 @@ public final class BridgeTest {
                     q.put("manifest", manifest);
                     q.put("op", "zip_add");
                     q.put("part", 0);
+                    String largeBody = "原😀".repeat(160_000);
                     q.put("entries", List.of(Map.of("path", "notes/A.markdown", "text", "\uFEFF# 原稿😀\r\n"),
-                                             Map.of("path", "empty", "kind", "folder"),
-                                             Map.of("path", "assets/clip.mp4", "asset", asset)));
+                                             Map.of("path", "notes/B.md", "text", "中文"),
+                                             Map.of("path", "assets/clip.mp4", "asset", asset),
+                                             Map.of("path", "notes/Large.md", "text", largeBody),
+                                             Map.of("path", "empty", "kind", "folder")));
                     check(Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "export part");
                     check(Json.bool(Json.parse(files.answer(q, archiveVersions)), "ok"), "export part retry");
                     q.put("op", "zip_save");
@@ -379,7 +382,7 @@ public final class BridgeTest {
                     q.put("op", "zip_stage");
                     q.put("source", Json.str(Json.parse(Json.str(zipPick, "value")), "source"));
                     Object imported = Json.parse(files.answer(q, archiveVersions));
-                    check(Json.num(imported, "remaining", -1) == 4, imported.toString());
+                    check(Json.num(imported, "remaining", -1) == 6, imported.toString());
                     q.put("manifest", Json.str(imported, "manifest"));
                     q.put("op", "zip_page");
                     q.put("op_id", "op_archive_01");
@@ -391,7 +394,65 @@ public final class BridgeTest {
                     q.put("metadata", false);
                     page = Json.parse(files.answer(q, archiveVersions));
                     document = ((List<?>) ((Map<?, ?>) page).get("items")).get(0);
-                    check(Json.str(document, "content").equals("\uFEFF# 原稿😀\r\n"), "BOM and CRLF preserved");
+                    String originalBody = Json.str(document, "content");
+                    check(originalBody.equals("\uFEFF# 原稿😀\r\n") && Json.str(page, "next").equals("1"),
+                            "legacy singleton preserves BOM and CRLF");
+
+                    q.put("limit", 3);
+                    q.put("max_bytes", 1);
+                    q.put("metadata", true);
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    List<?> rows = (List<?>) ((Map<?, ?>) page).get("items");
+                    Object a = rows.get(0);
+                    Object b = rows.get(1);
+                    List<?> parents = (List<?>) ((Map<?, ?>) a).get("parents");
+                    check(rows.size() == 3 && Json.str(page, "next").equals("3") &&
+                            !((Map<?, ?>) a).containsKey("content") && !((Map<?, ?>) b).containsKey("content") &&
+                            parents.size() == 1 && parents.equals(((Map<?, ?>) b).get("parents")) &&
+                            Json.str(parents.get(0), "path").equals("notes") &&
+                            Json.str(rows.get(2), "kind").equals("asset"),
+                            "metadata batches stable siblings and streamed asset metadata by count");
+                    q.put("metadata", false);
+                    q.put("limit", 64);
+                    q.put("max_bytes", originalBody.getBytes(StandardCharsets.UTF_8).length);
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    rows = (List<?>) ((Map<?, ?>) page).get("items");
+                    check(rows.size() == 1 && Json.str(page, "next").equals("1"), "UTF-8 byte budget stops before next text");
+
+                    q.put("after", "1");
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    rows = (List<?>) ((Map<?, ?>) page).get("items");
+                    check(rows.size() == 2 && Json.str(page, "next").equals("3") &&
+                            Json.str(rows.get(0), "content").equals("中文") &&
+                            Json.str(rows.get(1), "kind").equals("asset"), "asset adds no text bytes");
+                    q.put("after", "3");
+                    q.put("max_bytes", 1 << 20);
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    rows = (List<?>) ((Map<?, ?>) page).get("items");
+                    check(rows.size() == 1 && Json.str(page, "next").equals("4") &&
+                            Json.str(rows.get(0), "content").equals(largeBody), "over-budget text occupies a page alone");
+                    q.put("after", "4");
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    rows = (List<?>) ((Map<?, ?>) page).get("items");
+                    check(rows.size() == 2 && Json.str(page, "next").isEmpty() &&
+                            Json.str(rows.get(1), "object_id").equals(Json.str(parents.get(0), "object_id")),
+                            "directory rows follow the large item with the same implicit parent ID");
+                    q.put("after", "6");
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    check(((List<?>) ((Map<?, ?>) page).get("items")).isEmpty() && Json.str(page, "next").isEmpty(),
+                            "terminal cursor returns an empty page");
+                    q.remove("after");
+                    q.remove("limit");
+                    page = Json.parse(files.answer(q, archiveVersions));
+                    check(Json.str(page, "next").equals("1"), "one missing bound preserves legacy paging");
+                    q.put("limit", 3.5);
+                    check(Json.str(Json.parse(files.answer(q, archiveVersions)), "error").equals("invalid_archive_page"),
+                            "fractional limit rejected");
+                    q.put("limit", 64);
+                    q.put("max_bytes", 0);
+                    check(Json.str(Json.parse(files.answer(q, archiveVersions)), "error").equals("invalid_archive_page"),
+                            "zero byte budget rejected");
+                    q.put("max_bytes", 1);
 
                     Object originalInfo = ((Map<?, ?>) imported).get("source");
                     String originalHash = Json.str(originalInfo, "sha256");
@@ -429,8 +490,13 @@ public final class BridgeTest {
                     check(Json.num(recovered, "remaining", -1) == 2, "private ZIP restored as one entry");
                     q.put("op", "zip_page");
                     q.put("manifest", Json.str(recovered, "manifest"));
-                    q.put("after", "1");
                     q.put("metadata", true);
+                    Object markerPage = Json.parse(files.answer(q, archiveVersions));
+                    List<?> markerRows = (List<?>) ((Map<?, ?>) markerPage).get("items");
+                    check(markerRows.size() == 1 && Json.str(markerPage, "next").equals("1") &&
+                            Json.str(markerRows.get(0), "content").contains("kozo-local-backup"),
+                            "backup marker counts toward the metadata page text budget");
+                    q.put("after", "1");
                     Object privatePage = Json.parse(files.answer(q, archiveVersions));
                     Object row = ((List<?>) ((Map<?, ?>) privatePage).get("items")).get(0);
                     check(Json.str(row, "kind").equals("original") && Json.str(row, "path").equals(originalPath) &&

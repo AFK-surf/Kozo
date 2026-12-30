@@ -393,6 +393,8 @@ pub enum ApiEvent {
   FolderMoved(String, String, String, Int)
   ///| A folder deleted (ours, or SSE `folder.deleted`): workspace, path.
   FolderDeleted(String, String)
+  ///| A synchronized object's local trash transaction was kept: workspace, object id, generation.
+  SyncTrashApplied(String, String, Int)
   Trash(String, Array[Trashed])
   ///| Doc, Markdown, the media it uses (sizes 0 until `AssetSized`), the question's number.
   DocOpened(DocMeta, String, Array[Asset], Int)

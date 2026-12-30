@@ -315,7 +315,7 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       }
       e.trashed = true
       self.queue_intent(r, e, "delete", if recursive { "true" } else { "false" })
-      e.local_events.push(if e.entry_kind == "folder" { ApiEvent::FolderDeleted(r.id, from) } else { ApiEvent::DocTrashed(r.id, from) })
+      e.local_events.push(ApiEvent::SyncTrashApplied(r.id, e.object_id, e.generation))
       if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
     }
     LocalEdit::Restore => {

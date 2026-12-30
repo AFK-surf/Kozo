@@ -1,5 +1,5 @@
 #!/bin/sh
-# Vendored verbatim from AFK-surf/pion scripts/check-ci-policy.sh @ b50e85852ecb57100de0e6ab2409bd8c8ebbb797 (MIT).
+# Vendored verbatim from AFK-surf/pion scripts/check-ci-policy.sh @ bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b (MIT).
 # Static CI policy linter for Pion ecosystem GitHub Actions workflows.
 # Zero external dependencies (POSIX sh + Python 3 standard library; no PyYAML).
 #

@@ -169,73 +169,107 @@ pub fn role_label(role : String) -> String {
   }
 }
 
-///| Workspace Switcher list content (used in the desktop popover and mobile inline dropdown).
+fn workspace_switcher_review(app : App) -> Array[lg::LiquidListRow] {
+  ignore(app.sync_view_rev.get())
+  let count = app.attention_items(app.workspace.get()).length()
+  if count == 0 { return [] }
+  [lg::LiquidListRow::new(title="Needs attention", value=count.to_string(), on_press=fn() {
+    app.open_sheet(SheetKind::NeedsAttention)
+  })]
+}
+
+fn workspace_switcher_rows(host : view::View, app : App) -> Array[lg::LiquidListRow] {
+  let cur = app.workspace.get()
+  let rows : Array[lg::LiquidListRow] = []
+  for w in app.workspaces.get() {
+    let id = w.id
+    let is_cur = id == cur
+    rows.push(lg::LiquidListRow::new(
+      title=w.name,
+      value=role_label(w.role),
+      icon=icon(if is_cur { "check" } else { "layers" }, size=15.0),
+      active=is_cur,
+      on_press=fn() {
+        app.ws_menu.set(false)
+        ignore(ui::after(host, 0.0, fn() { app.switch_workspace(id) }))
+      },
+    ))
+  }
+  rows
+}
+
+fn workspace_switcher_actions(app : App) -> Array[lg::LiquidListRow] {
+  ignore(app.sync_view_rev.get())
+  let cur = app.workspace.get()
+  let rows : Array[lg::LiquidListRow] = []
+  if app.local_workspace() {
+    let status = app.sync.v.storage_status(cur)
+    let value = if status.ready { "Ready offline" } else if status.paused { "Paused" } else if status.preparing { "Preparing" } else { "Partially available" }
+    rows.push(lg::LiquidListRow::new(title="Offline availability", value~, icon=icon("download"), on_press=fn() {
+      app.open_sheet(SheetKind::SyncDetails)
+    }))
+  }
+  let mut connected_workspaces = 0
+  for workspace in app.workspaces.get() {
+    if app.sync.v.is_sync(workspace.id) && app.sync.v.server_workspace_id(workspace.id) != "" {
+      connected_workspaces += 1
+    }
+  }
+  if connected_workspaces > 1 && !app.guest.get() {
+    rows.push(lg::LiquidListRow::new(title="Download all workspaces", icon=icon("download"), on_press=fn() {
+      app.download_all_workspaces()
+      app.open_sheet(SheetKind::SyncDetails)
+    }))
+  }
+  if !app.guest.get() && app.auth.get() == AuthState::SignedIn {
+    if app.sync.v.guest_workspaces().length() > 0 {
+      rows.push(lg::LiquidListRow::new(title="Add local drafts to account", icon=icon("folder-plus"), on_press=fn() {
+        app.open_sheet(SheetKind::ClaimDrafts)
+      }))
+    }
+  }
+  rows.push(lg::LiquidListRow::new(title="Restore offline backup…", icon=icon("archive"), on_press=fn() {
+    app.ws_menu.set(false)
+    app.open_sheet(SheetKind::RestoreBackup)
+  }))
+  rows.push(lg::LiquidListRow::new(title="New workspace", icon=icon("plus", size=15.0), on_press=fn() {
+    app.ws_menu.set(false)
+    app.open_sheet(SheetKind::NewWorkspace)
+  }))
+  rows
+}
+
 fn workspace_switcher_list(parent : view::View, host : view::View, app : App) -> Unit {
-  ignore(lg::liquid_list_node(
-    parent,
-    fn() {
-      let rows : Array[lg::LiquidListRow] = []
-      let cur = app.workspace.get()
-      ignore(app.sync_view_rev.get())
-      let count = app.attention_items(cur).length()
-      if count > 0 {
-        rows.push(lg::LiquidListRow::new(title="Needs attention", value=count.to_string(), on_press=fn() {
-          app.open_sheet(SheetKind::NeedsAttention)
+  ignore(lg::liquid_list_node(parent, fn() {
+    let rows = workspace_switcher_review(app)
+    for row in workspace_switcher_rows(host, app) { rows.push(row) }
+    for row in workspace_switcher_actions(app) { rows.push(row) }
+    rows
+  }, header=fn() { "WORKSPACES" }, flat=true))
+}
+
+fn workspace_switcher_popover(body : view::View, host : view::View, app : App) -> Unit {
+  let available = fn() { body.window_h() - sidebar_top_h - 4.0 * lg::overlay_text_inset }
+  body.max_height(fn() { Some(available()) })
+  // Leave room for the review, the actions and at least a small workspace list. In a short window the whole menu scrolls.
+  body.pick(fn() { available() >= 16.0 * lg::row_radius + 4.0 * lg::overlay_text_inset }, fn(menu : view::View, sections : Bool) {
+    menu.max_height(fn() { Some(available()) })
+    if !sections {
+      ignore(menu.scrolls(view::Scroll::list(), fn(inner : view::View) { workspace_switcher_list(inner, host, app) }))
+    } else {
+      lg::liquid_list_node(menu, fn() { workspace_switcher_review(app) }, header=fn() { "WORKSPACES" }, flat=true).shrink(0.0)
+      menu.box(fn(rows : view::View) -> Unit {
+        ignore(rows.scrolls(view::Scroll::list(), fn(inner : view::View) {
+          ignore(lg::liquid_list_node(inner, fn() { workspace_switcher_rows(host, app) }, flat=true))
         }))
-      }
-      for w in app.workspaces.get() {
-        let id = w.id
-        let is_cur = id == cur
-        rows.push(lg::LiquidListRow::new(
-          title=w.name,
-          value=role_label(w.role),
-          icon=icon(if is_cur { "check" } else { "layers" }, size=15.0),
-          active=is_cur,
-          on_press=fn() {
-            app.ws_menu.set(false)
-            ignore(ui::after(host, 0.0, fn() { app.switch_workspace(id) }))
-          },
-        ))
-      }
-      if app.local_workspace() {
-        let status = app.sync.v.storage_status(cur)
-        let value = if status.ready { "Ready offline" } else if status.paused { "Paused" } else if status.preparing { "Preparing" } else { "Partially available" }
-        rows.push(lg::LiquidListRow::new(title="Offline availability", value~, icon=icon("download"), on_press=fn() {
-          app.open_sheet(SheetKind::SyncDetails)
-        }))
-      }
-      let mut connected_workspaces = 0
-      for workspace in app.workspaces.get() {
-        if app.sync.v.is_sync(workspace.id) && app.sync.v.server_workspace_id(workspace.id) != "" {
-          connected_workspaces += 1
-        }
-      }
-      if connected_workspaces > 1 && !app.guest.get() {
-        rows.push(lg::LiquidListRow::new(title="Download all workspaces", icon=icon("download"), on_press=fn() {
-          app.download_all_workspaces()
-          app.open_sheet(SheetKind::SyncDetails)
-        }))
-      }
-      if !app.guest.get() && app.auth.get() == AuthState::SignedIn {
-        if app.sync.v.guest_workspaces().length() > 0 {
-          rows.push(lg::LiquidListRow::new(title="Add local drafts to account", icon=icon("folder-plus"), on_press=fn() {
-            app.open_sheet(SheetKind::ClaimDrafts)
-          }))
-        }
-      }
-      rows.push(lg::LiquidListRow::new(title="Restore offline backup…", icon=icon("archive"), on_press=fn() {
-        app.ws_menu.set(false)
-        app.open_sheet(SheetKind::RestoreBackup)
-      }))
-      rows.push(lg::LiquidListRow::new(title="New workspace", icon=icon("plus", size=15.0), on_press=fn() {
-        app.ws_menu.set(false)
-        app.open_sheet(SheetKind::NewWorkspace)
-      }))
-      rows
-    },
-    header=fn() { "WORKSPACES" },
-    flat=true,
-  ))
+      })
+      menu.box(fn(rule : view::View) -> Unit {
+        rule.height(lg::hairline_w).shrink(0.0).points(false).margin((lg::overlay_text_inset, 0.0, lg::overlay_text_inset, 0.0))
+        rule.ground(fn() { paper_of(app.theme.get()).rule })
+      })
+      lg::liquid_list_node(menu, fn() { workspace_switcher_actions(app) }, flat=true).shrink(0.0)
+    }
+  })
 }
 
 let sidebar_top_h : Double = 48.0
@@ -314,16 +348,9 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
               trigger_body(r, fn() { disc.hovered() }, fn() { disc.pressed() }, fn() { r.focused() && disc.focus_shown() })
             },
             fn() { "Workspaces" },
-            fn(c : view::View) -> Unit {
-              let available = fn() { Some(c.window_h() - sidebar_top_h - 4.0 * lg::overlay_text_inset) }
-              c.max_height(available)
-              let list = c.scrolls(view::Scroll::list(), fn(inner : view::View) {
-                workspace_switcher_list(inner, host, app)
-              }, fill=false, fades=false)
-              list.max_height(available)
-            },
+            fn(c : view::View) { workspace_switcher_popover(c, host, app) },
             placement=headless::Placement::BelowStart,
-            width=260.0,
+            width=304.0,
           ))
         } else {
           ignore(headless::button(

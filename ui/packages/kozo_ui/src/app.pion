@@ -2580,6 +2580,13 @@ fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
         Some(snapshot) => (snapshot.profile_at, snapshot.provider_labels, snapshot.providers_at, snapshot.workspaces)
         None => (0L, [], 0L, [])
       }
+      let workspace = self.workspace.untracked()
+      let opened_path = self.open_path()
+      let path = match previous {
+        Some(snapshot) if opened_path == "" && workspace == snapshot.workspace && snapshot.path != "" &&
+        (self.open_first.v == snapshot.path || self.active_untracked().opening.v == snapshot.path) => snapshot.path
+        _ => opened_path
+      }
       let snap = kozo_core::SessionSnap::{
         user: u,
         profile_at,
@@ -2587,8 +2594,8 @@ fn App::keep_session(self : App, ended~ : Bool = false) -> Unit {
         providers_at,
         scopes: self.scopes.untracked(),
         workspaces: legacy_workspaces,
-        workspace: self.workspace.untracked(),
-        path: self.open_path(),
+        workspace,
+        path,
         ended,
       }
       self.persist_session(self.verified_providers(snap))
@@ -3408,13 +3415,28 @@ fn App::take_local_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     if ws == self.workspace.untracked() {
       self.doc_move_settled(ws, to, n)
     }
-    kozo_core::ApiEvent::FolderDeleted(ws, path) =>
+    kozo_core::ApiEvent::SyncTrashApplied(ws, id, generation) =>
     if ws == self.workspace.untracked() {
-      self.folder_delete_settled(path)
-      self.refresh_after_local_trash(ws)
+      match self.sync.v.find_object(ws, id) {
+        Some(e) if e.generation == generation && e.trashed => {
+          if self.sheet_object.v == Some((id, generation)) {
+            match self.sheet.untracked() {
+              SheetKind::DeleteFolder if self.folder_ws.v == ws => {
+                self.set_sheet(SheetKind::NoSheet)
+                self.drawer.set(true)
+              }
+              SheetKind::Move | SheetKind::RenameDoc | SheetKind::DocActions =>
+              if self.move_target.v is Some((target_ws, _, _, _)) && target_ws == ws {
+                self.set_sheet(SheetKind::NoSheet)
+              }
+              _ => ()
+            }
+          }
+          self.refresh_after_local_trash(ws)
+        }
+        _ => ()
+      }
     }
-    kozo_core::ApiEvent::DocTrashed(ws, _) =>
-    if ws == self.workspace.untracked() { self.refresh_after_local_trash(ws) }
     _ => self.take_event(ev)
   }
 }
@@ -3721,6 +3743,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.send(kozo_core::ApiCmd::ListTrash(ws))
     }
     kozo_core::ApiEvent::Trash(ws, list) => if ws == self.workspace.get() { self.trash.set(list) }
+    kozo_core::ApiEvent::SyncTrashApplied(_, _, _) => ()
     kozo_core::ApiEvent::SyncDocOpened(e, n) => {
       if e.ws != self.workspace.untracked() || e.object_id == "" {
         return
