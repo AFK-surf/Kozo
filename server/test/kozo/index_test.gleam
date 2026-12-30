@@ -975,6 +975,31 @@ pub fn flushdb_rebuild_and_orphans_test() {
   Nil
 }
 
+/// The commands of two replicas interleaved: a document and a folder that are
+/// gone are left in their folder's own set, not in the workspace's.
+pub fn a_ghost_in_a_folder_alone_is_removed_test() {
+  use api <- with_redis("redisearch")
+  let assert Some(idx) = api.index
+  seed(api)
+  wait_ready(api, api.ws_id)
+  let id = api.ws_id
+  let assert Ok(_) =
+    redis.pipeline(idx.client, [
+      ["ZADD", index.docs_key(id, ""), "0", "gone.md"],
+      ["ZADD", index.docs_key(id, "notes"), "0", "notes/gone.md"],
+      ["ZADD", index.dirs_key(id, "notes"), "0", "notes/gone"],
+    ])
+  let #(_, answer) = api.rest(Get, "/docs?folder=notes&recursive=false", None)
+  assert list.contains(paths(answer, "docs"), "notes/gone.md")
+  let #(status, answer) = api.rest(Post, "/index/rebuild", None)
+  assert status == 200
+  assert string.contains(answer, "\"removed\":3")
+  let #(_, answer) = api.rest(Get, "/docs?recursive=false", None)
+  assert paths(answer, "docs") == ["quick-brown-fox.md"]
+  let #(_, answer) = api.rest(Get, "/docs?folder=notes&recursive=false", None)
+  assert !string.contains(answer, "gone")
+}
+
 pub fn assets_in_use_come_from_the_index_test() {
   use api <- with_redis("redisearch")
   let hash = "ab" <> string.repeat("0", 62)
