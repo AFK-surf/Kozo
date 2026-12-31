@@ -1821,13 +1821,7 @@ fn EditDoc::delete_range(self : EditDoc, lo : Caret, hi : Caret) -> Unit {
 ///| it (the caret before it) or after it.
 fn EditDoc::caret_in_words(self : EditDoc) -> Caret {
   let c = self.placed(self.caret)
-  let b = self.blocks[c.block]
-  let on_atom = match b.block {
-    Block::Divider => true
-    Block::Image(_, _) | Block::Video(_, _) => c.offset == 0
-    _ => false
-  }
-  if !on_atom {
+  if self.in_words(c) {
     return c
   }
   let at = if c.offset == 0 { c.block } else { c.block + 1 }
@@ -1837,13 +1831,25 @@ fn EditDoc::caret_in_words(self : EditDoc) -> Caret {
   p
 }
 
-///| `text` put in at the caret, within a step of the caller's.
-fn EditDoc::insert_in(self : EditDoc, text : String) -> Unit {
-  let c = self.caret_in_words()
-  let b = self.blocks[c.block]
+fn EditDoc::in_words(self : EditDoc, at : Caret) -> Bool {
+  let b = self.blocks[at.block]
+  !(b.block is Block::Divider) && at.offset >= b.lead()
+}
+
+///| Replace a range of words in one edit so its final block is read against the original source.
+fn EditDoc::insert_in(self : EditDoc, lo : Caret, hi : Caret, text : String) -> Unit {
+  let (start, end) = if lo.block == hi.block && self.in_words(lo) {
+    (lo, hi)
+  } else {
+    self.delete_range(lo, hi)
+    let at = self.caret_in_words()
+    (at, at)
+  }
+  let b = self.blocks[start.block]
   let words = b.edit_text()
-  let off = c.offset - b.lead()
-  self.type_in(c.block, words.slice(0, off) + text + words.slice(off, words.length()), off + text.length())
+  let from = start.offset - b.lead()
+  let to = end.offset - b.lead()
+  self.type_in(start.block, words.slice(0, from) + text + words.slice(to, words.length()), from + text.length())
 }
 
 ///| Typing `text` at the selection: what is selected replaced by it, as one undo step; at a caret in a block's words it
@@ -1853,25 +1859,9 @@ pub fn EditDoc::insert_text(self : EditDoc, text : String, now~ : Double = 0.0) 
   if text == "" {
     return
   }
-  let s = self.sel()
-  let c = self.placed(s.head)
-  let b = self.blocks[c.block]
-  let in_words = match b.block {
-    Block::Divider => false
-    Block::Image(_, _) | Block::Video(_, _) => c.offset > 0
-    _ => true
-  }
-  if s.is_collapsed() && in_words {
-    let words = b.edit_text()
-    let off = c.offset - b.lead()
-    self.type_text(c.block, words.slice(0, off) + text + words.slice(off, words.length()), off + text.length(), now~)
-    return
-  }
   let (lo, hi) = self.ends()
-  self.apply(fn() {
-    self.delete_range(lo, hi)
-    self.insert_in(text)
-  }, now~)
+  let typing = if lo == hi && self.in_words(lo) { lo.block } else { -1 }
+  self.apply(fn() { self.insert_in(lo, hi, text) }, typing~, now~)
 }
 
 ///| `pasted` put in place of the selection as one undo step, whatever it spans: lines as the blocks they read as
@@ -1883,11 +1873,15 @@ pub fn EditDoc::paste_at_selection(self : EditDoc, pasted : String, now~ : Doubl
   }
   let (lo, hi) = self.ends()
   self.apply(fn() {
+    if !lines.contains("\n") {
+      self.insert_in(lo, hi, lines)
+      return
+    }
     self.delete_range(lo, hi)
     let c = self.caret_in_words()
     let off = c.offset - self.blocks[c.block].lead()
     if !self.paste_in(c.block, off, off, lines) {
-      self.insert_in(lines)
+      self.insert_in(c, c, lines)
     }
   }, now~)
 }

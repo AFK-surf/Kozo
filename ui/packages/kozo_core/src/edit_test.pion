@@ -609,6 +609,32 @@ test "edited source keeps the corpus heading CRLF through typing and undo" {
   debug_assert(doc.redo() && md_of(doc) == expected, "redo keeps the original separators")
 }
 
+test "edited source keeps mixed separators around selection replacement and paste" {
+  let heading = "# Fixture note 09999"
+  let surrounding = "\r\n\r\nFirst body\r\nsecond\nthird\r\n \t\n\r\n# Next\r\nuntouched"
+  let original = heading + surrounding
+  for paste in [false, true] {
+    let doc = EditDoc::open(original)
+    let id = doc.blocks[0].id
+    let start = Caret::{ block: 0, offset: 0 }
+    let end = Caret::{ block: 0, offset: heading.length() }
+    if paste { doc.set_selection(end, start) } else { doc.set_selection(start, end) }
+    let selected = doc.sel()
+    let text = if paste { "## Pasted title" } else { "# Offline second tab" }
+    if paste { doc.paste_at_selection(text) } else { doc.insert_text(text) }
+    let expected = text + surrounding
+    let actual = md_of(doc)
+    debug_assert(actual == expected, actual.replace("\r", "<CR>").replace("\n", "<LF>"))
+    debug_assert(doc.blocks[0].id == id && doc.caret == Caret::{ block: 0, offset: text.length() }, "the edit stays in the same block")
+    debug_assert(doc.undo() && md_of(doc) == original && doc.sel() == selected, "undo restores the original bytes and selection")
+    debug_assert(doc.redo() && md_of(doc) == expected, "redo restores the replacement with the original separators")
+  }
+  let paragraph = EditDoc::open(original)
+  paragraph.set_selection(Caret::{ block: 1, offset: 0 }, Caret::{ block: 1, offset: 10 })
+  paragraph.insert_text("New body")
+  debug_assert(md_of(paragraph) == original.replace("First body", "New body"), md_of(paragraph))
+}
+
 test "edited source keeps mixed line endings and whitespace-only blank lines" {
   let doc = EditDoc::open("\r\nOld\r\nsecond\nthird\r\n \t\n\r\n# Heading\r\nfollowing")
   doc.type_text(0, "Changed\nsecond\nthird", 7)
