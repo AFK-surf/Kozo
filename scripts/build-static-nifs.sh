@@ -61,6 +61,10 @@ crypto=(crypto dh digest dss ec ecdh eddsa engine evp fips hash hmac info mac ma
   crypto_callback)
 pids=()
 objects=("$OUT/obj/asn1_erl_nif.o" "$OUT/obj/kozo_localfs_nif.o")
+if [[ "${KOZO_TARGET:-}" == openbsd-* ]]; then
+  objects+=("$OUT/obj/openbsd_futex.o")
+  "$CC" "${cflags[@]}" -c -o "$OUT/obj/openbsd_futex.o" "$ROOT/server/native/openbsd_futex.c"
+fi
 for name in "${crypto[@]}"; do
   objects+=("$OUT/obj/crypto_$name.o")
   "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/crypto_$name.o" "$SRC/lib/crypto/c_src/$name.c" &

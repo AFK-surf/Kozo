@@ -98,6 +98,14 @@ sys.exit(0 if eval(sys.argv[2]) else 1)' "$WORK/body" "$predicate" \
   echo "PASS http $label"
 }
 check "GET /healthz" 'body == "ok"' "$base/healthz"
+# Exercise a second instance of this exact build while the first is live.
+# Sequential starts cannot detect wakeups lost to the other process.
+(cd "$ISOLATED" && "${native[@]}" perl -e 'alarm shift; exec @ARGV or die' 60 ./kozo version) \
+  > "$WORK/version.out" 2> "$WORK/version.err" || fail "kozo version alongside serve: exit $?"
+if ! cmp -s "$WORK/version.want" "$WORK/version.out" || [ -s "$WORK/version.err" ]; then
+  fail "unexpected version alongside serve: $(cat "$WORK/version.out" "$WORK/version.err")"
+fi
+echo "PASS kozo version alongside serve"
 check "GET /api/v1/openapi.json" \
   '(lambda d: d["openapi"].startswith("3.1") and "/api/v1/system/health" in d["paths"] and "/api/v1/workspaces/{workspace_id}/doc/edit" in d["paths"] and "post" in d["paths"]["/api/v1/sync/workspaces"] and "post" in d["paths"]["/api/v1/sync/tokens"] and "post" not in d["paths"]["/api/v1/workspaces"] and "post" not in d["paths"]["/api/v1/tokens"])(json.loads(body))' \
   "$base/api/v1/openapi.json"

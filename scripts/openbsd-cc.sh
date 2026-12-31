@@ -16,4 +16,5 @@ exec "${KOZO_CLANG:-clang}" \
   -L"$KOZO_SYSROOT/usr/lib" \
   -Wl,-z,nobtcfi \
   -Wl,--no-execute-only \
+  -Wl,--wrap=futex \
   "$@"
