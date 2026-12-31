@@ -1937,18 +1937,26 @@ def prepared_scale(top, work, env):
     scale_browser(top, work, env, workspace, info["name"], manifest, entries)
 
 
-def await_scale_renames(proxy, client, workspace_api, paths):
+def await_scale_publication(proxy, check, error):
     deadline = time.monotonic() + 35
     while True:
         with proxy.delivery:
             observed_pushes = proxy.push_requests.copy()
-        statuses = {path: client.request("GET", f"{workspace_api}/doc?path={path}")[0] for path in paths}
-        if all(status == 404 for status in statuses.values()):
+        published, observed = check()
+        if published:
             return
         with proxy.delivery:
             if not proxy.delivery.wait_for(lambda: proxy.push_requests != observed_pushes,
                                            timeout=max(0, deadline - time.monotonic())):
-                fail(f"the first reopened tab did not publish both offline renames: {statuses}")
+                fail(f"{error}: {observed}")
+
+
+def await_scale_renames(proxy, client, workspace_api, paths):
+    def check():
+        statuses = {path: client.request("GET", f"{workspace_api}/doc?path={path}")[0] for path in paths}
+        return all(status == 404 for status in statuses.values()), statuses
+
+    await_scale_publication(proxy, check, "the first reopened tab did not publish both offline renames")
 
 
 def scale_browser(top, work, env, workspace, workspace_name, manifest, corpus):
@@ -2081,24 +2089,46 @@ def scale_browser(top, work, env, workspace, workspace_name, manifest, corpus):
                "API requests simulated 250 ms RTT and 128 KiB/s per request; "
                f"{requests} browser API requests, push deliveries per batch {push_counts}; "
                f"{added} B growth for {edited_bytes} B of edited Markdown ({added / edited_bytes:.2f}×)")
-            scale_workspace_actions(phone, client, origin, workspace, workspace_name, corpus, manifest, offline_zip)
+            scale_workspace_actions(phone, proxy, client, origin, workspace, workspace_name, corpus, manifest, offline_zip)
 
 
-def scale_workspace_actions(phone, client, origin, workspace, workspace_name, corpus, manifest, exported):
+def scale_workspace_actions(phone, proxy, client, origin, workspace, workspace_name, corpus, manifest, exported):
     base = f"/api/v1/workspaces/{workspace}"
     original_path = "note-00001.md"
     title = "Fixture note 00001"
     created_text = "Created offline in the full corpus."
     folder = "scale-archive"
     moved_path = f"{folder}/{original_path}"
-    original, _, _ = sync_entry(client, base, original_path)
+    original, before, _ = sync_entry(client, base, original_path)
+    created_bytes = (created_text + "\n").encode()
+    created_hash = hashlib.sha256(created_bytes).hexdigest()
+
+    def check():
+        page = client.json("POST", f"{base}/sync/pull", {
+            "epoch": before["epoch"], "after": before["seq"], "commit_id": before["commit_id"], "limit": 100,
+        })
+        if page["status"] != "ok" or page["next_page_token"] is not None:
+            fail(f"could not read the isolated workspace changes from sequence {before['seq']}")
+        latest = {entry["object_id"]: entry for commit in page["commits"]
+                  for entry in commit["changes"] if "object_id" in entry}
+        moved = latest.get(original["object_id"], {})
+        restored = (moved.get("path") == moved_path and moved["deleted_at"] is None
+                    and moved["generation"] > original["generation"])
+        created = [entry["path"] for entry in latest.values() if entry["kind"] == "doc"
+                   and entry["deleted_at"] is None and (entry.get("body") or {}).get("sha256") == created_hash]
+        return restored and bool(created), {
+            "seq": page["cursor"]["seq"], "moved_path": moved.get("path"),
+            "generation": moved.get("generation"), "deleted_at": moved.get("deleted_at"), "created": created,
+        }
+
     phone("open", url=f"{origin}/w/{workspace}/{original_path}")
     phone("waitLine", text=f"# {title}")
     phone("offline", enabled=True)
     phone("createFolder", name=folder)
     phone("moveCurrent", folder=folder, path=f"/w/{workspace}/{moved_path}")
     phone("waitLine", text=f"# {title}")
-    phone("trashAndRestoreCurrent", title=title)
+    phone("trashCurrent")
+    phone("restoreFromTrash", fileName=Path(moved_path).stem)
     phone("openSearchResult", query="第00001篇藏在树叶后面", title=title,
           path=f"/w/{workspace}/{moved_path}", seconds=115)
     phone("waitLine", text=f"# {title}")
@@ -2106,6 +2136,7 @@ def scale_workspace_actions(phone, client, origin, workspace, workspace_name, co
     phone("waitText", text="Offline · Saved locally")
     phone("offline", enabled=False)
     phone("waitText", text="Synced", seconds=90)
+    await_scale_publication(proxy, check, "the offline move, Trash restore and new document did not publish")
     _, entries = all_sync_entries(client, base)
     moved = entries.get(original["object_id"])
     if not moved or moved["path"] != moved_path or moved["generation"] <= original["generation"]:
@@ -2114,8 +2145,6 @@ def scale_workspace_actions(phone, client, origin, workspace, workspace_name, co
         fail("offline move and Trash restore reused the original path")
     if read_sync_body(client, moved) != corpus[original_path]:
         fail("offline move and Trash restore changed original Markdown bytes")
-    created_bytes = (created_text + "\n").encode()
-    created_hash = hashlib.sha256(created_bytes).hexdigest()
     matches = [item for item in entries.values() if (item.get("body") or {}).get("sha256") == created_hash]
     if len(matches) != 1 or read_sync_body(client, matches[0]) != created_bytes:
         fail("the offline document was not created exactly once with the edited bytes")

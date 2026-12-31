@@ -42,12 +42,16 @@ async function click(name, role, root = page) {
 
 async function press(element) {
   await element.waitFor();
-  const box = await element.boundingBox();
+  const handle = await element.elementHandle();
+  await handle.waitForElementState("stable");
+  const box = await handle.boundingBox();
+  await handle.dispose();
   if (!box) throw new Error("the control did not lay out");
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;
   if (desktop) await page.mouse.click(x, y);
   else await page.touchscreen.tap(x, y);
+  return box;
 }
 
 function recoveryItem(fileName) {
@@ -289,13 +293,10 @@ const actions = {
     page = await context.newPage();
     tabs.push(page);
     watch(page);
+    await page.bringToFront();
     await page.goto(url, { waitUntil: "domcontentloaded" });
     if (offline) {
-      const resume = page.getByRole("button", { name: "Continue offline", exact: true });
-      const documents = page.getByRole("button", { name: "Documents", exact: true });
-      await resume.or(documents).first().waitFor();
-      if (await resume.isVisible()) await click("Continue offline", "button");
-      await documents.waitFor();
+      await page.getByRole("button", { name: "Documents", exact: true }).waitFor();
     }
   },
   async useTab({ index }) {
@@ -349,7 +350,7 @@ const actions = {
     // The visible poster is inside the editable document surface. Use its
     // screen position for a real pointer gesture even when IME owns focus.
     const poster = page.getByLabel("Play video", { exact: true });
-    await press(poster);
+    const hit = await press(poster);
     try {
       await page.waitForFunction(() => Array.from(document.querySelectorAll("video")).some(
         (video) => video.currentTime > 0 && !video.error && new URL(video.currentSrc).pathname.startsWith("/_kozo_local_media/"),
@@ -367,7 +368,8 @@ const actions = {
       const responses = localMedia.filter(({ tab, response }) => tab === page
         && response.headers()["content-type"]?.startsWith("video/"))
         .map(({ response }) => [response.status(), response.headers()["content-range"] ?? "full"]);
-      throw new Error(`${error}; poster and player ${JSON.stringify(player)}; local video responses ${JSON.stringify(responses)}`);
+      throw new Error(`${error}; touch ${JSON.stringify(hit)}; ` +
+        `poster and player ${JSON.stringify(player)}; local video responses ${JSON.stringify(responses)}`);
     }
     const actualDigest = await page.evaluate(async () => {
       const video = [...document.querySelectorAll("video")].find((element) => element.currentTime > 0 && !element.error);
@@ -513,7 +515,7 @@ const actions = {
     await openDocuments();
     await click("New folder", "button");
     const dialog = page.getByRole("dialog", { name: "New folder", exact: true });
-    await dialog.getByLabel("Folder name", { exact: true }).focus();
+    await press(dialog.getByLabel("Folder name", { exact: true }));
     await page.waitForFunction(() => document.activeElement?.id === "ime"
       && document.activeElement.getAttribute("aria-label") === "Folder name");
     await page.keyboard.insertText(name);
@@ -524,20 +526,32 @@ const actions = {
     await actions.openDocumentActions();
     await click("Move to folder…", "button");
     const dialog = page.getByRole("dialog", { name: "Move document", exact: true });
+    const filter = dialog.getByLabel("Filter folders…", { exact: true });
+    if (!await page.evaluate(() => document.activeElement?.id === "ime"
+      && document.activeElement.getAttribute("aria-label") === "Filter folders…")) {
+      await press(filter);
+    }
+    await page.waitForFunction(() => document.activeElement?.id === "ime"
+      && document.activeElement.getAttribute("aria-label") === "Filter folders…");
+    await page.keyboard.insertText(folder);
     await click(`Folder ${folder}`, "button", dialog);
-    await click("Move", "button", dialog);
+    const destination = path.split("/").slice(3).join("/");
+    await dialog.getByText(destination, { exact: false }).waitFor();
+    await press(dialog.getByRole("button", { name: "Move", exact: true }));
     await dialog.waitFor({ state: "hidden" });
     await page.waitForURL((url) => decodeURI(url.pathname) === path);
   },
-  async trashAndRestoreCurrent({ title }) {
+  async trashCurrent() {
     await actions.openDocumentActions();
     await click("Move to trash", "button");
+  },
+  async restoreFromTrash({ fileName }) {
     await openDocuments();
     await click("Trash", "button");
-    await page.getByText(title, { exact: true }).waitFor();
+    await page.getByText(fileName, { exact: true }).waitFor();
     // The isolated corpus has exactly one Trash item, created just above.
     await click("Restore", "button");
-    await page.getByRole("button", { name: "Restore", exact: true }).waitFor({ state: "hidden" });
+    await page.getByText("Trash is empty.", { exact: true }).waitFor();
     await click("Back to documents", "button");
   },
   async createDocument({ text }) {
