@@ -33,7 +33,7 @@ beside one that they share, in a quarter of these seeds with 150 to 300 document
 up to 126 KB, empty folders, trash with and without its origin, pictures, public links (also of documents that moved
 since), an unused invite, and what cannot be converted: a text that is not UTF-8, a picture that is missing or is not
 what its name says, a link to nothing. The users open these workspaces while the faults go on, often at several replicas
-at once, and work in them. In a third of these seeds a program that was not stopped changes an old file meanwhile.
+at once, and work in them. In a third of these seeds a program that was not stopped changes or adds an old file meanwhile.
 
 A run fails when
 

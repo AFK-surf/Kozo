@@ -105,7 +105,7 @@ jobs:
         working-directory: server
         run: |
           # The quickest that converted a workspace, for the job's time. One that was left out stopped at a moment of real time.
-          quickest() { sed -nE "s/^seed ([0-9]+) (ok|FAIL) .*$1.*\(([0-9]+) ms\).*/\3 \1/p" build/sim/out/*.txt | sort -n | head -1 | cut -d' ' -f2; }
+          quickest() { sed -nE "s/^seed ([0-9]+) (ok|FAIL) .*$1.*\(([0-9]+) ms\).*/\3 \1/p" build/sim/out/*.txt | sort -n | awk 'NR == 1 { print $2 }'; }
           seed=$(quickest ' converted ')
           seed=${seed:-$(quickest '')}
           UNTIL=$((JOB_START_EPOCH + 50 * 60)) sim/sweep.sh build/sim/kozo.wasm "$seed" "$seed" 1 build/sim/again

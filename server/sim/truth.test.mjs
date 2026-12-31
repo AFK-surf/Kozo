@@ -168,7 +168,18 @@ test('a conversion that loses a document, changes an old file or goes back is fo
   put(key, { registration: 'migrating_v1', source });
   assert.equal(ws.replaced, 1);
   const chosen = { namespace: 'candidate', format: 'head', migration: 'digest' };
+  // The old files change once before the last object of the candidate and once after it. Nobody looks at them again.
+  const [late, versions] = [...ws.docs][0], [{ text: first, mtime: time }] = versions, built = `kozo/workspaces/${ws.id}/.kozo/sync/candidate`;
+  put(`${built}/head`, {});
+  versions.push({ order: ++legacy.order, text: 'seen', mtime: time });
+  put(`${built}/payload/1`, {});
+  versions.push({ order: ++legacy.order, text: 'not seen', mtime: time });
+  put(`${built}/payload/1`, {});
+  put(`${built}/migration/issues.json`, {});
   put(key, { registration: 'verified_v1', source, location: chosen });
+  assert.equal(ws.chosen.get(late).text, 'seen');
+  ws.chosen.set(late, versions[0]);
+  assert.equal(versions[0].text, first);
   assert.deepEqual(world.problems, []);
 
   const files = new Map(), items = new Map(), trash = new Map();

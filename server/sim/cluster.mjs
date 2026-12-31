@@ -557,13 +557,16 @@ end
       `${out.op.what} did not purge its selected targets`);
       return;
     }
-    const origin = r.json.trash.find(({ name }) => name === doc.object_id)?.original_path;
-    if (!origin) return;
-    const parent_id = this.parent(base, parentPath(origin)) ?? null;
+    const item = r.json.trash.find(({ name }) => name === doc.object_id);
+    if (!item) return;
+    // An old workspace's trash does not always say where a document was: then it needs a name, and goes to the root.
+    const name = item.original_path ? undefined : `back-${this.below(3)}.md`;
+    const parent_id = name ? null : this.parent(base, parentPath(item.original_path)) ?? null;
     const back = await this.change(ws, account, 'POST', '/trash/restore', { name: doc.object_id }, base,
-      { ...target(doc), parent_id }, { expect: [200, 404, 409] });
+      { ...target(doc), parent_id, ...name && { destination_name: name } }, { expect: [200, 404, 409] });
     if (back.outcome) {
       this.placed(ws, back, parent_id, back.json.doc.path);
+      if (name) this.named(ws, back, name, back.json.doc.path);
       this.problemIf(!this.truth.versions(ws.id, back.json.doc.path, back.from, back.to).includes(back.json.doc.content),
         `${back.op.what} was confirmed but its bytes were never restored`);
     }

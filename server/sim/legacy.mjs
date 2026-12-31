@@ -136,9 +136,11 @@ export class Legacy {
     this.control(`workspace_shares/${ws.id}`, { v: 1, shares: index });
   }
 
-  /** A program that was not stopped before the upgrade changes a file while the conversion runs. */
+  /** A program that was not stopped before the upgrade changes or adds a file while the conversion runs. */
   disturb(ws) {
-    const [path, versions] = this.pick([...ws.docs]), text = versions.at(-1).text.replace(/end\n$/, `line ${FIRST_LINE + this.next++}\nend\n`);
+    const line = `line ${FIRST_LINE + this.next++}\nend\n`, fresh = this.below(4) === 0;
+    if (fresh) ws.docs.set(`late-${this.next}.md`, [{ order: 0, text: null }]);
+    const [path, versions] = fresh ? [...ws.docs].at(-1) : this.pick([...ws.docs]), text = fresh ? `# Late\n\n${line}` : versions.at(-1).text.replace(/end\n$/, line);
     const { now } = this.world.network;
     versions.push({ order: ++this.order, text, mtime: this.put(`workspaces/${ws.id}/${path}`, Buffer.from(text), Math.floor((EPOCH + now) / 1000) * 1000) });
     this.world.log(`${path} of ${ws.id} changes in its old place`);
@@ -151,12 +153,22 @@ export class Legacy {
     if (versions) (versions.reads ??= new Map()).set(by, ++this.order);
   }
 
+  /** `by` stored an object of a candidate. It looks at the old files again after the last of them, but for the report of what is wrong. */
+  built(key, by) {
+    const [, id, namespace, name] = /^kozo\/workspaces\/([^/]+)\/\.kozo\/sync\/([^/]+)\/(.+)$/.exec(key) ?? [];
+    const ws = this.workspaces.get(id);
+    // A request that was sent twice can arrive late: the first counts.
+    if (!ws || name === 'migration/issues.json' || (ws.built ??= new Map()).has(key)) return;
+    ws.built.set(key, 0).set(`${namespace} ${by}`, ++this.order);
+  }
+
   /** `by` stored an object: a registration only goes forward, and the old files stay as they are. */
   stored(key, by) {
     const ws = this.workspaces.get(/^kozo\/(?:\.kozo\/)?workspaces\/([^/]+?)(?:\.json)?(?:\/|$)/.exec(key)?.[1]);
     if (!ws) return;
     if (key.startsWith(`${ROOT}workspaces/`)) {
       if (!key.startsWith(`${ROOT}workspaces/${ws.id}/.kozo/`)) throw Error(`${by} changed the old file ${key}`);
+      this.built(key, by);
       return;
     }
     const raw = JSON.parse(this.world.store.objects.get(key)?.body ?? '{}'), record = raw.entity ?? raw;
@@ -170,9 +182,10 @@ export class Legacy {
     if (level === LEVELS.verified_v1) {
       ws.location = record.location;
       const { now } = this.world.network;
-      // What this replica read since a change shows the change.
+      // What this replica read since a change shows the change, and it must have looked at every file since it built the candidate.
+      const built = ws.built?.get(`${record.location.namespace} ${by}`) ?? 0;
       ws.chosen = new Map([...ws.docs].map(([path, versions]) =>
-        [path, versions.filter((version, i) => i === 0 || version.order < (versions.reads?.get(by) ?? 0)).at(-1)]));
+        [path, versions.filter((version, i) => i === 0 || version.order < Math.max(built, versions.reads?.get(by) ?? 0)).at(-1)]));
       // What changes from here to the activation is not looked at again: the candidate has what was verified.
       if (!ws.personal && this.disturbed && this.below(2)) this.world.network.after(this.below(500), () => { if (ws.level === level) this.disturb(ws); });
       this.world.log(`${ws.id} is verified by ${by} at ${now}`);
@@ -190,7 +203,8 @@ export class Legacy {
     const { v, ...record } = ws.record;
     expect(JSON.stringify(Object.entries(record).sort()) === JSON.stringify(Object.entries(commit.workspace).filter(([key]) => key !== 'v').sort()), 'the name, members or invites');
     const live = [...files].filter(([path]) => !path.startsWith('.trash/'));
-    expect(same(live.map(([path]) => path), ws.docs.keys()), `the documents: ${live.length} of ${ws.docs.size}`);
+    const had = [...ws.chosen].filter(([, { text }]) => text !== null).map(([path]) => path);
+    expect(same(live.map(([path]) => path), had), `the documents: ${live.length} of ${had.length}`);
     for (const [path, { id: object, text }] of live) {
       const chosen = ws.chosen.get(path);
       expect(chosen?.text === text, `the bytes of ${path}`);
