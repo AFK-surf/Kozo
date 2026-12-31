@@ -14,6 +14,7 @@ import kozo/auth/problem.{type Problem}
 import kozo/doc/markdown
 import kozo/doc/path
 import kozo/doc/service
+import kozo/media/asset
 import kozo/media/importer
 import kozo/media/stage
 import kozo/storage/port.{type Storage}
@@ -407,7 +408,8 @@ fn stage_error(error: stage.Error) -> Problem {
     stage.Incomplete | stage.Missing ->
       problem.PreconditionRequired("missing_objects")
     stage.Denied(error) -> error
-    stage.Store(error) -> problem.storage_problem(error)
+    stage.Store(error) | stage.Media(asset.Storage(error)) ->
+      problem.storage_problem(error)
     _ -> problem.Conflict("staged original does not match the operation")
   }
 }
