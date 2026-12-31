@@ -38,6 +38,7 @@ struct WorkspaceRead {
   mut original_index : Int
   mut zip_pending : Array[String]
   mut zip_bytes : Int64
+  mut private_records : Int
   mut cold : Option[ArchiveColdPage]
   mut index : Int
   mut part : Int
@@ -113,7 +114,7 @@ fn Sync::workspace_read(self : Sync, ws : String, kind : ArchiveRead) -> Workspa
   let selected = if title_hits.length() > 0 { title_hits.extend(entries); title_hits } else { entries }
   WorkspaceRead::{
     owner: self.owner, generation: self.unlocked, ws, kind, entries: selected, seen_media: Map::new(), originals: [], original_index: 0,
-    zip_pending: [], zip_bytes: 0L, cold: None, index: 0, part: 0,
+    zip_pending: [], zip_bytes: 0L, private_records: 0, cold: None, index: 0, part: 0,
   }
 }
 
@@ -581,8 +582,7 @@ fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : Stri
   let versions = private_archive_versions(entry)
   if versions.length() == 0 { return false }
   let entries : Array[String] = []
-  for i in 0..<versions.length() {
-    let text = versions[i]
+  for text in versions {
     let sources : Array[String] = []
     let seen : Map[String, Bool] = Map::new()
     for reference in archive_references(text) {
@@ -598,8 +598,8 @@ fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : Stri
     }
     let record = "{\"path\":\{q(entry.path)},\"kind\":\"doc\",\"title\":\{q(entry.title)},\"trashed\":\{entry.trashed}," +
     "\"private\":true,\"base_body\":\"\",\"local_body\":\{q(text)},\"pending\":[],\"assets\":[\{sources.join(",")}]}"
-    let name = if i == 0 { read.index.to_string() } else { "\{read.index}-attempt-\{i}" }
-    entries.push(archive_text("kozo-backup/records/\{name}.json", record))
+    read.private_records += 1
+    entries.push(archive_text("kozo-backup/records/\{read.private_records}.json", record))
   }
   self.queue_archive_entries(read, manifest, entries)
 }

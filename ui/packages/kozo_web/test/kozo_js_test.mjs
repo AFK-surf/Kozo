@@ -1,12 +1,14 @@
 // kozo.js and sw.js, run in node against the files themselves:
 //   node ui/packages/kozo_web/test/kozo_js_test.mjs
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { resolveObjectURL } from 'node:buffer';
 import vm from 'node:vm';
 import { createHash, webcrypto } from 'node:crypto';
 import { FakeCaches, FakeIndexedDB, IDBKeyRange, channels } from './fake_browser.mjs';
 
 const sourceOf = (name) => readFileSync(new URL('../web/' + name, import.meta.url), 'utf8');
-const src = ['local_disk.js', 'local_files.js', 'kozo.js'].map(sourceOf).join('\n');
+const src = ['vendor/sha256.js', 'vendor/zip-core.min.js', 'local_disk.js', 'local_files.js', 'kozo.js'].map(sourceOf).join('\n');
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
@@ -17,6 +19,7 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
   const replaced = [];
   const assigned = [];
   const inputs = [];
+  const downloads = [];
   const location = {
     origin: 'https://kozo.example',
     search,
@@ -38,6 +41,10 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
       createElement: (tag) => {
         const node = el();
         if (tag === 'input') inputs.push(node);
+        if (tag === 'a') node.click = () => {
+          const blob = resolveObjectURL(node.href);
+          downloads.push(new File([blob], node.download, { type: blob.type }));
+        };
         return node;
       },
       head: el(), body: el(), fonts: { addEventListener() {} }, visibilityState: 'visible',
@@ -54,7 +61,9 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
         location.href = u.href;
       },
     },
-    URL, URLSearchParams, TextEncoder, TextDecoderStream, AbortController, AbortSignal, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, crypto: webcrypto,
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, TextDecoderStream, Uint8Array,
+    ReadableStream, WritableStream, TransformStream, Response,
+    AbortController, AbortSignal, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, crypto: webcrypto,
   };
   if (idb) ctx.indexedDB = idb;
   if (Channel) ctx.BroadcastChannel = Channel;
@@ -78,6 +87,7 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
     replaced,
     assigned,
     inputs,
+    downloads,
     sessionStore: ss,
     heard: read,
     until,
@@ -395,6 +405,67 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   check('reopening after a replayed archive write does not duplicate restored rows',
     (await reopened.ask('open', { ...scope, generation: auth.generation })).docs?.map((r) => r.key).sort(), baseRows);
   check('the repeated archive was consumed', idb.data.get('archives').has(replay), false);
+}
+
+// The same numbered backup records from a private draft export must remain readable by Restore.
+{
+  const page = pageOf({ idb: new FakeIndexedDB() });
+  const owner = 'https%3A%2F%2Fkozo.example/local';
+  const { generation } = await page.ask('unlock', { owner });
+  const scope = { owner, generation, ws: 'ws_private' };
+  const marker = { path: 'kozo-backup/manifest.json', text: '{"format":"kozo-local-backup","version":1}' };
+  const pickOne = async (command, target, file) => {
+    page.tell(command, JSON.stringify({ ...target, local: true, uid: 1 }));
+    const input = page.inputs.at(-1);
+    input.files = [file];
+    input.onchange();
+    const picked = JSON.parse((await page.until((event) => event.host === 'picked')).value);
+    assert.ok(picked.source, picked.error);
+    return picked.source;
+  };
+  const assetSource = await pickOne('kozo.pick', scope, new File(['abc'], 'fixture.png', { type: 'image/png' }));
+  const media = await page.ask('asset_stage', { ...scope, source: assetSource });
+  assert.equal(media.ok, true, media.error);
+  const { hash, ext } = media.asset;
+  const assetPath = `assets/${hash.slice(0, 2)}/${hash}.${ext}`;
+  const versions = [
+    ['Private.md', `\uFEFF# T2\r\n![](${assetPath})\r\n`],
+    ['Private.md', '\uFEFF# T1\r\n已提交\r\n'],
+    ['Second.md', '# Another draft\r\n原稿\r\n'],
+  ];
+  const drafts = versions.map(([path, local_body], index) => ({
+    path: `kozo-backup/records/${index + 1}.json`,
+    text: JSON.stringify({ path, kind: 'doc', title: '', trashed: false, private: true, base_body: '', local_body,
+      pending: [], assets: index === 0 ? [assetPath] : [] }),
+  }));
+  const entries = [marker, { path: assetPath, asset: { hash, ext } }, ...drafts];
+
+  const started = await page.ask('zip_begin', { ...scope, backup: true, name: 'private.zip' });
+  assert.equal(started.ok, true, started.error);
+  const { manifest } = started;
+  const added = await page.ask('zip_add', { ...scope, manifest, part: 0, entries });
+  assert.equal(added.next_part, 1, added.error);
+  const saved = await page.ask('zip_save', { ...scope, manifest, parts: 1 });
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(page.downloads.length, 1);
+  assert.equal(page.downloads[0].name, 'private.zip');
+
+  const restore = { ...scope, ws: 'local_restored', restore: true };
+  const source = await pickOne('kozo.pick_import', restore, page.downloads[0]);
+  const staged = await page.ask('zip_stage', { ...restore, source });
+  assert.equal(staged.ok, true, staged.error);
+  assert.deepEqual([staged.restore, staged.workspace_version, staged.remaining], [true, 0, entries.length]);
+  const read = await page.ask('zip_page', { ...restore, manifest: staged.manifest, limit: 64, max_bytes: 1024 * 1024 });
+  assert.equal(read.ok, true, read.error);
+  assert.equal(read.next, '');
+  assert.deepEqual(read.items, entries.map(({ path, text, asset }) => asset
+    ? { path, kind: 'asset', asset: media.asset }
+    : { path, kind: 'backup', content: text }));
+  check(`private ZIP Restore reads ${versions.length} numbered records and preserves the original Markdown bytes`,
+    read.items.slice(2).map(({ content }) => {
+      const { path, local_body } = JSON.parse(content);
+      return [path, Buffer.from(local_body)];
+    }), versions.map(([path, body]) => [path, Buffer.from(body)]));
 }
 
 const browserCache = new FakeCaches();

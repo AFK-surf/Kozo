@@ -103,7 +103,7 @@ fn archive_paths(selected : ArchiveScope, extra_originals~ : Bool = false, pendi
   archive_collect_paths(engine, selected, cold)
 }
 
-fn archive_collect_paths(engine : Sync, selected : ArchiveScope, cold : Map[String, StoredDoc]) -> Map[String, String] {
+fn archive_collect_paths(engine : Sync, selected : ArchiveScope, cold : Map[String, StoredDoc], emitted~ : Array[json::Json] = []) -> Map[String, String] {
   let result : Map[String, String] = Map::new()
   if selected is ArchiveScope::PrivateDrafts {
     engine.action("", "private-workspace:" + archive_ws, SyncAction::ExportArchive)
@@ -123,6 +123,7 @@ fn archive_collect_paths(engine : Sync, selected : ArchiveScope, cold : Map[Stri
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
           let json = archive_fixture_json("{\"test\":0\{args}}")
           for row in items(json, "entries") {
+            emitted.push(row)
             let path = s(row, "path")
             assert(!result.contains(path))
             if archive_original_hash(path) is Some(_) {
@@ -865,16 +866,43 @@ test "archive scale 10000 Markdown documents are staged in bounded pages and pub
 }
 
 test "archive ZIP explicit restore commits a local-only workspace and retains a private draft" {
-  let engine = new_archive_test_sync()
+  let source = new_archive_test_sync()
+  must(source.replicas.get(archive_ws)).reason = "workspace_access_lost"
   let restored_ws = "local_restored"
   let secret = "\u{feff}# Secret\r\n\r\n![local](\{archive_image}?start=1)\r\n![old](\{archive_missing_image})\r\n"
   let earlier = "\u{feff}# Earlier attempt\r\n\r\n![old](\{archive_missing_image})\r\n"
-  let marker = "{\"format\":\"kozo-local-backup\",\"version\":1}"
-  let draft = "{\"path\":\"Private.md\",\"kind\":\"doc\",\"title\":\"Secret\",\"local_body\":\{q(secret)}," +
-  "\"base_body\":\"old\\n\",\"private\":true,\"trashed\":false,\"assets\":[\{q(archive_image)}],\"pending\":[{\"kind\":\"workspace.invites.accept\"," +
+  let second = "\u{feff}# Second draft 原稿\r\n\r\n![](\{archive_image})\r\n![](\{archive_image})\r\n"
+  let second_earlier = "# Another attempt\r\n"
+  let first = archive_fixture_entry(source, "Private.md", "draft_a", "doc", "shared first\n")
+  first.local_body = secret
+  first.sent = [first.base_body, earlier, earlier, secret]
+  let other = archive_fixture_entry(source, "Second.md", "draft_b", "doc", "shared second\n")
+  other.local_body = second
+  other.sent = [second_earlier, second_earlier]
+  let original_asset = archive_fixture_entry(source, archive_image, asset_entry_id(archive_hash, "png"), "asset", "")
+  original_asset.asset_meta = Some(ReplicaAssetMeta::{ size: 3L, width: 0, height: 0, available: true, state: ReplicaAssetState::Staged })
+  let emitted : Array[json::Json] = []
+  ignore(archive_collect_paths(source, ArchiveScope::PrivateDrafts, Map::new(), emitted=emitted))
+  let names : Array[String] = []
+  for row in emitted { names.push(s(row, "path")) }
+  let prefix = "kozo-backup/records/"
+  let marker_path = "kozo-backup/manifest.json"
+  assert(names == [marker_path, archive_image, prefix + "1.json", prefix + "2.json", prefix + "3.json", prefix + "4.json"])
+  assert(s(must(obj(emitted[1], "asset")), "hash") == archive_hash)
+  let expected = [(first.path, secret, [archive_image]), (first.path, earlier, []),
+    (other.path, second, [archive_image]), (other.path, second_earlier, [])]
+  for i in 0..<expected.length() {
+    let (path, text, assets) = expected[i]
+    let row = archive_fixture_json(s(emitted[i + 2], "text"))
+    assert(s(row, "path") == path && s(row, "local_body") == text && strs(row, "assets") == assets)
+    assert(b(row, "private") && s(row, "base_body") == "" && items(row, "pending").length() == 0)
+  }
+
+  let engine = new_archive_test_sync()
+  let legacy = "{\"path\":\"Restored old draft.md\",\"kind\":\"doc\",\"local_body\":\"Legacy draft\\n\"," +
+  "\"base_body\":\"old\\n\",\"private\":true,\"trashed\":false,\"pending\":[{\"kind\":\"workspace.invites.accept\"," +
   "\"number\":1,\"text\":\"\",\"operation_id\":\"invite_original\",\"requires_input\":true,\"args\":\"fixture-secret-should-not-return\"}]}"
-  let attempted = "{\"path\":\"Private.md\",\"kind\":\"doc\",\"local_body\":\{q(earlier)}," +
-  "\"base_body\":\"\",\"private\":true,\"trashed\":false,\"pending\":[],\"assets\":[]}"
+  let restored_drafts : Array[StoredDoc] = []
   let mut saw_private = false
   let mut retained : Option[StoredDoc] = None
   let mut completed = false
@@ -886,14 +914,14 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
       match action {
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", args))) => {
           assert(b(archive_fixture_json("{\"test\":0\{args}}"), "restore"))
-          archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:restore\",\"remaining\":5,\"restore\":true,\"workspace_version\":0", ws=restored_ws)
+          archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:restore\",\"remaining\":8,\"restore\":true,\"workspace_version\":0", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
           let query = archive_fixture_json("{\"test\":0\{args}}")
           let after = s(query, "after")
           let metadata = b(query, "metadata")
           assert(n(query, "limit") == 64 && query.get_i64("max_bytes") == Some(1048576L))
-          assert(if metadata { after == "" } else { after == "" || after == "3" })
+          assert(if metadata { after == "" } else { after == "" || after == "6" })
           if !metadata && after == "" {
             match engine.host_requests.get(id) {
               Some(SyncHostWait::ZipPage(job)) => {
@@ -904,16 +932,21 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
               _ => panic("restore must keep its page metadata")
             }
           }
-          let header = "{\"kind\":\"backup\",\"path\":\"kozo-backup/manifest.json\",\"content\":\{q(marker)}}"
-          let record = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1.json\"" +
-          (if metadata { "}" } else { ",\"content\":\{q(draft)}}" })
-          let attempt = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1-attempt-1.json\"" +
-          (if metadata { "}" } else { ",\"content\":\{q(attempted)}}" })
-          let asset = "{\"kind\":\"asset\",\"path\":\{q(archive_image)},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"png\",\"size\":3}}"
+          let records : Array[String] = []
+          for row in emitted {
+            let path = s(row, "path")
+            match obj(row, "asset") {
+              Some(asset) => records.push("{\"kind\":\"asset\",\"path\":\{q(path)},\"asset\":{\"hash\":\{q(s(asset, "hash"))},\"ext\":\{q(s(asset, "ext"))},\"size\":3}}")
+              None => records.push("{\"kind\":\"backup\",\"path\":\{q(path)}" +
+                (if metadata && path != marker_path { "}" } else { ",\"content\":\{q(s(row, "text"))}}" }))
+            }
+          }
+          let old_record = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/5.json\"" +
+          (if metadata { "}" } else { ",\"content\":\{q(legacy)}}" })
           let original = "{\"kind\":\"original\",\"path\":\{q(archive_original_path(archive_hash))},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"zip\",\"size\":105}}"
-          let rows = if metadata { [header, record, attempt, asset, original] }
-          else if after == "" { [header, record, attempt] } else { [asset, original] }
-          let next = if !metadata && after == "" { "3" } else { "" }
+          let rows = if metadata { records.extend([old_record, original]); records }
+          else if after == "" { records } else { [old_record, original] }
+          let next = if !metadata && after == "" { "6" } else { "" }
           archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
@@ -924,26 +957,34 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
           assert(engine.exact_asset_entry(restored_ws, archive_image) is None)
           match part {
             0 => {
-              assert(rows.length() == 3)
-              let evidence = must(entry_of(archive_owner, 1, stored_of(rows[0])))
-              let doc = must(entry_of(archive_owner, 2, stored_of(rows[1])))
-              let attempt = must(entry_of(archive_owner, 3, stored_of(rows[2])))
-              assert(doc.ws == restored_ws && doc.conflict && !doc.trashed)
-              assert(doc.local_body == secret && doc.base_body == "old\n")
-              assert(doc.pending.length() == 0 && doc.media.length() == 1 && doc.media[0].src() == archive_image)
-              assert(attempt.path == doc.path && attempt.object_id != doc.object_id && attempt.conflict)
-              assert(attempt.local_body == earlier && attempt.base_body == "" && attempt.pending.length() == 0 && attempt.media.length() == 0)
-              assert(evidence.conflict && evidence.pending.length() == 0)
-              assert(evidence.local_body.contains("invite_original") && evidence.local_body.contains("Enter authorization"))
-              assert(!evidence.local_body.contains("fixture-secret-should-not-return"))
+              assert(rows.length() == expected.length() + 1)
+              let asset = must(entry_of(archive_owner, 1, stored_of(rows[0])))
+              assert(asset.entry_kind == "asset" && asset.path == archive_image && asset.pending.length() == 0)
+              assert(asset.asset_meta is Some(a) && a.available && a.state is ReplicaAssetState::Staged)
+              let ids : Map[String, Bool] = Map::new()
+              for i in 0..<expected.length() {
+                let row = stored_of(rows[i + 1])
+                let doc = must(entry_of(archive_owner, i + 2, row))
+                let (path, text, assets) = expected[i]
+                assert(doc.ws == restored_ws && doc.path == path && doc.conflict && !doc.trashed)
+                assert(doc.local_body == text && doc.base_body == "" && doc.pending.length() == 0)
+                let actual : Array[String] = []
+                for asset in doc.media { actual.push(asset.src()) }
+                assert(actual == assets && !ids.contains(doc.object_id))
+                ids.set(doc.object_id, true)
+                restored_drafts.push(StoredDoc::{ ..row, seq: i + 1 })
+              }
               saw_private = true
             }
             1 => {
-              assert(rows.length() == 2)
-              let asset = must(entry_of(archive_owner, 3, stored_of(rows[0])))
-              assert(asset.entry_kind == "asset" && asset.path == archive_image && asset.pending.length() == 0)
-              assert(asset.asset_meta is Some(a) && a.available && a.state is ReplicaAssetState::Staged)
-              let record = stored_of(rows[1])
+              assert(rows.length() == 3)
+              let evidence = must(entry_of(archive_owner, 6, stored_of(rows[0])))
+              let legacy_doc = must(entry_of(archive_owner, 7, stored_of(rows[1])))
+              assert(legacy_doc.conflict && legacy_doc.base_body == "old\n" && legacy_doc.pending.length() == 0)
+              assert(evidence.conflict && evidence.pending.length() == 0)
+              assert(evidence.local_body.contains("invite_original") && evidence.local_body.contains("Enter authorization"))
+              assert(!evidence.local_body.contains("fixture-secret-should-not-return"))
+              let record = stored_of(rows[2])
               let original = must(entry_of(archive_owner, 3, record))
               assert(original.entry_kind == "archive_original" && original.conflict && !original.dirty)
               assert(original.path == archive_original_path(archive_hash) && original.offline_body_bytes == Some(105L))
@@ -971,6 +1012,19 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
     }
   }
   let original = must(entry_of(archive_owner, 1, must(retained)))
+  engine.book(true, restored_drafts, [])
+  for i in 0..<restored_drafts.length() {
+    let stored = must(entry_of(archive_owner, i + 1, restored_drafts[i]))
+    engine.open_recovery(restored_ws, stored.object_id, i + 1)
+    let mut opened = false
+    for output in engine.take_out() {
+      if output is SyncOut::Event(ApiEvent::SyncDocOpened(doc, request)) {
+        assert(request == i + 1 && doc.object_id == stored.object_id && doc.local_body == expected[i].1)
+        opened = true
+      }
+    }
+    assert(opened)
+  }
   original.body_present = false
   engine.docs.set(original.key(), original)
   assert(engine.archive_originals(restored_ws) == Some([(archive_hash, 105L)]))
