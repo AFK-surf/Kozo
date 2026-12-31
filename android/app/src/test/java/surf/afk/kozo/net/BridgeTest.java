@@ -882,9 +882,66 @@ public final class BridgeTest {
                     check(bad.getResponseCode() == 404, "wrong secret");
                     HttpURLConnection up = (HttpURLConnection) new URL(proxy.root() + "/../../etc/passwd").openConnection();
                     check(up.getResponseCode() == 404, "unknown path");
+                    // Over-limit request headers (>64) are rejected with 431.
+                    int port = new URL(proxy.root()).getPort();
+                    try (java.net.Socket sock = new java.net.Socket("127.0.0.1", port)) {
+                        StringBuilder req = new StringBuilder("GET /bad HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+                        for (int i = 0; i < 70; i++) req.append("X-H-").append(i).append(": v\r\n");
+                        req.append("\r\n");
+                        sock.getOutputStream().write(req.toString().getBytes(StandardCharsets.ISO_8859_1));
+                        sock.getOutputStream().flush();
+                        String line = new java.io.BufferedReader(new java.io.InputStreamReader(sock.getInputStream(), StandardCharsets.ISO_8859_1)).readLine();
+                        check(line != null && line.contains("431"), "expected 431, got " + line);
+                    }
                 } finally {
                     proxy.close();
                     core.close();
+                    remove(root);
+                }
+            });
+
+            test("client & cookie jar reliability: Max-Age overflow clamp, atomic replaceAll, and sendOnce 401 renewal", () -> {
+                CookieJar jar = new CookieJar();
+                jar.take("big=1; Path=/; Max-Age=9223372036854775807", "/", 1000L);
+                check("big=1".equals(jar.header("/", 2000L)), "Max-Age overflow must clamp instead of wrapping negative");
+                AtomicInteger changes = new AtomicInteger();
+                jar.onChange(changes::incrementAndGet);
+                long g0 = jar.generation();
+                jar.replaceAll(Arrays.asList(new String[] {"kozo_access", "a0", "/"}, new String[] {"kozo_refresh", stub.refreshToken, "/auth"}));
+                check(jar.generation() == g0 + 1 && changes.get() == 1 && jar.header("/auth/refresh", 2000L).contains("kozo_refresh=" + stub.refreshToken),
+                        "replaceAll bumps generation and fires onChange once");
+                KozoClient.Credentials creds = new KozoClient.Credentials() {
+                    @Override public String token() { return ""; }
+                    @Override public void tokenRefused() {}
+                    @Override public void sessionEnded() {}
+                };
+                KozoClient client = new KozoClient(jar, creds);
+                client.setOrigin(stub.origin);
+                stub.refreshes.set(0);
+                stub.access.clear();
+                KozoClient.Response res = client.sendOnce("PUT", "/api/v1/workspaces/ws_1/doc",
+                        KozoClient.bytes("{\"path\":\"a.md\",\"content\":\"x\",\"base_rev\":\"r1\"}".getBytes(StandardCharsets.UTF_8)),
+                        "application/json", Collections.emptyMap());
+                check(res.status == 409 && stub.refreshes.get() == 1, "sendOnce renews 401 via /auth/refresh: status=" + res.status + " refreshes=" + stub.refreshes.get());
+            });
+
+            test("legacy store: corrupt stable file falls back to valid .tmp", () -> {
+                java.io.File root = java.nio.file.Files.createTempDirectory("kozo-legacy-tmp").toFile();
+                try {
+                    String owner = "https%3A%2F%2Fkozo.example/usr_1";
+                    String key = owner + "/ws_1/a.md";
+                    java.io.File docsDir = new java.io.File(new java.io.File(root, LegacyStore.name(owner)), "docs");
+                    docsDir.mkdirs();
+                    String hash = LegacyStore.name(key);
+                    java.nio.file.Files.writeString(new java.io.File(docsDir, hash).toPath(), "corrupt-no-newline", StandardCharsets.UTF_8);
+                    String validRecord = Json.object("key", key, "seq", 7L, "dirty", true, "updated", 10L, "head", "{}") + "\n" + Json.quote("# Recovered") + "\n";
+                    java.nio.file.Files.writeString(new java.io.File(docsDir, hash + ".tmp").toPath(), validRecord, StandardCharsets.UTF_8);
+                    List<String> seen = new ArrayList<>();
+                    new LegacyStore(root).readOwner(owner, (k, seq, dirty, updated, head, body) -> {
+                        if (k.equals(key) && seq == 7L && "# Recovered".equals(body)) seen.add(k);
+                    }, (k, v) -> {});
+                    check(seen.size() == 1, "recovered from .tmp");
+                } finally {
                     remove(root);
                 }
             });

@@ -44,8 +44,15 @@ public final class LegacyStore {
             if (n.matches("[0-9a-f]{64}(\\.tmp)?")) names.add(n.substring(0, 64));
         }
         for (String name : names) {
-            Object[] stable = record(new File(docs, name), false);
+            IOException stableError = null;
+            Object[] stable = null;
+            try {
+                stable = record(new File(docs, name), false);
+            } catch (IOException e) {
+                stableError = e;
+            }
             Object[] temp = record(new File(docs, name + ".tmp"), true);
+            if (stableError != null && temp == null) throw stableError;
             Object[] chosen = temp != null && seq(temp) > seq(stable) ? temp : stable;
             if (chosen == null) continue;
             Object row = chosen[0];

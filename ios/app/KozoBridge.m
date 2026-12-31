@@ -20,6 +20,7 @@ static KozoCore *core;
 static KozoPlatform *platform;
 static KozoMediaProxy *media;
 static nw_path_monitor_t monitor;
+static BOOL credentialsLocked;
 
 static NSString *utf8(const char *s, size_t n) {
   if (!s || !n) return @"";
@@ -72,17 +73,32 @@ static void follow_network(void) {
     if (up == last) return;
     last = up;
     [core host:up ? @"online" : @"offline"];
+    if (up) [core reconnectEvents];
   });
   nw_path_monitor_start(monitor);
+}
+
+static void reload_locked_credentials(void) {
+  if (!credentialsLocked) return;
+  OSStatus tokenStatus = errSecSuccess, cookiesStatus = errSecSuccess;
+  NSString *token = [KozoKeychain read:@"token" status:&tokenStatus];
+  NSString *cookies = [KozoKeychain read:@"cookies" status:&cookiesStatus];
+  if (tokenStatus == errSecInteractionNotAllowed || cookiesStatus == errSecInteractionNotAllowed) return;
+  credentialsLocked = NO;
+  [core reloadCredentialsFromOrigin:KozoKeychain.origin token:token cookies:cookies];
 }
 
 void KozoBridgeInstall(void) {
   if (core) return;
   platform = [KozoPlatform new];
+  OSStatus tokenStatus = errSecSuccess, cookiesStatus = errSecSuccess;
+  NSString *token = [KozoKeychain read:@"token" status:&tokenStatus];
+  NSString *cookies = [KozoKeychain read:@"cookies" status:&cookiesStatus];
+  credentialsLocked = (tokenStatus == errSecInteractionNotAllowed || cookiesStatus == errSecInteractionNotAllowed);
   core = [[KozoCore alloc] initWithPlatform:platform
                                      origin:KozoKeychain.origin
-                                      token:[KozoKeychain read:@"token"]
-                                    cookies:[KozoKeychain read:@"cookies"]];
+                                      token:token
+                                    cookies:cookies];
   platform.core = core;
   [core setFontsDir:fonts_dir()];
   NSString *directory = store_dir();
@@ -94,19 +110,75 @@ void KozoBridgeInstall(void) {
   if (media) {
     [core setMediaRoot:media.root];
     replica.mediaRoot = media.root;
-    // (suspended in the background, the app may find its listening socket taken back by the system: back in front, the
-    // media reader listens again on the same port, so the program's media_root holds)
-    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification
-                                                    object:nil
-                                                     queue:nil
-                                                usingBlock:^(NSNotification *n) {
-                                                  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                                                    [media ensureListening];
-                                                  });
-                                                }];
   } else {
     NSLog(@"kozo: media reader: %@", e);
   }
+  NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+  [nc addObserverForName:UIApplicationWillResignActiveNotification
+                  object:nil
+                   queue:nil
+              usingBlock:^(NSNotification *n) {
+                // Invar's display link is still running during WillResignActive (it pauses on DidEnterBackground),
+                // so flush here under a background task while the program thread can still poll `kozo.answers`.
+                __block UIBackgroundTaskIdentifier bg = UIBackgroundTaskInvalid;
+                bg = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"kozo-flush"
+                                                                  expirationHandler:^{
+                                                                    if (bg != UIBackgroundTaskInvalid) {
+                                                                      [UIApplication.sharedApplication endBackgroundTask:bg];
+                                                                      bg = UIBackgroundTaskInvalid;
+                                                                    }
+                                                                  }];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                  [core flushAndDrain:1500];
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                    if (bg != UIBackgroundTaskInvalid) {
+                      [UIApplication.sharedApplication endBackgroundTask:bg];
+                      bg = UIBackgroundTaskInvalid;
+                    }
+                  });
+                });
+              }];
+  [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                  object:nil
+                   queue:nil
+              usingBlock:^(NSNotification *n) {
+                // Display link is paused in background; only drain already-queued SQLite writes before suspension.
+                __block UIBackgroundTaskIdentifier bg = UIBackgroundTaskInvalid;
+                bg = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"kozo-drain"
+                                                                  expirationHandler:^{
+                                                                    if (bg != UIBackgroundTaskInvalid) {
+                                                                      [UIApplication.sharedApplication endBackgroundTask:bg];
+                                                                      bg = UIBackgroundTaskInvalid;
+                                                                    }
+                                                                  }];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                  [core drainStore];
+                  dispatch_async(dispatch_get_main_queue(), ^{
+                    if (bg != UIBackgroundTaskInvalid) {
+                      [UIApplication.sharedApplication endBackgroundTask:bg];
+                      bg = UIBackgroundTaskInvalid;
+                    }
+                  });
+                });
+              }];
+  [nc addObserverForName:UIApplicationProtectedDataDidBecomeAvailable
+                  object:nil
+                   queue:nil
+              usingBlock:^(NSNotification *n) {
+                reload_locked_credentials();
+              }];
+  [nc addObserverForName:UIApplicationWillEnterForegroundNotification
+                  object:nil
+                   queue:nil
+              usingBlock:^(NSNotification *n) {
+                reload_locked_credentials();
+                [core reconnectEvents];
+                if (media) {
+                  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    [media ensureListening];
+                  });
+                }
+              }];
   follow_network();
   invar_host_app_calls_utf8(said, tell);
 }

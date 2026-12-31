@@ -4,9 +4,15 @@
 #import "KozoServerUrl.h"
 
 #import <CommonCrypto/CommonDigest.h>
+#import <stdatomic.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+
+static int full_sync_fd(int fd) {
+  if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+  return fsync(fd);
+}
 
 static void reject(NSString *why) {
   @throw [NSException exceptionWithName:@"kozo.replica" reason:why userInfo:nil];
@@ -59,7 +65,7 @@ static void make_directory(NSString *path) {
   }
   int fd = open(parent.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
   if (fd < 0) reject(@"storage");
-  int result = fsync(fd);
+  int result = full_sync_fd(fd);
   close(fd);
   if (result != 0) reject(@"storage");
 }
@@ -78,7 +84,7 @@ static NSString *mime_for(NSString *name) {
   NSMutableSet<NSString *> *_blocked;
   NSMutableDictionary<NSString *, NSDictionary *> *_picks, *_media;
   BOOL _restore, _wholeLocked;
-  unsigned long long _epoch;
+  _Atomic(unsigned long long) _epoch;
 }
 
 - (instancetype)initWithRoot:(NSString *)root client:(KozoClient *)client {
@@ -96,22 +102,24 @@ static NSString *mime_for(NSString *name) {
 }
 
 - (unsigned long long)epoch {
-  @synchronized(self) { return _epoch; }
+  return atomic_load(&_epoch);
 }
 
 - (void)changed {
+  NSArray<NSDictionary *> *discarded;
   @synchronized(self) {
-    _epoch++;
+    atomic_fetch_add(&_epoch, 1);
     _person = _owner = _generation = @"";
     _restore = NO;
     _wholeLocked = YES;
     [_blocked removeAllObjects];
-    for (NSDictionary *pick in _picks.allValues) {
-      id<KozoSource> source = pick[@"source"];
-      if ([source respondsToSelector:@selector(finished)]) [source finished];
-    }
+    discarded = _picks.allValues;
     [_picks removeAllObjects];
     [_media removeAllObjects];
+  }
+  for (NSDictionary *pick in discarded) {
+    id<KozoSource> source = pick[@"source"];
+    if ([source respondsToSelector:@selector(finished)]) [source finished];
   }
 }
 
@@ -215,34 +223,54 @@ static NSString *mime_for(NSString *name) {
       return KozoJsonString(reply(q, YES, fields));
     }
     if ([op isEqualToString:@"unlock"] || [op isEqualToString:@"lock"]) {
+      NSArray<NSDictionary *> *discardedPicks = nil;
       @synchronized(self) {
         if ([op isEqualToString:@"lock"]) {
           if ([want isEqualToString:_owner]) {
-            if (ws.length) [_blocked addObject:ws];
-            else {
+            if (ws.length) {
+              [_blocked addObject:ws];
+              NSMutableArray *keys = [NSMutableArray new];
+              NSMutableArray *removed = [NSMutableArray new];
+              for (NSString *k in _picks) {
+                NSDictionary *p = _picks[k];
+                if ([KozoStr(p[@"scope"], @"owner") isEqualToString:want] && [KozoStr(p[@"scope"], @"ws") isEqualToString:ws]) {
+                  [keys addObject:k];
+                  [removed addObject:p];
+                }
+              }
+              [_picks removeObjectsForKeys:keys];
+              discardedPicks = removed;
+            } else {
               _owner = _generation = @"";
               _wholeLocked = YES;
               [_blocked removeAllObjects];
               [_media removeAllObjects];
+              discardedPicks = _picks.allValues;
+              [_picks removeAllObjects];
             }
           }
-          return KozoJsonString(reply(q, YES, @{}));
+        } else {
+          if (!want.length || !([want isEqualToString:_person] || [want isEqualToString:[self.originKey stringByAppendingString:@"/local"]])) {
+            reject(@"locked");
+          }
+          if (ws.length) {
+            if (![want isEqualToString:_owner] || !_generation.length) reject(@"locked");
+            [_blocked removeObject:ws];
+          } else if (![want isEqualToString:_owner] || !_generation.length) {
+            _owner = want;
+            _generation = NSUUID.UUID.UUIDString.lowercaseString;
+            [_blocked removeAllObjects];
+            [_media removeAllObjects];
+          }
+          _wholeLocked = NO;
+          return KozoJsonString(reply(q, YES, @{@"generation" : _generation}));
         }
-        if (!want.length || !([want isEqualToString:_person] || [want isEqualToString:[self.originKey stringByAppendingString:@"/local"]])) {
-          reject(@"locked");
-        }
-        if (ws.length) {
-          if (![want isEqualToString:_owner] || !_generation.length) reject(@"locked");
-          [_blocked removeObject:ws];
-        } else if (![want isEqualToString:_owner] || !_generation.length) {
-          _owner = want;
-          _generation = NSUUID.UUID.UUIDString.lowercaseString;
-          [_blocked removeAllObjects];
-          [_media removeAllObjects];
-        }
-        _wholeLocked = NO;
-        return KozoJsonString(reply(q, YES, @{@"generation" : _generation}));
       }
+      for (NSDictionary *pick in discardedPicks) {
+        id<KozoSource> source = pick[@"source"];
+        if ([source respondsToSelector:@selector(finished)]) [source finished];
+      }
+      return KozoJsonString(reply(q, YES, @{}));
     }
     if ([op isEqualToString:@"session"] || [op isEqualToString:@"keep_session"]) {
       if (![KozoStr(q, @"key") isEqualToString:self.originKey]) reject(@"locked");
@@ -277,8 +305,8 @@ static NSString *mime_for(NSString *name) {
         for (NSString *field in @[@"put", @"del"]) {
           for (id row in KozoList(q, field)) if (![self allowsRecord:KozoStr(row, @"key") request:q]) reject(@"locked");
         }
-        return [self store:store answer:q];
       }
+      return [self store:store answer:q];
     }
     [self require:q];
     if ([op isEqualToString:@"zip_discard"]) {
@@ -449,12 +477,12 @@ static NSString *mime_for(NSString *name) {
         length += n;
       }
     }];
-    if (fsync(fd) != 0) reject(errno == ENOSPC ? @"quota" : @"storage");
+    if (full_sync_fd(fd) != 0) reject(errno == ENOSPC ? @"quota" : @"storage");
     NSString *to = [self original:q hash:hash ext:ext];
     if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) reject(@"storage");
     int directory = open(dir.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
     if (directory < 0) reject(@"storage");
-    int synced = fsync(directory);
+    int synced = full_sync_fd(directory);
     close(directory);
     if (synced != 0) reject(@"storage");
     return @{@"asset" : @{@"hash" : hash, @"ext" : ext, @"size" : @(length), @"mime" : type.length ? type : mime_for(to),

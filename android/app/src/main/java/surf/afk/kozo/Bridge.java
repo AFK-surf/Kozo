@@ -105,6 +105,23 @@ public final class Bridge {
 
     // --- from Android's side ------------------------------------------------------------------------------------
 
+    private static final java.util.concurrent.ExecutorService flushPool =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "kozo-flush");
+                t.setDaemon(true);
+                return t;
+            });
+
+    static void flush() {
+        KozoCore c = core;
+        if (c != null) flushPool.execute(() -> c.flushAndDrain(1500));
+    }
+
+    static void drainStore() {
+        KozoCore c = core;
+        if (c != null) flushPool.execute(c::drainStore);
+    }
+
     static void signedIn(List<String[]> cookies) {
         KozoCore c = core;
         if (c != null) c.signedIn(cookies);
@@ -151,16 +168,35 @@ public final class Bridge {
         }
     }
 
+    private static final java.util.concurrent.ExecutorService videoPool = createVideoPool();
+
+    private static java.util.concurrent.ExecutorService createVideoPool() {
+        java.util.concurrent.ThreadPoolExecutor ex = new java.util.concurrent.ThreadPoolExecutor(
+                16, 16, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(),
+                r -> {
+                    Thread t = new Thread(r, "kozo-video");
+                    t.setDaemon(true);
+                    return t;
+                });
+        ex.allowCoreThreadTimeOut(true);
+        return ex;
+    }
+
     /** NativeViews.Direct: {@code length} bytes from {@code offset} of the video at {@code how}, read on a thread. */
     static Runnable readVideo(String how, long offset, int length, NativeViews.Answers to) {
         if (!how.startsWith("https://") && !how.startsWith("http://")) return null;
         final boolean[] stopped = {false};
         final HttpURLConnection[] conn = {null};
-        Thread t = new Thread(() -> {
+        videoPool.execute(() -> {
+            HttpURLConnection c = null;
             try {
-                HttpURLConnection c = (HttpURLConnection) new URL(how).openConnection();
+                c = (HttpURLConnection) new URL(how).openConnection();
                 synchronized (conn) {
-                    if (stopped[0]) return;
+                    if (stopped[0]) {
+                        c.disconnect();
+                        return;
+                    }
                     conn[0] = c;
                 }
                 c.setConnectTimeout(15_000);
@@ -179,31 +215,44 @@ public final class Bridge {
                     total = c.getContentLengthLong();
                 }
                 if (status != 200 && status != 206) {
+                    synchronized (conn) { if (stopped[0]) return; }
                     to.answer(new byte[0], -2, false);
                     return;
                 }
                 try (InputStream in = c.getInputStream()) {
-                    if (status == 200 && offset > 0) in.skip(offset);
+                    if (status == 200 && offset > 0) {
+                        long skipped = 0;
+                        while (skipped < offset) {
+                            long s = in.skip(offset - skipped);
+                            if (s > 0) {
+                                skipped += s;
+                            } else {
+                                if (in.read() < 0) break;
+                                skipped++;
+                            }
+                        }
+                    }
                     byte[] buf = new byte[256 * 1024];
                     long left = length > 0 ? length : Long.MAX_VALUE;
                     while (left > 0) {
+                        synchronized (conn) { if (stopped[0]) return; }
                         int n = in.read(buf, 0, (int) Math.min(buf.length, left));
                         if (n <= 0) break;
                         left -= n;
                         byte[] piece = java.util.Arrays.copyOf(buf, n);
+                        synchronized (conn) { if (stopped[0]) return; }
                         to.answer(piece, total, true);
-                        synchronized (conn) {
-                            if (stopped[0]) return;
-                        }
                     }
                 }
+                synchronized (conn) { if (stopped[0]) return; }
                 to.answer(new byte[0], total, false);
             } catch (IOException e) {
+                synchronized (conn) { if (stopped[0]) return; }
                 to.answer(new byte[0], -2, false);
+            } finally {
+                if (c != null) c.disconnect();
             }
-        }, "kozo-video");
-        t.setDaemon(true);
-        t.start();
+        });
         return () -> {
             synchronized (conn) {
                 stopped[0] = true;
@@ -235,11 +284,15 @@ public final class Bridge {
         }
 
         @Override public void keepToken(String token) {
-            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("token", Secrets.seal(app, token)).apply();
+            String sealed = Secrets.seal(app, token);
+            if (sealed == null) return;
+            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("token", sealed).apply();
         }
 
         @Override public void keepCookies(String saved) {
-            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("cookies", Secrets.seal(app, saved)).apply();
+            String sealed = Secrets.seal(app, saved);
+            if (sealed == null) return;
+            app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("cookies", sealed).apply();
         }
 
         @Override public void pick(String workspace) {

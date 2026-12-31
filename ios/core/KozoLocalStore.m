@@ -134,6 +134,7 @@ static BOOL sync_key(NSString *owner, NSString *key) {
     check_sql(db, sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL));
     check_sql(db, sqlite3_busy_timeout(db, 2500));
     query(db, "PRAGMA synchronous=FULL", @[], nil);
+    query(db, "PRAGMA fullfsync=ON", @[], nil);
     query(db, "CREATE TABLE IF NOT EXISTS owners(owner TEXT PRIMARY KEY, seq INTEGER NOT NULL)", @[], nil);
     query(db, "CREATE TABLE IF NOT EXISTS docs(owner TEXT NOT NULL, key TEXT NOT NULL, seq INTEGER NOT NULL, deleted INTEGER NOT NULL, dirty INTEGER NOT NULL, updated INTEGER NOT NULL, head TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(owner,key))", @[], nil);
     query(db, "CREATE TABLE IF NOT EXISTS folders(owner TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(owner,key))", @[], nil);
@@ -166,7 +167,11 @@ static BOOL sync_key(NSString *owner, NSString *key) {
       NSDictionary *response = [self run:ident question:c];
       query(_db, "COMMIT", @[], nil);
       if (c[@"import"] && KozoBool(response, @"ok")) {
-        KozoDiscardRecords(KozoImportDirectory(_root, KozoStr(c, @"owner"), KozoStr(c, @"ws"), KozoStr(c[@"import"], @"manifest")));
+        @try {
+          KozoDiscardRecords(KozoImportDirectory(_root, KozoStr(c, @"owner"), KozoStr(c, @"ws"), KozoStr(c[@"import"], @"manifest")));
+        } @catch (NSException *) {
+          // The SQLite commit already succeeded; never fail the receipt over best-effort staging cleanup.
+        }
       }
       return KozoJsonString(response);
     } @catch (NSException *e) {
@@ -227,15 +232,16 @@ static NSString *space_of(NSString *owner, NSString *key);
   NSSet *excluded = [NSSet setWithArray:omit];
   NSString *prefix = [owner stringByAppendingString:@"/"];
   if (ws.length) prefix = [prefix stringByAppendingFormat:@"%@/", [KozoPaths encode:ws]];
+  NSString *upper = [[prefix substringToIndex:prefix.length - 1] stringByAppendingString:@"0"];
   const char *sql = "SELECT key,seq,deleted,dirty,updated,head,CASE "
       "WHEN substr(key,instr(substr(key,length(?) + 2),'/') + length(?) + 2,10) = '%00sync%2F' "
       "THEN CASE WHEN substr(key,-15)='%00sync%2Fspace' THEN body ELSE '' END "
-      "WHEN dirty=1 THEN body ELSE '' END FROM docs WHERE owner=? AND deleted=0 AND substr(key,1,length(?))=? ORDER BY key";
-  query(_db, sql, @[owner, owner, owner, prefix, prefix], ^(sqlite3_stmt *r) {
+      "WHEN dirty=1 THEN body ELSE '' END FROM docs WHERE owner=? AND deleted=0 AND key>=? AND key<? ORDER BY key";
+  query(_db, sql, @[owner, owner, owner, prefix, upper], ^(sqlite3_stmt *r) {
     NSString *key = text_at(r, 0);
     if (![excluded containsObject:space_of(owner, key)] && ![self claimed:owner key:key]) [docs addObject:[record_at(r) json:YES]];
   });
-  query(_db, "SELECT key,value FROM folders WHERE owner=? AND substr(key,1,length(?))=? ORDER BY key", @[owner, prefix, prefix], ^(sqlite3_stmt *r) {
+  query(_db, "SELECT key,value FROM folders WHERE owner=? AND key>=? AND key<? ORDER BY key", @[owner, prefix, upper], ^(sqlite3_stmt *r) {
     NSString *key = text_at(r, 0);
     if (![excluded containsObject:space_of(owner, key)]) [folders addObject:@{@"key" : key, @"value" : text_at(r, 1)}];
   });
@@ -561,7 +567,7 @@ static BOOL unbound(id value) {
     @autoreleasepool {
       NSString *f = [directory stringByAppendingPathComponent:name];
       KozoRec *stable = [self whole:f], *temporary = [self whole:[f stringByAppendingString:@".tmp"]];
-      if ([self isFile:f] && !stable) invalid([@"corrupt v1 document " stringByAppendingString:name]);
+      if ([self isFile:f] && !stable && !temporary) invalid([@"corrupt v1 document " stringByAppendingString:name]);
       KozoRec *r = temporary && (!stable || stable.seq < temporary.seq) ? temporary : stable;
       if (!r) continue;
       if (![[KozoLocalStore ownerOf:r.key] isEqualToString:owner] || ![[KozoLocalStore name:r.key] isEqualToString:name]) {

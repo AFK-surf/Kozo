@@ -60,7 +60,11 @@ public final class MediaProxy {
         while (!socket.isClosed()) {
             try {
                 Socket s = socket.accept();
-                pool.execute(() -> serve(s));
+                try {
+                    pool.execute(() -> serve(s));
+                } catch (java.util.concurrent.RejectedExecutionException e) {
+                    try { s.close(); } catch (IOException ignored) {}
+                }
             } catch (IOException e) {
                 if (socket.isClosed()) return;
             }
@@ -74,7 +78,12 @@ public final class MediaProxy {
             OutputStream out = sock.getOutputStream();
             String request = line(in);
             Map<String, String> heads = new HashMap<>();
+            int headerCount = 0;
             for (String h; !(h = line(in)).isEmpty(); ) {
+                if (++headerCount > 64) {
+                    answer(out, 431, "Request Header Fields Too Large");
+                    return;
+                }
                 int colon = h.indexOf(':');
                 if (colon > 0) heads.put(h.substring(0, colon).trim().toLowerCase(Locale.ROOT), h.substring(colon + 1).trim());
             }

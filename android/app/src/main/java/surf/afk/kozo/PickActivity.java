@@ -102,7 +102,36 @@ public final class PickActivity extends Activity {
             core.pickerUnreadable(pickWorkspace, name);
             return;
         }
+        name = withMimeExtension(name, type);
         sendScoped(core, cr, uri, name, type);
+    }
+
+    private static String withMimeExtension(String name, String type) {
+        if (name == null || name.isEmpty()) name = "file";
+        if (name.indexOf('.') >= 0 || type == null || type.isEmpty()) return name;
+        String t = type.toLowerCase(java.util.Locale.ROOT);
+        int semi = t.indexOf(';');
+        if (semi >= 0) t = t.substring(0, semi).trim();
+        String ext;
+        switch (t) {
+            case "image/jpeg": ext = "jpg"; break;
+            case "image/png": ext = "png"; break;
+            case "image/gif": ext = "gif"; break;
+            case "image/webp": ext = "webp"; break;
+            case "image/avif": ext = "avif"; break;
+            case "image/svg+xml": ext = "svg"; break;
+            case "video/mp4": ext = "mp4"; break;
+            case "video/quicktime": ext = "mov"; break;
+            case "video/webm": ext = "webm"; break;
+            case "audio/mpeg": ext = "mp3"; break;
+            case "audio/mp4": ext = "m4a"; break;
+            case "text/markdown":
+            case "text/x-markdown": ext = "md"; break;
+            case "application/zip":
+            case "application/x-zip-compressed": ext = "zip"; break;
+            default: ext = ""; break;
+        }
+        return ext.isEmpty() ? name : name + "." + ext;
     }
 
     private void sendScoped(KozoCore core, ContentResolver resolver, Uri uri, String name, String type) {

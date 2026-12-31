@@ -25,6 +25,20 @@ public final class KozoActivity extends dev.invar.MainActivity {
         take(intent);
     }
 
+    @Override
+    protected void onPause() {
+        // Invar still draws between onPause and onStop, so trigger flush while frames can still poll kozo.answers.
+        Bridge.flush();
+        super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        // Invar pauses rendering in super.onStop(); only drain already-queued store writes without waiting for a new frame.
+        Bridge.drainStore();
+        super.onStop();
+    }
+
     private static void take(Intent intent) {
         if (intent == null) return;
         String link = null;

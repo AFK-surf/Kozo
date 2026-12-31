@@ -51,87 +51,96 @@ public final class ReplicaArchive {
         PathsInArchive paths = new PathsInArchive();
         PathsInArchive targets = new PathsInArchive();
         int count = 0;
-        try (ZipFile zip = new ZipFile(input, StandardCharsets.UTF_8)) {
-            ZipEntry header = zip.getEntry(BACKUP_HEADER);
-            if (restore || header != null) markPrivateZip(input);
-            if (header != null && !restore) throw new IOException("backup_restore_required");
-            boolean identified = header != null;
-            if (identified) {
-                try (CheckedInputStream in = new CheckedInputStream(zip.getInputStream(header), new CRC32())) {
-                    Object contents = Json.parse(files.text(scope, in, header.getSize(), ""));
-                    if (!Json.str(contents, "format").equals("kozo-local-backup") ||
-                            Json.num(contents, "version", -1) != 1 || in.getChecksum().getValue() != header.getCrc()) {
-                        throw new IOException("invalid_backup");
+        try {
+            try (ZipFile zip = new ZipFile(input, StandardCharsets.UTF_8)) {
+                ZipEntry header = zip.getEntry(BACKUP_HEADER);
+                if (restore || header != null) markPrivateZip(input);
+                if (header != null && !restore) throw new IOException("backup_restore_required");
+                boolean identified = header != null;
+                if (identified) {
+                    try (CheckedInputStream in = new CheckedInputStream(zip.getInputStream(header), new CRC32())) {
+                        Object contents = Json.parse(files.text(scope, in, header.getSize(), ""));
+                        if (!Json.str(contents, "format").equals("kozo-local-backup") ||
+                                Json.num(contents, "version", -1) != 1 || in.getChecksum().getValue() != header.getCrc()) {
+                            throw new IOException("invalid_backup");
+                        }
                     }
                 }
-            }
-            java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
-            while (entries.hasMoreElements()) {
-                files.require(scope);
-                ZipEntry entry = entries.nextElement();
-                String name = entry.getName();
-                if (entry.isDirectory()) name = name.substring(0, name.length() - 1);
-                paths.add(name, entry.isDirectory());
-                if (entry.isDirectory()) {
-                    targets.add(name, true);
-                    continue;
-                }
-                String row;
-                String ext = extension(name);
-                boolean markdown = ext.equals("md") || ext.equals("markdown");
-                boolean trash = trashPath(name);
-                if (trash && !markdown) throw new IOException("unsupported_archive_entry");
-                String privateHash = backupOriginalHash(name);
-                if (!privateHash.isEmpty() && !identified) throw new IOException("invalid_backup");
-                boolean backup = privateHash.isEmpty() && (backupPath(name) || trash);
-                boolean doc = !backup && !mediaDirectory(name) && markdown;
-                String target = doc && ext.equals("markdown") ? name.substring(0, name.length() - ext.length()) + "md" : name;
-                targets.add(target, false);
-                long size = entry.getSize();
-                if (size < 0 || entry.getCrc() < 0) throw new IOException("invalid_archive_size");
-                try (CheckedInputStream in = new CheckedInputStream(zip.getInputStream(entry), new CRC32())) {
-                    File original;
-                    if (privateHash.isEmpty()) {
-                        original = files.copy(scope, in, size, "", ext);
-                    } else {
-                        original = files.original(scope, privateHash, "zip");
-                        markPrivateZip(original);
-                        if (original.isFile()) {
-                            files.stream(scope, in, null, size, privateHash);
-                            try (InputStream existing = new FileInputStream(original)) {
-                                files.stream(scope, existing, null, size, privateHash);
-                            }
+                java.util.Enumeration<? extends ZipEntry> entries = zip.entries();
+                while (entries.hasMoreElements()) {
+                    files.require(scope);
+                    ZipEntry entry = entries.nextElement();
+                    String name = entry.getName();
+                    if (entry.isDirectory()) name = name.substring(0, name.length() - 1);
+                    paths.add(name, entry.isDirectory());
+                    if (entry.isDirectory()) {
+                        targets.add(name, true);
+                        continue;
+                    }
+                    String row;
+                    String ext = extension(name);
+                    boolean markdown = ext.equals("md") || ext.equals("markdown");
+                    boolean trash = trashPath(name);
+                    if (trash && !markdown) throw new IOException("unsupported_archive_entry");
+                    String privateHash = backupOriginalHash(name);
+                    if (!privateHash.isEmpty() && !identified) throw new IOException("invalid_backup");
+                    boolean backup = privateHash.isEmpty() && (backupPath(name) || trash);
+                    boolean doc = !backup && !mediaDirectory(name) && markdown;
+                    String target = doc && ext.equals("markdown") ? name.substring(0, name.length() - ext.length()) + "md" : name;
+                    targets.add(target, false);
+                    long size = entry.getSize();
+                    if (size < 0 || entry.getCrc() < 0) throw new IOException("invalid_archive_size");
+                    try (CheckedInputStream in = new CheckedInputStream(zip.getInputStream(entry), new CRC32())) {
+                        File original;
+                        if (privateHash.isEmpty()) {
+                            original = files.copy(scope, in, size, "", ext);
                         } else {
-                            original = files.copy(scope, in, size, privateHash, "zip");
+                            original = files.original(scope, privateHash, "zip");
+                            markPrivateZip(original);
+                            if (original.isFile()) {
+                                files.stream(scope, in, null, size, privateHash);
+                                try (InputStream existing = new FileInputStream(original)) {
+                                    files.stream(scope, existing, null, size, privateHash);
+                                }
+                            } else {
+                                original = files.copy(scope, in, size, privateHash, "zip");
+                            }
+                        }
+                        if (in.getChecksum().getValue() != entry.getCrc()) throw new IOException("invalid_archive_crc");
+                        if (!privateHash.isEmpty()) {
+                            row = Json.object("path", name, "kind", "original", "asset",
+                                    new Json.Raw(Json.object("hash", privateHash, "ext", "zip", "size", size)));
+                        } else if (doc || backup) {
+                            try (InputStream text = new FileInputStream(original)) {
+                                files.validateUtf8(scope, text);
+                            }
+                            row = Json.object("path", name, "target_path", target, "kind", backup ? "backup" : "doc", "file", original.getName(), "size", size);
+                        } else {
+                            row = Json.object("path", name, "kind", "asset", "asset",
+                                    ReplicaFiles.metadata(original, ReplicaFiles.mime(original.getName())));
                         }
                     }
-                    if (in.getChecksum().getValue() != entry.getCrc()) throw new IOException("invalid_archive_crc");
-                    if (!privateHash.isEmpty()) {
-                        row = Json.object("path", name, "kind", "original", "asset",
-                                new Json.Raw(Json.object("hash", privateHash, "ext", "zip", "size", size)));
-                    } else if (doc || backup) {
-                        try (InputStream text = new FileInputStream(original)) {
-                            files.validateUtf8(scope, text);
-                        }
-                        row = Json.object("path", name, "target_path", target, "kind", backup ? "backup" : "doc", "file", original.getName(), "size", size);
-                    } else {
-                        row = Json.object("path", name, "kind", "asset", "asset",
-                                ReplicaFiles.metadata(original, ReplicaFiles.mime(original.getName())));
-                    }
+                    replace(new File(dir, "row-" + count++), row);
                 }
-                replace(new File(dir, "row-" + count++), row);
             }
-        }
-        for (String path : new java.util.TreeSet<>(paths.directories.values())) {
-            if (!protectedPath(path) && !mediaDirectory(path) && !trashPath(path)) {
-                files.require(scope);
-                replace(new File(dir, "row-" + count++), Json.object("path", path, "kind", "folder"));
+            for (String path : new java.util.TreeSet<>(paths.directories.values())) {
+                if (!protectedPath(path) && !mediaDirectory(path) && !trashPath(path)) {
+                    files.require(scope);
+                    replace(new File(dir, "row-" + count++), Json.object("path", path, "kind", "folder"));
+                }
             }
+            files.require(scope);
+            replace(new File(dir, "import"), Json.object("workspace_version", version, "restore", restore));
+            replace(new File(dir, "ready"), Integer.toString(count));
+            files.consumed(q, pick);
+        } catch (IOException | RuntimeException e) {
+            try {
+                removeStage(dir);
+            } catch (IOException cleanup) {
+                e.addSuppressed(cleanup);
+            }
+            throw e;
         }
-        files.require(scope);
-        replace(new File(dir, "import"), Json.object("workspace_version", version, "restore", restore));
-        replace(new File(dir, "ready"), Integer.toString(count));
-        files.consumed(q, pick);
         String sha = input.getName().substring(0, 64);
         return ReplicaFiles.success(q, "manifest", manifest, "remaining", count, "workspace_version", version, "restore", restore, "source",
                 new Json.Raw(Json.object("sha256", sha, "size", input.length(), "ext", "zip")));

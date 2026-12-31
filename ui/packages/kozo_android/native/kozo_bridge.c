@@ -26,7 +26,18 @@ static JNIEnv *env_of(void) {
 
 static jbyteArray bytes_of(JNIEnv *env, const char *s, size_t n) {
   jbyteArray a = (*env)->NewByteArray(env, (jsize)n);
-  if (a && n) (*env)->SetByteArrayRegion(env, a, 0, (jsize)n, (const jbyte *)s);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    return NULL;
+  }
+  if (a && n) {
+    (*env)->SetByteArrayRegion(env, a, 0, (jsize)n, (const jbyte *)s);
+    if ((*env)->ExceptionCheck(env)) {
+      (*env)->ExceptionClear(env);
+      (*env)->DeleteLocalRef(env, a);
+      return NULL;
+    }
+  }
   return a;
 }
 
@@ -35,11 +46,15 @@ static void said(const char *name, size_t name_len, invar_utf8_sink_fn reply, vo
   if (!env || !bridge) return;
   jbyteArray n = bytes_of(env, name, name_len);
   jbyteArray r = n ? (jbyteArray)(*env)->CallStaticObjectMethod(env, bridge, m_said, n) : NULL;
-  if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+  if ((*env)->ExceptionCheck(env)) {
+    (*env)->ExceptionClear(env);
+    if (r) { (*env)->DeleteLocalRef(env, r); r = NULL; }
+  }
   if (r) {
     jsize len = (*env)->GetArrayLength(env, r);
     if (len > 0) {
       jbyte *b = (*env)->GetByteArrayElements(env, r, NULL);
+      if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
       if (b) {
         if (reply) reply(reply_ctx, (const char *)b, (size_t)len);
         (*env)->ReleaseByteArrayElements(env, r, b, JNI_ABORT);
@@ -54,7 +69,7 @@ static void tell(const char *name, size_t name_len, const char *arg, size_t arg_
   JNIEnv *env = env_of();
   if (!env || !bridge) return;
   jbyteArray n = bytes_of(env, name, name_len);
-  jbyteArray a = bytes_of(env, arg, arg_len);
+  jbyteArray a = n ? bytes_of(env, arg, arg_len) : NULL;
   if (n && a) (*env)->CallStaticVoidMethod(env, bridge, m_tell, n, a);
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
   if (a) (*env)->DeleteLocalRef(env, a);

@@ -1446,9 +1446,67 @@ int main(void) {
       @synchronized(p.media) {
         CHECK(p.media.count == 1 && [p.media[0][2] doubleValue] == -2 && ![p.media[0][3] boolValue], @"unreadable: %@", p.media);
       }
+      // Over-limit headers (>64) return HTTP 431.
+      NSURL *pu = [NSURL URLWithString:proxy.root];
+      int sfd = socket(AF_INET, SOCK_STREAM, 0);
+      struct sockaddr_in sa = {.sin_len = sizeof sa, .sin_family = AF_INET, .sin_port = htons((uint16_t)pu.port.intValue)};
+      sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+      CHECK(connect(sfd, (struct sockaddr *)&sa, sizeof sa) == 0, @"connect proxy");
+      NSMutableString *hdrReq = [NSMutableString stringWithString:@"GET /bad HTTP/1.1\r\nHost: 127.0.0.1\r\n"];
+      for (int i = 0; i < 70; i++) [hdrReq appendFormat:@"X-H-%d: v\r\n", i];
+      [hdrReq appendString:@"\r\n"];
+      write_all(sfd, [hdrReq dataUsingEncoding:NSISOLatin1StringEncoding]);
+      NSString *hdrResp = line_of(sfd);
+      close(sfd);
+      CHECK([hdrResp containsString:@"431"], @"expected 431, got %@", hdrResp);
       [proxy close];
       [core close];
       [NSFileManager.defaultManager removeItemAtPath:device error:NULL];
+    });
+
+    test(@"client & cookie jar reliability: Max-Age overflow clamp, atomic replaceAll, and sendOnce 401 renewal", ^{
+      KozoCookieJar *jar = [KozoCookieJar new];
+      [jar take:@"big=1; Path=/; Max-Age=9223372036854775807" requestPath:@"/" now:1000];
+      CHECK([[jar header:@"/" now:2000] isEqualToString:@"big=1"], @"Max-Age overflow must clamp");
+      __block int changes = 0;
+      [jar onChange:^{ changes++; }];
+      uint64_t g0 = jar.generation;
+      [jar replaceAll:@[ @[ @"kozo_access", @"a0", @"/" ], @[ @"kozo_refresh", stub.refreshToken, @"/auth" ] ]];
+      CHECK(jar.generation == g0 + 1 && changes == 1 &&
+                [[jar header:@"/auth/refresh" now:2000] containsString:[@"kozo_refresh=" stringByAppendingString:stub.refreshToken]],
+            @"replaceAll bumps generation and fires onChange once");
+      KZCreds *creds = [KZCreds new];
+      KozoClient *client = [[KozoClient alloc] initWithJar:jar credentials:creds];
+      [client setOrigin:stub.origin];
+      stub.refreshes = 0;
+      @synchronized(stub.access) { [stub.access removeAllObjects]; }
+      KozoResponse *res = [client sendOnce:@"PUT"
+                                      path:@"/api/v1/workspaces/ws_1/doc"
+                                      body:[KozoClient bytes:[@"{\"path\":\"a.md\",\"content\":\"x\",\"base_rev\":\"r1\"}" dataUsingEncoding:NSUTF8StringEncoding]]
+                               contentType:@"application/json"
+                                   headers:@{}];
+      CHECK(res.status == 409 && stub.refreshes == 1, @"sendOnce renews 401 via /auth/refresh: status=%d refreshes=%d", res.status, stub.refreshes);
+      [client close];
+    });
+
+    test(@"local store: corrupt legacy stable file falls back to valid .tmp", ^{
+      NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      NSString *owner = @"https%3A%2F%2Fkozo.example/usr_1";
+      NSString *key = [owner stringByAppendingString:@"/ws_1/a.md"];
+      NSString *docsDir = [[root stringByAppendingPathComponent:[KozoLocalStore name:owner]] stringByAppendingPathComponent:@"docs"];
+      [NSFileManager.defaultManager createDirectoryAtPath:docsDir withIntermediateDirectories:YES attributes:nil error:NULL];
+      NSString *hash = [KozoLocalStore name:key];
+      [@"corrupt-no-newline" writeToFile:[docsDir stringByAppendingPathComponent:hash] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+      NSString *valid = [NSString stringWithFormat:@"%@\n%@\n",
+          KozoJsonString(@{@"key" : key, @"seq" : @7, @"dirty" : @YES, @"updated" : @10, @"head" : @"{}"}),
+          KozoJsonString(@"# Recovered")];
+      [valid writeToFile:[docsDir stringByAppendingPathComponent:[hash stringByAppendingString:@".tmp"]] atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      id opened = KozoJsonParse([store answer:KozoJsonString(@{@"id" : @1, @"op" : @"open", @"owner" : owner, @"ws" : @"ws_1"})]);
+      NSArray *docs = KozoList(opened, @"docs");
+      CHECK(KozoBool(opened, @"ok") && docs.count == 1 && KozoNum(docs[0], @"seq", 0) == 7 &&
+            [KozoStr(docs[0], @"body") isEqualToString:@"# Recovered"], @"recovered from .tmp: %@", opened);
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
     });
 
     [stub stop];

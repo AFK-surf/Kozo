@@ -267,7 +267,7 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
 
 @implementation KozoClient {
   KozoCookieJar *_jar;
-  id<KozoCredentials> _creds;
+  __weak id<KozoCredentials> _creds;
   NSString *_origin;
   NSObject *_refreshing;
   /// Moves on with every refresh: a request that began before one shares its outcome instead of refreshing again.
@@ -329,15 +329,10 @@ typedef NS_ENUM(NSInteger, KozoRenewal) { KozoRenewed, KozoEnded, KozoNoAnswer }
 
 - (KozoResponse *)sendOnce:(NSString *)method path:(NSString *)path body:(id<KozoBody>)body
                contentType:(NSString *)contentType headers:(NSDictionary *)headers {
-  NSString *origin = self.origin;
-  if (!origin.length || ![path hasPrefix:@"/"] || [path hasPrefix:@"//"]) {
-    return [[KozoResponse alloc] initWithStatus:0 body:[KozoClient offline:@"no server"]];
+  if (![path hasPrefix:@"/"] || [path hasPrefix:@"//"]) {
+    return [[KozoResponse alloc] initWithStatus:0 body:[KozoClient offline:@"invalid path"]];
   }
-  KozoStream *s = [self once:origin method:method path:path body:body contentType:contentType headers:headers
-                  readTimeoutMs:kReadTimeoutMs token:[_creds token] error:NULL];
-  NSData *data = [s readAll];
-  [s close];
-  return [[KozoResponse alloc] initWithStatus:data ? s.status : 0 body:data ?: [KozoClient offline:@"unreachable"]];
+  return [self send:method path:path body:body contentType:contentType headers:headers];
 }
 
 - (KozoResponse *)send:(NSString *)method path:(NSString *)path body:(id<KozoBody>)body contentType:(NSString *)contentType {
@@ -394,7 +389,7 @@ static NSError *io_error(NSString *why) {
     }
     if (attempt > 0 || [path hasPrefix:@"/auth/"]) return s;
     if (generation != _jar.generation || ![o isEqualToString:self.origin]) return s;
-    KozoRenewal how = [self refresh:seen];
+    KozoRenewal how = [self refresh:seen expectedOrigin:o expectedGeneration:generation];
     if (how == KozoEnded) return s;
     [s close];
     if (how == KozoNoAnswer) {
@@ -433,11 +428,14 @@ static NSError *io_error(NSString *why) {
   r.timeoutInterval = idle > 0 ? idle / 1000.0 : 365.0 * 86400;
   // (bytes as the server sends them: a media file's Content-Length and ranges stay its own)
   [r setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
-  if (token.length) {
-    [r setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
-  } else {
-    NSString *cookie = [_jar header:path now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
-    if (cookie.length) [r setValue:cookie forHTTPHeaderField:@"Cookie"];
+  BOOL hasAuth = headers[@"Authorization"] != nil || headers[@"Cookie"] != nil;
+  if (!hasAuth) {
+    if (token.length) {
+      [r setValue:[@"Bearer " stringByAppendingString:token] forHTTPHeaderField:@"Authorization"];
+    } else {
+      NSString *cookie = [_jar header:path now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
+      if (cookie.length) [r setValue:cookie forHTTPHeaderField:@"Cookie"];
+    }
   }
   for (NSString *k in headers) [r setValue:headers[k] forHTTPHeaderField:k];
   if (body) {
@@ -475,11 +473,12 @@ static NSError *io_error(NSString *why) {
 
 /// One POST /auth/refresh for every request that failed since `seen`: the session goes on (renewed, or renewed by
 /// another a moment ago: 409), is over (refused: 401, 403), or is as it was (no answer).
-- (KozoRenewal)refresh:(long long)seen {
+- (KozoRenewal)refresh:(long long)seen expectedOrigin:(NSString *)expectedOrigin expectedGeneration:(uint64_t)expectedGeneration {
   @synchronized(_refreshing) {
+    if (expectedGeneration != _jar.generation || ![expectedOrigin isEqualToString:self.origin]) return KozoNoAnswer;
     if (atomic_load(&_refreshes) != seen) return _lastRefresh;
     KozoRenewal how = KozoNoAnswer;
-    KozoStream *s = [self once:self.origin method:@"POST" path:@"/auth/refresh" body:nil contentType:nil headers:nil
+    KozoStream *s = [self once:expectedOrigin method:@"POST" path:@"/auth/refresh" body:nil contentType:nil headers:nil
                  readTimeoutMs:kReadTimeoutMs token:@"" error:NULL];
     if (s) {
       int st = s.status;
@@ -489,7 +488,9 @@ static NSError *io_error(NSString *why) {
     }
     _lastRefresh = how;
     atomic_store(&_refreshes, seen + 1);
-    if (how == KozoEnded) [_creds sessionEnded];
+    if (how == KozoEnded && expectedGeneration == _jar.generation && [expectedOrigin isEqualToString:self.origin]) {
+      [_creds sessionEnded];
+    }
     return how;
   }
 }

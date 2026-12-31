@@ -23,6 +23,9 @@ static const NSUInteger kMediaPiece = 256u << 10;
   /// The device's store, and its one thread: in order.
   dispatch_queue_t _storing;
   NSObject *_lock;
+  NSObject *_cookiePersistLock;
+  NSCondition *_flushCond;
+  uint64_t _flushSeq, _flushDrainedSeq;
   NSMutableArray<NSString *> *_answers;
   NSMutableDictionary<NSNumber *, NSMutableDictionary *> *_reads;  // rid -> { stopped, stream }
   NSString *_token;
@@ -38,6 +41,8 @@ static const NSUInteger kMediaPiece = 256u << 10;
   if (!(self = [super init])) return nil;
   _platform = platform;
   _lock = [NSObject new];
+  _cookiePersistLock = [NSObject new];
+  _flushCond = [NSCondition new];
   _answers = [NSMutableArray new];
   _reads = [NSMutableDictionary new];
   _token = [token ?: @"" copy];
@@ -47,8 +52,11 @@ static const NSUInteger kMediaPiece = 256u << 10;
   [_jar load:cookies now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
   __weak KozoCore *weakSelf = self;
   KozoCookieJar *jar = _jar;
+  NSObject *cookiePersistLock = _cookiePersistLock;
   [_jar onChange:^{
-    [weakSelf.platformRef keepCookies:[jar save]];
+    @synchronized(cookiePersistLock) {
+      [weakSelf.platformRef keepCookies:[jar save]];
+    }
   }];
   _client = [[KozoClient alloc] initWithJar:_jar credentials:self];
   [_client setOrigin:origin];
@@ -115,14 +123,77 @@ static const NSUInteger kMediaPiece = 256u << 10;
   [self answer:KozoJsonString(@{@"host" : what, @"value" : @""})];
 }
 
+- (void)drainStore {
+  dispatch_sync(_storing, ^{});
+}
+
+- (void)flushAndDrain:(int)timeoutMs {
+  uint64_t target;
+  @synchronized(_lock) {
+    [_answers addObject:KozoJsonString(@{@"host" : @"flush", @"value" : @""})];
+    target = ++_flushSeq;
+  }
+  [_platform wake];
+  [_flushCond lock];
+  NSDate *until = [NSDate dateWithTimeIntervalSinceNow:MAX(1, timeoutMs) / 1000.0];
+  while (_flushDrainedSeq < target) {
+    if (![_flushCond waitUntilDate:until]) break;
+  }
+  BOOL drained = _flushDrainedSeq >= target;
+  [_flushCond unlock];
+  // Give the program thread a brief window to finish dispatching `kozo.store` from the flush frame before draining `_storing`.
+  if (drained) usleep(50000);
+  [self drainStore];
+}
+
+- (void)reloadCredentialsFromOrigin:(NSString *)origin token:(NSString *)token cookies:(NSString *)cookies {
+  BOOL restored = NO;
+  @synchronized(_lock) {
+    if (origin.length && !_client.origin.length) [_client setOrigin:origin];
+    if (token.length && !_token.length) {
+      _token = [token copy];
+      _keptToken = _token;
+      restored = YES;
+    }
+  }
+  if (cookies.length && ![[_jar save] length]) {
+    [_jar load:cookies now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
+    restored = YES;
+  }
+  if (restored) [self answer:KozoJsonString(@{@"host" : @"signed_in", @"value" : @""})];
+}
+
+- (void)reconnectEvents {
+  [_events reconnect];
+}
+
+- (void)reportPickError:(NSString *)context name:(NSString *)name kind:(NSString *)kind error:(NSString *)error {
+  id parsed = [context hasPrefix:@"{"] ? KozoJsonParse(context) : nil;
+  if (![parsed isKindOfClass:NSDictionary.class]) return;
+  NSMutableDictionary *payload = [parsed mutableCopy];
+  payload[@"name"] = name ?: @"";
+  payload[@"kind"] = kind ?: @"";
+  payload[@"error"] = error ?: @"unreadable";
+  [self answer:KozoJsonString(@{@"host" : @"picked", @"value" : KozoJsonString(payload)})];
+}
+
 - (NSString *)said:(NSString *)name {
   if ([name isEqualToString:@"kozo.answers"]) {
+    NSString *out;
+    uint64_t seq;
     @synchronized(_lock) {
       if (!_answers.count) return @"";
-      NSString *out = [NSString stringWithFormat:@"[%@]", [_answers componentsJoinedByString:@","]];
+      out = [NSString stringWithFormat:@"[%@]", [_answers componentsJoinedByString:@","]];
       [_answers removeAllObjects];
-      return out;
+      seq = _flushSeq;
     }
+    [_flushCond lock];
+    if (_flushDrainedSeq < seq) {
+      _flushDrainedSeq = seq;
+      [_flushCond broadcast];
+    }
+    [_flushCond unlock];
+    return out;
   }
   if ([name isEqualToString:@"kozo.origin"]) return _client.origin;
   @synchronized(_lock) {
@@ -207,8 +278,7 @@ static const NSUInteger kMediaPiece = 256u << 10;
   }
   KozoReplica *replica = _replica;
   unsigned long long epoch = replica.epoch;
-  id q = KozoJsonParse(arg);
-  void (^run)(void) = ^{
+  void (^runParsed)(id) = ^(id q) {
     if (epoch != replica.epoch) return;
     NSString *response = replica ? [replica answer:q store:s] : [(s ?: [[KozoLocalStore alloc] initWithRoot:nil]) answer:arg];
     if ([KozoStr(q, @"op") isEqualToString:@"lock"]) {
@@ -230,15 +300,25 @@ static const NSUInteger kMediaPiece = 256u << 10;
       }
     }
   };
-  NSString *op = KozoStr(q, @"op");
-  if (replica && ([op isEqualToString:@"zip_save"] || [op isEqualToString:@"text_save"])) {
-    [_pool addOperationWithBlock:^{ [self saveReplica:q epoch:epoch]; }];
-    return;
-  }
-  if ([op isEqualToString:@"asset_send"] || [op isEqualToString:@"body_fetch"] || [op isEqualToString:@"asset_stage"]) {
-    [_pool addOperationWithBlock:run];
+  BOOL isSave = replica && ([arg containsString:@"\"zip_save\""] || [arg containsString:@"\"text_save\""]);
+  BOOL isNetOp = [arg containsString:@"\"asset_send\""] || [arg containsString:@"\"body_fetch\""] ||
+      [arg containsString:@"\"asset_stage\""];
+  if (isSave || isNetOp) {
+    [_pool addOperationWithBlock:^{
+      id q = KozoJsonParse(arg);
+      NSString *op = KozoStr(q, @"op");
+      if (replica && ([op isEqualToString:@"zip_save"] || [op isEqualToString:@"text_save"])) {
+        [self saveReplica:q epoch:epoch];
+      } else if ([op isEqualToString:@"asset_send"] || [op isEqualToString:@"body_fetch"] || [op isEqualToString:@"asset_stage"]) {
+        runParsed(q);
+      } else {
+        dispatch_async(self->_storing, ^{ runParsed(q); });
+      }
+    }];
   } else {
-    dispatch_async(_storing, run);
+    dispatch_async(_storing, ^{
+      runParsed(KozoJsonParse(arg));
+    });
   }
 }
 
@@ -297,20 +377,38 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
 }
 
 - (void)request:(NSString *)arg {
-  id r = KozoJsonParse(arg);
-  if (![r isKindOfClass:NSDictionary.class]) return;
-  long long ident = KozoNum(r, @"id", -1);
-  NSString *method = KozoStr(r, @"method"), *path = KozoStr(r, @"path"), *body = KozoStr(r, @"body");
-  BOOL save = KozoBool(r, @"save");
-  BOOL logout = [path isEqualToString:@"/auth/logout"];
-  NSString *scopeServer = KozoStr(r, @"server_ws");
-  BOOL scoped = KozoStr(r, @"owner").length || [path hasPrefix:@"/api/v1/sync/"] ||
-       [path rangeOfString:@"^/api/v1/workspaces/[^/]+/(sync/.*|stages(?:/.*)?)$" options:NSRegularExpressionSearch].location != NSNotFound;
-  BOOL correctPath = ![KozoStr(r, @"owner") hasSuffix:@"/local"] && scoped_path(method, path, KozoStr(r, @"ws"), scopeServer);
-  if (logout) [_replica changed];
+  id preParsed = [arg containsString:@"/auth/logout"] ? KozoJsonParse(arg) : nil;
+  BOOL isLogout = [preParsed isKindOfClass:NSDictionary.class] && [KozoStr(preParsed, @"path") isEqualToString:@"/auth/logout"];
+  NSDictionary *logoutAuthHeaders = nil;
+  if (isLogout) {
+    // Capture outgoing auth for the server revocation call, then clear local credentials immediately so a crash or
+    // offline exit never leaves session credentials behind on disk.
+    NSMutableDictionary *h = [NSMutableDictionary new];
+    NSString *tok = self.token;
+    if (tok.length) {
+      h[@"Authorization"] = [@"Bearer " stringByAppendingString:tok];
+    } else {
+      NSString *cookie = [_jar header:@"/auth/logout" now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
+      if (cookie.length) h[@"Cookie"] = cookie;
+    }
+    logoutAuthHeaders = h;
+    [_replica changed];
+    [_events stop];
+    [_jar clear];
+    [self keepTokenValue:@""];
+  }
   unsigned long long epoch = _replica.epoch;
   [_pool addOperationWithBlock:^{
     if (epoch != self->_replica.epoch) return;
+    id r = preParsed ?: KozoJsonParse(arg);
+    if (![r isKindOfClass:NSDictionary.class]) return;
+    long long ident = KozoNum(r, @"id", -1);
+    NSString *method = KozoStr(r, @"method"), *path = KozoStr(r, @"path"), *body = KozoStr(r, @"body");
+    BOOL save = KozoBool(r, @"save");
+    NSString *scopeServer = KozoStr(r, @"server_ws");
+    BOOL scoped = KozoStr(r, @"owner").length || [path hasPrefix:@"/api/v1/sync/"] ||
+         [path rangeOfString:@"^/api/v1/workspaces/[^/]+/(sync/.*|stages(?:/.*)?)$" options:NSRegularExpressionSearch].location != NSNotFound;
+    BOOL correctPath = ![KozoStr(r, @"owner") hasSuffix:@"/local"] && scoped_path(method, path, KozoStr(r, @"ws"), scopeServer);
     NSMutableDictionary *response = [NSMutableDictionary new];
     for (NSString *key in @[@"owner", @"ws", @"generation", @"server_ws"]) response[key] = KozoStr(r, key);
     if (scoped && (!correctPath || ![self->_replica allows:r])) {
@@ -318,7 +416,8 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
       [self answer:KozoJsonString(response)];
       return;
     }
-    KozoResponse *res = [self->_client request:method path:path body:body headers:scoped ? [self->_replica headers:r] : nil];
+    NSDictionary *reqHeaders = isLogout ? logoutAuthHeaders : (scoped ? [self->_replica headers:r] : nil);
+    KozoResponse *res = [self->_client request:method path:path body:body headers:reqHeaders];
     if (epoch != self->_replica.epoch || (scoped && ![self->_replica allows:r])) return;
     if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/v1/auth/me"] && res.status == 200) {
       [self->_replica verified:KozoJsonParse(res.text)];
@@ -335,11 +434,6 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
       }
     }
     if (keep) [self->_platform keepToken:token];
-    if ([path isEqualToString:@"/auth/logout"]) {
-      // signed out here whatever the server said, or did not: nothing of the session stays on the device
-      [self->_jar clear];
-      [self useToken:@""];
-    }
     if (save && res.status >= 200 && res.status < 300) {
       [self saveExport:ident response:res];
       return;
@@ -387,11 +481,9 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
 
 - (void)signedIn:(NSArray<NSArray<NSString *> *> *)cookies {
   [_replica changed];
-  [_jar clear];
-  for (NSArray<NSString *> *c in cookies) {
-    if (c.count >= 3) [_jar put:c[0] value:c[1] path:c[2]];
-  }
-  [self useToken:@""];
+  [_events stop];
+  [_jar replaceAll:cookies];
+  [self keepTokenValue:@""];
   [self answer:KozoJsonString(@{@"host" : @"signed_in", @"value" : @""})];
 }
 
@@ -438,7 +530,10 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
 
 - (void)useToken:(NSString *)t {
   NSString *next = [t ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-  if (![next isEqualToString:self.token]) [_replica changed];
+  if (![next isEqualToString:self.token]) {
+    [_replica changed];
+    [_events stop];
+  }
   [self keepTokenValue:next];
 }
 
@@ -545,6 +640,7 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
     NSString *cl = [s header:@"Content-Length"];
     if (cl.length) total = cl.doubleValue;
   }
+  if (!isfinite(total) || total < 0) total = -1;
   if (status != 200 && status != 206) {
     [s close];
     [_platform mediaRead:rid data:[NSData data] total:-2 more:NO];
