@@ -217,7 +217,8 @@ export class Truth {
   }
 
   versions(id, path, from, to) { return valueAt(this.of(id).paths.get(path), from, to); }
-  folders(id, path, from, to) { return valueAt(this.of(id).folderHistory.get(path), from, to); }
+  /** The root is always there. */
+  folders(id, path, from, to) { return path === '' ? [true] : valueAt(this.of(id).folderHistory.get(path), from, to); }
   shared(id, token, from, to) { return valueAt(this.of(id).shares.get(token), from, to); }
 
   trashed(id, objectId, from, to) { return valueAt(this.of(id).trashHistory.get(objectId), from, to); }
