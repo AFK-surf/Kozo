@@ -2,9 +2,10 @@
 // Redis and one of GitHub, with users that change the same documents at the same time, while the seed picks faults. The
 // run knows what the store held at each moment and what the users were told, and checks one against the other.
 import { readFileSync } from 'node:fs';
+import { Legacy, png } from './legacy.mjs';
 import { Redis } from './redis.mjs';
 import { Network } from './sim_net.mjs';
-import { sameCursor, Truth } from './truth.mjs';
+import { index, sameCursor, Truth } from './truth.mjs';
 import { Client, PASSWORD, gitHub, machine, objectStore, replica, sha } from './world.mjs';
 
 const FAULTS = (process.env.FAULTS ?? 'crash,cut,hub,lag,outage,redis,skew,store').split(',').filter(Boolean);
@@ -52,7 +53,9 @@ class Users {
     const others = ws && (body?.sync || path === this.key(ws, '/sync/push')) && r.status === 503 && r.json?.code === 'unavailable'
       && r.json.message === 'workspace publication busy; retry original batch' ? this.truth.commits(ws.id, from, r.to) : undefined;
     this.problemIf(others < 8, `${said} after ${others} commits`);
-    const expectedUnavailable = others >= 8 || r.status === 503 && options.unavailable?.includes(r.json?.code)
+    const upgrading = r.status === 503 && (r.json?.code ?? r.json?.error) === 'workspace_upgrading';
+    if (upgrading) this.problemIf(!this.old(ws).some((old) => !(old.activeAt < from)), `${said} though it was ready`);
+    const expectedUnavailable = upgrading || others >= 8 || r.status === 503 && options.unavailable?.includes(r.json?.code)
       || r.status === 504 && options.pending && r.json?.code === 'outcome_unknown';
     if (r.status === 500 || (calm && !(r.status < 500) && !expectedUnavailable)) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
     if (r.status === 401 && token && token === account?.token) this.problem(`${said} to a valid token`);
@@ -60,6 +63,9 @@ class Users {
     if (r.status === 404 && member && ws.changes === changes && r.json?.message === 'no such workspace') this.problem(`${said} to a member`);
     return r;
   }
+
+  /** The workspaces of an earlier Kozo that a request to `ws`, or to none in particular, can be about. */
+  old(ws) { return [...this.world.legacy?.workspaces.values() ?? []].filter((old) => !ws || old.id === ws.id); }
 
   /** Until it is known: for what is safe to repeat. */
   async sure(...args) {
@@ -151,12 +157,31 @@ class Users {
         const me = await this.sure(account, 'GET', '/auth/me', undefined, { expect: [200], ...at });
         account.userId = me.json.user.id;
         const mine = await this.sure(account, 'GET', '/workspaces', undefined, { expect: [200], ...at });
+        const before = this.world.legacy?.users[id];
+        if (before) {
+          const same = JSON.stringify(mine.json.workspaces.map((ws) => ws.id).sort()) === JSON.stringify([...before.record.workspace_ids].sort());
+          this.problemIf(before.userId !== account.userId || !same, `account ${id} of an earlier Kozo came back as ${account.userId} with ${mine.body}`);
+          this.problemIf(this.old().some((ws) => ws.level), 'a list of workspaces converts one');
+          const known = await this.sure(undefined, 'GET', '/auth/me', undefined, { token: before.secret, expect: [200], ...at });
+          this.problemIf(known.json.user?.id !== account.userId, `the token of an earlier Kozo is of ${known.body}`);
+          account.kept.push(before.token);
+          return;
+        }
         const owned = mine.json.workspaces.filter((ws) => ws.role === 'owner');
         this.problemIf(owned.length !== 1 || owned[0].sync_mode !== 'sync_v1' || !this.truth.of(owned[0].id).commit,
           `first sign-in of account ${id} did not publish exactly one synchronized personal workspace`);
       });
     }
-    for (let n = 0; n < workspaces; ++n) {
+    // One of an earlier Kozo that everybody has, and one that is somebody's own. The end opens the others.
+    for (const old of this.old().filter((ws) => !ws.personal || ws.owner.id === 0)) {
+      const members = new Map(this.accounts.map((account) => [account, [old.owner, ...old.members].some((user) => user.id === account.id)]));
+      const ws = { n: this.workspaces.length, id: old.id, old, owner: this.accounts[old.owner.id], members, changes: 0, assets: new Map(old.assets) };
+      this.workspaces.push(ws);
+      for (const token of old.shares.keys()) this.shares.set(token, { token, ws });
+      if (this.below(2)) await Promise.all(this.world.replicas.map(({ ip }) => this.call(ws.owner, 'GET', this.key(ws), undefined, { ws, ip, expect: [200] })));
+    }
+    for (let i = 0; i < workspaces; ++i) {
+      const n = this.workspaces.length;
       const owner = this.pick(this.accounts);
       const body = { name: `Workspace ${n}`, creation_id: this.id('workspace') };
       const r = await this.control((at) => this.sure(owner, 'POST', '/sync/workspaces', body, { expect: [200], ...at }));
@@ -210,7 +235,36 @@ class Users {
     });
   }
 
+  /** An invite that was made before the conversion works after it. */
+  async oldInvite(ws) {
+    const account = this.accounts[ws.old?.invited?.id], secret = ws.old?.invite;
+    if (!secret) return;
+    ws.old.invite = undefined;
+    await this.control(async (at) => {
+      ++ws.changes;
+      const r = await this.sure(account, 'POST', '/invites/accept', { secret }, { expect: [200, 404], ...at });
+      ++ws.changes;
+      const listed = await this.sure(account, 'GET', this.key(ws), undefined, { expect: [200, 404], ...at });
+      ws.members.set(account, listed.status === 200);
+      this.problemIf(!ws.members.get(account), `an invite of an earlier Kozo to ${ws.id} was refused at ${r.from}: ${r.status}`);
+    });
+  }
+
+  /** A workspace of an earlier Kozo opens, and tells its owner alone what could not be converted. */
+  async verifyOld(old) {
+    const member = old.members[0] && this.accounts[old.members[0].id];
+    const r = await this.sure(this.accounts[old.owner.id], 'GET', `/workspaces/${old.id}`, undefined, { ws: { id: old.id, members: new Map() }, expect: [200] });
+    this.problemIf(!old.activeAt || !this.truth.of(old.id).commit, `${old.id} was opened and is not converted`);
+    const facts = (issues) => JSON.stringify(issues.map((issue) => issue.join(': ')).sort());
+    const issues = (r.json.upgrade_issues ?? []).map(({ path, reason }) => [path, reason]);
+    this.problemIf(facts(issues) !== facts(old.issues), `${old.id} tells ${facts(issues)} of its conversion, not ${facts(old.issues)}`);
+    if (!member) return;
+    const other = await this.sure(member, 'GET', `/workspaces/${old.id}`, undefined, { expect: [200, 404] });
+    this.problemIf(other.json.upgrade_issues, `a member of ${old.id} sees what its conversion left`);
+  }
+
   async memberWork(ws) {
+    if (ws.old?.invite && this.below(2)) return this.oldInvite(ws);
     const others = this.accounts.filter((a) => a !== ws.owner);
     if (!others.length) return;
     const account = this.pick(others);
@@ -579,6 +633,8 @@ end
     const base = await this.snapshot(ws, account);
     if (!base) return;
     const known = [...this.shares.values()].filter((share) => share.ws === ws), n = this.below(6);
+    // An earlier Kozo knew the path alone.
+    for (const share of known) share.object_id ??= this.truth.of(ws.id).liveShares.get(share.token)?.id;
     const doc = this.pick([...base.live.values()].filter((item) => item.kind === 'doc'));
     if (!known.length || n < 2) {
       if (!doc) return;
@@ -618,11 +674,10 @@ end
     }
 
     const size = large || (this.world.large && this.below(4) === 0) ? 5_300_000 + this.below(500_000) : 5000 + this.below(100_000);
-    const png = Buffer.alloc(size, String(this.next++));
-    Buffer.from('89504e470d0a1a0a0000000d49484452000000100000001008060000001ff3ff61', 'hex').copy(png);
+    const picture = png(size, this.next++);
     const base = await this.snapshot(ws, account);
     if (!base) return;
-    const upload_id = this.hexId('asset'), digest = sha(png), options = { ws, expect: [200, 404, 409] };
+    const upload_id = this.hexId('asset'), digest = sha(picture), options = { ws, expect: [200, 404, 409] };
     const stage = this.key(ws, `/stages/${upload_id}`);
     const plan = { upload_id, kind: 'asset', size, sha256: digest, members_rev: base.members_rev };
     const start = await this.sure(account, 'POST', this.key(ws, '/stages'), plan, options);
@@ -630,7 +685,7 @@ end
     const partSize = start.json.part_bytes;
     if (!Number.isSafeInteger(partSize) || partSize < 1) throw Error('invalid upload part size');
     for (let offset = 0; offset < size; offset += partSize) {
-      const chunk = png.subarray(offset, offset + partSize);
+      const chunk = picture.subarray(offset, offset + partSize);
       const part = await this.sure(account, 'PUT', `${stage}/parts/${offset}`, chunk,
         { ...options, headers: { 'Content-Type': 'application/octet-stream' } });
       if (!part.outcome) return;
@@ -658,7 +713,7 @@ end
     const status = await this.sure(account, 'POST', this.key(ws, '/sync/status'), query, options);
     if (status.outcome) this.problemIf(status.json.status !== 'committed' || status.json.receipt?.digest !== batch.digest
       || !sameCursor(status.json.receipt.cursor, receipt.cursor), `asset ${digest} receipt changed after publication`);
-    ws.assets.set(digest, png);
+    ws.assets.set(digest, picture);
   }
 
   /** The events of a workspace: `seen` gets the name and the data of each. */
@@ -711,6 +766,8 @@ end
     for (const { ip } of this.world.replicas) this.problemIf(
       !probes.some((probe) => probe.by === ip && required.every((step) => probe.steps.has(step))),
       `${ip} started without verifying conditional S3 publication`);
+    for (const old of this.old()) await this.verifyOld(old);
+    for (const ws of this.workspaces) if (ws.old) await this.oldInvite(ws);
     for (const ws of this.workspaces) await this.live(ws);
     for (const { line, ws, what } of this.added) {
       this.problemIf(!this.truth.gone.has(line) && !this.truth.of(ws.id).places.has(line), `${what} was confirmed but ${line} is missing`);
@@ -788,7 +845,7 @@ end
     const line = this.line(), text = `# Last\n\n${'Paper and ink. '.repeat(3500)}\n\n![](assets/${hash.slice(0, 2)}/${hash}.png)\n\n${line}\nend\n`;
     const object_id = this.id('last-doc');
     const path = `${object_id}.md`;
-    this.world.loseHeadReply = ws.id;
+    this.world.loseHeadReply = `/store/kozo/workspaces/${ws.id}/.kozo/sync/`;
     const r = await this.change(ws, ws.owner, 'PUT', '/doc', { path, content: text }, base, { object_id, parent_id: null }, { ...at, ip: first });
     this.wrote(ws, r, line, path, text, r.json?.doc?.content);
     this.problemIf(this.world.loseHeadReply !== undefined, `the selected head response for ${ws.id} was not lost`);
@@ -950,10 +1007,13 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
   const size = { replicas: 2 + network.below(2), users: 1 + network.below(6), accounts: 1 + network.below(4), workspaces: 1 + network.below(2), pause: [300, 1500, 4000][network.below(3)] };
   const sticky = network.below(2) === 0, redis = network.below(3) > 0;
   if (network.below(2)) faults = faults.filter(() => network.below(2));
+  // Which way Kozo publishes, and whether an earlier Kozo left the bucket.
+  const publication = network.below(3) ? 'head' : 'append', legacy = network.below(2) === 0;
+  if (legacy) size.workspaces = network.below(2);
   if (!redis) faults = faults.filter((f) => f !== 'redis' && f !== 'lag');
   const together = network.below(4) === 0;
   const lines = [];
-  const world = { network, sticky, problems: [], count: {}, replicas: [], brokenUntil: 0, outageUntil: 0, large: network.below(4) === 0,
+  const world = { network, sticky, publication, problems: [], count: {}, replicas: [], brokenUntil: 0, outageUntil: 0, large: network.below(4) === 0,
     log: (text) => { lines.push(`${network.now} ${text}`); if (process.env.LOG === '2') console.log(lines.at(-1)); },
     // Retries and new connections need a moment after the last fault.
     calmAt: () => world.brokenUntil + 45_000 };
@@ -969,9 +1029,9 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
   };
   const storeTrouble = trouble('store', 60);
   world.trouble = ({ method, url, head }) => {
-    if (world.loseHeadReply && method === 'PUT' && /^if-match:/im.test(head) &&
-        new URL(url, 'http://store').pathname.startsWith(`/store/kozo/workspaces/${world.loseHeadReply}/.kozo/sync/`) && url.endsWith('/head')) {
-      world.log(`lose the response to the conditional publication of ${world.loseHeadReply}`);
+    if (world.loseHeadReply && method === 'PUT' && /^if-(none-)?match:/im.test(head) &&
+        new URL(url, 'http://store').pathname.startsWith(world.loseHeadReply) && /\/(head|slots\/\d+)$/.test(url)) {
+      world.log(`lose the response to the publication ${url}`);
       world.loseHeadReply = undefined;
       broken(0);
       return 'lost';
@@ -980,9 +1040,11 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
   };
   world.truth = new Truth(world);
   world.store = objectStore(world);
+  index.depth = 0;
+  if (legacy) world.legacy = new Legacy(world, { accounts: 1 + network.below(size.accounts), big: network.below(4) === 0, disturbed: network.below(3) === 0 });
   const hub = gitHub(world, { trouble: trouble('hub', 6) });
   if (redis) world.redis = new Redis(world);
-  const env = redis ? { KOZO_REDIS_URL: 'redis://10.0.0.201:6379', KOZO_REDIS_RECONCILE_SECONDS: '60' } : {};
+  const env = { ...(redis && { KOZO_REDIS_URL: 'redis://10.0.0.201:6379', KOZO_REDIS_RECONCILE_SECONDS: '60' }), ...(publication === 'append' && { KOZO_S3_PUBLICATION: publication }) };
   let output = '';
   const start = (r) => { r.node = replica(network, module, { ip: r.ip, clock: r.clock, env }); broken(5000); };
   const stop = (r, why) => {
@@ -1079,8 +1141,10 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
   const crash = /CRASH REPORT|crashed|\b(?:badmatch|function_clause|let_assert|case_clause|undef)\b/.exec(output);
   if (crash) world.problems.push(`the output has a crash: ${output.slice(Math.max(0, crash.index - 300), crash.index + 900)}`);
   const hash = sha(`${network.now} ${network.sequence} ${lines.join('\n')} ${output}`).slice(0, 12);
-  const stats = `${size.replicas} replicas${sticky ? ' sticky' : ''}${redis ? ' redis' : ''} ${size.users} users ${size.accounts} accounts ${size.workspaces} workspaces ${size.pause} ms ${faults.join(',') || 'no faults'}: ` +
-    `${users.added.length} lines ${world.truth.gone.size} gone ${users.shares.size} shares ${world.store.objects.size} objects ${world.store.uploads.size} open uploads ${[...world.truth.workspaces.values()].reduce((n, ws) => n + ws.receipts.size, 0)} durable receipts ${Object.entries(world.count).map(([s, n]) => `${s}x${n}`).join(' ')}`;
+  const old = [...world.legacy?.workspaces.values() ?? []];
+  const converted = old.length ? ` ${old.filter((ws) => ws.activeAt).length} of ${old.length} converted (${old.reduce((n, ws) => n + ws.docs.size, 0)} documents, ${old.reduce((n, ws) => n + ws.replaced, 0)} started anew)` : '';
+  const stats = `${size.replicas} replicas${sticky ? ' sticky' : ''}${redis ? ' redis' : ''} ${publication} ${size.users} users ${size.accounts} accounts ${size.workspaces} workspaces${converted} ${size.pause} ms ${faults.join(',') || 'no faults'}: ` +
+    `${users.added.length} lines ${world.truth.gone.size} gone ${users.shares.size} shares ${world.store.objects.size} objects ${world.store.uploads.size} open uploads ${[...world.truth.workspaces.values()].reduce((n, ws) => n + ws.receipts.size, 0)} durable receipts index depth ${index.depth} ${Object.entries(world.count).map(([s, n]) => `${s}x${n}`).join(' ')}`;
   hub.reset();
   return { problems: world.problems, leftOut, hash, lines, output, stats, now: network.now };
 }

@@ -66,6 +66,10 @@ jobs:
           export BEAMC_CACHE_DIR="$RUNNER_TEMP/beamc"
           ../scripts/fetch-beamc.sh
           gleam export erlang-shipment < /dev/null
+          # Two of three runs have small pages and batches (server/sim/README.md).
+          export LIMITS=small
+          ((GITHUB_RUN_NUMBER % 3)) || LIMITS=release
+          echo "limits: $LIMITS" | tee -a "$GITHUB_STEP_SUMMARY"
           BEAMC="$BEAMC_CACHE_DIR/bin/beamc" sim/link.sh build/sim/kozo.wasm
 
       - name: Simulate
