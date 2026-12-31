@@ -229,6 +229,8 @@ export class Truth {
     return [...this.of(id).current.keys()].filter((path) => path.startsWith('.trash/') === trash).sort();
   }
 
+  commits(id, from, to) { return [...this.of(id).published.values()].filter(({ at }) => at >= from && at <= to).length; }
+
   hasCursor(id, cursor, from = 0, to = Infinity) {
     const hit = this.of(id).published.get(cursor?.seq);
     return hit && sameCursor(hit.cursor, cursor) && hit.at >= from && hit.at <= to;

@@ -48,7 +48,11 @@ class Users {
     const said = `${method} ${path} from ${from} at ${ip}: ${r.status ?? r.error}${r.status >= 400 ? ` ${r.body.toString().slice(0, 200)}` : ''}`;
     world.log(`${said}${body && !Buffer.isBuffer(body) ? ` to ${JSON.stringify(body).slice(0, 300)}` : ''}`);
     const calm = from > world.calmAt();
-    const expectedUnavailable = r.status === 503 && options.unavailable?.includes(r.json?.code)
+    // A write gives up after it lost to eight others, and is sent again as it was. Then eight were published meanwhile.
+    const others = ws && (body?.sync || path === this.key(ws, '/sync/push')) && r.status === 503 && r.json?.code === 'unavailable'
+      && r.json.message === 'workspace publication busy; retry original batch' ? this.truth.commits(ws.id, from, r.to) : undefined;
+    this.problemIf(others < 8, `${said} after ${others} commits`);
+    const expectedUnavailable = others >= 8 || r.status === 503 && options.unavailable?.includes(r.json?.code)
       || r.status === 504 && options.pending && r.json?.code === 'outcome_unknown';
     if (r.status === 500 || (calm && !(r.status < 500) && !expectedUnavailable)) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
     if (r.status === 401 && token && token === account?.token) this.problem(`${said} to a valid token`);

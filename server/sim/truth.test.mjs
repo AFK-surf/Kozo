@@ -103,6 +103,15 @@ test('one operation identity may be used independently by each actor', () => {
   assert.match(world.problems[0], /receipt alice:write was published twice/);
 });
 
+test('the commits of a time are counted', () => {
+  const { truth, activate, commit } = fixture();
+  commit();
+  activate();
+  commit({ path: 'second.md' });
+  commit({ path: 'third.md' });
+  assert.deepEqual([truth.commits(id, 0, 99), truth.commits(id, 20, 29), truth.commits(id, 21, 29)], [3, 1, 0]);
+});
+
 test('the root is a folder that never moves', () => {
   const { truth, activate, commit } = fixture();
   commit();
