@@ -1308,9 +1308,15 @@ fn Sync::sync_host_reply(self : Sync, id : Int, op : String, v : json::Json) -> 
     Some(SyncHostWait::OpenAsset(ws, src)) if op == "asset_open" =>
     if self.host_scope(ws, v) {
       let url = if ok { s(v, "url") } else { "" }
-      self.media_urls.set(inner_key(ws, src), url)
-      if url == "" { self.asset_file_missing(ws, src) }
-      self.out.push(SyncOut::Event(ApiEvent::LocalAssetReady(ws, src, url)))
+      let err = s(v, "error")
+      let key = inner_key(ws, src)
+      if url == "" && !ok && err == "worker_unavailable" {
+        self.media_requested.remove(key)
+      } else {
+        self.media_urls.set(key, url)
+        if url == "" { self.asset_file_missing(ws, src) }
+        self.out.push(SyncOut::Event(ApiEvent::LocalAssetReady(ws, src, url)))
+      }
     }
     Some(SyncHostWait::StageAsset(ws, object_id, generation, uid, name)) if op == "asset_stage" =>
     if self.host_scope(ws, v) {
@@ -1619,6 +1625,7 @@ fn Sync::batch_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, v : json
     }
   }
   r.reason = if status == "" { "invalid_sync_receipt" } else { status }
+  r.changed = true
 }
 
 fn remote_rows(items_in : Array[json::Json]) -> Option[Array[RemoteObject]] {
@@ -1640,7 +1647,7 @@ fn Sync::snapshot_answer(self : Sync, r : WorkspaceReplica, v : json::Json, stat
       match remote_rows(rows) {
         Some(parsed) => {
           match r.snapshot {
-            Some(previous) if previous != cursor => { r.reason = "snapshot_identity_changed"; return }
+            Some(previous) if previous != cursor => { r.reason = "snapshot_identity_changed"; self.state_changed = true; return }
             _ => ()
           }
           let total = availability_inventory(v)
@@ -1663,42 +1670,45 @@ fn Sync::snapshot_answer(self : Sync, r : WorkspaceReplica, v : json::Json, stat
     _ => ()
   }
   r.reason = "invalid_snapshot"
+  self.state_changed = true
 }
 
 fn Sync::pull_answer(self : Sync, r : WorkspaceReplica, v : json::Json, status : String) -> Unit {
   let start = match r.cursor { Some(c) => c; None => return }
   let through = match optional_cursor(v, "through") {
     Some(c) if c.seq >= start.seq => c
-    _ => { r.reason = "invalid_pull_bound"; return }
+    _ => { r.reason = "invalid_pull_bound"; self.state_changed = true; return }
   }
   if status != "ok" || (r.through is Some(_) && r.through != Some(through)) {
     r.reason = "invalid_pull"
+    self.state_changed = true
     return
   }
   let sequence = match v.get("commits") {
     Some(commits) => commits.as_array()
     None => None
   }
-  let commits = match sequence { Some(c) => c; None => { r.reason = "invalid_pull_commits"; return } }
+  let commits = match sequence { Some(c) => c; None => { r.reason = "invalid_pull_commits"; self.state_changed = true; return } }
   r.through = Some(through)
   let delivered = match optional_cursor(v, "cursor") {
     Some(c) if c.seq >= start.seq && c.seq <= through.seq => c
-    _ => { r.reason = "invalid_delivered_cursor"; return }
+    _ => { r.reason = "invalid_delivered_cursor"; self.state_changed = true; return }
   }
   let mut tail = start
   let reads : Array[ReplicaRead] = []
   for commit in commits {
     let cursor = match optional_cursor(commit, "cursor") {
       Some(c) if c.seq == tail.seq + 1L && c.seq <= through.seq && s(commit, "parent_commit_id") == tail.commit_id => c
-      _ => { r.reason = "invalid_commit_chain"; return }
+      _ => { r.reason = "invalid_commit_chain"; self.state_changed = true; return }
     }
     if r.fragment_at is Some(_) && r.fragment_at != Some(cursor) {
       r.reason = "fragment_identity_changed"
+      self.state_changed = true
       return
     }
     let rows = match remote_rows(items(commit, "changes")) {
       Some(rows) => rows
-      None => { r.reason = "invalid_pull_change"; return }
+      None => { r.reason = "invalid_pull_change"; self.state_changed = true; return }
     }
     let complete = cursor.seq <= delivered.seq
     let receipt = match r.frozen {
@@ -1721,6 +1731,7 @@ fn Sync::pull_answer(self : Sync, r : WorkspaceReplica, v : json::Json, status :
   r.page = s(v, "next_page_token")
   if delivered != tail || (r.page == "" && tail != through) {
     r.reason = "incomplete_pull"
+    self.state_changed = true
     return
   }
   if reads.length() > 0 {
@@ -2215,6 +2226,11 @@ fn Sync::apply_remote(self : Sync, r : WorkspaceReplica, read : ReplicaRead) -> 
           Some(e) if batch.outcome != "committed" && self.preserve_audience_rejection(r, e, batch) => ()
           Some(e) if batch.outcome != "committed" && self.settle_cleanup_failure(r, e, batch) => ()
           Some(e) if batch.outcome != "committed" => {
+            if batch.outcome == "cancelled" {
+              for asset in e.media {
+                if !asset.published && asset.sealed { asset.sealed = false }
+              }
+            }
             let reason = if batch.reason == "" { batch.outcome } else { batch.reason }
             let from = e.path
             let unpublished = e.pending_create && e.published_path == ""
@@ -2263,13 +2279,23 @@ fn Sync::apply_remote(self : Sync, r : WorkspaceReplica, read : ReplicaRead) -> 
 let sync_probe_ms : Int64 = 60000L
 
 pub fn Sync::next_wake_at(self : Sync) -> Int64 {
-  if !self.online || self.unlocked == "" { return 0L }
+  if !self.ready || !self.online || self.unlocked == "" || self.owner.ends_with("/local") {
+    return 0L
+  }
+  if !self.keeps || self.sync_store_failed {
+    return self.now + pause_ms
+  }
+  if self.replica_marks.keys().length() > 0 {
+    return 0L
+  }
   let mut earliest = 0L
   for key in self.replicas.keys() {
     match self.replicas.get(key) {
-      Some(r) if ((r.selected && !r.paused && r.reason == "") ||
-        r.reason == "workspace_access_unconfirmed" || r.reason == "workspace_missing_from_list") &&
-      r.flight == 0 && r.reading is None =>
+      Some(r) if r.flight == 0 && r.reading is None && !self.local_views.contains(r.id) &&
+      (r.reason == "workspace_access_unconfirmed" || r.reason == "workspace_missing_from_list" ||
+        (r.selected && !r.paused && r.reason == "" && r.stored && !r.changed &&
+          !(r.batch_id > 0L && r.frozen is None) &&
+          (r.id == account_space_id || r.server_id != "" || (!r.local_only && !r.binding && r.name != "")))) =>
       {
         let at = if r.retry_at > self.now { r.retry_at } else { r.next_probe }
         if at > 0L && (earliest == 0L || at < earliest) { earliest = at }

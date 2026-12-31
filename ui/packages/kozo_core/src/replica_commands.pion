@@ -40,11 +40,14 @@ pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
     ApiCmd::ListFolder(_, path, page, limit) => self.local_folder(ws, path, page, limit)
     ApiCmd::OpenDoc(_, path, id) => self.local_open(ws, path, id)
     ApiCmd::CreateDoc(_, path, title, id) =>
-    if self.known_parent(ws, path) {
+    if !self.known_parent(ws, path) {
+      self.out.push(SyncOut::Say("The parent folder is unavailable on this device."))
+    } else if self.uuids.length() == 0 {
+      let why = if !self.keeps { "Local storage is unavailable." } else { "The device is preparing local storage. Try again shortly." }
+      self.out.push(SyncOut::Event(ApiEvent::Failed("doc.create", why)))
+    } else {
       let e = self.make(ws, path, title, "")
       self.out.push(SyncOut::Event(ApiEvent::DocCreated(ws, e.meta(), id)))
-    } else {
-      self.out.push(SyncOut::Say("The parent folder is unavailable on this device."))
     }
     ApiCmd::CreateFolder(_, path, id) => self.make_local_folder(r, path, id)
     ApiCmd::MoveDoc(_, from, to, id) | ApiCmd::MoveFolder(_, from, to, id) =>
@@ -597,7 +600,11 @@ pub fn Sync::action_items(self : Sync, ws : String) -> Array[SyncActionItem] {
   }
   match self.replicas.get(ws) {
     Some(r) if r.reason != "" => {
-      let actions = if retryable_workspace(r.reason) { [SyncAction::Retry] } else { [] }
+      let actions : Array[SyncAction] = []
+      if retryable_workspace(r.reason) && r.reason != "missing_objects" { actions.push(SyncAction::Retry) }
+      if r.frozen is Some(batch) && batch.receipt is None && batch_cancellable_workspace(r) {
+        actions.push(SyncAction::Cancel)
+      }
       issues.push(SyncActionItem::{ id: r.id, ws, actions, comparison_loaded: false, path: "", reason: r.reason, local_body: "", base_body: "" })
     }
     _ => ()
@@ -677,7 +684,7 @@ fn WorkspaceReplica::held_for_confirmation(self : WorkspaceReplica) -> Bool {
 }
 
 fn WorkspaceReplica::private_archive_only(self : WorkspaceReplica) -> Bool {
-  self.access_ended() || self.reason == "forked" || self.replacement != ""
+  self.access_ended() || self.reason == "forked" || self.reason == "archived" || self.replacement != ""
 }
 
 fn WorkspaceReplica::access_ended(self : WorkspaceReplica) -> Bool {
@@ -704,13 +711,28 @@ pub fn Sync::action(self : Sync, ws : String, id : String, choice : SyncAction) 
       if retryable_workspace(r.reason) {
         r.reason = ""
         r.retry_at = 0L
+        r.queried = false
+        if r.reading is None && r.stage is None {
+          r.snapshot = None
+          r.snapshot_checkpoint = None
+          r.snapshot_page_token = ""
+          r.through = None
+          r.fragment_at = None
+          r.pending_commits = []
+          r.page = ""
+          r.pull = true
+        }
         r.changed = true
       }
     }
     (SyncAction::Cancel, Some(r)) =>
     if !self.set_intent_confirmation(r, id, false) { match r.frozen {
-      Some(batch) if batch.object_id == id && batch.receipt is None && r.flight == 0 => {
+      Some(batch) if (batch.object_id == id || (id == r.id && batch_cancellable_workspace(r))) && batch.receipt is None && r.flight == 0 => {
         batch.cancel = true
+        if id == r.id {
+          r.reason = ""
+          r.retry_at = 0L
+        }
         r.changed = true
         r.batch_changed = true
       }
@@ -735,9 +757,23 @@ pub fn Sync::action(self : Sync, ws : String, id : String, choice : SyncAction) 
   }
 }
 
+fn batch_cancellable_workspace(r : WorkspaceReplica) -> Bool {
+  if !retryable_workspace(r.reason) { return false }
+  if r.reason == "local_transaction_failed" || r.reason == "incomplete_pull" ||
+  r.reason.starts_with("invalid_pull") || r.reason.starts_with("invalid_snapshot") ||
+  r.reason == "snapshot_identity_changed" || r.reason == "snapshot_inventory_changed" ||
+  r.reason == "fragment_identity_changed" || r.reason == "invalid_commit_chain" ||
+  r.reason == "inline_body_verification_failed" || r.reason == "invalid_inline_body" {
+    return false
+  }
+  r.request == SyncRpc::Push || r.request == SyncRpc::Status ||
+  r.reason == "missing_objects" || r.reason == "invalid_sync_receipt" || r.reason.starts_with("sync_http_")
+}
+
 fn retryable_workspace(reason : String) -> Bool {
   reason != "" && reason != "forked" && reason != "rebuild_required" && reason != "receipt_ancestor_unverified" &&
-  reason != "workspace_removed" && reason != "unsupported_sync_mode" && reason != "workspace_binding_unverified"
+  reason != "workspace_removed" && reason != "unsupported_sync_mode" && reason != "workspace_binding_unverified" &&
+  reason != "archived"
 }
 
 ///| Open the exact private copy even when a published object has the same path.

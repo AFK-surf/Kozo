@@ -286,6 +286,7 @@ pub fn Sync::sending(self : Sync, e : Entry) -> Bool {
 
 ///| Whether anything waits to be sent, now or later.
 pub fn Sync::waits(self : Sync) -> Bool {
+  if self.sync_store_failed { return true }
   for e in self.all() {
     if !e.kept() || (e.dirty && !e.conflict && e.stuck == "") {
       return true
