@@ -23,101 +23,59 @@ fn icon(name : String, size~ : Double = 16.0) -> (view::View, () -> Int64) -> Un
 
 // --- the documents sidebar & drawer --------------------------------------------------
 
-///| Compact 20×20 pt Twin Sheets brand mark for the sidebar workspace switcher (pure vector geometry, zero glass).
+///| Compact 20×20 pt Kozo paper-layers brand mark inside a concentric circular charcoal seal for the sidebar workspace switcher.
 fn build_mini_logo_mark(parent : view::View, app : App) -> Unit {
   parent.box(fn(tile : view::View) -> Unit {
     tile
     .width(20.0)
     .height(20.0)
-    .radius(5.0)
+    .radius(10.0)
     .shrink(0.0)
     .ground(0x1C1A17FFL)
-    .clips(true)
+    .align_items(view::Along::Middle)
+    .justify(view::Lies::Middle)
     .ring(fn() {
       let p = paper_of(app.theme.get())
       if p.dark { (1.0, 0.0, p.rule) } else { (0.0, 0.0, 0L) }
     })
     .points(false)
-    // Left sheet (#FAF7F0)
-    tile.box(fn(left : view::View) -> Unit {
-      left
-      .over(true, edges=(Some(3.75), Some(5.0), None, None))
-      .width(6.0)
-      .height(10.0)
-      .corners(Some((1.0, 0.0, 0.0, 1.0)))
-      .ground(0xFAF7F0FFL)
-      .points(false)
-    })
-    // Warm-gold caret (#D9A06A)
-    tile.box(fn(caret : view::View) -> Unit {
-      caret
-      .over(true, edges=(Some(5.15), Some(6.4), None, None))
-      .width(1.0)
-      .height(3.5)
-      .radius(0.5)
-      .ground(0xD9A06AFFL)
-      .points(false)
-    })
-    // Right sheet (#E9DFC9)
-    tile.box(fn(right : view::View) -> Unit {
-      right
-      .over(true, edges=(Some(10.25), Some(5.0), None, None))
-      .width(6.0)
-      .height(10.0)
-      .corners(Some((0.0, 0.0, 1.0, 0.0)))
-      .ground(0xE9DFC9FFL)
-      .points(false)
-    })
-    // Turned top-right corner
-    tile.box(fn(fold : view::View) -> Unit {
-      fold
-      .over(true, edges=(Some(14.0), Some(4.5), None, None))
-      .width(2.75)
-      .height(2.75)
-      .clips(true)
-      .points(false)
-      fold.box(fn(flap : view::View) -> Unit {
-        flap
-        .over(true, edges=(Some(0.0), Some(0.5), None, None))
-        .width(2.25)
-        .height(2.25)
-        .ground(0xFAF7F0FFL)
-        .points(false)
-      })
-      fold.box(fn(cut : view::View) -> Unit {
-        cut
-        .over(true, edges=(Some(0.45), Some(-2.25), None, None))
-        .width(4.5)
-        .height(4.5)
-        .ground(0x1C1A17FFL)
-        .turn(0.7853981633974483)
-        .points(false)
-      })
-    })
+    ignore(
+      icons::icon_node(
+        tile,
+        "layers",
+        size=12.5,
+        ink=fn() { 0xFAF7F0FFL },
+        weight=icons::IconWeight::Medium,
+      ),
+    )
   })
 }
 
-///| Desktop (`>= 900 pt`): quiet AFFiNE-style solid-paper docked left sidebar (`252 pt`, `paper.well`, 1 pt `paper.rule`
-///| right divider, zero glass, zero backdrop).
+///| Desktop (`>= 900 pt`): Floating Paper Sheet ("和纸浮笺") docked left sidebar — `240 pt` solid elevated washi sheet
+///| (`paper.sheet`, `lg::r_card` corners, hairline rule + soft outer shadow, inset from the window edge, zero glass).
 fn build_docked_sidebar(parent : view::View, host : view::View, app : App) -> Unit {
-  parent.box(fn(shell : view::View) -> Unit {
-    shell
-    .row(true)
+  parent.box(fn(frame : view::View) -> Unit {
+    frame
     .width(sidebar_w)
     .height(fn() { Some(parent.window_h()) })
-    .ground(fn() { paper_of(app.theme.get()).well })
-    shell.box(fn(col : view::View) -> Unit {
-      col.grow(1.0).basis(0.0).min_width(0.0).height(fn() { Some(parent.window_h()) })
-      sidebar_content(col, host, app, docked=true)
-    })
-    // Right 1 pt hairline divider
-    shell.box(fn(rule : view::View) -> Unit {
-      rule
-      .width(1.0)
-      .shrink(0.0)
-      .height(fn() { Some(parent.window_h()) })
-      .points(false)
-      .ground(fn() { paper_of(app.theme.get()).rule })
+    .padding((8.0, 10.0, 4.0, 10.0))
+    frame.box(fn(sheet : view::View) -> Unit {
+      sheet
+      .width_share(1.0)
+      .height(fn() { Some(parent.window_h() - 20.0) })
+      .radius(lg::r_card)
+      .clips(true)
+      .ground(fn() { paper_of(app.theme.get()).sheet })
+      .edge(fn() {
+        let p = paper_of(app.theme.get())
+        if p.dark { (lg::hairline_w, 0xFFFFFF18L) } else { (lg::hairline_w, p.rule) }
+      })
+      .shadow(fn() {
+        let p = paper_of(app.theme.get())
+        if p.dark { (14.0, 4.0, 0x00000048L) } else { (10.0, 2.0, 0x221F1A14L) }
+      })
+      .shadow_outside(true)
+      sidebar_content(sheet, host, app, docked=true)
     })
   })
 }
@@ -134,30 +92,28 @@ fn watch_drawer_query(root : view::View, app : App) -> Unit {
   }, at_start=false)
 }
 
-///| Narrow (`< 900 pt`): slide-over `lg::Drawer` with backdrop click-to-close (mounted lazily while open).
+///| Narrow (`< 900 pt`): slide-over `lg::Drawer` with custom 44 pt workspace header (headless free-body) and single-row
+///| 44 pt primary action footer (New document + Trash).
 fn build_drawer_overlay(slot : view::View, host : view::View, app : App) -> Unit {
-  <lg::Drawer
-    in={slot}
-    open_by=>{app.drawer.get() && slot.window_w() < sidebar_min_w}
-    on_close=>{
+  ignore(lg::liquid_drawer_node(
+    slot,
+    fn() { app.drawer.get() && slot.window_w() < sidebar_min_w },
+    fn() {
       app.ws_menu.set(false)
       app.drawer.set(false)
-    }
-    width={300.0}
-    footer={fn(f : view::View) -> Unit {
+    },
+    fn() { "" },
+    fn(body : view::View) -> Unit {
+      body.fill()
+      sidebar_content(body, host, app, docked=false)
+    },
+    width=308.0,
+    show_header=false,
+    footer=fn(f : view::View) -> Unit {
       f.width_share(1.0)
       sidebar_footer(f, app, docked=false)
-    }}
-  >
-    <MobileDrawerBody app={app} root={host} />
-  </lg::Drawer>
-}
-
-fn MobileDrawerBody(parent : view::View, app~ : App, root~ : view::View, loc~ : String = "") -> view::View {
-  parent.box(loc=loc, fn(body : view::View) -> Unit {
-    body.fill()
-    sidebar_content(body, root, app, docked=false)
-  })
+    },
+  ))
 }
 
 pub fn role_label(role : String) -> String {
@@ -198,17 +154,63 @@ fn workspace_switcher_rows(host : view::View, app : App) -> Array[lg::LiquidList
   rows
 }
 
+///| Workspace management tools consolidated inside the Workspace popover & mobile Workspace subview:
+///| Import, Members, API tokens (MCP), and New workspace.
+fn workspace_switcher_tools(app : App, docked~ : Bool) -> Array[lg::LiquidListRow] {
+  let member_n = app.members.get().length()
+  [
+    lg::LiquidListRow::new(title="Import", icon=icon("upload", size=15.0), on_press=fn() {
+      app.ws_menu.set(false)
+      if !docked {
+        app.drawer.set(false)
+      }
+      (app.pick_import.v)()
+    }),
+    lg::LiquidListRow::new(
+      title="Members",
+      value=if member_n == 0 { "" } else { member_n.to_string() },
+      icon=icon("users", size=15.0),
+      on_press=fn() { app.open_sheet(SheetKind::Members) },
+    ),
+    lg::LiquidListRow::new(title="API tokens", value="MCP", icon=icon("terminal", size=15.0), on_press=fn() {
+      app.open_sheet(SheetKind::Tokens)
+    }),
+    lg::LiquidListRow::new(title="New workspace", icon=icon("plus", size=15.0), on_press=fn() {
+      app.ws_menu.set(false)
+      app.open_sheet(SheetKind::NewWorkspace)
+    }),
+  ]
+}
+
+fn workspace_storage_summary(app : App) -> (String, Int) {
+  ignore(app.sync_view_rev.get())
+  let cur = app.workspace.get()
+  if app.offline.get() {
+    return ("Offline", 1)
+  }
+  if cur == "" {
+    return ("Ready offline", 0)
+  }
+  let status = app.sync.v.storage_status(cur)
+  if status.ready {
+    ("Ready offline", 0)
+  } else if status.paused {
+    ("Paused", 2)
+  } else if status.reason == "workspace_upgrading" {
+    ("Upgrading", 1)
+  } else if status.preparing {
+    ("Preparing", 1)
+  } else {
+    ("Partially available", 1)
+  }
+}
+
 fn workspace_switcher_actions(app : App) -> Array[lg::LiquidListRow] {
   ignore(app.sync_view_rev.get())
   let cur = app.workspace.get()
   let rows : Array[lg::LiquidListRow] = []
   if cur != "" {
-    let status = app.sync.v.storage_status(cur)
-    let value = if status.ready { "Ready offline" }
-    else if status.paused { "Paused" }
-    else if status.reason == "workspace_upgrading" { "Upgrading" }
-    else if status.preparing { "Preparing" }
-    else { "Partially available" }
+    let (value, _) = workspace_storage_summary(app)
     rows.push(lg::LiquidListRow::new(title="Offline availability", value~, icon=icon("download"), on_press=fn() {
       app.open_sheet(SheetKind::SyncDetails)
     }))
@@ -236,112 +238,241 @@ fn workspace_switcher_actions(app : App) -> Array[lg::LiquidListRow] {
     app.ws_menu.set(false)
     app.open_sheet(SheetKind::RestoreBackup)
   }))
-  rows.push(lg::LiquidListRow::new(title="New workspace", icon=icon("plus", size=15.0), on_press=fn() {
-    app.ws_menu.set(false)
-    app.open_sheet(SheetKind::NewWorkspace)
-  }))
   rows
 }
 
-fn workspace_switcher_list(parent : view::View, host : view::View, app : App) -> Unit {
+///| Account identity & Sign out / Sign in strip nested inside the Workspace menu (desktop popover & mobile subview).
+fn workspace_account_strip(parent : view::View, app : App) -> Unit {
+  parent.box(fn(acct : view::View) -> Unit {
+    acct
+    .shrink(0.0)
+    .height(40.0)
+    .padding((10.0, 4.0, 4.0, 0.0))
+    .row(true)
+    .align_items(view::Along::Middle)
+    .gap(8.0)
+    acct.box(fn(ic : view::View) -> Unit {
+      ic.width(16.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle).points(false)
+      ignore(icons::icon_node(ic, "user", size=14.0, ink=fn() { lg::alpha(lg::colors_in(ic).content, 0.58) }))
+    })
+    acct.box(fn(name : view::View) -> Unit {
+      name
+      .grow(1.0)
+      .basis(0.0)
+      .min_width(0.0)
+      .words(
+        fn() {
+          if app.guest.get() {
+            "On this device"
+          } else {
+            match app.user.get() {
+              Some(u) => u.display()
+              None => ""
+            }
+          }
+        },
+        look=lg::words_at(13.0, weight=500, wrap=false),
+      )
+      .allow_ellipsis(true)
+      .ink(fn() { lg::alpha(lg::colors_in(name).content, 0.78) })
+    })
+    <lg::Button in={acct} flat ghost height={lg::button_h} pad_x={10.0} label_by=>{if app.guest.get() { "Sign in" } else { "Sign out" }} on_press=>{
+      app.ws_menu.set(false)
+      if app.guest.untracked() { app.leave_guest() } else { app.sign_out() }
+    } />
+  })
+}
+
+fn popover_rule(parent : view::View, app : App) -> Unit {
+  parent.box(fn(rule : view::View) -> Unit {
+    rule.height(lg::hairline_w).shrink(0.0).points(false).margin((lg::overlay_text_inset, 4.0, lg::overlay_text_inset, 4.0))
+    rule.ground(fn() { paper_of(app.theme.get()).rule })
+  })
+}
+
+fn workspace_switcher_list(parent : view::View, host : view::View, app : App, docked~ : Bool) -> Unit {
   ignore(lg::liquid_list_node(parent, fn() {
-    let rows = workspace_switcher_review(app)
+    let rows = if !docked || app.show_trash.get() { workspace_switcher_review(app) } else { [] }
     for row in workspace_switcher_rows(host, app) { rows.push(row) }
-    for row in workspace_switcher_actions(app) { rows.push(row) }
     rows
   }, header=fn() { "WORKSPACES" }, flat=true))
+  popover_rule(parent, app)
+  ignore(lg::liquid_list_node(parent, fn() { workspace_switcher_tools(app, docked~) }, flat=true))
+  popover_rule(parent, app)
+  ignore(lg::liquid_list_node(parent, fn() { workspace_switcher_actions(app) }, flat=true))
+  popover_rule(parent, app)
+  workspace_account_strip(parent, app)
 }
+
+///| Minimum popover height to pin workspace tools/offline/account below an independently scrolling workspace list
+///| (~455 pt fixed sections + dividers + >= 2 workspace rows at `lg::row_h`).
+let workspace_popover_sections_min_h : Double = 560.0
 
 fn workspace_switcher_popover(body : view::View, host : view::View, app : App) -> Unit {
   let available = fn() { body.window_h() - sidebar_top_h - 4.0 * lg::overlay_text_inset }
   body.max_height(fn() { Some(available()) })
-  // Leave room for the review, the actions and at least a small workspace list. In a short window the whole menu scrolls.
-  body.pick(fn() { available() >= 16.0 * lg::row_radius + 4.0 * lg::overlay_text_inset }, fn(menu : view::View, sections : Bool) {
+  // In a generous window keep the workspace list independently scrollable while pinning tools, offline storage,
+  // and account actions below; in a short window scroll the entire popover cleanly.
+  body.pick(fn() { available() >= workspace_popover_sections_min_h }, fn(menu : view::View, sections : Bool) {
     menu.max_height(fn() { Some(available()) })
     if !sections {
-      ignore(menu.scrolls(view::Scroll::list(), fn(inner : view::View) { workspace_switcher_list(inner, host, app) }))
+      ignore(menu.scrolls(view::Scroll::list(), fn(inner : view::View) { workspace_switcher_list(inner, host, app, docked=true) }))
     } else {
-      lg::liquid_list_node(menu, fn() { workspace_switcher_review(app) }, header=fn() { "WORKSPACES" }, flat=true).shrink(0.0)
+      lg::liquid_list_node(
+        menu,
+        fn() { if app.show_trash.get() { workspace_switcher_review(app) } else { [] } },
+        header=fn() { "WORKSPACES" },
+        flat=true,
+      ).shrink(0.0)
       menu.box(fn(rows : view::View) -> Unit {
         ignore(rows.scrolls(view::Scroll::list(), fn(inner : view::View) {
           ignore(lg::liquid_list_node(inner, fn() { workspace_switcher_rows(host, app) }, flat=true))
         }))
       })
-      menu.box(fn(rule : view::View) -> Unit {
-        rule.height(lg::hairline_w).shrink(0.0).points(false).margin((lg::overlay_text_inset, 0.0, lg::overlay_text_inset, 0.0))
-        rule.ground(fn() { paper_of(app.theme.get()).rule })
-      })
+      popover_rule(menu, app)
+      lg::liquid_list_node(menu, fn() { workspace_switcher_tools(app, docked=true) }, flat=true).shrink(0.0)
+      popover_rule(menu, app)
       lg::liquid_list_node(menu, fn() { workspace_switcher_actions(app) }, flat=true).shrink(0.0)
+      popover_rule(menu, app)
+      workspace_account_strip(menu, app)
     }
   })
 }
 
-let sidebar_top_h : Double = 48.0
+let sidebar_top_h : Double = 46.0
 
-///| Shared four-layer AFFiNE-style sidebar content:
-///|   1. 48 pt compact top bar (Workspace Switcher + Collapse + New Document)
-///|   2. 32 pt Quick Search bar (with ⌘K badge / clear button)
-///|   3. Quiet `Documents` header + virtualized folder tree (or Trash view)
-///|   4. Sticky bottom utility footer (Trash, Import, Members, API tokens, Account + Sign out)
+///| Floating Paper Sheet sidebar content:
+///|   1. Top bar: Workspace switcher (consolidates workspaces, Import, Members, API tokens, Offline, Account) + Collapse
+///|   2. Search bar (capsule + matching quiet ⌘K trigger on desktop; full-width on phone)
+///|   3. Conditional `Needs attention` soft wash banner (0 nodes when calm) + quiet `Documents` header + full-width tree
+///|   4. Slim single-row footer (Desktop: Trash + live offline status pill; Mobile: 44 pt New document CTA + Trash)
 fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : Bool) -> Unit {
   parent.box(fn(body : view::View) -> Unit {
     body.fill()
-    // ① 48 pt compact top bar
+    // ① Top bar (desktop: 32 pt concentric capsules inside 20 pt sheet with 8 pt inset; mobile: 44 pt touch header)
     body.box(fn(top : view::View) -> Unit {
       top
-      .height(sidebar_top_h)
+      .height(if docked { sidebar_top_h } else { lg::bar_h_touch + 4.0 })
       .shrink(0.0)
-      .padding((8.0, 0.0, 6.0, 0.0))
+      .padding(if docked { (8.0, 8.0, 8.0, 6.0) } else { (0.0, 0.0, 0.0, 4.0) })
       .row(true)
       .align_items(view::Along::Middle)
-      .gap(2.0)
-      // Workspace switcher trigger
-      top.box(fn(ws_slot : view::View) -> Unit {
-        ws_slot.grow(1.0).basis(0.0).min_width(0.0)
-        let ws_name = fn() -> String {
-          match app.current_workspace() {
-            Some(w) => w.name
-            None => "Kozo"
+      .gap(4.0)
+      let ws_name = fn() -> String {
+        match app.current_workspace() {
+          Some(w) => w.name
+          None => "Kozo"
+        }
+      }
+      let has_attention = fn() -> Bool {
+        ignore(app.sync_view_rev.get())
+        app.attention_items(app.workspace.get()).length() > 0
+      }
+      if !docked {
+        top.pick(fn() { app.ws_menu.get() }, fn(hdr_slot : view::View, in_ws : Bool) -> Unit {
+          hdr_slot.grow(1.0).basis(0.0).min_width(0.0).row(true).align_items(view::Along::Middle).gap(6.0)
+          if in_ws {
+            // Mobile Workspace subview navigation header: "< Back" + title
+            ignore(headless::button(
+              hdr_slot,
+              fn() { "Back to documents" },
+              fn(_e) -> Unit { app.ws_menu.set(false) },
+              fn(r : view::View, btn : headless::Button) -> Unit {
+                r
+                .row(true)
+                .align_items(view::Along::Middle)
+                .gap(4.0)
+                .height(lg::bar_h_touch)
+                .padding((10.0, 0.0, 12.0, 0.0))
+                .radius(lg::bar_h_touch / 2.0)
+                .cursor(Some(view::Cursor::Hand))
+                .ground(fn() {
+                  let p = paper_of(app.theme.get())
+                  if btn.pressed() { lg::alpha(p.ink, 0.09) } else if btn.hovered() { lg::alpha(p.ink, 0.05) } else { 0L }
+                })
+                .ring_inset_is(true)
+                .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+                ignore(icons::icon_node(r, "chevron-left", size=15.0, ink=fn() { paper_of(app.theme.get()).accent }))
+                r.box(fn(w : view::View) -> Unit {
+                  w.points(false).words("Workspace", look=lg::words_at(15.0, weight=600, wrap=false)).ink(fn() { paper_of(app.theme.get()).ink })
+                })
+              },
+            ))
+          } else {
+            hdr_slot.box(fn(ws_slot : view::View) -> Unit {
+              ws_slot.grow(1.0).basis(0.0).min_width(0.0)
+              ignore(headless::button(
+                ws_slot,
+                fn() { "Switch workspace: \{ws_name()}" },
+                fn(_e) -> Unit { app.ws_menu.set(true) },
+                fn(r : view::View, btn : headless::Button) -> Unit {
+                  r
+                  .row(true)
+                  .align_items(view::Along::Middle)
+                  .gap(8.0)
+                  .height(lg::bar_h_touch)
+                  .padding((8.0, 0.0, 10.0, 0.0))
+                  .radius(lg::bar_h_touch / 2.0)
+                  .cursor(Some(view::Cursor::Hand))
+                  .ground(fn() {
+                    let p = paper_of(app.theme.get())
+                    if btn.pressed() { lg::alpha(p.ink, 0.09) } else if btn.hovered() { lg::alpha(p.ink, 0.05) } else { 0L }
+                  })
+                  .ring_inset_is(true)
+                  .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+                  build_mini_logo_mark(r, app)
+                  r.box(fn(w : view::View) -> Unit {
+                    w
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_width(0.0)
+                    .points(false)
+                    .words(ws_name, look=lg::words_at(15.0, weight=600, wrap=false))
+                    .allow_ellipsis(true)
+                    .ink(fn() { paper_of(app.theme.get()).ink })
+                  })
+                  r.show(has_attention, fn(dot : view::View) -> Unit {
+                    dot.width(6.0).height(6.0).radius(3.0).shrink(0.0).points(false).ground(fn() { paper_of(app.theme.get()).dot_warn })
+                  }, at_once=true)
+                  r.box(fn(ch : view::View) -> Unit {
+                    ch.shrink(0.0).points(false)
+                    ignore(icons::icon_node(ch, "chevron-right", size=14.0, ink=fn() { paper_of(app.theme.get()).soft }))
+                  })
+                },
+              ))
+            })
           }
-        }
-        let trigger_body = fn(r : view::View, hovered : () -> Bool, pressed : () -> Bool, focused : () -> Bool) -> Unit {
-          r
-          .row(true)
-          .align_items(view::Along::Middle)
-          .gap(7.0)
-          .height(lg::button_h)
-          .padding((6.0, 0.0, 6.0, 0.0))
-          .radius(6.0)
-          .cursor(Some(view::Cursor::Hand))
-          .ground(fn() {
-            let p = paper_of(app.theme.get())
-            if app.ws_menu.get() || pressed() {
-              lg::alpha(p.ink, 0.08)
-            } else if hovered() {
-              lg::alpha(p.ink, 0.05)
-            } else {
-              0L
-            }
-          })
-          .ring_inset_is(true)
-          .ring(fn() { if focused() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-          build_mini_logo_mark(r, app)
-          r.box(fn(w : view::View) -> Unit {
-            w
-            .grow(1.0)
-            .basis(0.0)
-            .min_width(0.0)
-            .points(false)
-            .words(ws_name, look=lg::words_at(13.5, weight=600, wrap=false))
-            .allow_ellipsis(true)
-            .ink(fn() { paper_of(app.theme.get()).ink })
-          })
-          r.box(fn(ch : view::View) -> Unit {
-            ch.shrink(0.0).points(false)
-            ignore(icons::icon_node(ch, "chevron-down", size=12.0, ink=fn() { paper_of(app.theme.get()).soft }))
-          })
-        }
-        if docked {
+        }, at_once=true)
+        // Concentric circular Close button for mobile drawer
+        ignore(headless::button(
+          top,
+          fn() { "Close" },
+          fn(_e) -> Unit {
+            app.ws_menu.set(false)
+            app.drawer.set(false)
+          },
+          fn(r : view::View, btn : headless::Button) -> Unit {
+            r
+            .width(lg::bar_h_touch)
+            .height(lg::bar_h_touch)
+            .shrink(0.0)
+            .radius(lg::bar_h_touch / 2.0)
+            .align_items(view::Along::Middle)
+            .justify(view::Lies::Middle)
+            .cursor(Some(view::Cursor::Hand))
+            .ground(fn() {
+              let p = paper_of(app.theme.get())
+              if btn.pressed() { lg::alpha(p.ink, 0.10) } else if btn.hovered() { lg::alpha(p.ink, 0.06) } else { 0L }
+            })
+            .ring_inset_is(true)
+            .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+            ignore(icons::icon_node(r, "close", size=16.0, ink=fn() { paper_of(app.theme.get()).soft }))
+          },
+        ))
+      } else {
+        // Desktop Workspace switcher trigger (32 pt capsule, concentric with 20 pt sheet at 8 pt inset)
+        top.box(fn(ws_slot : view::View) -> Unit {
+          ws_slot.grow(1.0).basis(0.0).min_width(0.0)
           ignore(lg::liquid_popover_node(
             ws_slot,
             host,
@@ -349,94 +480,112 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
             fn(on : Bool) { app.ws_menu.set(on) },
             fn() { "Switch workspace: \{ws_name()}" },
             fn(r : view::View, disc : headless::Disclosure) -> Unit {
-              trigger_body(r, fn() { disc.hovered() }, fn() { disc.pressed() }, fn() { r.focused() && disc.focus_shown() })
+              r
+              .row(true)
+              .align_items(view::Along::Middle)
+              .gap(7.0)
+              .height(lg::button_h)
+              .padding((6.0, 0.0, 8.0, 0.0))
+              .radius(lg::button_h / 2.0)
+              .cursor(Some(view::Cursor::Hand))
+              .ground(fn() {
+                let p = paper_of(app.theme.get())
+                if app.ws_menu.get() || disc.pressed() {
+                  lg::alpha(p.ink, 0.08)
+                } else if disc.hovered() {
+                  lg::alpha(p.ink, 0.05)
+                } else {
+                  0L
+                }
+              })
+              .ring_inset_is(true)
+              .ring(fn() { if r.focused() && disc.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+              build_mini_logo_mark(r, app)
+              r.box(fn(w : view::View) -> Unit {
+                w
+                .grow(1.0)
+                .basis(0.0)
+                .min_width(0.0)
+                .points(false)
+                .words(ws_name, look=lg::words_at(13.5, weight=600, wrap=false))
+                .allow_ellipsis(true)
+                .ink(fn() { paper_of(app.theme.get()).ink })
+              })
+              // On desktop, the inline `Needs attention` wash banner is visible in the main tree view; only show the
+              // header indicator dot when the banner is hidden behind Trash view (where the popover hosts it instead).
+              r.show(fn() { has_attention() && app.show_trash.get() }, fn(dot : view::View) -> Unit {
+                dot.width(6.0).height(6.0).radius(3.0).shrink(0.0).points(false).ground(fn() { paper_of(app.theme.get()).dot_warn })
+              }, at_once=true)
+              r.box(fn(ch : view::View) -> Unit {
+                ch.shrink(0.0).points(false)
+                ignore(icons::icon_node(ch, "chevron-down", size=12.0, ink=fn() { paper_of(app.theme.get()).soft }))
+              })
             },
             fn() { "Workspaces" },
             fn(c : view::View) { workspace_switcher_popover(c, host, app) },
             placement=headless::Placement::BelowStart,
             width=304.0,
           ))
-        } else {
-          ignore(headless::button(
-            ws_slot,
-            fn() { "Switch workspace: \{ws_name()}" },
-            fn(_e) -> Unit { app.ws_menu.toggle() },
-            fn(r : view::View, btn : headless::Button) -> Unit {
-              trigger_body(r, fn() { btn.hovered() }, fn() { btn.pressed() }, fn() { r.focused() && btn.focus_shown() })
-            },
-          ))
-        }
-      })
-      // Collapse sidebar + New document compact icon buttons (32 pt hit targets, zero outset)
-      if docked {
-        sidebar_icon_btn(top, app, "sidebar", fn() { "Close sidebar" }, fn() {
+        })
+        // Collapse sidebar button (32x32 capsule; single document creation button lives cleanly in the Documents header)
+        ignore(sidebar_icon_btn(top, app, "sidebar", fn() { "Close sidebar" }, fn() {
           app.ws_menu.set(false)
           app.drawer.set(false)
-        }, size=15.0, width=32.0)
+        }, size=15.0, width=lg::button_h, capsule=true))
       }
-      sidebar_icon_btn(top, app, "compose", fn() { "New document" }, fn() {
-        app.ws_menu.set(false)
-        app.show_trash.set(false)
-        if !docked {
-          app.drawer.set(false)
-        }
-        app.new_doc()
-      }, size=15.0, width=32.0)
     })
-    // ② 32 pt Quick Search bar (live tree filter + quiet ⌘K palette trigger when empty)
-    body.box(fn(search_row : view::View) -> Unit {
-      search_row.shrink(0.0).padding((8.0, 0.0, 8.0, 12.0)).row(true).align_items(view::Along::Middle).gap(6.0)
-      search_row.box(fn(f : view::View) -> Unit {
+    // ② Quick Search bar (hidden on mobile while inside the pushed Workspace subview)
+    body.show(fn() { docked || !app.ws_menu.get() }, fn(search_wrap : view::View) -> Unit {
+      search_wrap.shrink(0.0).padding(if docked { (8.0, 0.0, 8.0, 10.0) } else { (0.0, 4.0, 0.0, 12.0) }).row(true).align_items(view::Along::Middle).gap(6.0)
+      search_wrap.box(fn(f : view::View) -> Unit {
         f.grow(1.0).basis(0.0).min_width(0.0)
         ignore(lg::liquid_search_bar_node(
           f,
           app.query,
           placeholder="Search",
-          height_by=fn() { lg::button_h },
           label=fn() { "Search documents" },
           flat=true,
         ))
       })
-      search_row.box(fn(k_slot : view::View) -> Unit {
-        k_slot.shrink(0.0)
-        ignore(headless::button(
-          k_slot,
-          fn() { "Command palette" },
-          fn(_e) -> Unit {
-            app.ws_menu.set(false)
-            if !docked {
-              app.drawer.set(false)
-            }
-            app.palette.set(true)
-            app.palette_at.set(0)
-            app.palette_query.set("")
-            app.palette_query.focus()
-          },
-          fn(r : view::View, btn : headless::Button) -> Unit {
-            r
-            .height(lg::button_h)
-            .padding((8.0, 0.0, 8.0, 0.0))
-            .radius(6.0)
-            .align_items(view::Along::Middle)
-            .justify(view::Lies::Middle)
-            .cursor(Some(view::Cursor::Hand))
-            .ground(fn() {
-              let p = paper_of(app.theme.get())
-              if btn.pressed() || btn.hovered() { lg::alpha(p.ink, 0.07) } else { lg::alpha(p.ink, 0.04) }
-            })
-            .ring_inset_is(true)
-            .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-            r.box(fn(w : view::View) -> Unit {
-              w
-              .points(false)
-              .words_runs([text::span("⌘K", mono=true)], look=view::WordsLook::of(11.0, weight=500, wrap=false))
-              .ink(fn() { paper_of(app.theme.get()).soft })
-            })
-          },
-        ))
-      })
-    })
-    // ③ Middle area: Documents section + virtualized tree, Trash view, or mobile inline Workspace Switcher
+      if docked {
+        search_wrap.box(fn(k_slot : view::View) -> Unit {
+          k_slot.shrink(0.0)
+          ignore(headless::button(
+            k_slot,
+            fn() { "Command palette" },
+            fn(_e) -> Unit {
+              app.ws_menu.set(false)
+              app.palette.set(true)
+              app.palette_at.set(0)
+              app.palette_query.set("")
+              app.palette_query.focus()
+            },
+            fn(r : view::View, btn : headless::Button) -> Unit {
+              r
+              .height(36.0)
+              .padding((10.0, 0.0, 10.0, 0.0))
+              .radius(18.0)
+              .align_items(view::Along::Middle)
+              .justify(view::Lies::Middle)
+              .cursor(Some(view::Cursor::Hand))
+              .ground(fn() {
+                let p = paper_of(app.theme.get())
+                if btn.pressed() || btn.hovered() { lg::alpha(p.ink, 0.08) } else { lg::alpha(p.ink, 0.04) }
+              })
+              .ring_inset_is(true)
+              .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+              r.box(fn(w : view::View) -> Unit {
+                w
+                .points(false)
+                .words_runs([text::span("⌘K", mono=true)], look=view::WordsLook::of(11.0, weight=500, wrap=false))
+                .ink(fn() { paper_of(app.theme.get()).soft })
+              })
+            },
+          ))
+        })
+      }
+    }, at_once=true)
+    // ③ Middle area: Documents section + virtualized tree, Trash view, or mobile pushed Workspace subview
     body.box(fn(mid : view::View) -> Unit {
       mid.grow(1.0).basis(0.0).min_height(0.0)
       mid.pick(
@@ -453,22 +602,76 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
           slot.fill()
           if mode == 2 {
             slot.box(fn(ws_box : view::View) -> Unit {
-              ws_box.fill().padding((6.0, 0.0, 6.0, 8.0)).clips(true)
+              ws_box.fill().padding((0.0, 2.0, 0.0, 6.0)).clips(true)
               ignore(ws_box.scrolls(view::Scroll::list(), fn(inner : view::View) {
-                workspace_switcher_list(inner, host, app)
+                workspace_switcher_list(inner, host, app, docked=false)
               }))
             })
           } else if mode == 1 {
             sidebar_trash_view(slot, app)
           } else {
-            // Quiet `Documents` section header
+            // Conditional Needs Attention inline wash banner (mounted only when attention_items > 0)
+            let attention_count = fn() -> Int {
+              ignore(app.sync_view_rev.get())
+              app.attention_items(app.workspace.get()).length()
+            }
+            slot.show(fn() { attention_count() > 0 }, fn(att_wrap : view::View) -> Unit {
+              att_wrap.shrink(0.0).padding(if docked { (8.0, 0.0, 8.0, 6.0) } else { (0.0, 0.0, 0.0, 6.0) })
+              ignore(headless::button(
+                att_wrap,
+                fn() { "Needs attention (\{attention_count()})" },
+                fn(_e) -> Unit { app.open_sheet(SheetKind::NeedsAttention) },
+                fn(r : view::View, btn : headless::Button) -> Unit {
+                  r
+                  .row(true)
+                  .align_items(view::Along::Middle)
+                  .gap(8.0)
+                  .height(if docked { lg::button_h } else { 40.0 })
+                  .padding((10.0, 0.0, 10.0, 0.0))
+                  .radius(lg::r_block)
+                  .cursor(Some(view::Cursor::Hand))
+                  .ground(fn() {
+                    let p = paper_of(app.theme.get())
+                    lg::alpha(p.dot_warn, if btn.pressed() { 0.18 } else if btn.hovered() { 0.15 } else { 0.11 })
+                  })
+                  .ring_inset_is(true)
+                  .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+                  r.box(fn(dot : view::View) -> Unit {
+                    dot.width(6.0).height(6.0).radius(3.0).shrink(0.0).points(false).ground(fn() { paper_of(app.theme.get()).dot_warn })
+                  })
+                  r.box(fn(w : view::View) -> Unit {
+                    w
+                    .grow(1.0)
+                    .basis(0.0)
+                    .min_width(0.0)
+                    .points(false)
+                    .words("Needs attention", look=lg::words_at(12.5, weight=550, wrap=false))
+                    .allow_ellipsis(true)
+                    .ink(fn() { paper_of(app.theme.get()).ink })
+                  })
+                  r.box(fn(cnt : view::View) -> Unit {
+                    cnt
+                    .shrink(0.0)
+                    .points(false)
+                    .words(fn() { attention_count().to_string() }, look=view::WordsLook::of(11.5, weight=600, wrap=false, tabular=Some(true)))
+                    .ink(fn() { paper_of(app.theme.get()).dot_warn })
+                  })
+                  r.box(fn(ch : view::View) -> Unit {
+                    ch.shrink(0.0).points(false)
+                    ignore(icons::icon_node(ch, "chevron-right", size=12.0, ink=fn() { paper_of(app.theme.get()).dot_warn }))
+                  })
+                },
+              ))
+            }, at_once=true)
+            // Quiet `Documents` section header (single creation entry on desktop; New folder on mobile since New document is the footer CTA)
             slot.box(fn(hdr : view::View) -> Unit {
               hdr
               .height(lg::button_h)
               .shrink(0.0)
-              .padding((12.0, 0.0, 6.0, 0.0))
+              .padding(if docked { (12.0, 0.0, 8.0, 0.0) } else { (4.0, 0.0, 0.0, 0.0) })
               .row(true)
               .align_items(view::Along::Middle)
+              .gap(2.0)
               hdr.box(fn(lbl : view::View) -> Unit {
                 lbl
                 .grow(1.0)
@@ -477,18 +680,20 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                 .words("Documents", look=lg::words_at(11.5, weight=600, wrap=false))
                 .ink(fn() { paper_of(app.theme.get()).soft })
               })
-              sidebar_icon_btn(hdr, app, "plus", fn() { "New document in workspace" }, fn() {
-                if !docked {
-                  app.drawer.set(false)
-                }
-                app.new_doc()
-              }, size=14.0, width=28.0)
-              sidebar_icon_btn(hdr, app, "folder-plus", fn() { "New folder" }, fn() { app.folder_sheet(SheetKind::NewFolder, "") }, size=14.0, width=28.0)
+              ignore(sidebar_icon_btn(hdr, app, "folder-plus", fn() { "New folder" }, fn() { app.folder_sheet(SheetKind::NewFolder, "") }, size=14.0, width=28.0))
+              if docked {
+                ignore(sidebar_icon_btn(hdr, app, "compose", fn() { "New document" }, fn() {
+                  app.ws_menu.set(false)
+                  app.show_trash.set(false)
+                  app.new_doc()
+                }, size=14.0, width=28.0))
+              }
             })
             // Fixed-height O(1) virtualized folder tree: mounts only a viewport-sized pool of slots and updates
             // them in place on fold/unfold/scroll with zero 10k-key `OrderedMap`/transition overhead.
+            let pitch = if docked { tree_row_h } else { mobile_tree_row_h }
             slot.box(fn(list : view::View) -> Unit {
-              list.grow(1.0).basis(0.0).min_height(0.0).padding((6.0, 0.0, 6.0, 4.0))
+              list.grow(1.0).basis(0.0).min_height(0.0).padding(if docked { (6.0, 0.0, 6.0, 4.0) } else { (0.0, 0.0, 0.0, 4.0) })
               let scroller = if docked { app.tree_scroll_docked } else { app.tree_scroll_drawer }
               ignore(list.scrolls(
                 scroller,
@@ -507,20 +712,20 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                     ignore(app.tree_list_rev.get())
                     let count = app.tree_count.v
                     let vh = view_h()
-                    let total_h = count.to_double() * tree_row_h
+                    let total_h = count.to_double() * pitch
                     let max_top = if total_h > vh { total_h - vh } else { 0.0 }
                     let raw_top = scroller.drawn_now()
                     let top = if raw_top < 0.0 { 0.0 } else if raw_top > max_top { max_top } else { raw_top }
-                    let (a, b) = kozo_core::window_of(count, tree_row_h, top, vh)
+                    let (a, b) = kozo_core::window_of(count, pitch, top, vh)
                     (a, b, count)
                   }
                   inner.width_share(1.0).height(fn() {
                     ignore(app.tree_list_rev.get())
-                    Some(app.tree_count.v.to_double() * tree_row_h)
+                    Some(app.tree_count.v.to_double() * pitch)
                   })
                   let slot_bucket = fn() -> Int {
                     // A fractional scroll can put a partial row at both edges.
-                    let needed = (view_h() / tree_row_h).ceil().to_int() + 1 + 2 * kozo_core::tree_overscan
+                    let needed = (view_h() / pitch).ceil().to_int() + 1 + 2 * kozo_core::tree_overscan
                     if needed <= 24 { 24 } else if needed <= 32 { 32 } else if needed <= 48 { 48 } else { ((needed + 15) / 16) * 16 }
                   }
                   let band_y = signals::signal(0.0)
@@ -549,19 +754,22 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                             } else {
                               0
                             }
-                            (app.tree_list_rev.get(), a, b, offline, kept)
+                            let split_on = docked && is_split_shown(app, pool.window_w())
+                            let lp = if split_on { app.left.open_path() } else { "" }
+                            let rp = if split_on { app.right.open_path() } else { "" }
+                            (app.tree_list_rev.get(), a, b, offline, kept, split_on, lp, rp)
                           },
-                          fn(st : (Int, Int, Int, Bool, Int)) -> Unit {
-                            let (_, a, b, offline, _) = st
+                          fn(st : (Int, Int, Int, Bool, Int, Bool, String, String)) -> Unit {
+                            let (_, a, b, offline, _, split_on, lp, rp) = st
                             let slice = app.rows_window(a, b)
-                            let next_y = a.to_double() * tree_row_h
+                            let next_y = a.to_double() * pitch
                             signals::batch(fn() {
                               if band_y.untracked() != next_y {
                                 band_y.set(next_y)
                               }
                               for i in 0..<n_slots {
                                 let next = if i < slice.length() { Some(slice[i]) } else { None }
-                                slots[i].update(next, app, offline)
+                                slots[i].update(next, app, offline, split_on, lp, rp)
                               }
                             })
                           },
@@ -630,7 +838,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
           }
         }, at_once=true)
     })
-    // ④ Sticky bottom utility footer (always pinned at the foot of the desktop sidebar; mobile uses Drawer's footer slot)
+    // ④ Slim single-row footer (always pinned at the foot of the desktop floating sheet; mobile uses Drawer's footer slot)
     if docked {
       sidebar_footer(body, app, docked=true)
     }
@@ -660,7 +868,7 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
       hdr
       .height(36.0)
       .shrink(0.0)
-      .padding((12.0, 0.0, 6.0, 0.0))
+      .padding((12.0, 0.0, 8.0, 0.0))
       .row(true)
       .align_items(view::Along::Middle)
       .gap(6.0)
@@ -711,7 +919,7 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
                   .gap(6.0)
                   .height(lg::button_h)
                   .padding((8.0, 0.0, 4.0, 0.0))
-                  .radius(6.0)
+                  .radius(lg::r_block)
                   row.box(fn(w : view::View) -> Unit {
                     w
                     .grow(1.0)
@@ -774,205 +982,227 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
   })
 }
 
-///| Compact utility row pinned in the sidebar footer (32 pt height, 6 pt radius, zero card wrapper).
-fn sidebar_util_row(
-  parent : view::View,
-  app : App,
-  title : String,
-  icon_name : String,
-  badge : () -> String,
-  active~ : () -> Bool = fn() { false },
-  on_press : () -> Unit,
-) -> Unit {
-  ignore(headless::button(
-    parent,
-    fn() { title },
-    fn(_e) -> Unit { on_press() },
-    fn(r : view::View, btn : headless::Button) -> Unit {
-      r
-      .row(true)
-      .align_items(view::Along::Middle)
-      .gap(8.0)
-      .height(lg::button_h)
-      .padding((8.0, 0.0, 8.0, 0.0))
-      .radius(6.0)
-      .cursor(Some(view::Cursor::Hand))
-      .ground(fn() {
-        let p = paper_of(app.theme.get())
-        if active() {
-          lg::alpha(p.ink, 0.08)
-        } else if btn.pressed() || btn.hovered() {
-          lg::alpha(p.ink, 0.05)
-        } else {
-          0L
-        }
-      })
-      .ring_inset_is(true)
-      .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-      r.box(fn(ic : view::View) -> Unit {
-        ic.width(16.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle).points(false)
-        ignore(icons::icon_node(ic, icon_name, size=14.0, ink=fn() {
-          let p = paper_of(app.theme.get())
-          if active() { p.accent } else { p.soft }
-        }))
-      })
-      r.box(fn(w : view::View) -> Unit {
-        w
-        .grow(1.0)
-        .basis(0.0)
-        .min_width(0.0)
-        .points(false)
-        .words(title, look=lg::words_at(13.0, weight=450, wrap=false))
-        .allow_ellipsis(true)
-        .ink(fn() { paper_of(app.theme.get()).ink })
-      })
-      r.show(fn() { badge() != "" }, fn(b : view::View) -> Unit {
-        b.shrink(0.0).points(false)
-        b.box(fn(w : view::View) -> Unit {
-          w
-          .points(false)
-          .words(badge, look=view::WordsLook::of(11.5, weight=500, wrap=false, tabular=Some(true)))
-          .ink(fn() { paper_of(app.theme.get()).soft })
-        })
-      }, at_once=true)
-    },
-  ))
-}
-
-///| Sticky bottom utility zone: Trash, Import, Members, API tokens, and user account strip.
+///| Slim single-row footer:
+///|   - Desktop (`docked=true`): hairline separator + Trash (with tabular count) on left + live offline/sync status pill on right.
+///|   - Mobile (`docked=false`): 44 pt HIG bar with prominent New document CTA + secondary Trash button.
 fn sidebar_footer(parent : view::View, app : App, docked~ : Bool) -> Unit {
   parent.box(fn(foot : view::View) -> Unit {
     foot.shrink(0.0)
-    // 1 pt top rule (docked sidebar only; mobile Drawer's footer slot already draws its own hairline separator)
     if docked {
       foot.box(fn(rule : view::View) -> Unit {
-        rule.width_share(1.0).height(1.0).points(false).ground(fn() { paper_of(app.theme.get()).rule })
+        rule.height(lg::hairline_w).points(false).margin((12.0, 0.0, 12.0, 0.0)).ground(fn() { paper_of(app.theme.get()).rule })
       })
-    }
-    foot.box(fn(rows : view::View) -> Unit {
-      rows.padding(if docked { (6.0, 6.0, 6.0, 4.0) } else { (0.0, 0.0, 0.0, 2.0) }).gap(if docked { 1.0 } else { 0.0 })
-      if docked {
-        sidebar_util_row(
-          rows,
-          app,
-          "Trash",
-          "trash",
-          fn() {
-            let n = app.trash.get().length()
-            if n == 0 { "" } else { n.to_string() }
-          },
-          active=fn() { app.show_trash.get() },
-          fn() {
+      foot.box(fn(bar : view::View) -> Unit {
+        bar
+        .padding((8.0, 6.0, 8.0, 8.0))
+        .row(true)
+        .align_items(view::Along::Middle)
+        .justify(view::Lies::Between)
+        .gap(6.0)
+        // Left: Trash capsule button (32 pt, concentric with 20 pt sheet at 8 pt inset)
+        ignore(headless::button(
+          bar,
+          fn() { "Trash" },
+          fn(_e) -> Unit {
             app.show_trash.toggle()
             app.send(kozo_core::ApiCmd::ListTrash(app.workspace.get()))
           },
-        )
-        sidebar_util_row(rows, app, "Import", "upload", fn() { "" }, fn() { (app.pick_import.v)() })
-        sidebar_util_row(
-          rows,
-          app,
-          "Members",
-          "users",
-          fn() {
-            let n = app.members.get().length()
-            if n == 0 { "" } else { n.to_string() }
-          },
-          fn() { app.open_sheet(SheetKind::Members) },
-        )
-        sidebar_util_row(rows, app, "API tokens", "terminal", fn() { "MCP" }, fn() { app.open_sheet(SheetKind::Tokens) })
-      } else {
-        // Mobile drawer: compact 2x2 grid so all four utilities + account strip fit cleanly inside 390x844.
-        rows.box(fn(r1 : view::View) -> Unit {
-          r1.row(true).gap(4.0)
-          r1.box(fn(c : view::View) -> Unit {
-            c.grow(1.0).basis(0.0).min_width(0.0)
-            sidebar_util_row(
-              c,
-              app,
-              "Trash",
-              "trash",
-              fn() {
-                let n = app.trash.get().length()
-                if n == 0 { "" } else { n.to_string() }
-              },
-              active=fn() { app.show_trash.get() },
-              fn() {
-                app.show_trash.toggle()
-                app.send(kozo_core::ApiCmd::ListTrash(app.workspace.get()))
-              },
-            )
-          })
-          r1.box(fn(c : view::View) -> Unit {
-            c.grow(1.0).basis(0.0).min_width(0.0)
-            sidebar_util_row(c, app, "Import", "upload", fn() { "" }, fn() {
-              app.drawer.set(false)
-              (app.pick_import.v)()
-            })
-          })
-        })
-        rows.box(fn(r2 : view::View) -> Unit {
-          r2.row(true).gap(4.0)
-          r2.box(fn(c : view::View) -> Unit {
-            c.grow(1.0).basis(0.0).min_width(0.0)
-            sidebar_util_row(
-              c,
-              app,
-              "Members",
-              "users",
-              fn() {
-                let n = app.members.get().length()
-                if n == 0 { "" } else { n.to_string() }
-              },
-              fn() { app.open_sheet(SheetKind::Members) },
-            )
-          })
-          r2.box(fn(c : view::View) -> Unit {
-            c.grow(1.0).basis(0.0).min_width(0.0)
-            sidebar_util_row(c, app, "API tokens", "terminal", fn() { "" }, fn() { app.open_sheet(SheetKind::Tokens) })
-          })
-        })
-      }
-    })
-    // Thin rule above account strip
-    foot.box(fn(rule : view::View) -> Unit {
-      rule.width_share(1.0).height(1.0).points(false).ground(fn() { paper_of(app.theme.get()).rule })
-    })
-    foot.box(fn(acct : view::View) -> Unit {
-      acct
-      .height(if docked { 40.0 } else { 36.0 })
-      .padding(if docked { (12.0, 0.0, 6.0, 0.0) } else { (6.0, 2.0, 0.0, 0.0) })
-      .row(true)
-      .align_items(view::Along::Middle)
-      .gap(6.0)
-      acct.box(fn(ic : view::View) -> Unit {
-        ic.width(16.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle).points(false)
-        ignore(icons::icon_node(ic, "user", size=14.0, ink=fn() { paper_of(app.theme.get()).soft }))
-      })
-      acct.box(fn(name : view::View) -> Unit {
-        name
-        .grow(1.0)
-        .basis(0.0)
-        .min_width(0.0)
-        .words(
-          fn() {
-            if app.guest.get() {
-              "On this device"
-            } else {
-              match app.user.get() {
-                Some(u) => u.display()
-                None => ""
+          fn(r : view::View, btn : headless::Button) -> Unit {
+            r
+            .row(true)
+            .align_items(view::Along::Middle)
+            .gap(6.0)
+            .height(lg::button_h)
+            .padding((8.0, 0.0, 10.0, 0.0))
+            .radius(lg::button_h / 2.0)
+            .cursor(Some(view::Cursor::Hand))
+            .ground(fn() {
+              let p = paper_of(app.theme.get())
+              if app.show_trash.get() {
+                p.sheet_active
+              } else if btn.pressed() || btn.hovered() {
+                lg::alpha(p.ink, 0.06)
+              } else {
+                0L
               }
-            }
+            })
+            .ring_inset_is(true)
+            .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+            ignore(icons::icon_node(r, "trash", size=14.0, ink=fn() {
+              let p = paper_of(app.theme.get())
+              if app.show_trash.get() { p.accent } else { p.soft }
+            }))
+            r.box(fn(w : view::View) -> Unit {
+              w
+              .points(false)
+              .words("Trash", look=lg::words_at(12.5, weight=500, wrap=false))
+              .ink(fn() {
+                let p = paper_of(app.theme.get())
+                if app.show_trash.get() { p.ink } else { p.soft }
+              })
+            })
+            r.show(fn() { app.trash.get().length() > 0 }, fn(b : view::View) -> Unit {
+              b.shrink(0.0).points(false)
+              b.box(fn(w : view::View) -> Unit {
+                w
+                .points(false)
+                .words(fn() { app.trash.get().length().to_string() }, look=view::WordsLook::of(11.0, weight=600, wrap=false, tabular=Some(true)))
+                .ink(fn() { paper_of(app.theme.get()).soft })
+              })
+            }, at_once=true)
           },
-          look=lg::words_at(12.5, weight=500, wrap=false),
-        )
-        .allow_ellipsis(true)
-        .ink(fn() { paper_of(app.theme.get()).soft })
+        ))
+        // Right: Live offline/sync status pill (opens SyncDetails sheet)
+        ignore(headless::button(
+          bar,
+          fn() {
+            let (lbl, _) = workspace_storage_summary(app)
+            "Offline availability: \{lbl}"
+          },
+          fn(_e) -> Unit { app.open_sheet(SheetKind::SyncDetails) },
+          fn(r : view::View, btn : headless::Button) -> Unit {
+            r
+            .shrink(1.0)
+            .min_width(0.0)
+            .row(true)
+            .align_items(view::Along::Middle)
+            .gap(6.0)
+            .height(lg::button_h)
+            .padding((8.0, 0.0, 9.0, 0.0))
+            .radius(lg::button_h / 2.0)
+            .cursor(Some(view::Cursor::Hand))
+            .ground(fn() {
+              let p = paper_of(app.theme.get())
+              if btn.pressed() || btn.hovered() { lg::alpha(p.ink, 0.06) } else { 0L }
+            })
+            .ring_inset_is(true)
+            .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+            r.box(fn(dot : view::View) -> Unit {
+              dot
+              .width(6.0)
+              .height(6.0)
+              .radius(3.0)
+              .shrink(0.0)
+              .points(false)
+              .ground(fn() {
+                let p = paper_of(app.theme.get())
+                let (_, tone) = workspace_storage_summary(app)
+                match tone {
+                  2 => p.dot_warn
+                  1 => p.dot_pending
+                  _ => p.dot_ok
+                }
+              })
+            })
+            r.box(fn(w : view::View) -> Unit {
+              w
+              .shrink(1.0)
+              .min_width(0.0)
+              .points(false)
+              .words(fn() { workspace_storage_summary(app).0 }, look=lg::words_at(11.5, weight=500, wrap=false))
+              .allow_ellipsis(true)
+              .ink(fn() { paper_of(app.theme.get()).soft })
+            })
+          },
+        ))
       })
-      <lg::Button in={acct} flat ghost height={lg::button_h} pad_x={8.0} label_by=>{if app.guest.get() { "Sign in" } else { "Sign out" }} on_press=>{
-        if app.guest.untracked() { app.leave_guest() } else { app.sign_out() }
-      } />
-    })
+    } else {
+      // Mobile Drawer footer: single 44 pt HIG bar with warm editorial New document CTA + Trash (hidden inside pushed Workspace subview)
+      foot.show(fn() { !app.ws_menu.get() }, fn(bar : view::View) -> Unit {
+        bar.row(true).align_items(view::Along::Middle).gap(8.0)
+        bar.box(fn(cta : view::View) -> Unit {
+          cta.grow(1.0).basis(0.0).min_width(0.0)
+          ignore(headless::button(
+            cta,
+            fn() { "New document" },
+            fn(_e) -> Unit {
+              app.ws_menu.set(false)
+              app.show_trash.set(false)
+              app.drawer.set(false)
+              app.new_doc()
+            },
+            fn(r : view::View, btn : headless::Button) -> Unit {
+              r
+              .row(true)
+              .align_items(view::Along::Middle)
+              .justify(view::Lies::Middle)
+              .gap(7.0)
+              .height(lg::bar_h_touch)
+              .padding((16.0, 0.0, 16.0, 0.0))
+              .radius(lg::bar_h_touch / 2.0)
+              .cursor(Some(view::Cursor::Hand))
+              .ground(fn() {
+                let p = paper_of(app.theme.get())
+                if btn.pressed() { lg::alpha(p.accent, 0.86) } else if btn.hovered() { lg::alpha(p.accent, 0.93) } else { p.accent }
+              })
+              .ring_inset_is(true)
+              .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+              let cta_ink = fn() { if paper_of(app.theme.get()).dark { 0x191816FFL } else { 0xFAF8F4FFL } }
+              ignore(icons::icon_node(r, "compose", size=15.0, ink=cta_ink, weight=icons::IconWeight::Medium))
+              r.box(fn(w : view::View) -> Unit {
+                w
+                .points(false)
+                .words("New document", look=lg::words_at(14.5, weight=600, wrap=false))
+                .ink(cta_ink)
+              })
+            },
+          ))
+        })
+        ignore(headless::button(
+          bar,
+          fn() { "Trash" },
+          fn(_e) -> Unit {
+            app.ws_menu.set(false)
+            app.show_trash.toggle()
+            app.send(kozo_core::ApiCmd::ListTrash(app.workspace.get()))
+          },
+          fn(r : view::View, btn : headless::Button) -> Unit {
+            r
+            .shrink(0.0)
+            .row(true)
+            .align_items(view::Along::Middle)
+            .gap(6.0)
+            .height(lg::bar_h_touch)
+            .padding((14.0, 0.0, 14.0, 0.0))
+            .radius(lg::bar_h_touch / 2.0)
+            .cursor(Some(view::Cursor::Hand))
+            .ground(fn() {
+              let p = paper_of(app.theme.get())
+              if app.show_trash.get() {
+                lg::alpha(p.ink, 0.10)
+              } else if btn.pressed() {
+                lg::alpha(p.ink, 0.09)
+              } else if btn.hovered() {
+                lg::alpha(p.ink, 0.06)
+              } else {
+                lg::alpha(p.ink, 0.045)
+              }
+            })
+            .ring_inset_is(true)
+            .ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+            ignore(icons::icon_node(r, "trash", size=15.0, ink=fn() {
+              let p = paper_of(app.theme.get())
+              if app.show_trash.get() { p.accent } else { p.soft }
+            }))
+            r.box(fn(w : view::View) -> Unit {
+              w
+              .points(false)
+              .words("Trash", look=lg::words_at(14.0, weight=500, wrap=false))
+              .ink(fn() { paper_of(app.theme.get()).ink })
+            })
+            r.show(fn() { app.trash.get().length() > 0 }, fn(b : view::View) -> Unit {
+              b.shrink(0.0).points(false)
+              b.box(fn(w : view::View) -> Unit {
+                w
+                .points(false)
+                .words(fn() { app.trash.get().length().to_string() }, look=view::WordsLook::of(12.0, weight=600, wrap=false, tabular=Some(true)))
+                .ink(fn() { paper_of(app.theme.get()).soft })
+              })
+            }, at_once=true)
+          },
+        ))
+      }, at_once=true)
+    }
   })
 }
 
@@ -985,6 +1215,7 @@ fn sidebar_icon_btn(
   on_press : () -> Unit,
   size~ : Double = 14.0,
   width~ : Double = 28.0,
+  capsule~ : Bool = false,
 ) -> view::View {
   headless::button(
     parent,
@@ -995,7 +1226,7 @@ fn sidebar_icon_btn(
       .width(width)
       .height(lg::button_h)
       .shrink(0.0)
-      .radius(6.0)
+      .radius(if capsule { lg::button_h / 2.0 } else { lg::r_block })
       .align_items(view::Along::Middle)
       .justify(view::Lies::Middle)
       .cursor(Some(view::Cursor::Hand))
@@ -1016,8 +1247,11 @@ fn sidebar_icon_btn(
   )
 }
 
-///| One line of the folder tree: compact AFFiNE rhythm (`32 pt` inner row + `2 pt` gap = `34 pt` pitch).
+///| One line of the folder tree on desktop (`32 pt` inner row + `2 pt` gap = `34 pt` pitch).
 pub let tree_row_h : Double = 34.0
+
+///| One line of the folder tree on mobile drawer (`40 pt` inner row + `4 pt` gap = `44 pt` HIG pitch).
+pub let mobile_tree_row_h : Double = 44.0
 
 ///| The row inside its line (`lg::button_h` = `32 pt`).
 let tree_row_in_h : Double = lg::button_h
@@ -1037,23 +1271,62 @@ let tree_indent_most : Int = 6
 let tree_zero_offset : (Double, Double) = (0.0, 0.0)
 let tree_folder_look : view::WordsLook = lg::words_at(13.5, weight=550)
 let tree_doc_look : view::WordsLook = lg::words_at(13.5, weight=420)
-let tree_pad_0 : (Double, Double, Double, Double) = (tree_row_px, 0.0, 6.0, 0.0)
-let tree_pad_1 : (Double, Double, Double, Double) = (tree_row_px + tree_indent, 0.0, 6.0, 0.0)
-let tree_pad_2 : (Double, Double, Double, Double) = (tree_row_px + 2.0 * tree_indent, 0.0, 6.0, 0.0)
-let tree_pad_3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_indent, 0.0, 6.0, 0.0)
-let tree_pad_4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 6.0, 0.0)
-let tree_pad_5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 6.0, 0.0)
-let tree_pad_6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 6.0, 0.0)
+let tree_doc_active_look : view::WordsLook = lg::words_at(13.5, weight=520)
+let tree_pad_0 : (Double, Double, Double, Double) = (tree_row_px, 0.0, 8.0, 0.0)
+let tree_pad_1 : (Double, Double, Double, Double) = (tree_row_px + tree_indent, 0.0, 8.0, 0.0)
+let tree_pad_2 : (Double, Double, Double, Double) = (tree_row_px + 2.0 * tree_indent, 0.0, 8.0, 0.0)
+let tree_pad_3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_indent, 0.0, 8.0, 0.0)
+let tree_pad_4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 8.0, 0.0)
+let tree_pad_5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 8.0, 0.0)
+let tree_pad_6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 8.0, 0.0)
+let tree_pad_m0 : (Double, Double, Double, Double) = (tree_row_px, 0.0, 34.0, 0.0)
+let tree_pad_m1 : (Double, Double, Double, Double) = (tree_row_px + tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_m2 : (Double, Double, Double, Double) = (tree_row_px + 2.0 * tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_m3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_m4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_m5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_m6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_h0 : (Double, Double, Double, Double) = (tree_row_px, 0.0, 58.0, 0.0)
+let tree_pad_h1 : (Double, Double, Double, Double) = (tree_row_px + tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h2 : (Double, Double, Double, Double) = (tree_row_px + 2.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 58.0, 0.0)
 
-fn tree_row_pad(depth : Int) -> (Double, Double, Double, Double) {
-  match depth {
-    0 => tree_pad_0
-    1 => tree_pad_1
-    2 => tree_pad_2
-    3 => tree_pad_3
-    4 => tree_pad_4
-    5 => tree_pad_5
-    _ => if depth < 0 { tree_pad_0 } else { tree_pad_6 }
+///| Trailing padding mode: `0` = full-width resting desktop (`8 pt`), `1` = single trailing action (`34 pt`, mobile),
+///| `2` = hover/focus desktop 2-action cluster (`58 pt`, title ellipsizes cleanly in place with zero overlay seam).
+fn tree_row_pad(depth : Int, reserve : Int) -> (Double, Double, Double, Double) {
+  if reserve == 2 {
+    match depth {
+      0 => tree_pad_h0
+      1 => tree_pad_h1
+      2 => tree_pad_h2
+      3 => tree_pad_h3
+      4 => tree_pad_h4
+      5 => tree_pad_h5
+      _ => if depth < 0 { tree_pad_h0 } else { tree_pad_h6 }
+    }
+  } else if reserve == 1 {
+    match depth {
+      0 => tree_pad_m0
+      1 => tree_pad_m1
+      2 => tree_pad_m2
+      3 => tree_pad_m3
+      4 => tree_pad_m4
+      5 => tree_pad_m5
+      _ => if depth < 0 { tree_pad_m0 } else { tree_pad_m6 }
+    }
+  } else {
+    match depth {
+      0 => tree_pad_0
+      1 => tree_pad_1
+      2 => tree_pad_2
+      3 => tree_pad_3
+      4 => tree_pad_4
+      5 => tree_pad_5
+      _ => if depth < 0 { tree_pad_0 } else { tree_pad_6 }
+    }
   }
 }
 
@@ -1066,6 +1339,7 @@ struct TreeSlot {
   depth : signals::Signal[Int]
   chev_open : signals::Signal[Bool]
   active : signals::Signal[Bool]
+  pane_tag : signals::Signal[Int]
   ic_tone : signals::Signal[Int]
   w_tone : signals::Signal[Int]
   title : signals::Signal[String]
@@ -1080,6 +1354,7 @@ fn TreeSlot::new() -> TreeSlot {
     depth: signals::signal(0),
     chev_open: signals::signal(false),
     active: signals::signal(false),
+    pane_tag: signals::signal(0),
     ic_tone: signals::signal(0),
     w_tone: signals::signal(0),
     title: signals::signal(""),
@@ -1099,6 +1374,7 @@ fn TreeSlot::apply(
   depth : Int,
   chev_open : Bool,
   active : Bool,
+  pane_tag : Int,
   ic_tone : Int,
   w_tone : Int,
   title : String,
@@ -1120,6 +1396,9 @@ fn TreeSlot::apply(
   if self.active.untracked() != active {
     self.active.set(active)
   }
+  if self.pane_tag.untracked() != pane_tag {
+    self.pane_tag.set(pane_tag)
+  }
   if self.ic_tone.untracked() != ic_tone {
     self.ic_tone.set(ic_tone)
   }
@@ -1137,33 +1416,59 @@ fn TreeSlot::apply(
   }
 }
 
-fn TreeSlot::update(self : TreeSlot, next : Option[kozo_core::TreeRow], app : App, offline : Bool) -> Unit {
+fn TreeSlot::update(
+  self : TreeSlot,
+  next : Option[kozo_core::TreeRow],
+  app : App,
+  offline : Bool,
+  split_on : Bool,
+  left_path : String,
+  right_path : String,
+) -> Unit {
   match next {
-    None => self.apply(false, -1, 0, false, false, 0, 0, "", "", next)
+    None => self.apply(false, -1, 0, false, false, 0, 0, 0, "", "", next)
     Some(kozo_core::TreeRow::FolderRow(_, name, depth, open, loading)) => {
       let ttl = if loading { name + " …" } else { name }
       let lbl = if open { "Close folder \{name}" } else { "Open folder \{name}" }
-      self.apply(true, 0, clamp_tree_depth(depth), open, false, 0, 0, ttl, lbl, next)
+      self.apply(true, 0, clamp_tree_depth(depth), open, false, 0, 0, 0, ttl, lbl, next)
     }
     Some(kozo_core::TreeRow::DocRow(d, depth, is_open)) => {
       let away = if offline { !app.available(d.path) } else { false }
-      let ic_t = if away { 2 } else if is_open { 1 } else { 0 }
+      let ptag = if !split_on { 0 } else if d.path == left_path { 1 } else if d.path == right_path { 2 } else { 0 }
+      let ic_t = if away { 2 } else if is_open || ptag > 0 { 1 } else { 0 }
       let w_t = if away { 2 } else { 0 }
       let lbl = if away { "\{d.title}, available when online" } else { d.title }
-      self.apply(true, 1, clamp_tree_depth(depth), false, is_open, ic_t, w_t, d.title, lbl, next)
+      self.apply(true, 1, clamp_tree_depth(depth), false, is_open, ptag, ic_t, w_t, d.title, lbl, next)
     }
     Some(kozo_core::TreeRow::MoreRow(_, depth, loading)) => {
       let ttl = if loading { "Loading…" } else { "Show more" }
-      self.apply(true, 2, clamp_tree_depth(depth), false, false, 0, 1, ttl, "Show more", next)
+      self.apply(true, 2, clamp_tree_depth(depth), false, false, 0, 0, 1, ttl, "Show more", next)
     }
   }
 }
 
 ///| A pooled line of the tree, created once per visible slot and updated in place via `slot` as the tree folds,
-///| unfolds, or scrolls. Keeping `line` / `main` persistent across folder/doc kind transitions avoids full-row node
-///| teardown and rebuild when rows shift across folder/doc boundaries.
+///| unfolds, or scrolls. `main` spans 100% width at rest (zero permanent action-gutter truncation); while hover or
+///| keyboard focus mounts the trailing action buttons, `main` widens its trailing padding in place so the row's
+///| single surface fill, hairline edge, focus ring, and `L`/`R` split badge remain uninterrupted (zero backing patch).
 fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::View, TreeSlot) -> Unit, docked~ : Bool) -> Unit {
-  line.width_share(1.0).row(true).align_items(view::Along::Middle).height(tree_row_h).gap(1.0)
+  let row_h = if docked { tree_row_h } else { mobile_tree_row_h }
+  let in_h = if docked { tree_row_in_h } else { 40.0 }
+  line.width_share(1.0).row(true).align_items(view::Along::Middle).height(row_h)
+  // Full-height continuous vertical indent rail on `line` (O(1), zero tree mutation across depth boundaries, zero inter-row gap)
+  line.box(fn(rail : view::View) -> Unit {
+    rail
+    .over(true, edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+    .width(1.0)
+    .points(false)
+    .offset(fn() {
+      let d = slot.depth.get()
+      if d <= 0 { tree_zero_offset } else { (tree_row_px + (d - 1).to_double() * tree_indent + 4.5, 0.0) }
+    })
+    .ground(fn() {
+      if slot.depth.get() <= 0 { 0L } else { lg::alpha(paper_of(app.theme.get()).rule, 0.72) }
+    })
+  })
   let main = headless::button(
     line,
     fn() { slot.label.get() },
@@ -1191,17 +1496,43 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
       }
     },
     fn(r : view::View, btn : headless::Button) -> Unit {
-      r.row(true).align_items(view::Along::Middle).grow(1.0).min_width(0.0).height(tree_row_in_h).radius(6.0).cursor(Some(view::Cursor::Hand))
-      r.padding(fn() { tree_row_pad(slot.depth.get()) })
+      r
+      .row(true)
+      .align_items(view::Along::Middle)
+      .grow(1.0)
+      .basis(0.0)
+      .min_width(0.0)
+      .height(in_h)
+      .radius(lg::r_block)
+      .cursor(Some(view::Cursor::Hand))
+      r.padding(fn() {
+        let k = slot.kind.get()
+        let reserve = if k != 0 && k != 1 {
+          0
+        } else if !docked {
+          1
+        } else if line.pointer_within() || line.focus_within() {
+          2
+        } else {
+          0
+        }
+        tree_row_pad(slot.depth.get(), reserve)
+      })
       r.ground(fn() {
         let p = paper_of(app.theme.get())
         if slot.active.get() {
+          if docked { p.sheet_active } else { lg::alpha(p.ink, 0.075) }
+        } else if btn.pressed() {
           lg::alpha(p.ink, 0.08)
-        } else if btn.pressed() || btn.hovered() {
-          lg::alpha(p.ink, 0.05)
+        } else if btn.hovered() || line.pointer_within() {
+          lg::alpha(p.ink, 0.045)
         } else {
           0L
         }
+      })
+      r.edge(fn() {
+        let p = paper_of(app.theme.get())
+        if docked && slot.active.get() && !p.dark { (lg::hairline_w, lg::alpha(p.rule, 0.85)) } else { (0.0, 0L) }
       })
       r.ring_inset_is(true).ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
       // Persistent static icon nodes driven by precomputed `icon_shapes`: folding/unfolding/scrolling across
@@ -1211,7 +1542,9 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
         w.grow(1.0).basis(0.0).min_width(0.0)
         w
         .words(fn() { slot.title.get() }, look=tree_doc_look)
-        .words_look(fn() { if slot.kind.get() == 0 { tree_folder_look } else { tree_doc_look } })
+        .words_look(fn() {
+          if slot.kind.get() == 0 { tree_folder_look } else if slot.active.get() { tree_doc_active_look } else { tree_doc_look }
+        })
         .allow_ellipsis(true)
         .ink(fn() {
           let p = paper_of(app.theme.get())
@@ -1222,33 +1555,59 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
           }
         })
       })
+      // Quiet split-pane indicator micro-badge (`L` / `R`) mounted only while split view shows this doc
+      r.show(fn() { slot.pane_tag.get() > 0 }, fn(tag : view::View) -> Unit {
+        tag
+        .shrink(0.0)
+        .width(18.0)
+        .height(18.0)
+        .margin((6.0, 0.0, 0.0, 0.0))
+        .radius(9.0)
+        .align_items(view::Along::Middle)
+        .justify(view::Lies::Middle)
+        .points(false)
+        .ground(fn() {
+          let p = paper_of(app.theme.get())
+          if slot.active.get() { lg::alpha(p.accent, 0.14) } else { lg::alpha(p.ink, 0.07) }
+        })
+        tag.box(fn(tw : view::View) -> Unit {
+          tw
+          .points(false)
+          .words_runs(
+            fn() { [text::span(if slot.pane_tag.get() == 1 { "L" } else { "R" }, mono=true)] },
+            look=view::WordsLook::of(10.0, weight=650, wrap=false),
+          )
+          .ink(fn() {
+            let p = paper_of(app.theme.get())
+            if slot.active.get() { p.accent } else { p.soft }
+          })
+        })
+      }, at_once=true)
     },
   )
-  // Row hover/focus actions: fixed-width slot avoids any layout shift on `main`, mounting buttons only on hover, focus, or phone.
+  // Trailing hover/focus action cluster: transparent backing over `main`'s widened trailing padding so the row's
+  // hover tint, active slip, hairline border, and focus ring stay 100% seamless while preserving keyboard Tab order.
+  let edge_y = (row_h - lg::button_h) / 2.0
   line.box(fn(acts : view::View) -> Unit {
     acts
-    .shrink(0.0)
-    .width(fn() {
-      match slot.kind.get() {
-        0 => Some(53.0)
-        1 => Some(if canvas_width(app, acts.window_w()) >= split_min_w { 53.0 } else { 26.0 })
-        _ => Some(0.0)
-      }
-    })
-    .height(tree_row_in_h)
+    .over(true, edges=(None, Some(edge_y), Some(0.0), Some(edge_y)))
     .row(true)
     .align_items(view::Along::Middle)
-    .gap(1.0)
+    .points(false)
     acts.show(
       fn() {
-        if !(line.pointer_within() || acts.window_w() < 600.0 || main.focused() || acts.focus_within()) {
+        let k = slot.kind.get()
+        if k != 0 && k != 1 {
           return false
         }
-        let k = slot.kind.get()
-        k == 0 || k == 1
+        line.pointer_within() || !docked || main.focused() || acts.focus_within()
       },
       fn(inner : view::View) -> Unit {
-        inner.row(true).align_items(view::Along::Middle).gap(1.0)
+        inner
+        .row(true)
+        .align_items(view::Along::Middle)
+        .gap(1.0)
+        .height(lg::button_h)
         inner.pick(
           fn() { slot.kind.get() },
           fn(act_slot : view::View, kind : Int) -> Unit {
@@ -1260,23 +1619,22 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
                   _ => ""
                 }
               }
-              ignore(sidebar_icon_btn(
-                act_slot,
-                app,
-                "plus",
-                fn() { "New document in \{kozo_core::base_of(path())}" },
-                fn() {
-                  let p = path()
-                  if p != "" {
-                    if !docked {
-                      app.drawer.set(false)
+              if docked {
+                ignore(sidebar_icon_btn(
+                  act_slot,
+                  app,
+                  "plus",
+                  fn() { "New document in \{kozo_core::base_of(path())}" },
+                  fn() {
+                    let p = path()
+                    if p != "" {
+                      app.new_doc(folder=p)
                     }
-                    app.new_doc(folder=p)
-                  }
-                },
-                size=14.0,
-                width=26.0,
-              ))
+                  },
+                  size=14.0,
+                  width=26.0,
+                ))
+              }
               ignore(folder_menu_button(act_slot, app, path))
             } else if kind == 1 {
               let path = fn() -> String {
@@ -1285,7 +1643,7 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
                   _ => ""
                 }
               }
-              act_slot.show(fn() { canvas_width(app, act_slot.window_w()) >= split_min_w }, fn(sp : view::View) -> Unit {
+              act_slot.show(fn() { docked && canvas_width(app, act_slot.window_w()) >= split_min_w }, fn(sp : view::View) -> Unit {
                 sp.shrink(0.0)
                 ignore(sidebar_icon_btn(
                   sp,
@@ -1301,9 +1659,6 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
                     let p = path()
                     if p != "" {
                       if app.available(p) {
-                        if !docked {
-                          app.drawer.set(false)
-                        }
                         app.open_split(path=p)
                       } else {
                         app.notice.set(needs_server)

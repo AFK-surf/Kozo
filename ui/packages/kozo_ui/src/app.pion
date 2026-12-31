@@ -2624,10 +2624,10 @@ pub fn App::refresh_rows(self : App) -> Unit {
     if found_idx >= 0 {
       self.bring_next.v = ""
       let vh = if self.tree_view_h.v > 0.0 { self.tree_view_h.v } else { 600.0 }
-      let y = found_idx.to_double() * tree_row_h - vh * 0.5 + tree_row_h * 0.5
-      let clamped = if y < 0.0 { 0.0 } else { y }
-      self.tree_scroll_docked.put(clamped)
-      self.tree_scroll_drawer.put(clamped)
+      let docked_y = found_idx.to_double() * tree_row_h - vh * 0.5 + tree_row_h * 0.5
+      let mobile_y = found_idx.to_double() * mobile_tree_row_h - vh * 0.5 + mobile_tree_row_h * 0.5
+      self.tree_scroll_docked.put(if docked_y < 0.0 { 0.0 } else { docked_y })
+      self.tree_scroll_drawer.put(if mobile_y < 0.0 { 0.0 } else { mobile_y })
     }
   }
   self.tree_list_rev.set(self.tree_list_rev.untracked() + 1)
