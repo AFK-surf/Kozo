@@ -98,8 +98,7 @@ sys.exit(0 if eval(sys.argv[2]) else 1)' "$WORK/body" "$predicate" \
   echo "PASS http $label"
 }
 check "GET /healthz" 'body == "ok"' "$base/healthz"
-# Exercise a second instance of this exact build while the first is live.
-# Sequential starts cannot detect wakeups lost to the other process.
+# Check concurrent startup on the native host. Cross builds need a guest.
 (cd "$ISOLATED" && "${native[@]}" perl -e 'alarm shift; exec @ARGV or die' 60 ./kozo version) \
   > "$WORK/version.out" 2> "$WORK/version.err" || fail "kozo version alongside serve: exit $?"
 if ! cmp -s "$WORK/version.want" "$WORK/version.out" || [ -s "$WORK/version.err" ]; then
