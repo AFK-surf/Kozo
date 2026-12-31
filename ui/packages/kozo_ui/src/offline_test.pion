@@ -605,7 +605,9 @@ test "a revoked cursorless legacy workspace exposes only the author’s private 
   let base = "# Old session\r\n\r\nPreviously published text.\r\n"
   let hash = "789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456"
   let original_path = "assets/78/\{hash}.png"
-  let private_words = "# Old session\r\n\r\n尚未发送的记录。\r\n\r\n![](\{original_path})\r\n"
+  let missing_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let missing_path = "assets/aa/\{missing_hash}.png"
+  let private_words = "# Old session\r\n\r\n尚未发送的记录。\r\n\r\n![](\{original_path})\r\n\r\n![](\{missing_path})\r\n"
   let owner = kozo_core::owner_of("https://kozo.example", user.id)
   let key = owner + "/" + kozo_core::inner_key(team.id, path)
   let snap = kozo_core::SessionSnap::{
@@ -697,12 +699,37 @@ test "a revoked cursorless legacy workspace exposes only the author’s private 
     None => panic("the migrated private draft must have a stable identity")
   }
   let source_key = owner + "/" + source.key()
+  // The picker belonged to the migrated draft. Its result arrives after
+  // opening the clean document, so it stores the original without inserting
+  // a second reference or altering the currently open document.
+  let uid = r.app.begin_upload()
+  let generation = r.app.sync.v.generation()
+  r.app.open_doc(clean_path)
+  r.t.frames(35)
+  r.app.host_said("picked", value="{\"kind\":\"asset\",\"source\":\"fixture:revoked-original\",\"name\":\"original.png\",\"uid\":\{uid}," +
+    "\"owner\":\{kozo_core::q(owner)},\"ws\":\{kozo_core::q(team.id)},\"generation\":\{kozo_core::q(generation)}," +
+    "\"object_id\":\{kozo_core::q(source.object_id)},\"object_generation\":\{source.generation}}")
+  r.t.frames(35)
+  let asset_id = "asset:" + hash + ".png"
+  let asset_key = match r.app.sync.v.find_object(team.id, asset_id) {
+    Some(asset) => owner + "/" + asset.key()
+    None => panic("the picked original must have a stable asset entry")
+  }
+  match server.store.doc(asset_key) {
+    Some(record) => match json::parse(record.head) {
+      Ok(head) => {
+        let metadata = head.get("asset_meta").unwrap_or(json::Json::Null)
+        debug_assert(head.get_str("path") == Some(original_path) && metadata.get_bool("available") == Some(true) &&
+          metadata.get_i64("size") == Some(24L), "the actual asset transaction kept available metadata in the source scope")
+      }
+      Err(_) => panic("the kept asset header must be valid JSON")
+    }
+    None => panic("the picked original's metadata must be durable")
+  }
   let source_record = match server.store.doc(source_key) {
     Some(record) => record
     None => panic("the migrated original must be durable")
   }
-  r.app.open_doc(clean_path)
-  r.t.frames(35)
   debug_assert(r.app.open_path() == clean_path && r.words() == clean, "the ordinary published cache was available offline")
   match r.app.left.entry.v {
     Some(e) => debug_assert(!e.conflict && !e.dirty && server.store.doc(owner + "/" + e.key()) is Some(doc) && !doc.dirty,
@@ -762,10 +789,17 @@ test "a revoked cursorless legacy workspace exposes only the author’s private 
     Some(json::Json::Array(pending)) => debug_assert(pending.length() == 0, "no operation can be replayed from the private ZIP")
     _ => panic("the private record must explicitly clear pending operations")
   }
+  match draft.get("assets") {
+    Some(json::Json::Array(assets)) => debug_assert(assets.length() == 1 && assets[0].as_str() == Some(original_path),
+      "the restorable draft record lists only its locally available original")
+    _ => panic("the private record must list its exported originals")
+  }
   debug_assert(fixture_any(entries, fn(entry) {
     entry.get_str("path") == Some(original_path) &&
     entry.get("asset").unwrap_or(json::Json::Null).get_str("hash") == Some(hash)
   }), "the original attachment was requested only inside the original owner’s ZIP")
+  debug_assert(!fixture_any(entries, fn(entry) { entry.get_str("path") == Some(missing_path) }),
+    "the unavailable original was omitted from the ZIP without changing its Markdown reference")
   debug_assert(server.store.doc(source_key) is Some(record) && record.body == source_record.body &&
     server.body(team.id, path) == base && server.body(team.id, clean_path) == clean, "export left the source draft and published cache unchanged")
 

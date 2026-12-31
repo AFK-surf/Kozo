@@ -587,7 +587,10 @@ fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : Stri
     let seen : Map[String, Bool] = Map::new()
     for reference in archive_references(text) {
       let path = archive_link_file(reference)
-      if archive_media(path) is Some(_) && !seen.contains(path) {
+      if !seen.contains(path) && self.exact_asset_entry(read.ws, path) is Some(asset) &&
+      asset.entry_kind == "asset" && asset.path == path && asset.seq > 0 && asset.kept() &&
+      asset.asset_meta is Some(meta) && meta.available &&
+      !(meta.state is ReplicaAssetState::Removed) {
         seen.set(path, true)
         sources.push(q(path))
         self.archive_add_original(read, path, entries)
@@ -1241,7 +1244,16 @@ fn Sync::archive_evidence(self : Sync, job : ArchiveImport, title : String, line
 }
 
 fn archive_saved_assets(job : ArchiveImport, data : json::Json) -> Option[Array[ReplicaAsset]] {
-  let sources = strs(data, "assets")
+  let sources : Array[String] = []
+  if data.get("assets") is Some(_) {
+    let declared = match data.get_array("assets") { Some(links) => links; None => return None }
+    for link in declared {
+      match link.as_str() {
+        Some(path) if archive_media(archive_link_file(path)) is Some(_) => sources.push(path)
+        _ => return None
+      }
+    }
+  }
   for intent in items(data, "pending") { sources.extend(archive_references(s(intent, "text"))) }
   let assets : Array[ReplicaAsset] = []
   let seen : Map[String, Bool] = Map::new()
@@ -1261,7 +1273,7 @@ fn archive_saved_assets(job : ArchiveImport, data : json::Json) -> Option[Array[
 }
 
 fn Sync::archive_recovered_record(self : Sync, job : ArchiveImport, path : String, kind : String, title : String, base : String, text : String, trash : Bool, hidden : Bool, assets : Array[ReplicaAsset], records : Array[StoredDoc]) -> Bool {
-  if archive_relink(job, path, text) != Some(text) || archive_relink(job, path, base) != Some(base) { return false }
+  if !hidden && (archive_relink(job, path, text) != Some(text) || archive_relink(job, path, base) != Some(base)) { return false }
   let e = self.entry(job.ws, path)
   e.object_id = "recovery:\{job.op_id}:\{job.cursor}"
   e.generation = 1

@@ -4,6 +4,7 @@ let archive_owner : String = "https%3A%2F%2Fkozo.example/usr_archive"
 let archive_ws : String = "local_archive"
 let archive_hash : String = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 let archive_image : String = "assets/ba/ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad.png"
+let archive_missing_image : String = "assets/aa/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"
 
 fn new_archive_test_sync() -> Sync {
   let engine = Sync::new(archive_owner)
@@ -164,6 +165,7 @@ test "archive ZIP keeps inherited trash in Backup and puts no shared old text at
   let private = archive_fixture_entry(engine, "notes/inner/private.md", "private_old", "doc", "# private draft\r\n")
   private.parent_id = nested.object_id
   private.conflict = true
+  private.base_body = ""
   assert(engine.workspace_command(ApiCmd::DeleteFolder(archive_ws, root.path, true)))
   assert(root.trashed && !old.trashed && engine.trashed_on_device(old))
   root.kept_n = root.n
@@ -309,7 +311,7 @@ test "archive ZIP private drafts exclude unchanged shared bytes and keep only th
 test "revoked cursorless legacy drafts use the account ZIP after exact access confirmation" {
   let snapshot = "{\"workspaces\":[]}"
   let base = "# Previously published\r\n"
-  let body = "\u{feff}# Unpublished 原稿\r\n\r\n![original](\{archive_image})\r\n"
+  let body = "\u{feff}# Unpublished 原稿\r\n\r\n![original](\{archive_image})\r\n![old](\{archive_missing_image}?original=old)\r\n"
   let attempted = "\u{feff}# Earlier original with unknown outcome\r\n"
   for list_first in [false, true] {
     let store = MockStore::new()
@@ -329,8 +331,11 @@ test "revoked cursorless legacy drafts use the account ZIP after exact access co
     uncertain.local_body = base
     uncertain.base_body = base
     uncertain.sent = [base, attempted, attempted]
+    let seed = Sync::new(archive_owner)
+    let cached_asset = must(seed.archive_asset_record(archive_ws, archive_fixture_json(
+      "{\"hash\":\{q(archive_hash)},\"ext\":\"png\",\"size\":3}")))
     let seeded = store.handle("old-client", LocalCmd::Commit(1, [
-      draft.stored(archive_owner), shared.stored(archive_owner), share_only.stored(archive_owner), uncertain.stored(archive_owner),
+      draft.stored(archive_owner), shared.stored(archive_owner), share_only.stored(archive_owner), uncertain.stored(archive_owner), cached_asset,
     ], []))
     assert(seeded[0] is LocalEvent::Kept(1, _))
     let engine = Sync::new(archive_owner)
@@ -389,12 +394,13 @@ test "revoked cursorless legacy drafts use the account ZIP after exact access co
     let actions = reopened.action_items("")
     assert(actions.length() == 1 && actions[0].path == archive_ws && actions[0].actions == [SyncAction::ExportArchive])
     let exported = archive_collect_paths(reopened, ArchiveScope::PrivateDrafts, cold)
-    assert(exported.keys().length() == 4 && exported.contains(archive_image))
+    assert(exported.keys().length() == 4 && exported.contains(archive_image) && !exported.contains(archive_missing_image))
     let drafts : Map[String, String] = Map::new()
     for key in exported.keys() {
       if key.starts_with("kozo-backup/records/") {
         let saved = archive_fixture_json(must(exported.get(key)))
         assert(s(saved, "base_body") == "" && items(saved, "pending").length() == 0)
+        if s(saved, "path") == "Draft.md" { assert(strs(saved, "assets") == [archive_image]) }
         drafts.set(s(saved, "path"), s(saved, "local_body"))
       }
     }
@@ -861,11 +867,14 @@ test "archive scale 10000 Markdown documents are staged in bounded pages and pub
 test "archive ZIP explicit restore commits a local-only workspace and retains a private draft" {
   let engine = new_archive_test_sync()
   let restored_ws = "local_restored"
-  let secret = "\u{feff}# Secret\r\n"
+  let secret = "\u{feff}# Secret\r\n\r\n![local](\{archive_image}?start=1)\r\n![old](\{archive_missing_image})\r\n"
+  let earlier = "\u{feff}# Earlier attempt\r\n\r\n![old](\{archive_missing_image})\r\n"
   let marker = "{\"format\":\"kozo-local-backup\",\"version\":1}"
   let draft = "{\"path\":\"Private.md\",\"kind\":\"doc\",\"title\":\"Secret\",\"local_body\":\{q(secret)}," +
-  "\"base_body\":\"old\\n\",\"private\":true,\"trashed\":false,\"pending\":[{\"kind\":\"workspace.invites.accept\"," +
+  "\"base_body\":\"old\\n\",\"private\":true,\"trashed\":false,\"assets\":[\{q(archive_image)}],\"pending\":[{\"kind\":\"workspace.invites.accept\"," +
   "\"number\":1,\"text\":\"\",\"operation_id\":\"invite_original\",\"requires_input\":true,\"args\":\"fixture-secret-should-not-return\"}]}"
+  let attempted = "{\"path\":\"Private.md\",\"kind\":\"doc\",\"local_body\":\{q(earlier)}," +
+  "\"base_body\":\"\",\"private\":true,\"trashed\":false,\"pending\":[],\"assets\":[]}"
   let mut saw_private = false
   let mut retained : Option[StoredDoc] = None
   let mut completed = false
@@ -877,22 +886,34 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
       match action {
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_stage", args))) => {
           assert(b(archive_fixture_json("{\"test\":0\{args}}"), "restore"))
-          archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:restore\",\"remaining\":4,\"restore\":true,\"workspace_version\":0", ws=restored_ws)
+          archive_answer(engine, id, "zip_stage", ",\"manifest\":\"zip:restore\",\"remaining\":5,\"restore\":true,\"workspace_version\":0", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_page", args))) => {
           let query = archive_fixture_json("{\"test\":0\{args}}")
           let after = s(query, "after")
           let metadata = b(query, "metadata")
           assert(n(query, "limit") == 64 && query.get_i64("max_bytes") == Some(1048576L))
-          assert(if metadata { after == "" } else { after == "" || after == "2" })
+          assert(if metadata { after == "" } else { after == "" || after == "3" })
+          if !metadata && after == "" {
+            match engine.host_requests.get(id) {
+              Some(SyncHostWait::ZipPage(job)) => {
+                let missing = archive_fixture_json("{\"assets\":[\{q(archive_missing_image)}]}")
+                assert(archive_saved_assets(job, missing) is None)
+                assert(archive_relink(job, "Private.md", secret) is None)
+              }
+              _ => panic("restore must keep its page metadata")
+            }
+          }
           let header = "{\"kind\":\"backup\",\"path\":\"kozo-backup/manifest.json\",\"content\":\{q(marker)}}"
           let record = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1.json\"" +
           (if metadata { "}" } else { ",\"content\":\{q(draft)}}" })
+          let attempt = "{\"kind\":\"backup\",\"path\":\"kozo-backup/records/1-attempt-1.json\"" +
+          (if metadata { "}" } else { ",\"content\":\{q(attempted)}}" })
           let asset = "{\"kind\":\"asset\",\"path\":\{q(archive_image)},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"png\",\"size\":3}}"
           let original = "{\"kind\":\"original\",\"path\":\{q(archive_original_path(archive_hash))},\"asset\":{\"hash\":\{q(archive_hash)},\"ext\":\"zip\",\"size\":105}}"
-          let rows = if metadata { [header, record, asset, original] }
-          else if after == "" { [header, record] } else { [asset, original] }
-          let next = if !metadata && after == "" { "2" } else { "" }
+          let rows = if metadata { [header, record, attempt, asset, original] }
+          else if after == "" { [header, record, attempt] } else { [asset, original] }
+          let next = if !metadata && after == "" { "3" } else { "" }
           archive_answer(engine, id, "zip_page", ",\"items\":[\{rows.join(",")}],\"next\":\{q(next)}", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "zip_add", args))) => {
@@ -903,12 +924,15 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
           assert(engine.exact_asset_entry(restored_ws, archive_image) is None)
           match part {
             0 => {
-              assert(rows.length() == 2)
+              assert(rows.length() == 3)
               let evidence = must(entry_of(archive_owner, 1, stored_of(rows[0])))
               let doc = must(entry_of(archive_owner, 2, stored_of(rows[1])))
+              let attempt = must(entry_of(archive_owner, 3, stored_of(rows[2])))
               assert(doc.ws == restored_ws && doc.conflict && !doc.trashed)
               assert(doc.local_body == secret && doc.base_body == "old\n")
-              assert(doc.pending.length() == 0)
+              assert(doc.pending.length() == 0 && doc.media.length() == 1 && doc.media[0].src() == archive_image)
+              assert(attempt.path == doc.path && attempt.object_id != doc.object_id && attempt.conflict)
+              assert(attempt.local_body == earlier && attempt.base_body == "" && attempt.pending.length() == 0 && attempt.media.length() == 0)
               assert(evidence.conflict && evidence.pending.length() == 0)
               assert(evidence.local_body.contains("invite_original") && evidence.local_body.contains("Enter authorization"))
               assert(!evidence.local_body.contains("fixture-secret-should-not-return"))
