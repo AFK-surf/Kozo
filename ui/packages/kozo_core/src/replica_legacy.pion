@@ -1,0 +1,251 @@
+import "json"
+
+///| The old device store used paths as record keys. Only this reader
+///| interprets them. Each replacement and its source deletion commit together.
+let legacy_copy_prefix : String = "recovery:legacy:"
+let legacy_draft_reason : String = "Private draft recovered from this device. Review the original before sharing it."
+
+fn Sync::workspace_replica(self : Sync, id : String) -> WorkspaceReplica {
+  match self.replicas.get(id) {
+    Some(r) => r
+    None => {
+      let r = new_replica(id, id, "")
+      r.selected = false
+      r.pull = false
+      self.replicas.set(id, r)
+      r
+    }
+  }
+}
+
+fn Sync::legacy_head(self : Sync, row : StoredDoc) -> Option[(String, String, json::Json)] {
+  if row.seq <= 0 || !row.key.starts_with(self.owner + "/") || reserved_record(self.owner, row.key) is Some(_) {
+    return None
+  }
+  let (ws, suffix) = split_inner(row.key.slice(self.owner.length() + 1, row.key.length()))
+  let head = match json::parse(row.head) { Ok(value) => value; Err(_) => return None }
+  let path = head.get_str("path").unwrap_or(suffix)
+  if ws == "" || path == "" { None } else { Some((ws, path, head)) }
+}
+
+fn Sync::remember_legacy(self : Sync, row : StoredDoc) -> Unit {
+  if self.legacy_head(row) is Some((ws, _, _)) {
+    if self.legacy_rows.get(row.key) is Some(old) && old.seq > row.seq { return }
+    if !self.legacy_rows.contains(row.key) { self.legacy_queue.push(row.key) }
+    self.legacy_rows.set(row.key, row)
+    ignore(self.workspace_replica(ws))
+  }
+}
+
+fn Sync::legacy_source_at(self : Sync, ws : String, path : String) -> Option[String] {
+  if !self.legacy_projection(ws) { return None }
+  let mut selected : Option[StoredDoc] = None
+  for key in self.legacy_rows.keys() {
+    let row = match self.legacy_rows.get(key) { Some(row) => row; None => continue }
+    if self.legacy_head(row) is Some((space, file, _)) && space == ws && file == path &&
+    (selected is None || selected is Some(old) && row.seq > old.seq) {
+      selected = Some(row)
+    }
+  }
+  match selected { Some(row) => Some(row.key); None => None }
+}
+
+fn Sync::legacy_projection(self : Sync, ws : String) -> Bool {
+  match self.replicas.get(ws) {
+    Some(r) => r.cursor is None && r.reason != "workspace_access_lost"
+    None => false
+  }
+}
+
+fn Sync::legacy_visible(self : Sync, entry : Entry) -> Bool {
+  self.legacy_projection(entry.ws) && !self.stable_paths.contains(inner_key(entry.ws, entry.path))
+}
+
+fn Sync::capture_legacy_drafts(self : Sync) -> Unit {
+  if !self.ready || self.unlocked == "" || !self.keeps || self.sync_store_failed ||
+  self.legacy_read is Some(_) || self.marks.keys().length() > 0 ||
+  self.dels.length() > 0 || self.stage_commit != 0 || self.local_views.keys().length() > 0 {
+    return
+  }
+  for key in self.legacy_open.keys() {
+    if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((ws, _, _)) {
+      self.capture_legacy_row(ws, row)
+      return
+    }
+  }
+  while self.legacy_next < self.legacy_queue.length() {
+    let key = self.legacy_queue[self.legacy_next]
+    self.legacy_next += 1
+    if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((ws, _, _)) {
+      self.capture_legacy_row(ws, row)
+      return
+    }
+  }
+  self.legacy_queue.clear()
+  self.legacy_next = 0
+}
+
+fn Sync::capture_legacy_row(self : Sync, ws : String, row : StoredDoc) -> Unit {
+  if row.body == "" {
+    self.legacy_read = Some((row.key, row.seq))
+    self.local_command(ws, LocalCmd::GetAt(row.key, row.seq))
+    return
+  }
+  let (_, path, _) = match self.legacy_head(row) { Some(head) => head; None => return }
+  let source = match entry_of(self.owner, 0, row) {
+    Some(entry) => entry
+    None => {
+      self.legacy_rows.remove(row.key)
+      self.fail_legacy_open(ws, path, row.key)
+      return
+    }
+  }
+  let (_, suffix) = split_inner(row.key.slice(self.owner.length() + 1, row.key.length()))
+  let archive_prefix = url_decode("%00legacy%2F")
+  let archive_version = "/" + row.seq.to_string()
+  let source_key = if suffix.starts_with(archive_prefix) && suffix.ends_with(archive_version) {
+    suffix.slice(archive_prefix.length(), suffix.length() - archive_version.length())
+  } else { suffix }
+  let id = legacy_copy_prefix + url_encode(source_key) + ":" + row.seq.to_string()
+  let e = match self.find_object(ws, id) {
+    Some(existing) => existing
+    None => {
+      let copy = self.internal_entry(ws, id, path, "doc")
+      copy.title = source.title
+      copy.base_title = source.base_title
+      copy.base_rev = source.base_rev
+      copy.base_body = source.base_body
+      copy.local_body = source.local_body
+      copy.sent = source.sent.copy()
+      copy.media = source.media.copy()
+      copy.dirty = source.dirty
+      copy.pending_create = source.pending_create
+      copy.conflict = source.dirty || source.pending_create || source.conflict || source.sent.length() > 0
+      copy.recovery_reason = if copy.conflict { legacy_draft_reason } else { "" }
+      copy.updated_at = source.updated_at
+      self.touch(copy)
+      copy
+    }
+  }
+  self.dels.push(LocalDel::{ key: row.key, to: self.owner + "/" + e.key(), seq: row.seq })
+}
+
+fn Sync::legacy_at(self : Sync, key : String, seq : Int, record : Option[StoredDoc]) -> Unit {
+  if self.legacy_read != Some((key, seq)) { return }
+  self.legacy_read = None
+  match record {
+    Some(row) if row.key == key && row.seq == seq && row.body != "" => {
+      self.remember_legacy(row)
+      if self.legacy_head(row) is Some((ws, _, _)) { self.capture_legacy_row(ws, row) }
+    }
+    _ => self.read_current_legacy(key)
+  }
+}
+
+fn Sync::read_current_legacy(self : Sync, key : String) -> Unit {
+  if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((ws, _, _)) {
+    self.legacy_read = Some((key, 0))
+    self.local_command(ws, LocalCmd::GetDoc(key))
+  } else {
+    self.legacy_failed(key)
+  }
+}
+
+fn Sync::legacy_current(self : Sync, key : String, record : Option[StoredDoc]) -> Unit {
+  if self.legacy_read != Some((key, 0)) { return }
+  self.legacy_read = None
+  match record {
+    Some(row) if row.key == key && row.body != "" =>
+    if self.legacy_head(row) is Some((ws, _, _)) {
+      self.remember_legacy(row)
+      self.capture_legacy_row(ws, row)
+    } else {
+      self.legacy_failed(key)
+    }
+    _ => self.legacy_failed(key)
+  }
+}
+
+fn Sync::legacy_failed(self : Sync, key : String) -> Unit {
+  if self.legacy_read is Some((reading, version)) && reading == key {
+    self.legacy_read = None
+    if version > 0 {
+      self.read_current_legacy(key)
+      return
+    }
+  }
+  match self.legacy_rows.get(key) {
+    Some(row) if self.legacy_head(row) is Some((ws, path, _)) => {
+      self.fail_legacy_open(ws, path, key)
+    }
+    _ => ()
+  }
+}
+
+fn Sync::fail_legacy_open(self : Sync, ws : String, path : String, key : String) -> Unit {
+  for n in self.legacy_open.get(key).unwrap_or([]) {
+    self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, n, "The saved device copy could not be read. Try opening it again.")))
+  }
+  self.legacy_open.remove(key)
+}
+
+fn Sync::finish_legacy_commit(self : Sync, dels : Array[LocalDel]) -> Unit {
+  for del in dels {
+    if self.legacy_rows.get(del.key) is Some(source) && source.seq == del.seq {
+      let (_, path, _) = match self.legacy_head(source) { Some(head) => head; None => continue }
+      self.legacy_rows.remove(del.key)
+      match reserved_record(self.owner, del.to) {
+        Some((ws, kind)) =>
+        if self.docs.get(reserved_key(ws, kind)) is Some(entry) {
+          self.index_legacy_copy(entry)
+          let waiting = self.legacy_open.get(del.key).unwrap_or([])
+          self.legacy_open.remove(del.key)
+          if waiting.length() > 0 {
+            if entry.body_present {
+              entry.open = true
+              for n in waiting { self.out.push(SyncOut::Event(ApiEvent::SyncDocOpened(entry, n))) }
+            } else {
+              for n in waiting { self.local_open(ws, path, n) }
+            }
+          }
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+fn Sync::legacy_clash(self : Sync, current : StoredDoc, dels : Array[LocalDel]) -> Unit {
+  for del in dels {
+    if del.key != current.key { continue }
+    if reserved_record(self.owner, del.to) is Some((ws, kind)) {
+      let key = reserved_key(ws, kind)
+      match self.docs.get(key) {
+        Some(e) if e.seq > 0 && current.head == "" => {
+          self.finish_legacy_commit([del])
+          return
+        }
+        Some(e) if e.seq == 0 => {
+          self.docs.remove(key)
+          self.active.remove(e.id)
+        }
+        _ => ()
+      }
+    }
+    if current.seq > 0 && current.head != "" {
+      self.legacy_rows.remove(current.key)
+      self.remember_legacy(current)
+    } else {
+      self.legacy_failed(del.key)
+    }
+  }
+}
+
+fn Sync::index_legacy_copy(self : Sync, e : Entry) -> Unit {
+  if !e.object_id.starts_with(legacy_copy_prefix) || e.entry_kind != "doc" { return }
+  let path = inner_key(e.ws, e.path)
+  match self.legacy_paths.get(path) {
+    Some(key) if self.docs.get(key) is Some(current) && current.updated_at > e.updated_at => ()
+    _ => self.legacy_paths.set(path, e.key())
+  }
+}

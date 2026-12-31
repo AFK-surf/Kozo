@@ -9,13 +9,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#import "KozoServerUrl.h"
 #import "KozoReplica.h"
 
 @implementation KozoMediaProxy {
-  KozoClient *_client;
   KozoReplica *_replica;
-  NSString * (^_workspace)(void);
   NSString *_secret;
   int _fd;        // the listening socket (-1: none: being opened again)
   long _gen;      // moves on each time it is opened again
@@ -46,10 +43,9 @@ static int listen_on(int port, int *bound) {
   return fd;
 }
 
-- (instancetype)initWithClient:(KozoClient *)client workspace:(NSString * (^)(void))workspace error:(NSError **)error {
+- (instancetype)initWithReplica:(KozoReplica *)replica error:(NSError **)error {
   if (!(self = [super init])) return nil;
-  _client = client;
-  _workspace = [workspace copy];
+  _replica = replica;
   uint8_t r[16];
   if (SecRandomCopyBytes(kSecRandomDefault, sizeof r, r) != errSecSuccess) {
     if (error) *error = [NSError errorWithDomain:@"kozo.media" code:1 userInfo:@{NSLocalizedDescriptionKey : @"no random bytes"}];
@@ -74,18 +70,6 @@ static int listen_on(int port, int *bound) {
 
 - (NSString *)root {
   return [NSString stringWithFormat:@"http://127.0.0.1:%d/%@/media", _port, _secret];
-}
-
-- (void)setReplica:(KozoReplica *)replica {
-  _replica = replica;
-}
-
-- (NSString *)serverPath:(NSString *)url {
-  NSString *prefix = [self.root stringByAppendingString:@"/"];
-  if (![url hasPrefix:prefix]) return nil;
-  NSString *resource = [KozoMediaProxy decode:[url substringFromIndex:prefix.length]];
-  if ([resource hasPrefix:@"_kozo_local_media/"]) return nil;
-  return [KozoPaths media:_workspace() src:resource];
 }
 
 - (long)reopens {
@@ -312,32 +296,9 @@ static NSString *read_line(int fd) {
     NSString *local = @"_kozo_local_media/";
     if ([resource hasPrefix:local]) {
       [self serveLocal:fd token:[resource substringFromIndex:local.length] method:parts[0] range:heads[@"range"]];
-      return;
-    }
-    NSString *path = [KozoPaths media:_workspace() src:resource];
-    if (!path) {
+    } else {
       answer(fd, 404, @"Not Found");
-      return;
     }
-    NSMutableDictionary *ask = [NSMutableDictionary new];
-    if (heads[@"range"]) ask[@"Range"] = heads[@"range"];
-    KozoStream *r = [_client open:path headers:ask readTimeoutMs:KozoClient.readTimeoutMs error:NULL];
-    if (!r) {
-      answer(fd, 502, @"Bad Gateway");
-      return;
-    }
-    NSMutableString *head = [NSMutableString stringWithFormat:@"HTTP/1.1 %d %@\r\n", r.status, r.status < 400 ? @"OK" : @"Error"];
-    for (NSString *k in @[ @"Content-Type", @"Content-Length", @"Content-Range", @"Accept-Ranges", @"ETag", @"Last-Modified" ]) {
-      NSString *v = [r header:k];
-      if (v) [head appendFormat:@"%@: %@\r\n", k, v];
-    }
-    [head appendString:@"Cache-Control: no-store\r\nConnection: close\r\n\r\n"];
-    if (send_text(fd, head) && [parts[0] isEqualToString:@"GET"]) {
-      for (NSData *d; !_closed && (d = [r read:64 * 1024]);) {
-        if (!send_all(fd, d.bytes, d.length)) break;  // the reader went away
-      }
-    }
-    [r close];
   }
 }
 

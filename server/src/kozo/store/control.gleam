@@ -1,6 +1,5 @@
-//// Stateless control-plane entities in the instance storage. A supported
-//// backend publishes each entity conditionally, independently of every
-//// other entity. Ordinary SFTP deployments retain per-node serialization.
+//// Stateless control-plane entities in the instance storage. Each entity
+//// is published conditionally and independently of every other entity.
 
 import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}
@@ -93,23 +92,6 @@ fn fresh_bytes(
   }
 }
 
-pub fn write(
-  c: Control,
-  path: String,
-  value: Json,
-) -> Result(Nil, StorageError) {
-  let bytes = bit_array.from_string(json.to_string(value))
-  use _ <- result.try(c.storage.mkdir_p(parent(path)))
-  c.storage.write_atomic(path, bytes)
-}
-
-pub fn remove(c: Control, path: String) -> Result(Nil, StorageError) {
-  case c.storage.delete(path) {
-    Ok(Nil) | Error(port.NotFound) -> Ok(Nil)
-    Error(e) -> Error(e)
-  }
-}
-
 /// Initialize a fresh entity through the same publication path as updates.
 pub fn create(
   c: Control,
@@ -138,39 +120,9 @@ pub fn update(
   decide: fn(Option(a)) -> Result(#(Change(a), b), e),
 ) -> Result(b, e) {
   case c.storage.publication {
-    port.PublicationUnsupported -> {
-      use <- with_lock(path)
-      use bytes <- result.try(
-        fresh_bytes(c, path) |> result.map_error(storage_error),
-      )
-      use _ <- result.try(
-        require_legacy(bytes) |> result.map_error(storage_error),
-      )
-      use current <- result.try(
-        decode_bytes(path, bytes, decoder) |> result.map_error(storage_error),
-      )
-      use #(change, answer) <- result.try(decide(current))
-      let written = case change {
-        Keep -> Ok(Nil)
-        Put(v) -> write(c, path, encode(v))
-        Remove -> remove(c, path)
-      }
-      written |> result.map_error(storage_error) |> result.replace(answer)
-    }
+    port.PublicationUnsupported ->
+      Error(storage_error(port.UnsupportedPublication))
     _ -> conditional_update(c, path, decoder, encode, storage_error, decide, 32)
-  }
-}
-
-fn require_legacy(bytes: Option(BitArray)) -> Result(Nil, StorageError) {
-  case bytes {
-    None -> Ok(Nil)
-    Some(bytes) ->
-      case
-        json.parse_bits(bytes, decode.at(["_kozo_revision"], decode.string))
-      {
-        Ok(_) -> Error(port.UnsupportedPublication)
-        Error(_) -> Ok(Nil)
-      }
   }
 }
 
@@ -288,6 +240,3 @@ fn parent(path: String) -> String {
 
 @external(erlang, "filename", "basename")
 fn base_name(p: String) -> String
-
-@external(erlang, "kozo_control_ffi", "with_lock")
-fn with_lock(key: String, run: fn() -> a) -> a

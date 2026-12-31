@@ -12,6 +12,7 @@ import java.net.InetSocketAddress;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -779,78 +780,39 @@ public final class BridgeTest {
                 core.close();
             });
 
-            test("core: a 48 MB video streamed to PUT …/assets with its length, never held whole", () -> {
+            test("core: pickers keep their local targets; import-only never takes media", () -> {
                 FakePlatform p = new FakePlatform();
-                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
-                core.tell("kozo.subscribe", "");
-                core.tell("kozo.pick", "ws_1\n42");
-                long n = 48L << 20;
-                core.upload("", "trip film.mp4", "video/mp4", generated(n));
-                String a = await(core, "\"upload\"");
-                check(a.contains("\"upload\":\"trip film.mp4\"") && a.contains("\"status\":201")
-                        && a.contains("\"ws\":\"ws_1\"") && a.contains("\"uid\":42"), a);
-                check(stub.uploaded.get() == n && stub.uploadLength.equals(String.valueOf(n)), "bytes " + stub.uploaded.get() + " length " + stub.uploadLength);
-                check(a.contains("name=trip%20film.mp4"), "name encoded: " + a);
-                core.close();
-            });
-
-            test("core: Markdown and ZIP imports as import.markdown / import.zip", () -> {
-                FakePlatform p = new FakePlatform();
-                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
-                core.tell("kozo.pick", "ws_1");
-                byte[] md = "# 纸\n".getBytes(StandardCharsets.UTF_8);
-                core.importFile("", "纸.md", new KozoCore.Source() {
-                    @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
-                    @Override public long length() { return md.length; }
-                });
-                check(await(core, "\"import\"").contains("\"status\":200"), "imported");
-                check(stub.imported.startsWith("markdown ") && stub.imported.contains("\"content\":\"# 纸\\n\""), stub.imported);
-                core.importFile("", "notes.zip", generated(10));
-                await(core, "notes.zip");
-                check(stub.imported.startsWith("zip ") && stub.imported.contains("\"data_base64\":\"a2tra2tra2traw==\""), stub.imported);
-                check(KozoCore.kindOf("IMG_1.HEIC", "image/heic", false).equals("upload") && KozoCore.kindOf("a.txt", "text/plain", false).isEmpty(), "kinds");
-                core.close();
-            });
-
-            test("core: kozo.pick_import uses import-only picker and rejects media uploads", () -> {
-                FakePlatform p = new FakePlatform();
-                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
-                stub.uploaded.set(0);
-                stub.imported = "";
-                core.tell("kozo.pick_import", "ws_1");
-                check(p.pickImports.get() == 1 && p.picks.get() == 0, "pickImport called instead of pick");
-                check(!core.handlePicked("", "photo.png", "image/png", generated(8), true), "png rejected in import-only mode");
-                check(!core.handlePicked("", "clip.mp4", "video/mp4", generated(8), true), "mp4 rejected in import-only mode");
-                check(stub.uploaded.get() == 0, "no asset upload triggered");
-                byte[] md = "# Import\n".getBytes(StandardCharsets.UTF_8);
-                check(core.handlePicked("", "note.md", "text/markdown", new KozoCore.Source() {
-                    @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
-                    @Override public long length() { return md.length; }
-                }, true), "md accepted in import-only mode");
-                check(await(core, "note.md").contains("\"status\":200"), "md imported");
-                check(stub.importedWs.equals("ws_1") && stub.imported.startsWith("markdown ") && stub.imported.contains("\"name\":\"note.md\""), stub.imported);
-                core.close();
-            });
-
-            test("core: cancelled kozo.pick_import in ws_1 never hijacks subsequent kozo.pick import in ws_2", () -> {
-                FakePlatform p = new FakePlatform();
-                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
-                stub.imported = "";
-                stub.importedWs = "";
-                // Start import-only picker in ws_1 and cancel without picking any file.
-                core.tell("kozo.pick_import", "ws_1");
-                check(p.lastPickImportWs.equals("ws_1"), "pickImport bound to ws_1");
-                // Switch to ws_2 and pick a .md file via normal picker.
-                core.tell("kozo.pick", "ws_2\n1");
-                check(p.lastPickWs.equals("ws_2"), "pick bound to ws_2");
-                byte[] md = "# Workspace Two\n".getBytes(StandardCharsets.UTF_8);
-                check(core.handlePicked(p.lastPickWs, "two.md", "text/markdown", new KozoCore.Source() {
-                    @Override public InputStream open() { return new java.io.ByteArrayInputStream(md); }
-                    @Override public long length() { return md.length; }
-                }, false), "md imported in ws_2");
-                check(await(core, "two.md").contains("\"status\":200"), "import succeeded");
-                check(stub.importedWs.equals("ws_2"), "import landed in ws_2, not ws_1: " + stub.importedWs);
-                core.close();
+                KozoCore core = new KozoCore(p, stub.origin, "", "");
+                java.io.File root = java.nio.file.Files.createTempDirectory("kozo-pickers").toFile();
+                try {
+                    core.setReplicaRoot(root);
+                    core.setStore(arg -> Json.object("ok", true));
+                    String owner = Paths.encode(stub.origin) + "/local";
+                    core.tell("kozo.store", Json.object("id", 111, "op", "unlock", "owner", owner));
+                    String generation = Json.str(((List<?>) Json.parse(await(core, "\"store\":111"))).get(0), "generation");
+                    check(!generation.isEmpty(), "local workspace authorized");
+                    String first = Json.object("owner", owner, "generation", generation, "ws", "ws_1", "uid", 11);
+                    String second = Json.object("owner", owner, "generation", generation, "ws", "ws_2", "uid", 12);
+                    core.tell("kozo.pick_import", first);
+                    core.tell("kozo.pick", second);
+                    check(p.pickImports.get() == 1 && p.picks.get() == 1, "both native pickers");
+                    check(p.lastPickImportWs.equals(first) && p.lastPickWs.equals(second), "frozen targets");
+                    check(!core.handlePicked(first, "photo.png", "image/png", generated(8), true), "image not imported");
+                    check(!core.handlePicked(first, "clip.mp4", "video/mp4", generated(8), true), "video not imported");
+                    check(core.handlePicked(second, "note.md", "text/markdown", generated(8), false), "markdown accepted");
+                    Object markdown = Json.parse(Json.str(((List<?>) Json.parse(await(core, "note.md"))).get(0), "value"));
+                    check(Json.str(markdown, "ws").equals("ws_2") && Json.num(markdown, "uid", 0) == 12 &&
+                            Json.str(markdown, "kind").equals("markdown"), "markdown keeps the second pick");
+                    check(core.handlePicked(first, "notes.zip", "application/zip", generated(10), true), "zip accepted");
+                    Object zip = Json.parse(Json.str(((List<?>) Json.parse(await(core, "notes.zip"))).get(0), "value"));
+                    check(Json.str(zip, "ws").equals("ws_1") && Json.num(zip, "uid", 0) == 11 &&
+                            Json.str(zip, "kind").equals("zip"), "zip keeps the first pick");
+                    check(KozoCore.kindOf("IMG_1.HEIC", "image/heic", false).equals("asset") &&
+                            KozoCore.kindOf("a.txt", "text/plain", false).isEmpty(), "kinds");
+                } finally {
+                    core.close();
+                    remove(root);
+                }
             });
 
             test("core: an export saved where the person says, only its name answered", () -> {
@@ -866,30 +828,65 @@ public final class BridgeTest {
             test("core: the workspace's events, by name, unknown ones dropped", () -> {
                 FakePlatform p = new FakePlatform();
                 KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
+                java.io.File root = java.nio.file.Files.createTempDirectory("kozo-events").toFile();
+                core.setReplicaRoot(root);
+                core.setStore(arg -> Json.object("ok", true));
+                core.tell("kozo.request", Json.object("id", 201, "method", "GET", "path", "/api/v1/auth/me"));
+                await(core, "\"id\":201");
+                String owner = Paths.encode(stub.origin) + "/usr_1";
+                core.tell("kozo.store", Json.object("id", 202, "op", "unlock", "owner", owner));
+                String generation = Json.str(((List<?>) Json.parse(await(core, "\"store\":202"))).get(0), "generation");
                 stub.events = new CountDownLatch(1);
-                core.tell("kozo.subscribe", "ws_1");
+                core.tell("kozo.subscribe", Json.object("owner", owner, "generation", generation, "ws", "ws_1", "server_ws", "ws_1"));
                 String a = await(core, "workspace.changed");
                 stub.events.countDown();
                 check(a.contains("\"event\":\"doc.changed\"") && a.contains("\"ws\":\"ws_1\"") && a.contains("\\\"rev\\\":\\\"r2\\\"") && !a.contains("something.else") && a.contains("folder.moved"), a);
                 core.close();
+                remove(root);
             });
 
-            test("media reader: Range passed to the server with the credential, 206 handed back; strangers 404", () -> {
-                FakePlatform p = new FakePlatform();
-                KozoCore core = new KozoCore(p, stub.origin, "kozo_pat_good", "");
-                core.tell("kozo.subscribe", "ws_1");
-                MediaProxy proxy = new MediaProxy(core.client(), core::workspace);
-                HttpURLConnection c = (HttpURLConnection) new URL(proxy.root() + "/assets/7a/7a3f.png").openConnection();
-                c.setRequestProperty("Range", "bytes=10-19");
-                check(c.getResponseCode() == 206 && "bytes 10-19/1000".equals(c.getHeaderField("Content-Range")), "206");
-                byte[] b = c.getInputStream().readAllBytes();
-                check(b.length == 10 && b[0] == 10 && b[9] == 19 && stub.lastRange.equals("bytes=10-19"), "bytes");
-                HttpURLConnection bad = (HttpURLConnection) new URL(proxy.root().replace("/media", "x/media") + "/assets/7a/7a3f.png").openConnection();
-                check(bad.getResponseCode() == 404, "wrong secret");
-                HttpURLConnection up = (HttpURLConnection) new URL(proxy.root() + "/../../etc/passwd").openConnection();
-                check(up.getResponseCode() == 404, "no way out of the workspace");
-                proxy.close();
-                core.close();
+            test("media reader: verified offline Range and HEAD; strangers 404", () -> {
+                KozoCore core = new KozoCore(new FakePlatform(), stub.origin, "", "");
+                java.io.File root = java.nio.file.Files.createTempDirectory("kozo-local-media").toFile();
+                MediaProxy proxy = new MediaProxy(core);
+                try {
+                    core.setReplicaRoot(root);
+                    core.setMediaRoot(proxy.root());
+                    core.setStore(arg -> Json.object("ok", true));
+                    String owner = Paths.encode(stub.origin) + "/local";
+                    core.tell("kozo.store", Json.object("id", 301, "op", "unlock", "owner", owner));
+                    Object unlock = ((List<?>) Json.parse(await(core, "\"store\":301"))).get(0);
+                    Map<String, Object> q = new java.util.LinkedHashMap<>();
+                    q.put("owner", owner);
+                    q.put("ws", "local_1");
+                    q.put("generation", Json.str(unlock, "generation"));
+                    ReplicaFiles files = core.replicaFiles();
+                    Object pick = Json.parse(files.picked(Json.encode(q), "asset", "image.png", "image/png", generated(1000)));
+                    q.put("source", Json.str(Json.parse(Json.str(pick, "value")), "source"));
+                    q.put("op", "asset_stage");
+                    LocalStore store = arg -> Json.object("ok", true);
+                    Object asset = ((Map<?, ?>) Json.parse(files.answer(q, store))).get("asset");
+                    q.put("hash", Json.str(asset, "hash"));
+                    q.put("ext", "png");
+                    q.put("op", "asset_open");
+                    String url = Json.str(Json.parse(files.answer(q, store)), "url");
+                    HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setRequestProperty("Range", "bytes=10-19");
+                    check(c.getResponseCode() == 206 && "bytes 10-19/1000".equals(c.getHeaderField("Content-Range")), "206");
+                    check(Arrays.equals(c.getInputStream().readAllBytes(), "kkkkkkkkkk".getBytes(StandardCharsets.US_ASCII)), "exact offline bytes");
+                    HttpURLConnection head = (HttpURLConnection) new URL(url).openConnection();
+                    head.setRequestMethod("HEAD");
+                    check(head.getResponseCode() == 200 && "1000".equals(head.getHeaderField("Content-Length")) &&
+                            "no-store".equals(head.getHeaderField("Cache-Control")), "HEAD");
+                    HttpURLConnection bad = (HttpURLConnection) new URL(url.replace("/media", "x/media")).openConnection();
+                    check(bad.getResponseCode() == 404, "wrong secret");
+                    HttpURLConnection up = (HttpURLConnection) new URL(proxy.root() + "/../../etc/passwd").openConnection();
+                    check(up.getResponseCode() == 404, "unknown path");
+                } finally {
+                    proxy.close();
+                    core.close();
+                    remove(root);
+                }
             });
         }
 

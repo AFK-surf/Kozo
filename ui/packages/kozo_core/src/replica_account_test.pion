@@ -21,13 +21,14 @@ test "account sync uses the original confirmed workspace revision and cursor" {
   assert(account_request_route(ApiCmd::RenameWorkspace("ws_remote", "Renamed"), "mutation-original", "").method == "")
 }
 
-test "account token creation is distinguishable by old servers and looks up only metadata" {
+test "account token creation requires its original operation and looks up only metadata" {
   let command = ApiCmd::CreateToken("Fixture", ["read"])
   let first = account_request_route(command, "same-token-operation", "")
   let retry = account_request_route(command, "same-token-operation", "")
   assert(first.path == "/api/v1/sync/tokens")
   assert(first.method == "POST" && retry.body == first.body)
-  assert(command.route().path == "/api/v1/tokens")
+  assert(command.route().path == "" && account_request_route(command, "", "").path == "")
+  assert(first.body == "{\"name\":\"Fixture\",\"scopes\":[\"read\"],\"operation_id\":\"same-token-operation\"}")
   let status = account_token_status_route("same-token-operation")
   assert(status.method == "GET" && status.path == "/api/v1/tokens/status?operation_id=same-token-operation")
   match account_token_status(200, "{\"token\":{\"id\":\"tok_fixture\",\"revoked\":true}}") {
@@ -37,6 +38,34 @@ test "account token creation is distinguishable by old servers and looks up only
   assert(account_token_status(404, "{\"code\":\"not_found\"}") is AccountTokenStatus::RetryOriginal)
   assert(account_token_status(504, "{\"code\":\"outcome_unknown\"}") is AccountTokenStatus::RetryOriginal)
   assert(account_token_status(504, "") is AccountTokenStatus::Uncertain)
+}
+
+test "the upgrade report accepts a current owner response only and clears on role change or lock" {
+  let ws = "ws_issues"
+  let device = Sync::new(replica_owner)
+  device.ready = true
+  device.unlocked = "fixture-generation"
+  device.configure_workspace(ws, ws, "sync_v1")
+  let r = must(device.replicas.get(ws))
+  let cmd = ApiCmd::GetWorkspace(ws)
+  let owner = "{\"workspace\":{\"id\":\"ws_issues\",\"role\":\"owner\"},\"upgrade_issues\":[{\"path\":\"notes.md\",\"reason\":\"missing original\",\"token\":\"do-not-store\"}]}"
+  let member = "{\"workspace\":{\"id\":\"ws_issues\",\"role\":\"member\"},\"upgrade_issues\":[{\"path\":\"wrong.md\",\"reason\":\"protected\"}]}"
+  device.send_account(r, cmd, cmd.route(), 0L, false)
+  let older = r.upgrade_issue_request
+  device.send_account(r, cmd, cmd.route(), 0L, false)
+  device.account_reply(r.upgrade_issue_request, 200, member)
+  device.account_reply(older, 200, owner)
+  assert(device.workspace_upgrade_issues(ws).length() == 0)
+  device.send_account(r, cmd, cmd.route(), 0L, false)
+  device.account_reply(r.upgrade_issue_request, 200, owner)
+  assert(device.workspace_upgrade_issues(ws) == [WorkspaceUpgradeIssue::{ path: "notes.md", reason: "missing original" }])
+  device.confirm_workspace_access([Workspace::{ id: ws, role: "member", name: "Notes", created_at: 0L }])
+  assert(device.workspace_upgrade_issues(ws).length() == 0)
+  device.send_account(r, cmd, cmd.route(), 0L, false)
+  let pending = r.upgrade_issue_request
+  device.lock()
+  device.account_reply(pending, 200, owner)
+  assert(device.workspace_upgrade_issues(ws).length() == 0)
 }
 
 test "account authorization drafts require confirmation and backups omit invitation secrets" {

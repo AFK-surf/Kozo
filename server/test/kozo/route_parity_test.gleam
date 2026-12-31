@@ -29,7 +29,6 @@ const allowed_infra = [
   // public share (`/s/{token}` also answers `/s/<token>.md`)
   "GET /s/{token}", "GET /s/{token}/assets/{hash}",
   // raw media bytes, streamed: upload and Range download
-  "PUT /api/v1/workspaces/{workspace_id}/assets",
   "GET /api/v1/workspaces/{workspace_id}/assets/{hash}",
   "PUT /api/v1/workspaces/{workspace_id}/stages/{upload_id}/parts/{offset}",
   "GET /api/v1/workspaces/{workspace_id}/sync/content/{object_id}/{sha256}",
@@ -38,21 +37,21 @@ const allowed_infra = [
   "GET /api/v1/workspaces/{workspace_id}/events",
 ]
 
-pub fn synchronized_account_creation_has_its_own_routes_test() {
-  let assert OpRoute(ordinary, _) =
+pub fn account_creation_has_one_route_and_tool_per_operation_test() {
+  let assert MethodNotAllowed([Get]) =
     router.route(Post, segments("/api/v1/workspaces"))
-  let assert OpRoute(synchronized, _) =
+  let assert OpRoute(workspace, _) =
     router.route(Post, segments("/api/v1/sync/workspaces"))
-  assert ordinary.name == "workspace.create"
-  assert synchronized.name == "workspace.create_sync"
-  assert ops.tool_name(synchronized) == "workspace_create_sync"
-  let assert OpRoute(ordinary, _) =
+  assert workspace.name == "workspace.create"
+  assert ops.tool_name(workspace) == "workspace_create"
+  let assert Error(Nil) = ops.find_tool("workspace_create_sync")
+  let assert MethodNotAllowed([Get]) =
     router.route(Post, segments("/api/v1/tokens"))
-  let assert OpRoute(synchronized, _) =
+  let assert OpRoute(token, _) =
     router.route(Post, segments("/api/v1/sync/tokens"))
-  assert ordinary.name == "token.create"
-  assert synchronized.name == "token.create_sync"
-  assert ops.tool_name(synchronized) == "token_create_sync"
+  assert token.name == "token.create"
+  assert ops.tool_name(token) == "token_create"
+  let assert Error(Nil) = ops.find_tool("token_create_sync")
 }
 
 fn segments(path: String) -> List(String) {

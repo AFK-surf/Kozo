@@ -636,7 +636,7 @@ fn build_notice_overlays(root : view::View, app : App, said : signals::Signal[St
       SaveState::OfflineLocal | SaveState::OfflineOnly => true
       _ => false
     }
-    app.local_workspace() && app.offline.get() && pane.share.get() is Some(_) && pending &&
+    app.offline.get() && pane.share.get() is Some(_) && pending &&
     (match pane.entry.v { Some(e) => e.dirty; None => false })
   }
   notice_at(root, app, said, (Some(16.0), None, Some(16.0), Some(44.0)), fn() { !sheet() })
@@ -1171,12 +1171,19 @@ fn sync_capsule_for(
     let pane = get_pane()
     pane.meta.get() is Some(_) || pane.words.get() > 0
   }
+  let upgrading = fn() -> Bool {
+    if has_document() { return false }
+    ignore(app.sync_view_rev.get())
+    app.sync.v.storage_status(app.workspace.get()).reason == "workspace_upgrading"
+  }
+  let shown_state = fn() -> SaveState { if upgrading() { SaveState::Saving } else { get_pane().save.get() } }
   let can_tap = fn() -> Bool {
     let s = get_pane().save.get()
     if s == SaveState::OfflineLocal && !has_document() { return false }
     if compact { s == SaveState::Failed || s == SaveState::FailedOnly } else { can_retry_sync(s) }
   }
   let label = fn(short : Bool) -> String {
+    if upgrading() { return "Upgrading…" }
     let s = get_pane().save.get()
     if !has_document() {
       if s == SaveState::OfflineLocal { return "Offline" }
@@ -1194,7 +1201,7 @@ fn sync_capsule_for(
       .shrink(0.0)
       .points(false)
       .ground(fn() {
-        let s = get_pane().save.get()
+        let s = shown_state()
         lg::alpha(sync_dot_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
       })
     })
@@ -1205,7 +1212,7 @@ fn sync_capsule_for(
       .words(text_of, look=view::WordsLook::of(font_size, weight=font_weight, wrap=false))
       .allow_ellipsis(true)
       .ink(fn() {
-        let s = get_pane().save.get()
+        let s = shown_state()
         lg::alpha(sync_text_color(paper_of(app.theme.get()), s), sync_status_alpha(s))
       })
     })
@@ -1516,11 +1523,13 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
         c,
         fn() {
           let open = app.active().meta.get() is Some(_)
+          ignore(app.sync_view_rev.get())
+          let movable = open && app.workspace_path(app.active()) != ""
           let rows : Array[lg::LiquidListRow] = [
-            lg::LiquidListRow::new(title="Move to folder…", icon=icon("folder"), disabled=!open, on_press=fn() {
+            lg::LiquidListRow::new(title="Move to folder…", icon=icon("folder"), disabled=!movable, on_press=fn() {
               app.document_menu_action(fn() { app.open_sheet(SheetKind::Move) })
             }),
-            lg::LiquidListRow::new(title="Rename…", icon=icon("pen"), disabled=!open, on_press=fn() {
+            lg::LiquidListRow::new(title="Rename…", icon=icon("pen"), disabled=!movable, on_press=fn() {
               app.document_menu_action(fn() { app.open_sheet(SheetKind::RenameDoc) })
             }),
             lg::LiquidListRow::new(title="Document properties…", icon=icon("list"), disabled=!open, on_press=fn() {
@@ -1532,22 +1541,20 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
             lg::LiquidListRow::new(title="Export as ZIP", icon=icon("archive"), value=".zip", disabled=!open, on_press=fn() {
               app.document_menu_action(fn() { export(app, kozo_core::ExportFormat::Zip) })
             }),
-            lg::LiquidListRow::new(title="Move to trash", icon=icon("trash"), destructive=true, disabled=!open, on_press=fn() {
+            lg::LiquidListRow::new(title="Move to trash", icon=icon("trash"), destructive=true, disabled=!movable, on_press=fn() {
               app.document_menu_action(fn() { app.trash_doc() })
             }),
           ]
-          if open && app.local_workspace() {
+          if movable {
             rows.push(lg::LiquidListRow::new(title="Version history", icon=icon("clock"), on_press=fn() {
               app.document_menu_action(fn() { app.open_sheet(SheetKind::History) })
             }))
           }
           match app.active().save.get() {
             SaveState::OfflineOnly | SaveState::FailedOnly => {
-              if app.local_workspace() {
-                rows.push(lg::LiquidListRow::new(title="Save unsaved Markdown as…", icon=icon("download"), on_press=fn() {
-                  app.document_menu_action(fn() { app.save_unsaved() })
-                }))
-              }
+              rows.push(lg::LiquidListRow::new(title="Save unsaved Markdown as…", icon=icon("download"), on_press=fn() {
+                app.document_menu_action(fn() { app.save_unsaved() })
+              }))
               rows.push(lg::LiquidListRow::new(title="Copy unsaved Markdown", icon=icon("copy"), on_press=fn() {
                 app.document_menu_action(fn() {
                   let words = app.active_untracked().doc.to_markdown()
@@ -1605,9 +1612,9 @@ fn share_content(c : view::View, app : App) -> Unit {
         w
         .words(fn() {
           match app.active().share_want.get() {
-            Some(false) if app.local_workspace() => "Revocation pending. The existing link may still work."
-            Some(true) if app.local_workspace() => "Awaiting confirmation before the link becomes public."
-            _ if app.local_workspace() && !app.shares_verified.get() && app.active().share.get() is None =>
+            Some(false) => "Revocation pending. The existing link may still work."
+            Some(true) => "Awaiting confirmation before the link becomes public."
+            _ if !app.shares_verified.get() && app.active().share.get() is None =>
             if app.offline.get() { "Public link status is unavailable offline." } else { "Checking public link status…" }
             _ => if app.share_on() { "Anyone with the link can read it." } else { "Only workspace members can read it." }
           }
@@ -1659,8 +1666,20 @@ fn export(app : App, f : kozo_core::ExportFormat) -> Unit {
     app.notice.set("This document changed. Reopen Share to review it.")
     return
   }
-  match app.active_untracked().meta.get() {
-    Some(m) => app.send(kozo_core::ApiCmd::Export(app.workspace.get(), m.path, f))
+  app.capture()
+  match app.active_untracked().entry.v {
+    Some(e) =>
+    if f == kozo_core::ExportFormat::Markdown {
+      app.sync_action(e.ws, e.object_id, kozo_core::SyncAction::Export)
+    } else {
+      let selection = if e.conflict {
+        kozo_core::ArchiveScope::Recovery(e.object_id, e.generation)
+      } else {
+        kozo_core::ArchiveScope::Document(e.object_id, e.generation)
+      }
+      app.sync.v.request_archive_export(e.ws, selection)
+      app.turn()
+    }
     None => ()
   }
 }

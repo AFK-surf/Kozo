@@ -1,8 +1,6 @@
 //// Document paths: `<folder>/<slug>.md` relative to the workspace root.
 
-import gleam/int
 import gleam/list
-import gleam/result
 import gleam/string
 
 pub const trash = ".trash"
@@ -59,29 +57,6 @@ fn strip(text: String, chars: List(String)) -> String {
     _ if starts -> strip(string.drop_start(text, 1), chars)
     _ if ends -> strip(string.drop_end(text, 1), chars)
     _ -> text
-  }
-}
-
-/// A folder path with every segment slugified; `""` is the root.  `.` and
-/// `..` segments, hidden folders and the top-level `assets` are refused.
-pub fn clean_folder(folder: String) -> Result(String, String) {
-  let segments =
-    string.replace(folder, "\\", "/")
-    |> string.split("/")
-    |> list.map(string.trim)
-    |> list.filter(fn(s) { s != "" })
-  use cleaned <- result.try(
-    list.try_map(segments, fn(segment) {
-      case string.starts_with(segment, ".") {
-        True -> Error("folder names cannot start with a dot: " <> segment)
-        False -> Ok(slugify(segment))
-      }
-    }),
-  )
-  case cleaned {
-    [first, ..] if first == assets ->
-      Error("the top-level folder `assets` holds media, not documents")
-    _ -> Ok(string.join(cleaned, "/"))
   }
 }
 
@@ -142,42 +117,9 @@ pub fn check(path: String) -> Result(String, String) {
   }
 }
 
-/// Whether `path` is `folder` itself or inside it (`""` holds everything).
-pub fn within(path: String, folder: String) -> Bool {
-  folder == "" || string.starts_with(path, folder <> "/")
-}
-
-/// `<folder>/<slug>.md`, or with `-2`, `-3`, ... while `taken` says the path
-/// (compared without regard to case, as macOS does) is in use.
-pub fn unique(
-  taken: fn(String) -> Result(Bool, e),
-  folder: String,
-  slug: String,
-) -> Result(String, e) {
-  unique_from(taken, folder, slug, 1)
-}
-
-fn unique_from(
-  taken: fn(String) -> Result(Bool, e),
-  folder: String,
-  slug: String,
-  n: Int,
-) -> Result(String, e) {
-  let name = case n {
-    1 -> slug
-    _ -> slug <> "-" <> int.to_string(n)
-  }
-  let path = join(folder, name <> ".md")
-  use is_taken <- result.try(taken(path))
-  case is_taken {
-    True -> unique_from(taken, folder, slug, n + 1)
-    False -> Ok(path)
-  }
-}
-
 /// A folder a client may name, without leading or trailing slashes; `""` is
 /// the root.  Hidden folders, `..` and the top-level `assets` are refused.
-/// Unlike `clean_folder` the names are taken as they are.
+/// The names are taken as they are.
 pub fn check_folder(folder: String) -> Result(String, String) {
   let segments =
     string.split(folder, "/")

@@ -349,13 +349,49 @@ pub fn asset_reference_prefix(hash: String, ext: String) -> String {
   "asset-ref/" <> segment(hash) <> "/" <> segment(ext) <> "/"
 }
 
+pub fn asset_reference_key(
+  object_id: String,
+  hash: String,
+  ext: String,
+) -> String {
+  asset_reference_prefix(hash, ext) <> segment(object_id)
+}
+
+pub fn missing_asset_reference_key(
+  object_id: String,
+  hash: String,
+  ext: String,
+) -> String {
+  "missing-asset-ref/"
+  <> segment(object_id)
+  <> "/"
+  <> segment(hash)
+  <> "/"
+  <> segment(ext)
+}
+
+/// A legacy reference kept verbatim without granting access to a later
+/// asset with the same key.
+pub fn document_missing_asset(
+  view: View,
+  object_id: String,
+  hash: String,
+  ext: String,
+) -> Result(Bool, Problem) {
+  use value <- result.map(raw(
+    view,
+    missing_asset_reference_key(object_id, hash, ext),
+  ))
+  value == Some(object_id)
+}
+
 pub fn document_references_asset(
   view: View,
   object_id: String,
   hash: String,
   ext: String,
 ) -> Result(Bool, Problem) {
-  let key = asset_reference_prefix(hash, ext) <> segment(object_id)
+  let key = asset_reference_key(object_id, hash, ext)
   use value <- result.map(raw(view, key))
   value == Some(object_id)
 }

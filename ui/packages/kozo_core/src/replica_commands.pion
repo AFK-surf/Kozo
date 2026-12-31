@@ -5,9 +5,9 @@ fn command_workspace(cmd : ApiCmd) -> String {
     ApiCmd::GetWorkspace(ws) | ApiCmd::DeleteWorkspace(ws) | ApiCmd::UpdateMemberRole(ws, _, _) | ApiCmd::RenameWorkspace(ws, _) | ApiCmd::ListMembers(ws) | ApiCmd::RemoveMember(ws, _) | ApiCmd::ListInvites(ws) |
     ApiCmd::CreateInvite(ws, _) | ApiCmd::RevokeInvite(ws, _) | ApiCmd::ListDocs(ws) | ApiCmd::ListFolder(ws, _, _, _) |
     ApiCmd::CreateFolder(ws, _, _) | ApiCmd::MoveFolder(ws, _, _, _) | ApiCmd::DeleteFolder(ws, _, _) |
-    ApiCmd::ListTrash(ws) | ApiCmd::OpenDoc(ws, _, _) | ApiCmd::WriteDoc(ws, _, _, _, _, _) |
+    ApiCmd::ListTrash(ws) | ApiCmd::OpenDoc(ws, _, _) |
     ApiCmd::CreateDoc(ws, _, _, _) | ApiCmd::MoveDoc(ws, _, _, _) | ApiCmd::TrashDoc(ws, _) |
-    ApiCmd::RestoreDoc(ws, _) | ApiCmd::Search(ws, _) | ApiCmd::AssetInfo(ws, _) | ApiCmd::UploadAsset(ws, _, _, _, _) |
+    ApiCmd::RestoreDoc(ws, _) | ApiCmd::Search(ws, _) | ApiCmd::AssetInfo(ws, _) |
     ApiCmd::Import(ws, _, _) | ApiCmd::Export(ws, _, _) | ApiCmd::ListShares(ws) | ApiCmd::CreateShare(ws, _) |
     ApiCmd::RevokeShare(ws, _) | ApiCmd::Subscribe(ws) => ws
     _ => ""
@@ -16,7 +16,7 @@ fn command_workspace(cmd : ApiCmd) -> String {
 
 pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
   let ws = command_workspace(cmd)
-  let replica = self.replicas.get(ws)
+  let replica = if ws == "" { None } else { Some(self.workspace_replica(ws)) }
   if replica is Some(r) && r.reason == "workspace_access_lost" {
     let why = "This account no longer has access to this workspace."
     match cmd {
@@ -71,11 +71,7 @@ pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
       None => self.out.push(SyncOut::Event(ApiEvent::Failed("export.doc", "The selected document is unavailable.")))
     }
     ApiCmd::Subscribe(_) => {
-      if !r.selected {
-        r.selected = true
-        r.changed = true
-      }
-      self.refresh_replica(ws)
+      self.select_workspace(ws)
       if r.server_id != "" && self.unlocked != "" {
         self.remote_send(r, ApiCmd::Subscribe(r.server_id))
       }
@@ -83,8 +79,6 @@ pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
     ApiCmd::ListShares(_) => self.list_local_shares(r)
     ApiCmd::CreateShare(_, path) => self.require_local(r, path, LocalEdit::Share)
     ApiCmd::RevokeShare(_, token) => self.queue_share_revocation(r, token)
-    ApiCmd::WriteDoc(_, _, _, _, _, _) =>
-    self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), "This document must be edited through its local copy.")))
     _ => self.out.push(SyncOut::Event(ApiEvent::Failed(cmd.name(), "This operation has not taken effect.")))
   }
   true
@@ -94,7 +88,7 @@ fn Sync::local_docs(self : Sync, ws : String) -> Array[DocMeta] {
   let docs : Array[DocMeta] = []
   for key in self.docs.keys() {
     match self.docs.get(key) {
-      Some(e) if e.ws == ws && e.object_id != "" && !e.conflict && e.entry_kind == "doc" && !self.trashed_on_device(e) => docs.push(e.meta())
+      Some(e) if e.ws == ws && e.object_id != "" && e.entry_kind == "doc" && self.is_archive_live(e) => docs.push(e.meta())
       _ => ()
     }
   }
@@ -103,10 +97,27 @@ fn Sync::local_docs(self : Sync, ws : String) -> Array[DocMeta] {
 
 fn Sync::local_folder(self : Sync, ws : String, path : String, page : String, limit : Int) -> Unit {
   let paths : Array[String] = []
+  let children : Map[String, Bool] = Map::new()
   for key in self.stable_paths.keys() {
     let (space, child) = split_inner(key)
-    if space == ws && folder_of(child) == path && child > page { paths.push(child) }
+    if space == ws && folder_of(child) == path && child > page { children.set(child, false) }
   }
+  if self.legacy_projection(ws) {
+    for key in self.legacy_folders.keys() {
+      let (space, child) = split_inner(key)
+      if space == ws && folder_of(child) == path && child > page && !children.contains(child) { children.set(child, true) }
+    }
+    for key in self.legacy_paths.keys() {
+      let (space, child) = split_inner(key)
+      if space == ws { add_legacy_child(children, child, path, page) }
+    }
+    for key in self.legacy_rows.keys() {
+      if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((space, child, _)) && space == ws {
+        add_legacy_child(children, child, path, page)
+      }
+    }
+  }
+  paths.extend(children.keys())
   paths.sort()
   let folders : Array[FolderMeta] = []
   let docs : Array[DocMeta] = []
@@ -116,7 +127,15 @@ fn Sync::local_folder(self : Sync, ws : String, path : String, page : String, li
     match self.find(ws, paths[i]) {
       Some(e) if e.entry_kind == "folder" => folders.push(FolderMeta::{ path: e.path, name: base_of(e.path) })
       Some(e) => docs.push(e.meta())
-      None => ()
+      None => if children.get(paths[i]) == Some(true) {
+        folders.push(FolderMeta::{ path: paths[i], name: base_of(paths[i]) })
+      } else {
+        match self.legacy_source_at(ws, paths[i]) {
+          Some(key) if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((_, path, head)) =>
+          docs.push(DocMeta::{ path, title: shown_title(path, s(head, "title")), rev: s(head, "base_rev"), updated_at: row.updated })
+          _ => ()
+        }
+      }
     }
   }
   let more = paths.length() > count
@@ -124,19 +143,39 @@ fn Sync::local_folder(self : Sync, ws : String, path : String, page : String, li
   self.out.push(SyncOut::Event(ApiEvent::FolderPage(ws, path, page, folders, docs, next, more)))
 }
 
+fn add_legacy_child(children : Map[String, Bool], file : String, folder : String, page : String) -> Unit {
+  let prefix = if folder == "" { "" } else { folder + "/" }
+  if !file.starts_with(prefix) || file.length() <= prefix.length() { return }
+  let rest = file.slice(prefix.length(), file.length())
+  let slash = rest.index_of("/")
+  let child = if slash < 0 { file } else { prefix + rest.slice(0, slash) }
+  if child > page && !children.contains(child) { children.set(child, slash >= 0) }
+}
+
 fn Sync::local_open(self : Sync, ws : String, path : String, id : Int) -> Unit {
   match self.find(ws, path) {
-    Some(e) if e.entry_kind == "doc" =>
-    if e.body_present {
-      self.out.push(SyncOut::Event(ApiEvent::SyncDocOpened(e, id)))
-    } else {
-      let key = self.owner + "/" + e.key()
-      let waiting = self.stable_reads.get(key).unwrap_or([])
-      waiting.push(id)
-      self.stable_reads.set(key, waiting)
-      self.request_entry_body(e)
+    Some(e) if e.entry_kind == "doc" => self.open_local_entry(e, id)
+    _ =>
+    match self.legacy_source_at(ws, path) {
+      Some(key) => {
+        let waiting = self.legacy_open.get(key).unwrap_or([])
+        waiting.push(id)
+        self.legacy_open.set(key, waiting)
+      }
+      None => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, id, "This document is not available on the device.")))
     }
-    _ => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, id, "This document is not available on the device.")))
+  }
+}
+
+fn Sync::open_local_entry(self : Sync, e : Entry, id : Int) -> Unit {
+  if e.body_present {
+    self.out.push(SyncOut::Event(ApiEvent::SyncDocOpened(e, id)))
+  } else {
+    let key = self.owner + "/" + e.key()
+    let waiting = self.stable_reads.get(key).unwrap_or([])
+    waiting.push(id)
+    self.stable_reads.set(key, waiting)
+    self.request_entry_body(e)
   }
 }
 
@@ -222,7 +261,7 @@ struct LocalMutation {
 
 fn Sync::require_local(self : Sync, r : WorkspaceReplica, path : String, edit : LocalEdit) -> Unit {
   match self.find(r.id, path) {
-    Some(e) if e.object_id != "" => self.with_local_body(r, e, edit)
+    Some(e) if sync_id(e.object_id) => self.with_local_body(r, e, edit)
     _ => self.out.push(SyncOut::Say("The selected object is no longer available."))
   }
 }
@@ -316,7 +355,6 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       e.trashed = true
       self.queue_intent(r, e, "delete", if recursive { "true" } else { "false" })
       e.local_events.push(ApiEvent::SyncTrashApplied(r.id, e.object_id, e.generation))
-      if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
     }
     LocalEdit::Restore => {
       let destination = match folder {
@@ -346,7 +384,6 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       e.trashed = false
       self.queue_intent(r, e, "restore", "")
       e.local_events.push(ApiEvent::WorkspaceChanged(r.id))
-      if e.entry_kind == "folder" { self.rebuild_projection(r.id) }
     }
     LocalEdit::Purge(tree_rev) => {
       self.queue_purge_entry(r, e, tree_rev)
@@ -376,7 +413,12 @@ fn Sync::apply_local_edit(self : Sync, r : WorkspaceReplica, e : Entry, change :
       self.out.push(SyncOut::Say("Revocation is pending. The old link may still work."))
     }
   }
-  self.index_local(e, from)
+  if e.entry_kind == "folder" &&
+  (change.edit is LocalEdit::Move(_, _) || change.edit is LocalEdit::Delete(_) || change.edit is LocalEdit::Restore) {
+    self.rebuild_projection(r.id)
+  } else {
+    self.index_local(e, from)
+  }
   self.touch(e)
 }
 
@@ -407,6 +449,17 @@ pub fn Sync::set_shell_ready(self : Sync, ready : Bool) -> Unit {
   }
 }
 
+pub fn Sync::select_workspace(self : Sync, ws : String) -> Unit {
+  if ws == "" { return }
+  let r = self.workspace_replica(ws)
+  if !r.selected {
+    r.selected = true
+    r.changed = true
+    self.state_changed = true
+  }
+  self.refresh_replica(ws)
+}
+
 pub fn Sync::set_download_paused(self : Sync, ws : String, paused : Bool) -> Unit {
   match self.replicas.get(ws) {
     Some(r) => {
@@ -427,7 +480,7 @@ pub fn Sync::storage_status(self : Sync, ws : String) -> SyncStorageStatus {
   for key in self.active.keys() {
     match self.active.get(key) {
       Some(e) if e.ws == ws => {
-        if e.dirty { pending += 1 }
+        if e.dirty && !e.conflict { pending += 1 }
         if !e.kept() { unkept = true }
       }
       _ => ()
@@ -442,7 +495,7 @@ pub fn Sync::storage_status(self : Sync, ws : String) -> SyncStorageStatus {
         ready,
         preparing: !ready && !r.paused && r.reason == "" &&
         (if local_space { !r.stored } else { r.selected && !complete }),
-        unkept: unkept || !r.stored, pending, last_synced_at: r.synced_at, reason: r.reason,
+        unkept: unkept || !r.stored, pending, last_synced_at: r.synced_at, reason: if r.upgrading { "workspace_upgrading" } else { r.reason },
         total: r.available_inventory, downloaded: r.kept_availability.downloaded, available_bytes: self.available_bytes, paused: r.paused,
       }
     }
@@ -656,6 +709,14 @@ fn retryable_workspace(reason : String) -> Bool {
   reason != "workspace_removed" && reason != "unsupported_sync_mode" && reason != "workspace_binding_unverified"
 }
 
+///| Open the exact private copy even when a published object has the same path.
+pub fn Sync::open_recovery(self : Sync, ws : String, id : String, request : Int) -> Unit {
+  match self.find_object(ws, id) {
+    Some(e) if self.unlocked != "" && e.entry_kind == "doc" && e.conflict => self.open_local_entry(e, request)
+    _ => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, "", request, "The selected recovery record is unavailable.")))
+  }
+}
+
 fn Sync::use_recovery(self : Sync, entry : Entry, choice : SyncAction) -> Unit {
   if self.unlocked == "" { return }
   if !entry.body_present {
@@ -853,7 +914,7 @@ pub fn Sync::picked(self : Sync, value : String) -> Unit {
   if restore {
     if kind != "zip" || self.restore_picks.get(ws) != Some(n(v, "uid")) { return }
     self.restore_picks.remove(ws)
-  } else if !self.is_sync(ws) || self.restore_picks.contains(ws) {
+  } else if !self.replicas.contains(ws) || self.restore_picks.contains(ws) {
     return
   }
   let request_scope = self.scope_args(ws) + ",\"source\":\{q(source)}"

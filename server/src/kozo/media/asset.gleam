@@ -1,9 +1,10 @@
 //// Content-addressed media: `assets/<sha256[0..2]>/<sha256>.<ext>`, written
-//// once, never changed, served by byte range straight from storage.
+//// once, never changed, served by byte range from a published root.
 
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
+import gleam/json.{type Json}
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -36,9 +37,6 @@ pub type MediaError {
   Storage(StorageError)
 }
 
-/// The largest asset accepted unless the caller says otherwise: 2 GiB.
-pub const max_bytes = 2_147_483_648
-
 /// How much of a file is read to learn its kind and size.
 pub const head_bytes = 262_144
 
@@ -50,6 +48,19 @@ pub fn path_of(hash: String, ext: String) -> String {
 /// extension.
 pub fn markdown(asset: Asset, alt: String) -> String {
   "![" <> alt <> "](" <> path_of(asset.hash, asset.ext) <> ")"
+}
+
+pub fn json(found: Asset) -> Json {
+  json.object([
+    #("hash", json.string(found.hash)),
+    #("ext", json.string(found.ext)),
+    #("path", json.string(path_of(found.hash, found.ext))),
+    #("mime", json.string(found.mime)),
+    #("size", json.int(found.size)),
+    #("width", json.nullable(found.width, json.int)),
+    #("height", json.nullable(found.height, json.int)),
+    #("markdown", json.string(markdown(found, ""))),
+  ])
 }
 
 pub fn is_hash(text: String) -> Bool {
@@ -93,10 +104,6 @@ pub opaque type Upload {
 
 /// With this much of a file every supported kind can be told.
 const sniff_bytes = 4096
-
-pub fn begin(storage: Storage, max_bytes: Int) -> Result(Upload, MediaError) {
-  begin_at(storage, path.assets, max_bytes)
-}
 
 pub fn begin_at(
   storage: Storage,
@@ -193,27 +200,12 @@ fn capture_header(
   }
 }
 
-/// Move the upload to `assets/<h0..2>/<sha256>.<ext>`, the extension being
-/// what the content is.  Bytes that are already stored are left as they are.
-pub fn finish(upload: Upload) -> Result(Asset, MediaError) {
-  commit_upload(upload, None, path_of, False)
-}
-
 /// Commit a verified asset to a caller-selected content address. The caller
 /// owns the authorization of that address; it need not be a public asset path.
 pub fn finish_as(
   upload: Upload,
   expected_hash: Option(String),
   destination: fn(String, String) -> String,
-) -> Result(Asset, MediaError) {
-  commit_upload(upload, expected_hash, destination, True)
-}
-
-fn commit_upload(
-  upload: Upload,
-  expected_hash: Option(String),
-  destination: fn(String, String) -> String,
-  verify_existing: Bool,
 ) -> Result(Asset, MediaError) {
   let failed = fn(error) {
     upload.handle.abort()
@@ -239,15 +231,11 @@ fn commit_upload(
           case upload.storage.stat(at) {
             Ok(port.Stat(is_dir: False, size:, ..)) if size == found.size -> {
               upload.handle.abort()
-              case verify_existing {
-                False -> Ok(found)
-                True ->
-                  verify(upload.storage, at, found.size, hash)
-                  |> result.replace(found)
-              }
+              verify(upload.storage, at, found.size, hash)
+              |> result.replace(found)
             }
-            Ok(_) if verify_existing -> failed(HashMismatch)
-            Error(port.NotFound) | Ok(_) ->
+            Ok(_) -> failed(HashMismatch)
+            Error(port.NotFound) ->
               upload.handle.commit(at)
               |> result.map_error(Storage)
               |> result.replace(found)
@@ -279,32 +267,6 @@ pub fn cancel(upload: Upload) -> Nil {
   upload.handle.abort()
 }
 
-/// Store bytes that are already in memory (a member of an imported archive).
-pub fn put(storage: Storage, bytes: BitArray) -> Result(Asset, MediaError) {
-  begin(storage, max_bytes)
-  |> result.try(feed(_, bytes))
-  |> result.try(finish)
-}
-
-/// The extension a hash is stored under, by listing its directory.
-pub fn ext_of(storage: Storage, hash: String) -> Result(String, MediaError) {
-  use <- guard(is_hash(hash))
-  let dir = path.assets <> "/" <> string.slice(hash, 0, 2)
-  case storage.list(dir) {
-    Error(port.NotFound) -> Error(NotFound)
-    Error(e) -> Error(Storage(e))
-    Ok(entries) ->
-      list.find_map(entries, fn(entry) {
-        let name = path.split(path.child(dir, entry.path)).1
-        case string.split_once(name, ".") {
-          Ok(#(stem, ext)) if stem == hash && !entry.is_dir -> Ok(ext)
-          _ -> Error(Nil)
-        }
-      })
-      |> result.replace_error(NotFound)
-  }
-}
-
 fn guard(
   ok: Bool,
   then: fn() -> Result(a, MediaError),
@@ -313,15 +275,6 @@ fn guard(
     True -> then()
     False -> Error(NotFound)
   }
-}
-
-/// A stored asset's kind and size, read from its first bytes.
-pub fn describe(
-  storage: Storage,
-  hash: String,
-  ext: String,
-) -> Result(Asset, MediaError) {
-  describe_at(storage, path_of(hash, ext), hash, ext)
 }
 
 pub fn describe_at(
@@ -446,27 +399,6 @@ pub fn resolve_range(range: Range, size: Int) -> Result(#(Int, Int), Nil) {
   }
 }
 
-/// GET of one asset: `200` whole, `206` for a `Range`, `304` when the client
-/// has it, `416` for a range past the end, `404` otherwise.  The kind comes
-/// from the stored extension; nothing is ever sent as HTML.
-pub fn serve(
-  storage: Storage,
-  hash hash: String,
-  ext ext: String,
-  range range: Option(String),
-  if_none_match if_none_match: Option(String),
-) -> Reply {
-  serve_file(
-    storage,
-    path_of(hash, ext),
-    hash,
-    ext,
-    range,
-    if_none_match,
-    False,
-  )
-}
-
 /// Stream an already authorized media address in the published workspace
 /// view. Shared HTTP caches must never stand in for a fresh authorization.
 pub fn serve_published(
@@ -477,23 +409,7 @@ pub fn serve_published(
   range: Option(String),
   if_none_match: Option(String),
 ) -> Reply {
-  serve_file(storage, at, hash, ext, range, if_none_match, True)
-}
-
-fn serve_file(
-  storage: Storage,
-  at: String,
-  hash: String,
-  ext: String,
-  range: Option(String),
-  if_none_match: Option(String),
-  published: Bool,
-) -> Reply {
   let kind = sniff.of_ext(ext)
-  let cache = case published {
-    True -> "no-store"
-    False -> "public, max-age=31536000, immutable"
-  }
   case is_hash(hash), storage.stat(at) {
     True, Ok(port.Stat(is_dir: False, size:, ..)) -> {
       let etag = "\"" <> hash <> "\""
@@ -505,7 +421,7 @@ fn serve_file(
           #("content-type", content_type),
           #("accept-ranges", "bytes"),
           #("etag", etag),
-          #("cache-control", cache),
+          #("cache-control", "no-store"),
           #("x-content-type-options", "nosniff"),
         ]
         |> list.append(case kind {
@@ -527,9 +443,7 @@ fn serve_file(
       let wanted = option.map(range, parse_range) |> option.unwrap(Whole)
       case has_it, wanted, resolve_range(wanted, size) {
         True, _, _ -> Reply(304, headers, Bytes(<<>>))
-        False, Whole, _ if published || size > max_range_bytes ->
-          stream(storage, at, 0, size, 200, headers)
-        False, Whole, _ -> body(storage.read_all(at), 200, headers)
+        False, Whole, _ -> stream(storage, at, 0, size, 200, headers)
         False, _, Error(_) ->
           Reply(
             416,
@@ -549,10 +463,7 @@ fn serve_file(
             ),
             ..headers
           ]
-          case published {
-            True -> stream(storage, at, first, length, 206, headers)
-            False -> body(storage.read_range(at, first, length), 206, headers)
-          }
+          stream(storage, at, first, length, 206, headers)
         }
       }
     }
@@ -591,7 +502,7 @@ fn stream(
 }
 
 /// Why there is no file to send: it is not there, or the storage failed.
-pub fn failure(error: MediaError) -> Reply {
+fn failure(error: MediaError) -> Reply {
   case error {
     Storage(_) ->
       Reply(
@@ -600,17 +511,6 @@ pub fn failure(error: MediaError) -> Reply {
         Bytes(<<"storage unavailable":utf8>>),
       )
     _ -> not_found()
-  }
-}
-
-fn body(
-  read: Result(BitArray, StorageError),
-  status: Int,
-  headers: List(#(String, String)),
-) -> Reply {
-  case read {
-    Ok(bytes) -> Reply(status, headers, Bytes(bytes))
-    Error(e) -> failure(missing(e))
   }
 }
 
@@ -663,11 +563,4 @@ pub fn all(storage: Storage) -> Result(List(Stored), MediaError) {
       |> result.map(list.flatten)
       |> result.map(list.sort(_, fn(a, b) { string.compare(a.hash, b.hash) }))
   }
-}
-
-/// Delete the stored file of a hash.  Whether a document still shows it is
-/// for the caller to check first.
-pub fn delete(storage: Storage, hash: String) -> Result(Nil, MediaError) {
-  use ext <- result.try(ext_of(storage, hash))
-  storage.delete(path_of(hash, ext)) |> result.map_error(missing)
 }

@@ -8,7 +8,7 @@
 // request, watching Redis' CLIENT LIST only; then one request, which finds a new object if
 // the old one was evicted (`constructed` of /__test/memory, test-entry.ts).
 import { createConnection } from 'node:net';
-import { Client, startWorker } from './harness.mjs';
+import { Client, createWorkspace, newDocument, snapshot, startWorker } from './harness.mjs';
 
 const REDIS = process.env.KOZO_TEST_REDIS_URL;
 if (!REDIS) throw new Error('KOZO_TEST_REDIS_URL names a Redis');
@@ -39,9 +39,9 @@ async function run(name, before) {
   try {
     const c = new Client(w.base);
     await c.json('POST', '/auth/password', { password: 'pw' });
-    const ws = `/api/v1/workspaces/${(await c.json('POST', '/api/v1/workspaces', { name })).workspace.id}`;
+    const ws = await createWorkspace(c, name);
     await before(c, ws);
-    await c.json('PUT', `${ws}/doc`, { path: 'last.md', content: 'the last request\n' });
+    await c.json('PUT', `${ws}/doc`, newDocument(await snapshot(c, ws), 'last.md', 'the last request\n'));
     const constructed = (await c.json('GET', '/__test/memory')).constructed;
     const t0 = Date.now();
     const seen = [];

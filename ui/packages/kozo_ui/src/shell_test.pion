@@ -52,7 +52,8 @@ test "every overlay passes the Apple UI gate" {
         "token_issued",
         fn() {
           app.open_sheet(SheetKind::Tokens)
-          app.send(kozo_core::ApiCmd::CreateToken("Claude Code", ["read", "write", "share"]))
+          app.request_account_change(kozo_core::ApiCmd::CreateToken("Claude Code", ["read", "write", "share"]), review=true)
+          confirm_pending(app, "token")
         },
         fn() { app.sheet.set(SheetKind::NoSheet) },
       ),
@@ -85,12 +86,15 @@ test "the palette finds commands as you type and runs them" {
 }
 
 test "typing in a block edits the document, hides the chrome after a moment, and saves" {
-  let (t, app) = tester(1440.0, 900.0)
+  let r = rig()
+  let (t, app) = (r.t, r.app)
   // Into the empty document of a new one.
+  expect_create(r.server, "ws_personal", "", "")
   app.new_doc()
   t.frames(20)
   let n = app.doc.blocks.length()
   debug_assert(n == 1, "a new doc is a heading: \{n}")
+  expect_write(r.server, "ws_personal", app.open_path(), " and more", containing=true, rename="and-more")
   focus_block(t, app, 0)
   t.key(ui::key_code_end)
   t.type_text(" and more")
@@ -171,7 +175,8 @@ test "invite review remains open when the first workspace arrives" {
   t.frames(25)
   let mut sent = 0
   for item in r.queue {
-    if item.0 is kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::AcceptInvite(_), _)) {
+    if item.0 is kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::AcceptInvite("isolated-invite-for-review"), route)) &&
+    route.method == "POST" && route.path == "/api/v1/invites/accept" && route.body == "{\"secret\":\"isolated-invite-for-review\"}" {
       sent += 1
     }
   }
@@ -284,15 +289,28 @@ test "a new workspace needs only a name" {
   t.dispose()
 }
 
+fn confirm_pending(app : App, action : String) -> Unit {
+  let pending = match fixture_first(app.attention_items(app.workspace.untracked()), fn(item) {
+    item.actions.contains(kozo_core::SyncAction::Confirm)
+  }) {
+    Some(item) => item
+    None => panic("no pending confirmation for " + action)
+  }
+  app.sync_action(pending.ws, pending.id, kozo_core::SyncAction::Confirm)
+}
+
 test "members and invites: an admin makes a link that is shown once" {
   let (t, app) = tester(1440.0, 900.0)
   app.switch_workspace("ws_team")
   t.frames(10)
   app.open_sheet(SheetKind::Members)
-  t.frames(20)
+  t.frames(60)
   debug_assert(app.members.untracked().length() == 3 && app.invites.untracked().length() == 1, "members and invites")
-  app.send(kozo_core::ApiCmd::CreateInvite("ws_team", "member"))
-  t.frames(10)
+  app.request_account_change(kozo_core::ApiCmd::CreateInvite("ws_team", "member"), review=true)
+  t.frames(60)
+  debug_assert(app.invite_link.untracked() == "" && app.sheet.untracked() == SheetKind::NeedsAttention, "the link stays private before confirmation")
+  confirm_pending(app, "invitation")
+  t.frames(65)
   debug_assert(app.invite_link.untracked().starts_with("https://kozo.example/?invite=kozo_inv_"), app.invite_link.untracked())
   debug_assert(app.sheet.untracked() == SheetKind::InviteLink, "on a sheet of its own")
   lg::assert_apple_ui(t, label="kozo_invite_link", allow_large_overlay=true)
@@ -303,8 +321,14 @@ test "members and invites: an admin makes a link that is shown once" {
   t.dispose()
 }
 
-test "documents are opened, moved and trashed by their path" {
-  let (t, app) = tester(1440.0, 900.0)
+test "documents are opened, moved and trashed with the same stable identity" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "travel/keep.md", "# Keep\n")
+  let r = rig(server~)
+  let (t, app) = (r.t, r.app)
+  let original = fixture_row(server, "ws_personal", "journal/kyoto.md")
+  expect_move(server, "ws_personal", original.id, original.path, "travel/kyoto-rain.md")
+  expect_delete(server, "ws_personal", original.id, "travel/kyoto-rain.md")
   app.open_doc("journal/kyoto.md")
   t.frames(10)
   app.open_sheet(SheetKind::Move)
@@ -325,56 +349,60 @@ test "documents are opened, moved and trashed by their path" {
     debug_assert(d.path != "travel/kyoto-rain.md", "trashed")
   }
   debug_assert(app.trash.untracked().length() == 2, "in the trash")
+  debug_assert(server.body("ws_personal", "travel/kyoto-rain.md") == "", "the same document was trashed remotely")
+  lg::assert_apple_ui(t, label="kozo_sync_open_move_trash")
   t.dispose()
 }
 
-test "media sizes, public links and the trash follow the server's answers" {
-  let (t, app) = tester(1440.0, 900.0)
-  // doc.get names the media; asset.info gave their sizes (the frame takes the file's aspect).
-  debug_assert(app.media_size("assets/7a/7a3f9c.jpg") == Some((1600, 1000)), "image size")
-  debug_assert(app.media_size("assets/c1/c1d2e3.mp4") == Some((1920, 1080)), "video size")
-  debug_assert(media_url(app, "https://cdn.example/a.png") == "https://cdn.example/a.png", "absolute media as it is")
-  // share.create, then share.revoke by its token.
-  app.sharing.set(true)
-  app.send(kozo_core::ApiCmd::CreateShare(app.workspace.untracked(), "notes/paper-and-ink.md"))
+test "replica media sizes, public links and restored trash follow verified responses" {
+  let server = kozo_core::MockServer::new()
+  let image_hash = "2c5ddedf710b100b2d0fb7b08a1910a0e7aadc30d0e5e0065b3e8852abad7ebe"
+  let video_hash = "4310cf0b6d084125322322ec57e0405949d716b1873fd42721c5fa91f9dbb20f"
+  let image = "assets/2c/" + image_hash + ".jpg"
+  let video = "assets/43/" + video_hash + ".mp4"
+  server.seed("ws_personal", "notes/paper-and-ink.md", "# Media\n\n![](" + image + ")\n\n![](" + video + ")\n")
+  server.seed_asset("ws_personal", image_hash, "jpg", 56429L, "", width=1600, height=1000)
+  server.seed_asset("ws_personal", video_hash, "mp4", 30000L, "", width=1920, height=1080)
+  let r = rig(server~)
+  let (t, app) = (r.t, r.app)
+  debug_assert(app.media_size(image) == Some((1600, 1000)), "verified image size")
+  debug_assert(app.media_size(video) == Some((1920, 1080)), "verified video size")
+  debug_assert(media_url(app, "https://cdn.example/a.png") == "", "only verified replica originals render")
+  app.set_sharing(true)
+  expect_share(server, "share.create")
+  app.set_shared(true)
   t.frames(20)
-  let token = match app.share.untracked() {
-    Some(s) => {
-      debug_assert(s.page_url(app.origin).starts_with("https://kozo.example/s/"), s.url)
-      s.token
-    }
-    None => return debug_assert(false, "shared")
+  let link = match app.share.untracked() {
+    Some(link) => link
+    None => panic("receipt should make a verified link")
   }
+  debug_assert(link.page_url(app.origin).starts_with("https://kozo.example/s/"), link.page_url(app.origin))
   lg::assert_apple_ui(t, label="kozo_share_on", allow_large_overlay=true)
-  app.sharing.set(false)
-  t.frames(60)
-  app.send(kozo_core::ApiCmd::RevokeShare(app.workspace.untracked(), token))
-  t.frames(10)
+  expect_share(server, "share.revoke")
+  app.set_shared(false)
+  t.frames(20)
   debug_assert(app.share.untracked() is None, "revoked")
-  // Trashed, then restored by its trash entry's name.
-  app.send(kozo_core::ApiCmd::TrashDoc(app.workspace.untracked(), "ideas.md"))
-  t.frames(10)
-  let mut entry = ""
-  for e in app.trash.untracked() {
-    if e.original_path == "ideas.md" && e.title() == "ideas" {
-      entry = e.name
-    }
+  app.set_sharing(false)
+
+  let original = fixture_row(server, "ws_personal", "ideas.md")
+  expect_delete(server, "ws_personal", original.id, original.path)
+  app.send(kozo_core::ApiCmd::TrashDoc("ws_personal", original.path))
+  t.frames(15)
+  let id = match fixture_first(app.trash.untracked(), fn(item) { item.original_path == original.path }) {
+    Some(entry) => entry.name
+    None => panic("the document should be listed in the trash")
   }
-  debug_assert(entry != "", "in the trash")
-  app.send(kozo_core::ApiCmd::RestoreDoc(app.workspace.untracked(), entry))
-  t.frames(10)
-  let mut back = false
-  for d in app.tree.docs() {
-    back = back || d.path == "ideas.md"
-  }
-  debug_assert(back, "restored")
+  server.expect_push("ws_personal", fn(push) {
+    if push.kind != "restore" || push.target != original.id { return None }
+    Some(kozo_core::mock_committed([kozo_core::MockSyncRow::{ ..original, generation: original.generation + 1, location: server.next_revision("ws_personal") }]))
+  })
+  app.show_trash.set(true)
+  app.send(kozo_core::ApiCmd::RestoreDoc("ws_personal", id))
+  t.frames(35)
+  debug_assert(fixture_row(server, "ws_personal", original.path).body == original.body, "same Markdown restored")
   debug_assert(app.trash.untracked().length() == 1, "out of the trash")
-  // Someone else moved the open document (SSE doc.moved): it follows.
-  app.on_event(kozo_core::ApiEvent::PathMoved(app.workspace.untracked(), "notes/paper-and-ink.md", "essays/paper-and-ink.md"))
-  match app.meta.untracked() {
-    Some(m) => debug_assert(m.path == "essays/paper-and-ink.md" && m.title != "", m.path)
-    None => debug_assert(false, "still open")
-  }
+  r.move_notes_elsewhere()
+  debug_assert(app.open_path() == "essays/paper-and-ink.md", "a remote move follows the published document ID")
   lg::assert_apple_ui(t, label="kozo_after_protocol")
   t.dispose()
 }
@@ -476,27 +504,26 @@ test "a password provider: one masked field, Incorrect password., then in; OAuth
 
 ///| The open showcase document with its Share popover shown, whose public-link commands wait in `held` until the test
 ///| answers them (the server's answer, a failure, or none).
-fn share_tester() -> (ui::Tester, App, kozo_core::MockServer, Array[kozo_core::ApiCmd]) {
-  let server = kozo_core::MockServer::new(signed_in=true)
-  let held : Array[kozo_core::ApiCmd] = []
-  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    match cmd {
-      kozo_core::ApiCmd::CreateShare(_, _) | kozo_core::ApiCmd::RevokeShare(_, _) => held.push(cmd)
-      _ => {
-        for ev in server.handle(cmd) {
-          emit(ev)
-        }
-      }
-    }
+fn share_tester() -> Rig {
+  let r = rig()
+  r.app.set_sharing(true)
+  r.t.frames(30)
+  r.hold.v = true
+  r
+}
+
+let fixture_share_token : String = "fixture_public_link"
+
+fn expect_share(server : kozo_core::MockServer, kind : String, rejection~ : String = "") -> Unit {
+  let ws = "ws_personal"
+  server.expect_push(ws, fn(push) {
+    let row = fixture_row(server, ws, "notes/paper-and-ink.md")
+    if push.kind != kind || push.target != row.id || push.generation != row.generation { return None }
+    if kind == "share.revoke" && push.token != fixture_share_token { return None }
+    if rejection != "" { return Some(kozo_core::mock_rejected(rejection)) }
+    let revised = kozo_core::MockSyncRow::{ ..row, shares: server.next_revision(ws) }
+    Some(kozo_core::mock_committed([revised], token=if kind == "share.create" { fixture_share_token } else { "" }))
   })
-  let app = App::new(worker, origin="https://kozo.example")
-  app.open_first.v = "notes/paper-and-ink.md"
-  app.start()
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
-  t.frames(20)
-  app.sharing.set(true)
-  t.frames(30)
-  (t, app, server, held)
 }
 
 ///| A tap on the Public link switch as a finger makes it: down, a slip of `dx`, `dy` (still on the switch), up there.
@@ -514,111 +541,115 @@ fn share_switch_on(t : ui::Tester) -> Bool {
   t.get(view::Role::Switch, label="Public link").check == Some(view::Check::On)
 }
 
-///| The held command `i` answered by the server, as it would have been.
-fn answer_held(app : App, server : kozo_core::MockServer, held : Array[kozo_core::ApiCmd], i : Int) -> Unit {
-  for ev in server.handle(held[i]) {
-    app.on_event(ev)
-  }
+test "share: a small slip still sends one publish request, and the switch waits for the receipt" {
+  let r = share_tester()
+  debug_assert(!share_switch_on(r.t) && r.queue.length() == 0, "off to begin with")
+  expect_share(r.server, "share.create")
+  tap_share_switch(r.t)
+  require_one_push(r)
+  debug_assert(r.app.share_want.untracked() == Some(true) && !share_switch_on(r.t), "a pending link stays off")
+  debug_assert(!share_shown(r.app), "no link before the receipt")
+  r.release()
+  r.t.frames(20)
+  debug_assert(r.app.share_want.untracked() is None && r.app.share.untracked() is Some(_), "receipt settles the request")
+  debug_assert(share_switch_on(r.t) && share_shown(r.app), "on, with its links")
+  lg::assert_apple_ui(r.t, label="kozo_share_slip_on", allow_large_overlay=true)
+  r.t.dispose()
 }
 
-test "share: a tap that slips a little turns the public link on at once, and it stays on once made" {
-  let (t, app, server, held) = share_tester()
-  debug_assert(!share_switch_on(t) && held.length() == 0, "off to begin with")
-  tap_share_switch(t)
-  debug_assert(held.length() == 1 && held[0] is kozo_core::ApiCmd::CreateShare(_, "notes/paper-and-ink.md"), "share.create asked: \{held.length()}")
-  debug_assert(app.share_want.untracked() == Some(true) && share_switch_on(t), "on at once")
-  debug_assert(!share_shown(app), "no link before there is one")
-  answer_held(app, server, held, 0)
-  t.frames(30)
-  debug_assert(app.share_want.untracked() is None && app.share.untracked() is Some(_), "made")
-  debug_assert(share_switch_on(t) && share_shown(app), "on, with its links")
-  lg::assert_apple_ui(t, label="kozo_share_slip_on", allow_large_overlay=true)
-  t.dispose()
-}
-
-test "share: a press pulled down off the switch before it lifts still turns the public link on" {
-  let (t, app, server, held) = share_tester()
-  let (x, y, w, h) = t.get(view::Role::Switch, label="Public link").rect
+test "share: a press pulled down off the switch still requests the link once" {
+  let r = share_tester()
+  expect_share(r.server, "share.create")
+  let (x, y, w, h) = r.t.get(view::Role::Switch, label="Public link").rect
   let cx = x + w / 2.0
   let cy = y + h / 2.0
-  // Down on the switch, the finger drags 40 pt down, well off it, and lifts there.
-  t.press_at(cx, cy)
-  t.move_to(cx, cy + 10.0)
-  t.move_to(cx, cy + 25.0)
-  t.move_to(cx, cy + 40.0)
-  t.release(cx, cy + 40.0)
-  t.frames(60)
-  debug_assert(held.length() == 1 && held[0] is kozo_core::ApiCmd::CreateShare(_, "notes/paper-and-ink.md"), "share.create asked: \{held.length()}")
-  debug_assert(app.share_want.untracked() == Some(true) && share_switch_on(t), "on at once")
-  answer_held(app, server, held, 0)
-  t.frames(30)
-  debug_assert(app.share_want.untracked() is None && app.share.untracked() is Some(_), "made")
-  debug_assert(share_switch_on(t) && share_shown(app), "on, with its links")
-  lg::assert_apple_ui(t, label="kozo_share_pull_down_on", allow_large_overlay=true)
-  t.dispose()
+  r.t.press_at(cx, cy)
+  r.t.move_to(cx, cy + 10.0)
+  r.t.move_to(cx, cy + 25.0)
+  r.t.move_to(cx, cy + 40.0)
+  r.t.release(cx, cy + 40.0)
+  r.t.frames(40)
+  require_one_push(r)
+  debug_assert(!share_switch_on(r.t), "publication has not settled")
+  r.release()
+  r.t.frames(20)
+  debug_assert(share_switch_on(r.t) && share_shown(r.app), "verified receipt switches on")
+  lg::assert_apple_ui(r.t, label="kozo_share_pull_down_on", allow_large_overlay=true)
+  r.t.dispose()
 }
 
-test "share: a link that could not be made, or with no server, goes back off and can be asked for again" {
-  let (t, app, _, held) = share_tester()
-  tap_share_switch(t)
-  debug_assert(held.length() == 1 && share_switch_on(t), "asked, on")
-  app.on_event(kozo_core::ApiEvent::Failed(share_create_op, "HTTP 500"))
-  t.frames(60)
-  debug_assert(app.share_want.untracked() is None && !share_switch_on(t) && !share_shown(app), "back off")
-  debug_assert(app.notice.untracked() == "HTTP 500", "said why: \{app.notice.untracked()}")
-  tap_share_switch(t, dx=0.0, dy=7.0)
-  debug_assert(held.length() == 2 && share_switch_on(t), "asked again")
-  app.on_event(kozo_core::ApiEvent::Offline(held[1]))
-  t.frames(60)
-  debug_assert(app.share_want.untracked() is None && !share_switch_on(t), "no server: back off")
-  t.dispose()
+test "share: rejection leaves the link off, and offline requests await confirmation" {
+  let r = share_tester()
+  expect_share(r.server, "share.create", rejection="publication refused")
+  tap_share_switch(r.t)
+  require_one_push(r)
+  r.release()
+  r.t.frames(25)
+  debug_assert(r.app.share_want.untracked() is None && !share_switch_on(r.t) && !share_shown(r.app), "off after refusal")
+  debug_assert(r.app.notice.untracked() == "publication refused", r.app.notice.untracked())
+  r.toggle_network(false)
+  tap_share_switch(r.t, dx=0.0, dy=7.0)
+  debug_assert(r.queue.length() == 0 && !share_switch_on(r.t), "offline cannot publish")
+  debug_assert(fixture_any(r.app.sync.v.action_items("ws_personal"), fn(item) {
+    item.actions.contains(kozo_core::SyncAction::Confirm)
+  }), "the choice was kept pending confirmation")
+  lg::assert_apple_ui(r.t, label="kozo_sync_share_awaiting_confirmation", allow_large_overlay=true)
+  r.t.dispose()
 }
 
 test "share: with no document open a tap asks nothing and the switch stays off" {
-  let (t, app, _, held) = share_tester()
-  app.meta.set(None)
-  t.frames(10)
-  tap_share_switch(t)
-  debug_assert(held.length() == 0 && app.share_want.untracked() is None && !share_switch_on(t), "nothing asked, off")
-  t.dispose()
+  let r = share_tester()
+  r.app.close_pane_doc(r.app.left)
+  r.app.set_sharing(true)
+  r.t.frames(10)
+  tap_share_switch(r.t)
+  debug_assert(r.queue.length() == 0 && r.app.share_want.untracked() is None && !share_switch_on(r.t), "nothing asked, off")
+  lg::assert_apple_ui(r.t, label="kozo_sync_share_no_target", allow_large_overlay=true)
+  r.t.dispose()
 }
 
-test "share: turning it off shows off at once, goes back on if refused, and stays off once taken away" {
-  let (t, app, server, held) = share_tester()
-  tap_share_switch(t)
-  answer_held(app, server, held, 0)
-  t.frames(30)
-  debug_assert(share_switch_on(t) && share_shown(app), "on")
-  tap_share_switch(t)
-  debug_assert(held.length() == 2 && held[1] is kozo_core::ApiCmd::RevokeShare(_, _), "share.revoke asked")
-  debug_assert(app.share_want.untracked() == Some(false) && !share_switch_on(t) && !share_shown(app), "off at once, its links gone")
-  app.on_event(kozo_core::ApiEvent::Failed(share_revoke_op, "HTTP 500"))
-  t.frames(60)
-  debug_assert(app.share_want.untracked() is None && share_switch_on(t) && share_shown(app), "back on")
-  tap_share_switch(t)
-  debug_assert(held.length() == 3 && !share_switch_on(t), "asked again")
-  answer_held(app, server, held, 2)
-  t.frames(30)
-  debug_assert(app.share_want.untracked() is None && app.share.untracked() is None && !share_switch_on(t), "taken away")
-  t.dispose()
+test "share: the link stays visible on failed revocation and turns off after a successful receipt" {
+  let r = share_tester()
+  expect_share(r.server, "share.create")
+  tap_share_switch(r.t)
+  r.release()
+  r.t.frames(20)
+  debug_assert(share_switch_on(r.t) && share_shown(r.app), "on")
+  expect_share(r.server, "share.revoke", rejection="revocation refused")
+  tap_share_switch(r.t)
+  require_one_push(r)
+  debug_assert(r.app.share_want.untracked() == Some(false), "revocation pending")
+  r.release()
+  r.t.frames(20)
+  debug_assert(r.app.share_want.untracked() is None && share_switch_on(r.t) && share_shown(r.app), "links still visible")
+  expect_share(r.server, "share.revoke")
+  tap_share_switch(r.t)
+  require_one_push(r)
+  r.release()
+  r.t.frames(20)
+  debug_assert(r.app.share_want.untracked() is None && r.app.share.untracked() is None && !share_switch_on(r.t), "verified withdrawal")
+  lg::assert_apple_ui(r.t, label="kozo_sync_share_revoked", allow_large_overlay=true)
+  r.t.dispose()
 }
 
-test "share: taps while the answer is on its way ask nothing more" {
-  let (t, app, server, held) = share_tester()
-  tap_share_switch(t)
-  tap_share_switch(t)
-  tap_share_switch(t, dx=0.0, dy=0.0)
-  debug_assert(held.length() == 1 && app.share_want.untracked() == Some(true) && share_switch_on(t), "one asked, still on")
-  answer_held(app, server, held, 0)
-  t.frames(30)
-  debug_assert(share_switch_on(t) && app.share.untracked() is Some(_), "made")
-  // Opening another document forgets one on its way.
-  tap_share_switch(t)
-  debug_assert(app.share_want.untracked() == Some(false), "on its way")
-  app.open_doc("journal/kyoto.md")
-  t.frames(10)
-  debug_assert(app.share_want.untracked() is None, "forgotten with its document")
-  t.dispose()
+test "share: repeated taps while a request is in flight do not publish another link" {
+  let r = share_tester()
+  expect_share(r.server, "share.create")
+  tap_share_switch(r.t)
+  tap_share_switch(r.t)
+  tap_share_switch(r.t, dx=0.0, dy=0.0)
+  require_one_push(r)
+  debug_assert(r.app.share_want.untracked() == Some(true) && !share_switch_on(r.t), "one requested link")
+  r.release()
+  r.t.frames(25)
+  debug_assert(share_switch_on(r.t) && r.app.share.untracked() is Some(_), "one verified link")
+  tap_share_switch(r.t)
+  debug_assert(r.app.share_want.untracked() == Some(false), "withdrawing")
+  r.app.open_doc("journal/kyoto.md")
+  r.t.frames(15)
+  debug_assert(r.app.share_want.untracked() is None, "the next document has its own switch")
+  lg::assert_apple_ui(r.t, label="kozo_sync_share_repeated_taps", allow_large_overlay=true)
+  r.t.dispose()
 }
 
 // --- the chrome writing hid, brought back by a finger ------------------------------
@@ -862,15 +893,17 @@ test "sidebar: desktop docked sidebar is solid paper (zero extra glass), non-mod
 }
 
 test "move & rename: sidebar doc actions move a non-open doc via visual folder picker, create inline folder, and quick-rename stem" {
-  let (t, app) = tester(1440.0, 900.0)
+  let r = rig()
+  let (t, app) = (r.t, r.app)
+  let original = fixture_row(r.server, "ws_personal", "ideas.md")
   app.drawer.set(true)
   t.frames(40)
 
   // Hover and open actions for non-open root doc `ideas.md` from the sidebar `…` button.
-  let ideas_row = t.get(view::Role::Button, label="ideas")
+  let ideas_row = t.get(view::Role::Button, label="Ideas")
   t.move_to(ideas_row.rect.0 + ideas_row.rect.2 / 2.0, ideas_row.rect.1 + ideas_row.rect.3 / 2.0)
   t.frames(4)
-  t.click(view::Role::Button, label="Actions for ideas")
+  t.click(view::Role::Button, label="Actions for Ideas")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::DocActions, "DocActions opened")
   lg::assert_apple_ui(t, label="kozo_doc_actions_sheet", allow_large_overlay=true)
@@ -888,6 +921,7 @@ test "move & rename: sidebar doc actions move a non-open doc via visual folder p
   t.frames(10)
   debug_assert(app.move_destination() == "notes/ideas.md", "composed path: \{app.move_destination()}")
   debug_assert(app.can_submit_move(), "Move enabled after picking folder")
+  expect_move(r.server, "ws_personal", original.id, "ideas.md", "notes/ideas.md")
   t.click(view::Role::Button, label="Move")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Move closed")
@@ -902,6 +936,7 @@ test "move & rename: sidebar doc actions move a non-open doc via visual folder p
   app.move_name_field.set("bright-ideas")
   t.frames(6)
   debug_assert(app.move_destination() == "notes/bright-ideas.md", "rename keeps folder: \{app.move_destination()}")
+  expect_move(r.server, "ws_personal", original.id, "notes/ideas.md", "notes/bright-ideas.md")
   t.click(view::Role::Button, label="Rename")
   t.frames(30)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "RenameDoc closed")
@@ -933,7 +968,7 @@ test "sidebar keyboard & split consistency: tabbing to a tree row reveals action
     t.tab()
     t.frames(2)
     match t.focused() {
-      Some(n) if n.label == "ideas" => {
+      Some(n) if n.label == "Ideas" => {
         focused_ideas = true
         break
       }
@@ -942,15 +977,15 @@ test "sidebar keyboard & split consistency: tabbing to a tree row reveals action
   }
   debug_assert(focused_ideas, "keyboard Tab reached `ideas` sidebar row")
   // Keyboard focus on the doc row reveals its trailing actions without pointer hover.
-  debug_assert(t.query(view::Role::Button, label="Actions for ideas") is Some(_), "keyboard focus reveals doc actions button")
+  debug_assert(t.query(view::Role::Button, label="Actions for Ideas") is Some(_), "keyboard focus reveals doc actions button")
   // At 1000 pt with 252 pt docked sidebar, canvas_width = 748 < 900 -> Open in split must NOT appear on doc rows.
   debug_assert(t.query(view::Role::Button, has="in split") is None, "Open in split hidden when canvas_width < split_min_w")
-  // Tab once more moves focus directly into the revealed `Actions for ideas` button (`acts.focus_within()` keeps it mounted).
+  // Tab once more moves focus directly into the revealed `Actions for Ideas` button (`acts.focus_within()` keeps it mounted).
   t.tab()
   t.frames(2)
   match t.focused() {
-    Some(n) => debug_assert(n.label == "Actions for ideas", "Tab entered revealed action button: \{n.label}")
-    None => debug_assert(false, "expected focus on Actions for ideas button")
+    Some(n) => debug_assert(n.label == "Actions for Ideas", "Tab entered revealed action button: \{n.label}")
+    None => debug_assert(false, "expected focus on Actions for Ideas button")
   }
   t.dispose()
 }

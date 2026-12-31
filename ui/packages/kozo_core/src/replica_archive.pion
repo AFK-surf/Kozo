@@ -44,7 +44,8 @@ struct WorkspaceRead {
 }
 
 fn Sync::is_archive_live(self : Sync, entry : Entry) -> Bool {
-  !entry.conflict && !self.trashed_on_device(entry)
+  !entry.conflict && !self.trashed_on_device(entry) &&
+  (!entry.object_id.starts_with(legacy_copy_prefix) || self.legacy_visible(entry))
 }
 
 fn archive_backup_format(selection : ArchiveScope) -> Bool {
@@ -69,7 +70,9 @@ fn Sync::archive_entry_in_scope(self : Sync, entry : Entry, kind : ArchiveRead) 
     entry.object_id == id && entry.generation == generation && entry.entry_kind == "doc" && entry.conflict
     ArchiveRead::Zip(_, ArchiveScope::Library) => self.is_archive_live(entry) && (entry.entry_kind == "doc" || entry.entry_kind == "folder")
     ArchiveRead::Zip(_, ArchiveScope::PrivateDrafts) => is_private_archive_draft(entry)
-    ArchiveRead::Zip(_, ArchiveScope::Backup) => entry.entry_kind == "doc" || entry.entry_kind == "folder" || entry.entry_kind == "workspace_control" ||
+    ArchiveRead::Zip(_, ArchiveScope::Backup) =>
+    (entry.entry_kind == "doc" && (!entry.object_id.starts_with(legacy_copy_prefix) || entry.conflict || self.legacy_visible(entry))) ||
+    entry.entry_kind == "folder" || entry.entry_kind == "workspace_control" ||
     entry.entry_kind == "asset" && entry.asset_meta is Some(a) && !(a.state is ReplicaAssetState::Removed)
   }
 }
@@ -127,7 +130,7 @@ fn Sync::check_archive_export(self : Sync, ws : String, selection : ArchiveScope
 }
 
 pub fn Sync::has_private_archive(self : Sync, ws : String) -> Bool {
-  if self.unlocked == "" || !self.is_sync(ws) { return false }
+  if self.unlocked == "" || !self.replicas.contains(ws) { return false }
   if self.replicas.get(ws) is Some(replica) && replica.imports.keys().length() > 0 { return true }
   for key in self.docs.keys() {
     if self.docs.get(key) is Some(entry) && entry.ws == ws && is_private_archive_draft(entry) { return true }
@@ -603,10 +606,19 @@ fn Sync::export_entry(self : Sync, read : WorkspaceRead, manifest : String, sele
       entries.push("{\"path\":\{q(path)},\"kind\":\"folder\"}")
     }
   }
+  if recovery {
+    for i in 0..<entry.sent.length() {
+      entries.push(archive_text("kozo-recovery/attempt-\{i + 1}.md", entry.sent[i]))
+    }
+  }
   let references = if entry.entry_kind == "workspace_control" { [] } else { archive_references(entry.local_body) }
   if backup && entry.entry_kind != "workspace_control" {
     references.extend(archive_references(entry.base_body))
     for intent in entry.pending { references.extend(archive_references(intent.text)) }
+  }
+  if recovery {
+    references.extend(archive_references(entry.base_body))
+    for text in entry.sent { references.extend(archive_references(text)) }
   }
   if recovery || (backup && entry.entry_kind != "workspace_control") {
     for asset in entry.media { references.push(asset.src()) }

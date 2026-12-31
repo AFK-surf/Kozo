@@ -62,9 +62,8 @@ fn build_version() -> String
 /// The optional Redis (`KOZO_REDIS_URL`) through the host's TCP driver: the
 /// index, and the relay of live events between the continents' objects.  No
 /// periodic reconciliation: its timer would keep the object from being
-/// evicted.  The index follows Kozo's own writes, and a workspace whose
-/// updates were lost is rebuilt at its next use; files changed in the bucket
-/// behind Kozo's back need `index.rebuild`.
+/// evicted. The index follows the published workspace history and can
+/// rebuild from it when the workspace is next used.
 fn start_redis(cfg: Config) -> Result(Option(services.Redis), String) {
   case cfg.redis_url {
     None -> Ok(None)

@@ -10,6 +10,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import kozo/events/event.{type Event}
+import kozo/store/id
 
 /// An event with its SSE id, its sequence number in this hub.
 pub type Delivery {
@@ -43,9 +44,6 @@ type State {
     subscribers: List(Subscriber),
   )
 }
-
-@external(erlang, "kozo_doc_ffi", "now_ms")
-fn system_now_ms() -> Int
 
 /// Start a hub, linked to the caller.
 pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
@@ -101,7 +99,7 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         Some(_) ->
           send(Delivery(
             int.to_string(state.last),
-            event.WorkspaceChanged("resync", "", system_now_ms()),
+            event.WorkspaceChanged("resync", "", id.now_ms()),
           ))
       }
       let subscriber = Subscriber(pid:, send:, monitor: process.monitor(pid))

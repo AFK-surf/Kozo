@@ -17,7 +17,9 @@ import kozo/media_fixtures
 import kozo/mem_storage
 import kozo/storage/local_fs
 import kozo/storage/port
+import kozo/store/control
 import kozo/store/model as account
+import kozo/store/workspace_record
 import kozo/support
 import kozo/sync/digest
 import kozo/sync/engine
@@ -131,8 +133,7 @@ pub fn two_handles_move_reuse_path_and_recover_lost_reply_test() {
       state.current(first, workspace_id, actor, account.Member)
     state.check_audience(view, audience.members_rev, audience.target)
   }
-  let assert Ok(_) =
-    stage.start(scope, upload, plan, media.max_bytes, authorize)
+  let assert Ok(_) = stage.start(scope, upload, plan, plan.size, authorize)
   let assert Ok(_) =
     stage.put_part(
       scope,
@@ -835,7 +836,7 @@ pub fn stale_asset_remove_cannot_delete_republished_hash_test() {
         bit_array.byte_size(png),
         stage.Audience(audience.members_rev, None),
       ),
-      media.max_bytes,
+      bit_array.byte_size(png),
       authorize,
     )
   let assert Ok(_) =
@@ -1412,4 +1413,207 @@ pub fn document_audience_allows_only_proven_shrink_even_after_a_share_is_revoked
       decode.success,
     )
   assert json.parse(json.to_string(page), boundary) == Ok([exposed.share_rev])
+}
+
+fn fence_legacy(root: port.Storage) -> workspace_record.Origin {
+  let actor = owner()
+  let workspace =
+    account.Workspace(
+      workspace_id,
+      "Legacy workspace",
+      actor.user_id,
+      1,
+      [account.Membership(actor.user_id, account.Owner, 1)],
+      [],
+    )
+  let assert Ok(Nil) = root.mkdir_p(".kozo/workspaces")
+  let assert Ok(Nil) =
+    root.write_atomic(
+      account.workspace_path(workspace.id),
+      workspace
+        |> account.workspace_to_json
+        |> json.to_string
+        |> bit_array.from_string,
+    )
+  let assert Ok(workspace_record.Migrating(origin)) =
+    workspace_record.fence(control.new(root), workspace)
+  origin
+}
+
+pub fn append_candidate_resumes_and_refuses_to_mix_sources_test() {
+  let directory = support.tmp_dir()
+  let assert Ok(first) = local_fs.open(directory)
+  let assert Ok(second) = local_fs.open(directory)
+  let first = port.Storage(..first, publication: port.AppendOnly)
+  let second = port.Storage(..second, publication: port.AppendOnly)
+  let origin = fence_legacy(first)
+  let lost_reply =
+    port.Storage(..first, publish: fn(path, condition, bytes) {
+      let outcome = first.publish(path, condition, bytes)
+      case outcome, string.ends_with(path, "/migration/slots/2") {
+        Ok(_), True -> Error(port.OutcomeUnknown("checkpoint reply dropped"))
+        _, _ -> outcome
+      }
+    })
+  let source = stage.digest(<<"original manifest">>)
+  let altered = stage.digest(<<"modified manifest">>)
+  let assert Ok(candidate) =
+    engine.prepare_migration(lost_reply, origin, source)
+  let assert Ok(competing) = engine.prepare_migration(second, origin, source)
+  let assert Ok(candidate) =
+    engine.import_items(candidate, [
+      model.ImportFolder("legacy-folder", "", "Notes"),
+    ])
+  let assert Ok(_) = engine.checkpoint_migration(candidate)
+  let assert Ok(competing) =
+    engine.import_items(competing, [
+      model.ImportFolder("different-folder", "", "Different"),
+    ])
+  assert engine.checkpoint_migration(competing)
+    == Error(problem.Conflict("migration_checkpoint_advanced"))
+  assert engine.prepare_migration(second, origin, altered)
+    == Error(problem.Conflict("migration_source_changed"))
+  assert state.probe(second, workspace_id) == Ok(None)
+  let assert Ok(resumed) = engine.prepare_migration(second, origin, source)
+  assert engine.migration_offset(resumed) == 1
+  let original = <<
+    "旧笔记
+":utf8,
+  >>
+  let folder = model.ImportFolder("nested-folder", "legacy-folder", "Nested")
+  let doc =
+    model.ImportDocument(
+      "legacy-doc",
+      "nested-folder",
+      "Example.md",
+      original,
+      9,
+    )
+  let duplicate =
+    model.ImportDocument(
+      "other-doc",
+      "nested-folder",
+      "Example.md",
+      original,
+      9,
+    )
+  let assert Error(problem.Conflict("name already used")) =
+    engine.import_items(resumed, [folder, doc, duplicate])
+  let assert Ok(resumed) = engine.import_items(resumed, [folder, doc])
+  let assert Ok(candidate) = engine.finish_migration(resumed)
+  let candidate = engine.prepared_view(candidate)
+  assert state.body(candidate, "legacy-doc") == Ok(original)
+  assert state.probe(first, workspace_id) == Ok(None)
+  let location = candidate.location
+  let assert Error(problem.Conflict(_)) =
+    engine.activate_migration(second, origin, location)
+  let assert Ok(_) =
+    workspace_record.verify_candidate(control.new(first), origin, location)
+  let assert Ok(active) = engine.activate_migration(second, origin, location)
+  assert state.body(active, "legacy-doc") == Ok(original)
+  assert state.path_of(active, "legacy-doc") == Ok("Notes/Nested/Example.md")
+  let assert Ok(replayed) = engine.activate_migration(first, origin, location)
+  assert state.cursor(replayed) == state.cursor(active)
+}
+
+pub fn migrated_broken_ref_stays_private_when_original_is_added_test() {
+  let #(_, storage) = mem_storage.new()
+  let origin = fence_legacy(storage)
+  let actor = owner()
+  let png = media_fixtures.decode(media_fixtures.png_37x21)
+  let hash = stage.digest(png)
+  let link = "![old reference](" <> media.path_of(hash, "png") <> ")"
+  let original = <<link:utf8>>
+  let assert Ok(candidate) =
+    engine.prepare_migration(storage, origin, stage.digest(original))
+  let assert Ok(candidate) =
+    engine.import_items(candidate, [
+      model.ImportDocument("legacy-doc", "", "Example.md", original, 8),
+    ])
+  let assert Ok(candidate) = engine.finish_migration(candidate)
+  let location = engine.prepared_view(candidate).location
+  let assert Ok(_) =
+    workspace_record.verify_candidate(control.new(storage), origin, location)
+  let assert Ok(initial) = engine.activate_migration(storage, origin, location)
+  assert state.body(initial, "legacy-doc") == Ok(original)
+  let assert Ok(doc) = state.object(initial, "legacy-doc")
+  assert state.document_missing_asset(initial, doc.id, hash, "png") == Ok(True)
+  let audience = model.Audience(state.members_rev(initial), doc.share_rev)
+  let invalid =
+    op(
+      "create_missing",
+      model.CreateDocument(
+        "new-doc",
+        model.Target("", 0),
+        "New.md",
+        model.Inline(original),
+        audience,
+      ),
+    )
+  let assert Error(problem.PreconditionRequired("missing_objects")) =
+    engine.push(
+      storage,
+      workspace_id,
+      actor,
+      batch(model.Idempotent("create_missing"), initial, [invalid]),
+    )
+  let upload = "aabbccddeeff00112233445566778899"
+  let assert Ok(scope) = stage.make(storage, workspace_id, actor.user_id)
+  let authorize = fn(audience: stage.Audience) {
+    let assert Ok(view) =
+      state.current(storage, workspace_id, actor, account.Member)
+    state.check_audience(view, audience.members_rev, audience.target)
+  }
+  let assert Ok(_) =
+    stage.start(
+      scope,
+      upload,
+      stage.Plan(
+        stage.Asset,
+        hash,
+        bit_array.byte_size(png),
+        stage.Audience(audience.members_rev, None),
+      ),
+      bit_array.byte_size(png),
+      authorize,
+    )
+  let assert Ok(_) =
+    stage.put_part(
+      scope,
+      upload,
+      0,
+      fn(_) { Ok(transport.Chunk(png, transport.no_body())) },
+      authorize,
+    )
+  let assert Ok(_) = stage.seal(scope, upload, authorize)
+  let target = model.Target(doc.id, doc.generation)
+  let changed = link <> "
+Some more text"
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(
+      storage,
+      workspace_id,
+      actor,
+      batch(model.Idempotent("broken_ref_edit"), initial, [
+        op(
+          "publish_original",
+          model.PublishAsset(upload, hash, "png", None, audience),
+        ),
+        op(
+          "edit_legacy",
+          model.Write(
+            target,
+            doc.content_rev,
+            model.Inline(<<changed:utf8>>),
+            audience,
+          ),
+        ),
+      ]),
+    )
+  let assert Ok(latest) = state.require_view(storage, workspace_id)
+  let assert Ok(_) = state.asset(latest, hash, "png")
+  assert state.body(latest, doc.id) == Ok(<<changed:utf8>>)
+  assert state.document_missing_asset(latest, doc.id, hash, "png") == Ok(True)
+  assert state.document_references_asset(latest, doc.id, hash, "png")
+    == Ok(False)
 }

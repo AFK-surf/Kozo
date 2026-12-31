@@ -2,6 +2,7 @@
 //// says "not there": nothing is written over, no credential is called bad, and
 //// nothing disappears from a list.  The simulation (`server/sim`) found these.
 
+import gleam/bit_array
 import gleam/bool
 import gleam/erlang/process
 import gleam/http.{Delete, Get, Post}
@@ -11,27 +12,28 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
-import kozo/auth/context
 import kozo/auth/httpc_fetch
+import kozo/auth/problem
 import kozo/auth/session
 import kozo/auth/signing
 import kozo/auth/tokens
-import kozo/doc/service
 import kozo/http/router
 import kozo/index/index
 import kozo/index/reconcile
 import kozo/index/redis
+import kozo/index/sync_index
 import kozo/media/asset
 import kozo/mem_storage.{type Tree}
 import kozo/redis_mock
-import kozo/share/share
-import kozo/share/store as share_store
 import kozo/sim as simulate
 import kozo/storage/port.{type Storage, IoError}
 import kozo/store/control
-import kozo/store/id
-import kozo/store/model
+import kozo/store/model as account
 import kozo/support
+import kozo/sync/content
+import kozo/sync/engine
+import kozo/sync/model
+import kozo/sync/state
 import kozo/workspace/workspace
 
 /// A storage on which reads and writes of the paths `bad` names fail while
@@ -87,150 +89,151 @@ fn trouble(tree: Tree, on: Bool) -> Nil {
   }
 }
 
-fn docs(bad: fn(String) -> Bool) -> #(Tree, service.Workspace) {
-  let #(tree, storage) = breakable(bad)
+const ws_id = "ws_TEST"
+
+const original = <<"# Original\n">>
+
+fn owner() -> model.Actor {
+  model.Actor("usr_TEST", account.all_scopes, fn() { Ok(Nil) })
+}
+
+fn seed(storage: Storage, body: BitArray) -> state.View {
+  let actor = owner()
   let ws =
-    service.workspace(
-      "trouble-" <> support.unique(),
+    account.Workspace(
+      ws_id,
+      "Research",
+      actor.user_id,
+      1,
+      [account.Membership(actor.user_id, account.Owner, 1)],
+      [],
+    )
+  let assert Ok(initial) = engine.initialize(storage, ws)
+  let audience = model.Audience(state.members_rev(initial), 0)
+  let folder =
+    model.CreateFolder("notes", model.Target("", 0), "Notes", audience)
+  let file =
+    model.CreateDocument(
+      "plan",
+      model.Target("notes", 1),
+      "Plan.md",
+      model.Inline(body),
+      audience,
+    )
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(
       storage,
-      fn(_) { Nil },
-      fn(_) { Ok(Nil) },
+      ws_id,
+      actor,
+      batch(initial, "seed", [
+        model.Operation("folder", [], folder),
+        model.Operation("doc", [], file),
+      ]),
     )
-  // Everything is deleted at one moment: names in the trash meet.
-  #(tree, service.Workspace(..ws, now_ms: fn() { 1_796_627_045_123 }))
+  current(storage)
 }
 
-pub fn a_name_is_free_only_when_the_storage_says_so_test() {
-  // Only `stat` fails: a write that dared to go on would land.
-  let #(tree, storage) = mem_storage.new()
-  let ws =
-    service.workspace(
-      "trouble-" <> support.unique(),
-      storage,
-      fn(_) { Nil },
-      fn(_) { Ok(Nil) },
-    )
-  let ws = service.Workspace(..ws, now_ms: fn() { 1_796_627_045_123 })
-  let create = fn(ws, title, body) {
-    service.create(
-      ws,
-      folder: "",
-      title:,
-      body:,
-      font: None,
-      tags: [],
-      actor: "u",
-    )
-  }
-  let read = fn(path) { storage.read_all(path) }
-  let assert Ok(_) = create(ws, "Plan", "first\n")
-  let assert Ok(_) = create(ws, "Other", "other\n")
-  let assert Ok(gone) = service.delete(ws, "plan.md", "u")
-  let assert Ok(_) = create(ws, "Plan", "second\n")
-  let blind =
-    service.Workspace(
-      ..ws,
-      storage: port.Storage(..storage, stat: fn(p) {
-        case string.ends_with(p, ".md") {
-          True -> Error(IoError("no answer"))
-          False -> storage.stat(p)
-        }
-      }),
-    )
-  let assert Error(service.Storage(_)) = create(blind, "Plan", "third\n")
-  let assert Error(service.Storage(_)) =
-    service.add_file(
-      blind,
-      folder: "",
-      name: "Plan",
-      content: "x\n",
-      actor: "u",
-    )
-  let assert Error(service.Storage(_)) =
-    service.move(blind, from: "other.md", to: "Plan", actor: "u")
-  let assert Error(service.Storage(_)) =
-    service.trash_restore(blind, gone.name, "u")
-  let assert Error(service.Storage(_)) = service.delete(blind, "plan.md", "u")
-  assert read("plan.md") == Ok(<<"second\n":utf8>>)
-  assert read("other.md") == Ok(<<"other\n":utf8>>)
-  assert read(".trash/" <> gone.name <> ".md") == Ok(<<"first\n":utf8>>)
-  assert list.length(mem_storage_files(tree)) == 4
+fn current(storage: Storage) -> state.View {
+  let assert Ok(Some(view)) = state.probe(storage, ws_id)
+  view
 }
 
-/// The root's documents and what is in the trash.
-fn mem_storage_files(tree: Tree) -> List(String) {
-  let s = mem_storage.storage(tree)
-  let assert Ok(top) = s.list("")
-  let assert Ok(trash) = s.list(".trash")
-  list.append(top, trash)
-  |> list.filter(fn(e) { !e.is_dir })
-  |> list.map(fn(e) { e.path })
+fn batch(
+  view: state.View,
+  key: String,
+  commands: List(model.Operation),
+) -> model.Batch {
+  model.Batch(
+    model.Idempotent(key),
+    engine.digest(commands),
+    state.cursor(view),
+    0,
+    commands,
+  )
 }
 
-pub fn a_trashed_document_goes_back_to_its_folder_or_stays_test() {
-  let #(tree, ws) = docs(string.ends_with(_, ".path"))
-  mem_storage.plant(tree, "notes/plan.md", "text\n")
-  let assert Ok(gone) = service.delete(ws, "notes/plan.md", "u")
+fn one(view: state.View, key: String, command: model.Command) -> model.Batch {
+  batch(view, key, [model.Operation(key, [], command)])
+}
+
+pub fn a_failed_head_read_never_changes_paths_or_trash_test() {
+  let #(tree, storage) = breakable(string.ends_with(_, "/head"))
+  let before = seed(storage, original)
+  let actor = owner()
+  let assert Ok(doc) = state.object(before, "plan")
+  let assert Ok(folder) = state.object(before, "notes")
+  let audience = model.Audience(state.members_rev(before), doc.share_rev)
+  let target = model.Target(doc.id, doc.generation)
+  let destination = model.Target("", 0)
+  let move =
+    model.Move(target, doc.location_rev, destination, "Moved.md", audience)
+  let remove =
+    model.Delete(target, doc.location_rev, doc.content_rev, doc.tree_rev, False)
+  let delete_folder =
+    model.Delete(
+      model.Target(folder.id, folder.generation),
+      folder.location_rev,
+      folder.content_rev,
+      folder.tree_rev,
+      True,
+    )
+  let duplicate =
+    model.CreateDocument(
+      "duplicate",
+      model.Target(folder.id, folder.generation),
+      doc.name,
+      model.Inline(<<"replacement">>),
+      audience,
+    )
+
   trouble(tree, True)
-  let assert Error(service.Storage(_)) =
-    service.trash_restore(ws, gone.name, "u")
-  // The list does not need to know where it was.
-  let assert Ok([listed]) = service.trash_list(ws)
-  assert listed.name == gone.name && listed.original_path == None
+  list.each(
+    [
+      #("create", duplicate),
+      #("move", move),
+      #("delete", remove),
+      #("folder", delete_folder),
+    ],
+    fn(change) {
+      let assert Error(problem.Unavailable(_)) =
+        engine.push(storage, ws_id, actor, one(before, change.0, change.1))
+      Nil
+    },
+  )
   trouble(tree, False)
-  let assert Ok(back) = service.trash_restore(ws, gone.name, "u")
-  assert back.path == "notes/plan.md"
-}
+  let fresh = current(storage)
+  assert state.cursor(fresh) == state.cursor(before)
+  assert state.body(fresh, doc.id) == Ok(original)
+  let assert Ok(live) = state.at_path(fresh, "Notes/Plan.md")
+  assert live.id == doc.id
+  let assert Ok(empty) = state.trash(fresh, None, 10)
+  assert empty.items == []
 
-pub fn nothing_is_in_the_trash_without_where_it_was_test() {
-  let #(tree, ws) = docs(string.ends_with(_, ".path"))
-  mem_storage.plant(tree, "notes/plan.md", "text\n")
-  trouble(tree, True)
-  let assert Error(service.Storage(_)) =
-    service.delete(ws, "notes/plan.md", "u")
-  trouble(tree, False)
-  assert service.trash_list(ws) == Ok([])
-  let assert Ok(_) = service.delete(ws, "notes/plan.md", "u")
-  let assert Ok([listed]) = service.trash_list(ws)
-  assert listed.original_path == Some("notes/plan.md")
-}
-
-pub fn a_folder_is_not_gone_because_the_storage_is_test() {
-  let #(tree, ws) = docs(string.starts_with(_, "notes"))
-  mem_storage.plant(tree, "notes/plan.md", "text\n")
-  trouble(tree, True)
-  let assert Error(service.Storage(_)) =
-    service.move_folder(ws, from: "notes", to: "plans", actor: "u")
-  let assert Error(service.Storage(_)) =
-    service.delete_folder(ws, at: "notes", recursive: True, actor: "u")
-  trouble(tree, False)
-  let assert Ok(_) =
-    service.move_folder(ws, from: "notes", to: "plans", actor: "u")
-}
-
-pub fn a_document_moves_only_with_its_shares_test() {
-  let #(tree, storage) = mem_storage.new()
-  let ws =
-    service.workspace(
-      "trouble-" <> support.unique(),
-      storage,
-      fn(_) { Nil },
-      fn(_) { Error("no answer") },
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(storage, ws_id, actor, one(fresh, "trash", remove))
+  let trashed = current(storage)
+  let assert Ok(deleted) = state.object(trashed, doc.id)
+  let restore =
+    one(
+      trashed,
+      "restore",
+      model.Restore(
+        model.Target(deleted.id, deleted.generation),
+        model.Target(folder.id, folder.generation),
+        doc.name,
+        model.Audience(state.members_rev(trashed), deleted.share_rev),
+      ),
     )
-  mem_storage.plant(tree, "a.md", "# A\n")
-  let assert Ok(doc) = service.get(ws, "a.md")
-  let assert Error(service.Storage(_)) =
-    service.move(ws, from: "a.md", to: "b", actor: "u")
-  let assert Error(service.Storage(_)) =
-    service.write_with(
-      ws,
-      path: "a.md",
-      content: "# C\n",
-      base_rev: Some(doc.rev),
-      auto_rename: True,
-      actor: "u",
-    )
-  assert storage.read_all("a.md") == Ok(<<"# A\n":utf8>>)
+  trouble(tree, True)
+  let assert Error(problem.Unavailable(_)) =
+    engine.push(storage, ws_id, actor, restore)
+  trouble(tree, False)
+  let assert Ok(page) = state.trash(current(storage), None, 10)
+  assert page.items == [deleted]
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(storage, ws_id, actor, restore)
+  let assert Ok(restored) = state.at_path(current(storage), "Notes/Plan.md")
+  assert restored.id == doc.id
 }
 
 pub fn valid_credentials_are_never_refused_test() {
@@ -245,7 +248,13 @@ pub fn valid_credentials_are_never_refused_test() {
   let lin = support.sign_in(services, 1, "lin")
   let ctx = support.ctx(services, lin)
   let assert Ok(token) =
-    tokens.create(ctx, "t", [model.ScopeRead, model.ScopeAdmin], None)
+    tokens.create_once(
+      ctx,
+      "t",
+      [account.ScopeRead, account.ScopeAdmin],
+      None,
+      "trouble-pat",
+    )
   let ask = fn(method, path, name, value) {
     simulate.request(method, path)
     |> request.set_header(name, value)
@@ -265,10 +274,11 @@ pub fn valid_credentials_are_never_refused_test() {
   trouble(tree, False)
   assert ask(Get, me, "authorization", bearer).status == 200
   assert ask(Get, me, "cookie", access).status == 200
+  let assert Ok([_]) = workspace.list_mine(ctx)
   assert ask(Post, "/auth/logout", "cookie", refresh).status == 200
   assert ask(Post, "/auth/refresh", "cookie", refresh).status == 401
   assert ask(Get, me, "cookie", access).status == 401
-  let assert Ok([_]) = workspace.list_mine(ctx)
+  let assert Error(problem.Unauthenticated(_)) = workspace.list_mine(ctx)
   let signed_in = support.sign_in(services, 1, "lin")
   let new_access = session.access_cookie <> "=" <> signed_in.access
   assert ask(Delete, "/api/v1/tokens/" <> token.token.id, "cookie", new_access).status
@@ -276,128 +286,80 @@ pub fn valid_credentials_are_never_refused_test() {
   assert ask(Get, me, "authorization", bearer).status == 401
 }
 
-fn is_unavailable(result: Result(a, e)) -> Bool {
+fn is_unavailable(result: Result(a, problem.Problem)) -> Bool {
   case result {
-    Ok(_) -> False
-    Error(e) -> string.starts_with(string.inspect(e), "Unavailable(")
+    Error(problem.Unavailable(_)) -> True
+    _ -> False
   }
 }
 
-pub fn shares_outlive_a_storage_in_trouble_test() {
-  let #(tree, storage) = breakable(string.contains(_, "shares/"))
-  let shares = share_store.shares(control.new(storage))
-  let #(files, ws) = docs(fn(_) { False })
-  mem_storage.plant(files, "plan.md", "# Plan\n")
-  let open = fn(token) {
-    share.respond(
-      shares,
-      fn(_) { Ok(ws) },
-      share.Site(origin: "https://kozo.example", fonts_href: ""),
-      share.Markdown(token),
-      range: None,
-      if_none_match: None,
-    ).status
-  }
-  let assert Ok(made) = share.create(shares, ws, "ws_1", "plan.md", "u")
-  trouble(tree, True)
-  assert open(made.token) == 503
-  let assert Error(share.Store(_)) = share.of_workspace(shares, "ws_1")
-  let assert Error(share.Store(_)) = share.revoke(shares, "ws_1", made.token)
-  let assert Error(share.Store(_)) =
-    share.create(shares, ws, "ws_1", "plan.md", "u")
-  let assert Error(_) =
-    share.follow_moves(shares, "ws_1")([#("plan.md", "b.md")])
-  trouble(tree, False)
-  assert open(made.token) == 200
-  // Shared again it is the same share: none was made on the way.
-  assert share.create(shares, ws, "ws_1", "plan.md", "u") == Ok(made)
-  assert share.of_workspace(shares, "ws_1") == Ok([made])
-}
-
-pub fn a_share_half_changed_is_mended_test() {
-  // What a change that stopped between the link and the list leaves.
-  let #(_, storage) = mem_storage.new()
-  let c = control.new(storage)
-  let shares = share_store.shares(c)
-  let #(files, ws) = docs(fn(_) { False })
-  mem_storage.plant(files, "plan.md", "# Plan\n")
-  let assert Ok(made) = share.create(shares, ws, "ws_1", "plan.md", "u")
-  // The link is gone and still listed: it can be revoked again.
-  let assert Ok(_) = control.remove(c, model.share_path(made.token))
-  assert share.revoke(shares, "ws_1", made.token) == Ok(Nil)
-  assert share.of_workspace(shares, "ws_1") == Ok([])
-  // Shared again, one that is listed without its link gives way to a new one.
-  let assert Ok(made) = share.create(shares, ws, "ws_1", "plan.md", "u")
-  let assert Ok(_) = control.remove(c, model.share_path(made.token))
-  let assert Ok(new) = share.create(shares, ws, "ws_1", "plan.md", "u")
-  assert new.token != made.token
-  assert shares.get(made.token) == Error(share.NotFound)
-  assert share.of_workspace(shares, "ws_1") == Ok([new])
-}
-
-/// Another replica wrote the list as it was before the revocation: nothing
-/// that is done with the document later makes the old link work again.
-pub fn a_revoked_share_back_in_the_list_stays_revoked_test() {
-  let #(_, storage) = mem_storage.new()
-  let c = control.new(storage)
-  let shares = share_store.shares(c)
-  let #(files, ws) = docs(fn(_) { False })
-  mem_storage.plant(files, "plan.md", "# Plan\n")
-  mem_storage.plant(files, "other.md", "# Other\n")
-  let assert Ok(old) = share.create(shares, ws, "ws_1", "plan.md", "u")
-  let assert Ok(kept) = share.create(shares, ws, "ws_1", "other.md", "u")
-  let list = model.workspace_shares_path("ws_1")
-  let assert Ok(before) = storage.read_all(list)
-  assert share.revoke(shares, "ws_1", old.token) == Ok(Nil)
-  let assert Ok(_) = storage.write_atomic(list, before)
-  assert share.follow_moves(shares, "ws_1")([
-      #("plan.md", "a/plan.md"),
-      #("other.md", "a/other.md"),
-    ])
-    == Ok(Nil)
-  assert shares.get(old.token) == Error(share.NotFound)
-  assert share.of_workspace(shares, "ws_1")
-    == Ok([model.Share(..kept, path: "a/other.md")])
-}
-
-pub fn a_move_never_brings_a_revoked_share_back_test() {
-  let #(_, storage) = mem_storage.new()
-  let paused = process.new_subject()
-  let c = control.new(storage)
-  let #(files, ws) = docs(fn(_) { False })
-  mem_storage.plant(files, "plan.md", "# Plan\n")
-  let assert Ok(made) =
-    share.create(share_store.shares(c), ws, "ws_1", "plan.md", "u")
-  // The move has read the list and is about to publish it.
-  let slow =
-    share_store.shares(control.new(
-      port.Storage(..storage, publish: fn(p, expected, b) {
-        case p == model.workspace_shares_path("ws_1") {
-          True -> {
-            let resume = process.new_subject()
-            process.send(paused, resume)
-            let assert Ok(_) = process.receive(resume, 1000)
-            Nil
-          }
-          False -> Nil
-        }
-        storage.publish(p, expected, b)
-      }),
-    ))
-  let moved = process.new_subject()
-  process.spawn(fn() {
-    process.send(
-      moved,
-      share.follow_moves(slow, "ws_1")([#("plan.md", "other.md")]),
+pub fn a_share_survives_locator_failure_and_a_revocation_survives_retry_test() {
+  let #(tree, storage) = breakable(string.starts_with(_, ".kozo/shares/"))
+  let services = support.services_on(storage, "http://127.0.0.1:9")
+  let before = seed(storage, original)
+  let assert Ok(doc) = state.object(before, "plan")
+  let target = model.Target(doc.id, doc.generation)
+  let share =
+    one(
+      before,
+      "share",
+      model.OpenShare(
+        target,
+        "intent_48f22776ac5832093544f67e",
+        doc.content_rev,
+        model.Audience(state.members_rev(before), doc.share_rev),
+      ),
     )
-  })
-  let assert Ok(resume) = process.receive(paused, 1000)
-  let shares = share_store.shares(c)
-  assert share.revoke(shares, "ws_1", made.token) == Ok(Nil)
-  process.send(resume, Nil)
-  assert process.receive(moved, 1000) == Ok(Ok(Nil))
-  assert shares.get(made.token) == Error(share.NotFound)
-  assert share.of_workspace(shares, "ws_1") == Ok([])
+  let assert Ok(model.Receipt(decision: model.Accepted([opened]), ..)) =
+    engine.push(storage, ws_id, owner(), share)
+  let assert Some(token) = opened.token
+  let get = fn() {
+    simulate.request(Get, "/s/" <> token <> ".md")
+    |> router.handle(services)
+  }
+  assert get().status == 200
+  trouble(tree, True)
+  assert get().status == 503
+  trouble(tree, False)
+  assert get().status == 200
+
+  let shared = current(storage)
+  let assert Ok(shared_doc) = state.object(shared, doc.id)
+  let revoke =
+    one(
+      shared,
+      "revoke",
+      model.RevokeShare(token, target, shared_doc.share_rev),
+    )
+  let lost_reply =
+    port.Storage(..storage, publish: fn(path, expected, value) {
+      use _ <- result.try(storage.publish(path, expected, value))
+      case string.ends_with(path, "/head") {
+        True -> Error(port.OutcomeUnknown("publication response lost"))
+        False -> Ok(Nil)
+      }
+    })
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..) as receipt) =
+    engine.push(lost_reply, ws_id, owner(), revoke)
+  assert engine.push(storage, ws_id, owner(), revoke) == Ok(receipt)
+  assert get().status == 404
+
+  let stale_move =
+    one(
+      shared,
+      "stale-move",
+      model.Move(
+        target,
+        shared_doc.location_rev,
+        model.Target("", 0),
+        "Moved.md",
+        model.Audience(state.members_rev(shared), shared_doc.share_rev),
+      ),
+    )
+  let assert Ok(_) = engine.push(storage, ws_id, owner(), stale_move)
+  assert get().status == 404
+  let assert Error(problem.Missing(_)) =
+    state.public_object(current(storage), token)
 }
 
 pub fn a_file_is_not_missing_because_the_storage_is_test() {
@@ -406,7 +368,7 @@ pub fn a_file_is_not_missing_because_the_storage_is_test() {
   let at = asset.path_of(hash, "png")
   mem_storage.plant(tree, at, "bytes")
   let get = fn() {
-    asset.serve(storage, hash:, ext: "png", range: None, if_none_match: None).status
+    asset.serve_published(storage, at, hash, "png", None, None).status
   }
   trouble(tree, True)
   assert get() == 502
@@ -416,64 +378,35 @@ pub fn a_file_is_not_missing_because_the_storage_is_test() {
 
 pub fn replicas_that_start_together_use_one_key_test() {
   let #(_, storage) = mem_storage.new()
+  let tasks = process.new_subject()
   let keys = process.new_subject()
-  int.range(from: 0, to: 3, with: Nil, run: fn(_, _) {
-    process.spawn(fn() {
-      // Each finds no key before any of them has written one.
-      let slow =
-        port.Storage(
-          ..storage,
-          publication: port.PublicationUnsupported,
-          write_atomic: fn(p, b) {
-            process.sleep(int.random(200))
-            storage.write_atomic(p, b)
-          },
-        )
-      let c = control.new(slow)
-      let assert Ok(_) = signing.settle(c)
-      let assert Ok(ring) = signing.load_or_create(c)
-      process.send(keys, signing.kid(ring))
-    })
+  list.each([1, 2, 3], fn(_) {
+    let _ =
+      process.spawn_unlinked(fn() {
+        let go = process.new_subject()
+        process.send(tasks, go)
+        let assert Ok(Nil) = process.receive(go, 2000)
+        let assert Ok(ring) = signing.load_or_create(control.new(storage))
+        process.send(keys, signing.kid(ring))
+      })
     Nil
   })
-  let assert Ok(a) = process.receive(keys, 5000)
-  let assert Ok(b) = process.receive(keys, 5000)
-  let assert Ok(c) = process.receive(keys, 5000)
+  let assert Ok(start) =
+    list.try_map([1, 2, 3], fn(_) { process.receive(tasks, 2000) })
+  list.each(start, fn(go) { process.send(go, Nil) })
+  let assert Ok(a) = process.receive(keys, 2000)
+  let assert Ok(b) = process.receive(keys, 2000)
+  let assert Ok(c) = process.receive(keys, 2000)
   assert a == b && b == c
 }
 
-pub fn a_replica_that_finds_a_new_key_waits_for_the_last_one_test() {
+pub fn unsupported_publication_never_creates_a_signing_key_test() {
   let #(_, storage) = mem_storage.new()
-  let #(_, peer_storage) = mem_storage.new()
-  let peer =
-    port.Storage(..peer_storage, publication: port.PublicationUnsupported)
-  let assert Ok(last) = signing.load_or_create(control.new(peer))
-  let assert Ok(late_write) = peer.read_all(signing.key_path)
-  let checked = process.new_subject()
-  let dated =
-    port.Storage(
-      ..storage,
-      publication: port.PublicationUnsupported,
-      stat: fn(p) {
-        use s <- result.map(storage.stat(p))
-        process.send(checked, Nil)
-        port.Stat(..s, mtime_ms: id.now_ms())
-      },
-    )
-  let c = control.new(dated)
-  let assert Ok(first) = signing.load_or_create(c)
-  assert signing.kid(first) != signing.kid(last)
-  let keys = process.new_subject()
-  process.spawn(fn() {
-    let assert Ok(Nil) = signing.settle(c)
-    let assert Ok(ring) = signing.load_or_create(c)
-    process.send(keys, signing.kid(ring))
-  })
-  let assert Ok(Nil) = process.receive(checked, 1000)
-  assert process.receive(keys, 200) == Error(Nil)
-  // Complete the other replica's legacy PUT after the first key was seen.
-  let assert Ok(Nil) = storage.write_atomic(signing.key_path, late_write)
-  assert process.receive(keys, 5000) == Ok(signing.kid(last))
+  let unsupported =
+    port.Storage(..storage, publication: port.PublicationUnsupported)
+  assert signing.load_or_create(control.new(unsupported))
+    == Error(port.UnsupportedPublication)
+  assert storage.read_head(signing.key_path) == Error(port.NotFound)
 }
 
 pub fn a_provider_that_hangs_up_is_an_error_test() {
@@ -486,43 +419,30 @@ pub fn a_provider_that_hangs_up_is_an_error_test() {
 @external(erlang, "kozo_test_ffi", "hang_up")
 fn hang_up() -> Int
 
-pub fn the_index_waits_for_a_storage_in_trouble_test() {
-  let #(tree, storage) = breakable(string.ends_with(_, "plan.md"))
+pub fn the_index_waits_for_a_published_body_in_trouble_test() {
+  let #(tree, storage) = breakable(string.contains(_, "/body/"))
   let services = support.services_on(storage, "http://127.0.0.1:9")
-  let lin = support.sign_in(services, 1, "lin")
-  let assert Ok([#(ws, _)]) = workspace.list_mine(support.ctx(services, lin))
   let #(services, mock) = support.with_index(services, "plain")
   let assert Some(idx) = services.index
   connected(idx.client, 300)
-  mem_storage.plant(tree, "workspaces/" <> ws.id <> "/plan.md", "# Title\n")
-  let files =
-    service.workspace(
-      ws.id,
-      context.workspace_storage(storage, ws.id),
-      fn(_) { Nil },
-      fn(_) { Ok(Nil) },
+  let body =
+    bit_array.from_string(
+      "# Plan\n" <> string.repeat("a", content.inline_bytes),
     )
+  let published = seed(storage, body)
+  let index_key = index.doc_key(ws_id, "Notes/Plan.md")
   trouble(tree, True)
-  // Listed by its name alone it would never be read again.
-  let assert Error(reconcile.Failed(_)) = reconcile.run(idx, files)
-  assert !list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "plan.md"))
+  let assert Error(reconcile.Failed(_)) = reconcile.run_sync(idx, published)
+  assert !list.contains(redis_mock.keys(mock), index_key)
   trouble(tree, False)
-  let assert Ok(_) = reconcile.run(idx, files)
-  assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "plan.md"))
-  // One that the storage never lets us read is listed by its name.
-  let closed =
-    service.Workspace(
-      ..files,
-      storage: port.Storage(..files.storage, read_all: fn(_) {
-        Error(port.PermissionDenied)
-      }),
-    )
-  mem_storage.plant(tree, "workspaces/" <> ws.id <> "/closed.md", "# No\n")
-  let assert Ok(_) = reconcile.run(idx, closed)
-  assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "closed.md"))
-  // Nor is the workspace taken for one that is gone.
-  reconcile.sweep(idx, fn(_) { Error(Nil) })
-  assert list.contains(redis_mock.keys(mock), index.doc_key(ws.id, "plan.md"))
+  let assert Ok(_) = reconcile.run_sync(idx, published)
+  assert list.contains(redis_mock.keys(mock), index_key)
+  trouble(tree, True)
+  let assert Error(reconcile.Failed(_)) = reconcile.run_sync(idx, published)
+  assert sync_index.ready(idx, published) == Ok(False)
+  trouble(tree, False)
+  let assert Ok(_) = reconcile.run_sync(idx, published)
+  assert sync_index.ready(idx, published) == Ok(True)
 }
 
 /// The client connects beside its caller.

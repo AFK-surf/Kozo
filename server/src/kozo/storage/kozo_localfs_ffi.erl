@@ -119,9 +119,33 @@ resolve(Root, Rel, Mode) ->
 
 resolve(Root0, Rel, Mode, Scope) ->
     Root = unicode:characters_to_list(Root0),
-    case walk(Root, split(unicode:characters_to_list(Rel)), [], 0, Mode, Scope) of
-        {ok, Segs} -> {ok, join(Root, Segs)};
-        {error, _} = E -> E
+    Segs = split(unicode:characters_to_list(Rel)),
+    case Segs of
+        [Parent | Rest] ->
+            case string:equal(Parent, "workspaces", true) of
+                true -> workspace_path(Root, Parent, Rest, Mode, Scope);
+                false -> resolved(Root, Segs, Mode, Scope)
+            end;
+        [] -> {ok, Root}
+    end.
+
+%% A workspace namespace must itself use real directories. Resolve links
+%% below it against that workspace, even when the adapter was opened at the
+%% instance root and received the path through port.scoped.
+workspace_path(Root, Workspaces, [], Mode, _Scope) ->
+    resolved(Root, [Workspaces], Mode, private);
+workspace_path(Root, Workspaces, [Id], Mode, _Scope) ->
+    resolved(Root, [Workspaces, Id], Mode, private);
+workspace_path(Root, Workspaces, [Id | Segs], Mode, Scope) ->
+    case resolved(Root, [Workspaces, Id], strict, private) of
+        {ok, Workspace} -> resolved(unicode:characters_to_list(Workspace), Segs, Mode, Scope);
+        Error -> Error
+    end.
+
+resolved(Root, Segs, Mode, Scope) ->
+    case walk(Root, Segs, [], 0, Mode, Scope) of
+        {ok, Found} -> {ok, join(Root, Found)};
+        {error, _} = Error -> Error
     end.
 
 with(Root, Rel, Mode, Fun) ->

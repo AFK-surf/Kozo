@@ -4,7 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { Redis } from './redis.mjs';
 import { Network } from './sim_net.mjs';
-import { Truth } from './truth.mjs';
+import { sameCursor, Truth } from './truth.mjs';
 import { Client, PASSWORD, gitHub, machine, objectStore, replica, sha } from './world.mjs';
 
 const FAULTS = (process.env.FAULTS ?? 'crash,cut,hub,lag,outage,redis,skew,store').split(',').filter(Boolean);
@@ -15,7 +15,11 @@ const QUIET_MS = Math.min(90_000, ACTIVE_MS / 2);
 const TITLES = ['Paper and ink', 'Daily', 'Plan', 'Read me', '纸与墨'];
 const FOLDERS = ['', '', 'notes', 'notes/daily', 'plans', 'archive'];
 const SCOPES = ['read', 'write', 'share', 'admin'];
+const REDIS_SNIPPET_BYTES = 16_384;
 const q = encodeURIComponent;
+const parentPath = (path) => path.split('/').slice(0, -1).join('/');
+const target = ({ object_id, generation, content_rev, location_rev, share_rev, tree_rev }) =>
+  ({ object_id, generation, content_rev, location_rev, share_rev, tree_rev });
 
 class Users {
   constructor(world) {
@@ -44,7 +48,8 @@ class Users {
     const said = `${method} ${path} from ${from} at ${ip}: ${r.status ?? r.error}${r.status >= 400 ? ` ${r.body.toString().slice(0, 200)}` : ''}`;
     world.log(`${said}${body && !Buffer.isBuffer(body) ? ` to ${JSON.stringify(body).slice(0, 300)}` : ''}`);
     const calm = from > world.calmAt();
-    if (r.status === 500 || (calm && !(r.status < 500))) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
+    const expectedUnavailable = r.status === 503 && options.unavailable?.includes(r.json?.code);
+    if (r.status === 500 || (calm && !(r.status < 500) && !expectedUnavailable)) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
     if (r.status === 401 && token && token === account?.token) this.problem(`${said} to a valid token`);
     else if (options.expect && r.status < 500 && !options.expect.includes(r.status)) this.problem(said);
     if (r.status === 404 && member && ws.changes === changes && r.json?.message === 'no such workspace') this.problem(`${said} to a member`);
@@ -53,21 +58,21 @@ class Users {
 
   /** Until it is known: for what is safe to repeat. */
   async sure(...args) {
-    for (;;) {
+    for (let attempts = 1; ; ++attempts) {
       const r = await this.call(...args);
-      if (r.outcome !== undefined) return r;
+      if (r.outcome !== undefined) return { ...r, attempts };
       await this.sleep(500 + this.below(4000));
     }
   }
 
-  /** Changes to accounts and workspaces: in turn, unless all of them go to one replica, which has locks for them. */
+  /** Serialize roster and account bookkeeping. The two invite consumers
+   * deliberately race inside this turn, on separate replicas. */
   async control(work) {
-    if (this.world.sticky) return work({ ip: this.world.replicas[0].ip });
     const before = this.turn;
     let done;
     this.turn = new Promise((f) => { done = f; });
     await before;
-    try { return await work({}); } finally { done(); }
+    try { return await work(this.world.sticky ? { ip: this.world.replicas[0].ip } : {}); } finally { done(); }
   }
 
   // ---- accounts
@@ -92,8 +97,15 @@ class Users {
 
   async token(account, session, at) {
     const auth = session ? this.cookie(session, 'kozo_access') : { raw: true, token: account.token };
-    const r = await this.call(account, 'POST', '/api/v1/tokens', { name: `token ${this.next++}`, scopes: SCOPES }, { ...auth, expect: [200], ...at });
-    return r.outcome ? { secret: r.json.secret, id: r.json.token.id } : undefined;
+    const operation_id = this.id('token');
+    const body = { name: operation_id, scopes: SCOPES, operation_id };
+    const r = await this.call(account, 'POST', '/api/v1/sync/tokens', body, { ...auth, expect: [200], ...at });
+    if (r.status === 200 && r.json.secret) return { secret: r.json.secret, id: r.json.token.id };
+    if (r.outcome !== undefined) return undefined;
+    const status = await this.sure(account, 'GET', `/api/v1/tokens/status?operation_id=${q(operation_id)}`, undefined, { ...auth, expect: [200, 404], ...at });
+    // A committed issuance with a lost secret can be revoked using its receipt.
+    if (status.status === 200) await this.sure(account, 'DELETE', `/api/v1/tokens/${status.json.token.id}`, undefined, { ...auth, expect: [200], ...at });
+    return undefined;
   }
 
   async setUp({ accounts, workspaces }) {
@@ -106,39 +118,65 @@ class Users {
         while (!(token = await this.token(account, session, at))) await this.sleep(1000);
         account.token = token.secret;
         account.kept = [token.id];
+        const me = await this.sure(account, 'GET', '/auth/me', undefined, { expect: [200], ...at });
+        account.userId = me.json.user.id;
+        const mine = await this.sure(account, 'GET', '/workspaces', undefined, { expect: [200], ...at });
+        const owned = mine.json.workspaces.filter((ws) => ws.role === 'owner');
+        this.problemIf(owned.length !== 1 || owned[0].sync_mode !== 'sync_v1' || !this.truth.of(owned[0].id).commit,
+          `first sign-in of account ${id} did not publish exactly one synchronized personal workspace`);
       });
     }
     for (let n = 0; n < workspaces; ++n) {
       const owner = this.pick(this.accounts);
-      const r = await this.control((at) => this.sure(owner, 'POST', '/workspaces', { name: `Workspace ${n}` }, { expect: [200], ...at }));
-      const ws = { n, id: r.json.workspace.id, owner, members: new Map([[owner, true]]), asked: new Map(), changes: 0, moves: [], assets: new Map() };
+      const body = { name: `Workspace ${n}`, creation_id: this.id('workspace') };
+      const r = await this.control((at) => this.sure(owner, 'POST', '/sync/workspaces', body, { expect: [200], ...at }));
+      const replay = await this.sure(owner, 'POST', '/sync/workspaces', body, { expect: [200], ip: this.pick(this.world.replicas.filter(({ ip }) => ip !== r.ip)).ip });
+      const { id, sync_mode } = r.json.workspace;
+      this.problemIf(id !== replay.json.workspace.id || sync_mode !== 'sync_v1' || !this.truth.of(id).commit,
+        `workspace creation ${body.creation_id} did not publish one synchronized workspace`);
+      const ws = { n, id, owner, members: new Map([[owner, true]]), changes: 0, assets: new Map() };
       this.workspaces.push(ws);
-      for (const account of this.accounts) if (account !== owner) while (!ws.members.get(account)) await this.invite(ws, account);
+      const peers = this.accounts.filter((account) => account !== owner);
+      if (peers.length >= 2) await this.invite(ws, peers[0], peers[1]);
+      for (const account of peers) while (!ws.members.get(account)) await this.invite(ws, account);
     }
   }
 
   /** An invite works once, also when two use it at the same time. */
   async invite(ws, account, rival) {
     await this.control(async (at) => {
-      const made = await this.call(ws.owner, 'POST', `/workspaces/${ws.id}/invites`, { role: 'admin' }, { ws, expect: [200], ...at });
-      if (!made.outcome) return;
-      const accept = async (who) => {
+      if (ws.members.get(account)) return;
+      if (rival && ws.members.get(rival)) rival = undefined;
+      const base = await this.snapshot(ws, ws.owner, at);
+      if (!base) return;
+      const made = await this.change(ws, ws.owner, 'POST', '/invites', { role: 'admin' }, base,
+        { if_revision: base.workspace_revision }, { ...at, expect: [200, 409] });
+      if (!made.outcome) {
+        const lost = made.status === 409 && made.json.message === 'invite already created; its secret cannot be recovered'
+          && this.truth.receipt(ws.id, ws.owner.userId, made.op.key)?.decision.status === 'committed';
+        this.problemIf(!lost, `an invite could not be created: ${made.status} ${made.body}`);
+        return;
+      }
+      const accept = async (who, ip) => {
         ++ws.changes;
-        const asked = this.now, earlier = ws.asked.get(who);
-        ws.asked.set(who, asked);
-        const r = await this.call(who, 'POST', '/invites/accept', { secret: made.json.secret }, { expect: [200, 404], ...at });
+        const r = await this.sure(who, 'POST', '/invites/accept', { secret: made.json.secret }, { expect: [200, 404], ip });
         ++ws.changes;
-        if (r.outcome === false && ws.asked.get(who) === asked) ws.asked.set(who, earlier);
-        // Refused, someone is what they were: a member still, perhaps, whose removal nobody saw the end of.
-        const was = ws.members.get(who);
-        ws.members.set(who, r.outcome || (r.outcome === false ? was : was || undefined));
-        return r.outcome;
+        if (r.outcome) {
+          this.problemIf(r.json.workspace.id !== ws.id, `invite joined a different workspace at ${r.from}`);
+          ws.members.set(who, true);
+        } else {
+          // A reply may have been lost after accepting. Check the roster
+          // instead of reusing the invite or guessing from a 404.
+          const listed = await this.sure(who, 'GET', this.key(ws), undefined, { expect: [200, 404], ip });
+          ws.members.set(who, listed.status === 200);
+        }
+        return ws.members.get(who);
       };
-      if (!rival) return void this.problemIf((await accept(account)) === false, `an invite to ${ws.id} was refused at ${this.now}`);
-      // At one replica: only there is a lock.
-      at.ip ??= this.pick(this.world.replicas).ip;
-      const got = await Promise.all([accept(account), accept(rival)]);
-      this.problemIf(got.every((x) => x === true) || got.every((x) => x === false), `an invite to ${ws.id} was taken by ${got} at ${this.now}`);
+      const first = at.ip ?? this.pick(this.world.replicas).ip;
+      if (!rival) return void this.problemIf(!(await accept(account, first)), `an invite to ${ws.id} was refused at ${this.now}`);
+      const second = this.pick(this.world.replicas.filter(({ ip }) => ip !== first)).ip;
+      const got = await Promise.all([accept(account, first), accept(rival, second)]);
+      this.problemIf(got.filter(Boolean).length !== 1, `an invite to ${ws.id} was taken by ${got} at ${this.now}`);
     });
   }
 
@@ -149,20 +187,17 @@ class Users {
     if (!ws.members.get(account)) return this.invite(ws, account, this.below(2) ? this.pick(others.filter((a) => a !== account && ws.members.get(a) === false)) : undefined);
     if (this.below(2)) return;
     await this.control(async (at) => {
-      if (!account.userId) {
-        const me = await this.call(account, 'GET', '/auth/me', undefined, { expect: [200] });
-        if (!me.outcome) return;
-        account.userId = me.json.user.id;
-      }
+      if (!ws.members.get(account)) return;
+      const base = await this.snapshot(ws, ws.owner, at);
+      if (!base) return;
       ++ws.changes;
-      ws.members.set(account, undefined);
-      const r = await this.call(ws.owner, 'DELETE', `/workspaces/${ws.id}/members/${account.userId}`, undefined, { expect: [200, 404], ...at });
+      const r = await this.change(ws, ws.owner, 'DELETE', `/members/${account.userId}`, {}, base,
+        { if_revision: base.members_rev }, { ...at, expect: [200] });
       ++ws.changes;
-      if (r.outcome === undefined) return;
+      if (!r.outcome) return;
       ws.members.set(account, false);
-      const seen = await this.call(account, 'GET', `/workspaces/${ws.id}`, undefined, { expect: [200, 404] });
-      // Unless they are asked in again before a slow answer comes, be it that of the removal.
-      this.problemIf(seen.status === 200 && !(ws.asked.get(account) >= r.from), `a member that left at ${r.to} sees ${ws.id} at ${seen.from}`);
+      const seen = await this.sure(account, 'GET', this.key(ws), undefined, { expect: [404] });
+      this.problemIf(seen.status === 200, `a member that left at ${r.to} sees ${ws.id} at ${seen.from}`);
     });
   }
 
@@ -207,25 +242,71 @@ class Users {
   home(ws) { return this.world.sticky ? this.world.replicas[ws.n % this.world.replicas.length] : this.pick(this.world.replicas); }
   key(ws, path = '') { return `/workspaces/${ws.id}${path}`; }
 
-  /** A request that changes the documents of a workspace. */
-  async change(ws, account, method, path, body, { purge, ...options } = {}) {
-    const op = { path: body?.path ?? body?.from, shares: /\/(shares|move)\b/.test(path) || body?.auto_rename === true, ip: this.home(ws).ip, from: this.now, to: Infinity, purge, what: `${method} ${path} ${JSON.stringify(body ?? {}).slice(0, 200)} from ${this.now}` };
-    this.truth.of(ws.id).ops.push(op);
-    const r = await this.call(account, method, this.key(ws, path), body, { ws, ip: op.ip, ...options });
-    // What a replica that was killed had sent may still be on its way.
-    op.to = r.error ? this.now + 300 : this.now;
-    r.op = op;
-    return r;
+  id(kind) { return `sim-${kind}-${this.next++}`; }
+  hexId(kind) { return sha(this.id(kind)).slice(0, 32); }
+
+  async snapshot(ws, account, options = {}) {
+    const path = this.key(ws, '/sync/snapshot'), at = { ws, expect: [200, 404, 409], ...options };
+    const first = await this.call(account, 'POST', path, { limit: 100 }, at);
+    if (!first.outcome) return undefined;
+    const { snapshot: cursor, members_rev, workspace_revision } = first.json;
+    this.problemIf(!this.truth.hasCursor(ws.id, cursor, 0, first.to), `snapshot of ${ws.id} was never published`);
+    const entries = [], seen = new Set(), tokens = new Set();
+    let page = first.json;
+    for (;;) {
+      this.problemIf(!sameCursor(page.snapshot, cursor) || page.members_rev !== members_rev, `snapshot of ${ws.id} crossed commits`);
+      for (const item of page.entries) {
+        const id = item.object_id ?? `${item.sha256}.${item.ext}:${item.retained}`;
+        this.problemIf(seen.has(id), `snapshot of ${ws.id} repeated ${id}`);
+        seen.add(id);
+        entries.push(item);
+      }
+      const token = page.next_page_token;
+      if (!token) break;
+      if (tokens.has(token)) {
+        this.problem(`snapshot of ${ws.id} repeated its continuation token`);
+        return undefined;
+      }
+      tokens.add(token);
+      const next = await this.call(account, 'POST', path, { limit: 100, snapshot: cursor, page_token: token }, at);
+      if (!next.outcome) return undefined;
+      page = next.json;
+    }
+    return { cursor, members_rev, workspace_revision,
+      entries, live: new Map(entries.filter((item) => item.deleted_at === null && item.path).map((item) => [item.path, item])) };
+  }
+
+  /** Freeze request arguments and replica before issuing a synchronized mutation. */
+  async change(ws, account, method, path, body, base, guard, options = {}) {
+    const { purge, ...at } = options;
+    const request = { ...body, sync: { idempotency_key: this.id('write'), cursor: base.cursor, members_rev: base.members_rev, ...guard } };
+    const ip = at.ip ?? this.home(ws).ip, from = this.now;
+    const op = { ip, from, to: Infinity, purge, key: request.sync.idempotency_key, what: `${method} ${path} ${JSON.stringify(request).slice(0, 220)} from ${from}` };
+    if (purge) this.truth.of(ws.id).ops.push(op);
+    const r = await this.sure(account, method, this.key(ws, path), request, { ws, ip, ...at });
+    op.to = this.now;
+    const receipt = this.truth.receipt(ws.id, account.userId, op.key);
+    if (r.outcome) this.problemIf(receipt?.decision.status !== 'committed' || !sameCursor(receipt.base, base.cursor),
+      `${op.what} succeeded without a committed receipt for its original base`);
+    if (r.status === 409 && r.json?.details?.cursor) this.problemIf(receipt?.decision.status !== 'rejected'
+      || receipt.decision.reason !== r.json.code || !sameCursor(receipt.cursor, r.json.details.cursor),
+    `${op.what} returned a rejection that is not in its durable receipt`);
+    const outcome = r.attempts > 1 && r.status === 404 && r.json?.message === 'no such workspace'
+      ? undefined : r.outcome;
+    return { ...r, from, op, outcome };
   }
 
   line() { return `line ${this.next++}`; }
 
-  /** After a write of `text` with the new `line`: it is there, or it never was. */
-  wrote(ws, r, line, path, text, what) {
-    if (r.outcome === false) this.refused.push({ line, ws, op: r.op, status: r.status, what: `${what} at ${r.from}, ${r.status}` });
+  /** An accepted edit must actually publish the exact bytes. */
+  wrote(ws, r, line, path, text, body = text) {
+    if (r.outcome === false) this.refused.push({ line, what: `${r.op.what}, ${r.status}` });
     if (!r.outcome) return;
-    this.added.push({ line, ws, what: `${what} at ${r.from}` });
-    this.problemIf(!this.truth.versions(ws.id, path, r.from, r.to).includes(text), `${what} at ${r.from} was confirmed, and is not in ${path} of ${ws.id}: ${JSON.stringify(this.truth.versions(ws.id, path, r.from, r.to))}`);
+    this.added.push({ line, ws, what: r.op.what });
+    this.problemIf(!body?.split('\n').includes(line) || (text !== undefined && body !== text),
+      `${r.op.what} returned the wrong body`);
+    this.problemIf(!path || !this.truth.versions(ws.id, path, r.from, r.to).includes(body),
+      `${r.op.what} was confirmed but did not publish the returned bytes at ${path}`);
   }
 
   async read(ws, account, path, options) {
@@ -234,251 +315,296 @@ class Users {
     if (r.json?.message === 'no such workspace') return undefined;
     const text = r.json.doc?.content ?? null, had = this.truth.versions(ws.id, path, r.from, r.to);
     this.problemIf(!had.includes(text), `${path} of ${ws.id} was ${JSON.stringify(text)} from ${r.from} to ${r.to} at ${r.ip}, not ${JSON.stringify(had)}`);
-    this.problemIf(text !== null && r.json.doc.rev !== sha(text), `${path} of ${ws.id} has the rev ${r.json.doc?.rev} at ${r.from}`);
+    this.problemIf(text !== null && (r.json.doc.rev !== sha(text) || r.json.doc.size !== Buffer.byteLength(text)),
+      `${path} of ${ws.id} returned the wrong revision or size at ${r.from}`);
     return r.json.doc;
   }
 
-  /** A refusal because of what is there now is right only if that was there. */
-  refusal(ws, r, path, base) {
-    const had = this.truth.versions(ws.id, path, r.from, r.to);
-    if (r.status === 404 && r.json?.message === 'no such document') this.problemIf(!had.includes(null), `${r.op.what} was answered 404, but ${path} was there`);
-    const { current_rev: rev, current_content: text } = r.json?.details ?? {};
-    if (rev) this.problemIf(rev === base || !had.includes(text), `${r.op.what} was answered 409 with ${JSON.stringify(text)}, not ${JSON.stringify(had)}`);
+  async pinnedBody(ws, account, item, options) {
+    const r = await this.call(account, 'GET', item.body.url, undefined, { ws, raw: true, token: account.token, expect: [200, 404], ...options });
+    if (!r.outcome) return undefined;
+    this.problemIf(r.body.length !== item.body.size || sha(r.body) !== item.body.sha256,
+      `body of ${item.object_id} does not match its pinned snapshot`);
+    return r.body.toString();
   }
 
-  moved(ws, r, moves) { ws.moves.push({ ...moves, from: r.from, to: r.op.to, op: r.op, ok: r.outcome }); }
+  parent(base, folder) {
+    if (!folder) return null;
+    const item = base.live.get(folder);
+    return item?.kind === 'folder' ? item.object_id : undefined;
+  }
 
   async docWork(ws, account) {
-    const n = this.below(24), paths = this.truth.files(ws.id);
-    const path = paths.length ? this.pick(paths) : undefined;
-    if (!path || n < 4) return this.create(ws, account);
-    if (n < 11) return this.write(ws, account, path);
-    if (n < 14) return this.edit(ws, account, path);
+    const base = await this.snapshot(ws, account);
+    if (!base) return;
+    const n = this.below(24);
+    const doc = this.pick([...base.live.values()].filter((item) => item.kind === 'doc'));
+    if (!doc || n < 4) return this.create(ws, account, base);
+    if (n < 11) return this.write(ws, account, base, doc);
+    if (n < 14) return this.edit(ws, account, base, doc);
     if (n < 15) {
-      const body = { path, ...(this.below(2) ? { tags: [`tag-${this.next++}`] } : { title: this.pick(TITLES) }) };
-      const r = await this.change(ws, account, 'PATCH', '/doc', body, { expect: [200, 404] });
-      this.refusal(ws, r, path);
-      if (r.status === 200) this.problemIf(!this.truth.versions(ws.id, path, r.from, r.to).includes(r.json.doc.content), `${r.op.what} was confirmed, and is not stored`);
-    } else if (n < 17) await this.move(ws, account, path);
+      const body = { path: doc.path, ...(this.below(2) ? { tags: [this.id('tag')] } : { title: this.pick(TITLES) }) };
+      const r = await this.change(ws, account, 'PATCH', '/doc', body, base, target(doc), { expect: [200, 404, 409] });
+      if (r.outcome) this.problemIf(!this.truth.versions(ws.id, r.json.doc.path, r.from, r.to).includes(r.json.doc.content),
+        `${r.op.what} was confirmed but is absent from the published history`);
+    } else if (n < 17) await this.move(ws, account, base, doc);
     else if (n < 19) {
-      const r = await this.change(ws, account, 'DELETE', `/doc?path=${q(path)}`, undefined, { expect: [200, 404] });
-      this.refusal(ws, r, path);
-      if (r.status !== 200) return;
-      const entry = `.trash/${r.json.trashed.name}.md`;
-      this.problemIf(this.truth.versions(ws.id, entry, r.from, r.to).every((t) => t === null), `${r.op.what} was confirmed, and ${entry} is not there`);
-      this.problemIf(!this.truth.versions(ws.id, path, r.from, r.to).includes(null), `${r.op.what} was confirmed, and it is still there`);
-    } else if (n < 21) await this.trashWork(ws, account);
-    else if (n < 23) await this.folderWork(ws, account);
-    else await this.read(ws, account, path);
+      const r = await this.change(ws, account, 'DELETE', `/doc?path=${q(doc.path)}`, {}, base, target(doc), { expect: [200, 404, 409] });
+      if (!r.outcome) return;
+      const entry = `.trash/${doc.object_id}.md`;
+      this.problemIf(r.json.trashed.name !== doc.object_id || this.truth.versions(ws.id, entry, r.from, r.to).every((t) => t === null),
+        `${r.op.what} did not trash its stable target`);
+      this.problemIf(!this.truth.versions(ws.id, doc.path, r.from, r.to).includes(null), `${r.op.what} was confirmed but its path was never removed`);
+    } else if (n < 21) await this.trashWork(ws, account, base);
+    else if (n < 23) await this.folderWork(ws, account, base);
+    else await this.read(ws, account, doc.path);
   }
 
-  async create(ws, account) {
-    const line = this.line(), title = this.pick(TITLES), folder = this.pick(FOLDERS);
-    const asset = ws.assets.size && this.below(3) === 0 ? `![](assets/${[...ws.assets.keys()][0].slice(0, 2)}/${[...ws.assets.keys()][0]}.png)\n\n` : '';
-    const text = `# ${title}\n\n${asset}${line}\nend\n`;
-    const kind = this.below(6);
+  async create(ws, account, base) {
+    const line = this.line(), title = this.pick(TITLES);
+    const folder = this.pick([null, ...[...base.live.values()].filter((item) => item.kind === 'folder')]);
+    const parent_id = folder ? folder.object_id : null;
+    const asset = ws.assets.size && this.below(3) === 0 ? `![](assets/${[...ws.assets.keys()][0].slice(0, 2)}/${[...ws.assets.keys()][0]}.png)
+
+` : '';
+    const text = `# ${title}
+
+${asset}${line}
+end
+`;
+    const guard = { object_id: this.id('doc'), parent_id };
+    const options = { expect: [200, 404, 409] };
+    const kind = this.below(6), dir = folder ? folder.path : '';
     if (kind < 4) {
-      const r = await this.change(ws, account, 'POST', '/docs', { folder, title, content: text }, { expect: [200, 404] });
-      return this.wrote(ws, r, line, r.json?.doc?.path, text, r.op.what);
+      const r = await this.change(ws, account, 'POST', '/docs', { folder: dir, title, content: text }, base, guard, options);
+      return this.wrote(ws, r, line, r.json?.doc?.path, text, r.json?.doc?.content);
     }
     if (kind < 5) {
-      const r = await this.change(ws, account, 'POST', '/import/markdown', { folder, name: `${title}.md`, content: text }, { expect: [200, 404] });
-      return this.wrote(ws, r, line, r.json?.docs?.[0], text, r.op.what);
+      const r = await this.change(ws, account, 'POST', '/import/markdown', { folder: dir, name: `${title}.md`, content: text }, base, guard, options);
+      return this.wrote(ws, r, line, r.json?.docs?.[0], text);
     }
-    // To an exact path, which must be free.
-    const path = `${folder ? `${folder}/` : ''}exact-${this.below(4)}.md`;
-    const r = await this.change(ws, account, 'PUT', '/doc', { path, content: text }, { expect: [200, 404, 409] });
-    if (r.status === 409) this.refusal(ws, r, path);
-    this.wrote(ws, r, line, path, text, r.op.what);
+    const path = `${dir ? `${dir}/` : ''}exact-${this.below(4)}.md`;
+    const r = await this.change(ws, account, 'PUT', '/doc', { path, content: text }, base, guard, options);
+    this.wrote(ws, r, line, path, text, r.json?.doc?.content);
   }
 
-  async write(ws, account, path) {
-    const doc = await this.read(ws, account, path);
-    if (!doc) return;
+  async write(ws, account, base, doc) {
+    const before = await this.pinnedBody(ws, account, doc);
+    if (before === undefined) return;
     if (this.below(3) === 0) await this.sleep(this.below(3000));
-    const send = async () => {
+    const send = async (ip) => {
       const line = this.line(), rename = this.below(4) === 0;
-      let text = doc.content.replace(/end\n$/, `${line}\nend\n`);
+      let text = before.replace(/end\n$/, `${line}
+end
+`);
       if (rename) text = text.replace(/^# .*$/m, `# ${this.pick(TITLES)}`);
-      const r = await this.change(ws, account, 'PUT', '/doc', { path, content: text, base_rev: doc.rev, auto_rename: rename }, { expect: [200, 404, 409] });
-      this.refusal(ws, r, path, doc.rev);
-      const at = r.json?.doc?.path;
-      if (rename && at !== path) this.moved(ws, r, { source: path, dest: at });
-      this.wrote(ws, r, line, at, text, r.op.what);
+      const r = await this.change(ws, account, 'PUT', '/doc', { path: doc.path, content: text, auto_rename: rename },
+        base, target(doc), { ip, expect: [200, 404, 409] });
+      this.wrote(ws, r, line, r.json?.doc?.path, text, r.json?.doc?.content);
       return r;
     };
-    // Two that read the same revision: only one of them may win.
-    await Promise.all(Array.from({ length: 1 + (this.below(4) === 0) }, send));
+    const ip = this.home(ws).ip;
+    if (this.below(4)) return send(ip);
+    const other = this.world.sticky ? ip : this.pick(this.world.replicas.filter((r) => r.ip !== ip)).ip;
+    const race = await Promise.all([send(ip), send(other)]);
+    this.problemIf(race.every((r) => r.outcome), `two writes to ${doc.object_id} revision ${doc.content_rev} succeeded`);
   }
 
-  async edit(ws, account, path) {
-    const base = this.below(2) ? await this.read(ws, account, path) : undefined;
-    const line = this.line();
-    const r = await this.change(ws, account, 'POST', '/doc/edit', { path, edits: [{ old_text: '\nend\n', new_text: `\n${line}\nend\n` }], ...(base && { base_rev: base.rev }) }, { expect: [200, 404, 409] });
-    this.refusal(ws, r, path, base?.rev);
-    this.wrote(ws, r, line, path, r.json?.doc?.content, r.op.what);
+  async edit(ws, account, base, doc) {
+    const before = await this.pinnedBody(ws, account, doc);
+    if (before === undefined) return;
+    const line = this.line(), old_text = '\nend\n', new_text = `
+${line}
+end
+`;
+    const r = await this.change(ws, account, 'POST', '/doc/edit', { path: doc.path, edits: [{ old_text, new_text }] },
+      base, target(doc), { expect: [200, 404, 409] });
+    this.wrote(ws, r, line, r.json?.doc?.path, before.replace(old_text, new_text), r.json?.doc?.content);
   }
 
-  async move(ws, account, path) {
-    const folder = this.pick(FOLDERS);
-    const to = this.below(2) ? (folder && `${folder}/`) : `${folder ? `${folder}/` : ''}${this.pick(TITLES)}`;
-    const r = await this.change(ws, account, 'POST', '/doc/move', { from: path, to }, { expect: [200, 404] });
-    this.refusal(ws, r, path);
-    if (r.status !== 404) this.moved(ws, r, { source: path, dest: r.json?.to });
-    if (r.status === 200) this.problemIf(this.truth.versions(ws.id, r.json.to, r.from, r.to).every((t) => t === null), `${r.op.what} was confirmed, and ${r.json.to} is not there`);
+  async move(ws, account, base, doc) {
+    const folder = this.pick(['', ...[...base.live.values()].filter((item) => item.kind === 'folder').map((item) => item.path)]);
+    const dir = folder && `${folder}/`;
+    const to = this.below(2) ? dir : `${dir}moved-${this.next++}.md`;
+    const r = await this.change(ws, account, 'POST', '/doc/move', { from: doc.path, to }, base,
+      { ...target(doc), parent_id: this.parent(base, folder) }, { expect: [200, 404, 409] });
+    if (r.outcome) this.problemIf(this.truth.versions(ws.id, r.json.to, r.from, r.to).every((t) => t === null),
+      `${r.op.what} was confirmed but its destination was never published`);
   }
 
-  async trashWork(ws, account) {
+  async trashWork(ws, account, base) {
     const r = await this.call(account, 'GET', this.key(ws, '/trash'), undefined, { ws, expect: [200, 404] });
-    if (r.status !== 200) return;
-    const entries = r.json.trash.map((t) => `.trash/${t.name}.md`);
-    for (const entry of entries) this.problemIf(this.truth.versions(ws.id, entry, r.from, r.to).every((t) => t === null), `the trash of ${ws.id} has ${entry} at ${r.from}`);
-    // It may go while the list is made.
-    for (const { name, original_path: origin } of r.json.trash) this.problemIf(!origin && !this.truth.busy(ws.id, r, (o) => /^POST \/trash/.test(o.what)) && r.from > this.world.calmAt(), `nobody knows where ${name} came from`);
-    if (!entries.length) return;
-    const { name, original_path: origin } = this.pick(r.json.trash), entry = `.trash/${name}.md`;
+    if (!r.outcome) return;
+    for (const { name, original_path, size } of r.json.trash) {
+      this.problemIf(!this.truth.trashed(ws.id, name, r.from, r.to).some((item) => item?.original_path === original_path && item.size === size),
+        `trash of ${ws.id} returned ${name} without its published identity and origin`);
+    }
+    const items = base.entries.filter((item) => item.kind === 'doc' && item.deleted_at !== null);
+    const doc = this.pick(items);
+    if (!doc) return;
     if (this.below(4) === 0) {
-      const all = this.below(3) === 0;
-      await this.change(ws, account, 'POST', '/trash/purge', all ? {} : { name }, { purge: all || name, expect: [200, 404] });
+      const selected = this.below(3) === 0 ? items : [doc];
+      const targets = selected.map(({ object_id, generation, tree_rev }) => ({ object_id, generation, tree_rev }));
+      const purge = new Set(targets.map((item) => item.object_id));
+      const out = await this.change(ws, account, 'POST', '/trash/purge', {}, base, { targets }, { purge, expect: [200, 404, 409] });
+      if (out.outcome) this.problemIf(out.json.purged !== targets.length || targets.some(({ object_id }) =>
+        !this.truth.versions(ws.id, `.trash/${object_id}.md`, out.from, out.to).includes(null)),
+      `${out.op.what} did not purge its selected targets`);
       return;
     }
-    const back = await this.change(ws, account, 'POST', '/trash/restore', { name }, { expect: [200, 404] });
-    this.refusal(ws, back, entry);
-    if (back.status !== 200) return;
-    const folder = (p) => p.split('/').slice(0, -1).join('/');
-    this.problemIf(origin && folder(back.json.doc.path) !== folder(origin), `${name} of ${origin} was restored to ${back.json.doc.path} at ${back.from}`);
-  }
-
-  async folderWork(ws, account) {
-    const folder = this.pick(FOLDERS.filter(Boolean)), n = this.below(4);
-    if (n === 0) await this.change(ws, account, 'POST', '/folders', { path: folder }, { expect: [200, 404, 409] });
-    else if (n < 3) {
-      const to = this.below(2) ? this.pick(FOLDERS.filter(Boolean)) : `moved-${this.next++}`;
-      if (to === folder || to.startsWith(`${folder}/`)) return;
-      const r = await this.change(ws, account, 'POST', '/folders/move', { from: folder, to }, { expect: [200, 404, 409] });
-      if (r.outcome !== false) this.moved(ws, r, { source: `${folder}/`, dest: `${to}/` });
-      if (r.status === 404) this.gone(ws, r, folder);
-    } else {
-      const r = await this.change(ws, account, 'DELETE', `/folders?path=${q(folder)}&recursive=true`, undefined, { expect: [200, 404] });
-      if (r.status === 404) this.gone(ws, r, folder);
+    const origin = r.json.trash.find(({ name }) => name === doc.object_id)?.original_path;
+    if (!origin) return;
+    const folder = parentPath(origin), parent = this.parent(base, folder);
+    const back = await this.change(ws, account, 'POST', '/trash/restore', { name: doc.object_id }, base,
+      { ...target(doc), parent_id: parent ?? null }, { expect: [200, 404, 409] });
+    if (back.outcome) {
+      this.problemIf(parentPath(back.json.doc.path) !== (parent === undefined ? '' : folder),
+        `${doc.object_id} of ${origin} was restored to ${back.json.doc.path} at ${back.from}`);
+      this.problemIf(!this.truth.versions(ws.id, back.json.doc.path, back.from, back.to).includes(back.json.doc.content),
+        `${back.op.what} was confirmed but its bytes were never restored`);
     }
   }
 
-  /** A folder that holds a document all the time is there. */
-  gone(ws, r, folder) {
-    if (r.json?.message === 'no such workspace') return;
-    const kept = this.truth.files(ws.id).find((p) => p.startsWith(`${folder}/`) && !this.truth.versions(ws.id, p, r.from, r.to).includes(null));
-    this.problemIf(kept, `${r.op.what} was answered 404, but ${kept} was there`);
+  async folderWork(ws, account, base) {
+    const folders = [...base.live.values()].filter((item) => item.kind === 'folder'), n = this.below(4);
+    const folder = this.pick(folders);
+    if (!folder || n === 0) {
+      const path = this.pick(FOLDERS.filter(Boolean)), parent_id = this.parent(base, parentPath(path));
+      if (parent_id === undefined) return;
+      const r = await this.change(ws, account, 'POST', '/folders', { path }, base,
+        { object_id: this.id('folder'), parent_id }, { expect: [200, 404, 409] });
+      if (r.outcome) this.problemIf(r.json.folder.path !== path, `${r.op.what} created the wrong folder`);
+    } else if (n < 3) {
+      const to = `moved-${this.next++}`;
+      const r = await this.change(ws, account, 'POST', '/folders/move', { from: folder.path, to }, base,
+        { ...target(folder), parent_id: null }, { expect: [200, 404, 409] });
+      if (r.outcome) this.problemIf(r.json.to !== to, `${r.op.what} moved to the wrong folder`);
+    } else {
+      const r = await this.change(ws, account, 'DELETE', `/folders?path=${q(folder.path)}&recursive=true`, {}, base,
+        target(folder), { expect: [200, 404, 409] });
+      if (r.outcome) this.problemIf(r.json.path !== folder.path, `${r.op.what} removed the wrong folder`);
+    }
   }
 
   async listWork(ws, account) {
+    const changes = new Map(this.workspaces.map((workspace) => [workspace, workspace.changes]));
     const mine = await this.call(account, 'GET', '/workspaces', undefined, { expect: [200] });
-    const { changes } = ws;
-    if (mine.status === 200 && ws.members.get(account) && ws.changes === changes) {
-      const kept = this.workspaces.filter((w) => w.members.get(account) && !(w.changedAt >= mine.from));
-      for (const w of kept) this.problemIf(!mine.json.workspaces.some((x) => x.id === w.id), `${w.id} is not in the list of a member at ${mine.from}`);
+    if (mine.outcome) {
+      for (const [other, before] of changes) {
+        if (other.members.get(account) && other.changes === before) this.problemIf(
+          !mine.json.workspaces.some((item) => item.id === other.id), `${other.id} is absent from a member's list at ${mine.from}`);
+      }
     }
-    const folder = this.pick(FOLDERS);
-    const r = await this.call(account, 'GET', this.key(ws, `/docs?recursive=false&folder=${q(folder)}`), undefined, { ws, expect: [200, 404] });
-    // With an index the listing is the index's, which is behind now and then.
-    if (r.status !== 200 || this.world.redis) return;
-    const listed = r.json.docs.map((d) => d.path);
-    for (const path of listed) this.problemIf(this.truth.versions(ws.id, path, r.from, r.to).every((t) => t === null), `${folder} of ${ws.id} lists ${path} at ${r.from}`);
+    const folder = this.pick(['', ...this.truth.of(ws.id).folders]);
+    const path = this.key(ws, `/docs?recursive=false&folder=${q(folder)}`);
+    const r = await this.call(account, 'GET', path, undefined, { ws, expect: [200, 404] });
+    if (!r.outcome) return;
+    const listed = r.json.docs.map((doc) => doc.path);
+    for (const path of listed) this.problemIf(this.truth.versions(ws.id, path, r.from, r.to).every((t) => t === null),
+      `${folder} of ${ws.id} lists unpublished ${path} at ${r.from}`);
+    if (r.json.has_more) return;
     for (const path of this.truth.files(ws.id)) {
-      if (path.split('/').slice(0, -1).join('/') !== folder || listed.includes(path)) continue;
+      if (parentPath(path) !== folder || listed.includes(path)) continue;
       this.problemIf(!this.truth.versions(ws.id, path, r.from, r.to).includes(null), `${folder} of ${ws.id} does not list ${path} at ${r.from}`);
     }
   }
 
   // ---- shares
 
-  /** Whether a request that may take a document elsewhere is about the one at `path`. */
-  takes(op, path) { return Boolean(op.path) && (path === op.path || path.startsWith(`${op.path}/`)); }
-
-  /** Where the document of a share is after the moves until now; undefined when nobody can say. */
-  shared(share) {
-    let { path } = share;
-    const moves = share.ws.moves.filter((m) => m.to >= share.from).sort((a, b) => a.to - b.to);
-    const covers = (m, at) => (m.source.endsWith('/') ? at.startsWith(m.source) : at === m.source);
-    for (const m of moves) {
-      if (!covers(m, path)) continue;
-      if (m.ok !== true || m.from <= share.to || this.truth.contended(share.ws.id, m.op)) return undefined;
-      // Made while another replica wrote the list of shares it may not be in there, and then stays behind.
-      if (!this.world.sticky && this.truth.busy(share.ws.id, share, (o) => o.shares && o.ip !== share.ip)) return undefined;
-      // The link of a document that is in the trash waits for it where it was.
-      const there = this.truth.versions(share.ws.id, path, m.from, m.to);
-      if (!there[0]) { if (there.length > 1) return undefined; continue; }
-      const next = m.source.endsWith('/') ? m.dest + path.slice(m.source.length) : m.dest;
-      // Of two at the same time the first may be the last to be answered.
-      if (moves.some((x) => x !== m && x.from <= m.to && x.to >= m.from && (covers(x, path) || covers(x, next)))) return undefined;
-      path = next;
-    }
-    return path;
-  }
-
   async open(share, options) {
-    const before = this.shared(share), was = share.revoked;
     const r = await this.call(undefined, 'GET', `/s/${share.token}.md`, undefined, { raw: true, expect: [200, 404], ...options });
-    const path = this.shared(share);
-    if (r.status === 200) {
-      this.problemIf(was, `the share ${share.token} was open at ${r.from}, after it was revoked at ${share.revokedAt}`);
-      // While a move, or a write that renames, has not been answered the link may be that of the new document already.
-      const { ws } = share, text = r.body.toString(), shows = (at) => this.truth.versions(ws.id, at, r.from, r.to).includes(text);
-      const moving = path && this.truth.busy(ws.id, r, (o) => o.shares && this.takes(o, path));
-      if (path && path === before) this.problemIf(!shows(path) && !(moving && [...this.truth.of(ws.id).paths.keys()].some(shows)), `the share ${share.token} of ${path} showed ${JSON.stringify(text.slice(0, 200))} at ${r.from}`);
-    }
-    if (r.status === 404 && path && path === before && !share.touched) this.problemIf(!this.truth.versions(share.ws.id, path, r.from, r.to).includes(null) && !share.ws.moves.some((m) => m.op.to >= r.from), `the share of ${path} was answered 404 at ${r.from}`);
+    if (r.outcome === undefined) return r;
+    const versions = this.truth.shared(share.ws.id, share.token, r.from, r.to);
+    const bytes = r.status === 200 ? r.body.toString() : null;
+    this.problemIf(!versions.some((item) => (item?.text ?? null) === bytes),
+      `share ${share.token} returned ${r.status} with content inconsistent with its published identity at ${r.from}`);
     return r;
   }
 
   async shareWork(ws, account) {
-    const mine = [...this.shares.values()].filter((s) => s.ws === ws && !s.touched), n = this.below(6);
-    const paths = this.truth.files(ws.id);
-    if (!mine.length || n < 2) {
-      if (!paths.length) return;
-      const path = this.pick(paths);
-      const r = await this.change(ws, account, 'POST', '/shares', { path }, { expect: [200, 404] });
-      this.refusal(ws, r, path);
-      if (r.status !== 200) return;
-      const { token } = r.json.share, known = this.shares.get(token);
-      this.problemIf(known?.revoked && known.revokedAt < r.from, `${r.op.what} gave the share ${token} that was revoked at ${known?.revokedAt}`);
-      if (!known) this.shares.set(token, { token, ws, path: r.json.share.path, ip: r.ip, from: r.from, to: r.to });
-    } else if (n < 5) await this.open(this.pick(mine));
-    else {
-      const share = this.pick(mine);
-      share.touched = true;
-      const r = await this.change(ws, account, 'DELETE', `/shares/${share.token}`, undefined, { expect: [200, 404] });
-      if (r.status === 404 && r.json.message === 'no such share') this.problemIf(!this.truth.contended(ws.id, r.op), `the share ${share.token} of ${share.path} could not be revoked at ${r.from}`);
+    const base = await this.snapshot(ws, account);
+    if (!base) return;
+    const known = [...this.shares.values()].filter((share) => share.ws === ws), n = this.below(6);
+    const doc = this.pick([...base.live.values()].filter((item) => item.kind === 'doc'));
+    if (!known.length || n < 2) {
+      if (!doc) return;
+      const r = await this.change(ws, account, 'POST', '/shares', { path: doc.path }, base, { ...target(doc), nonce: this.hexId('share') }, { expect: [200, 404, 409] });
       if (!r.outcome) return;
-      // The shares of a workspace are one object: the last of two replicas that write it wins, and may bring the share
-      // back into the list, but its link only if it was about this very document.
-      const path = this.shared(share), rival = (which) => !this.world.sticky && this.truth.busy(ws.id, r.op, (o) => o.shares && o.ip !== r.ip && which(o));
-      if (rival((o) => o.path && (!path || this.takes(o, path)))) return;
-      Object.assign(share, { revoked: true, revokedAt: this.now, relisted: rival(() => true) });
+      const { token, object_id, path } = r.json.share;
+      const share = { token, ws, object_id };
+      this.problemIf(object_id !== doc.object_id || !this.truth.shared(ws.id, token, r.from, r.to).some((item) => item?.id === object_id && item.path === path),
+        `${r.op.what} did not publish a link to its stable target`);
+      this.shares.set(token, share);
+      await this.open(share);
+    } else {
+      const share = this.pick(known);
+      const item = base.entries.find((item) => item.object_id === share.object_id && item.deleted_at === null);
+      if (n < 5 || !item || share.revoked) return void await this.open(share);
+      const r = await this.change(ws, account, 'DELETE', `/shares/${share.token}`, {}, base, target(item), { expect: [200, 404, 409] });
+      if (!r.outcome) return;
+      share.revoked = true;
+      this.problemIf(this.truth.of(ws.id).liveShares.has(share.token), `${r.op.what} confirmed revocation but the share is still published`);
       await this.open(share);
     }
   }
 
   // ---- files and events
 
-  async assetWork(ws, account) {
+  async assetWork(ws, account, large = false) {
     const [hash, body] = ws.assets.size && this.below(2) ? this.pick([...ws.assets]) : [];
-    if (!hash) {
-      const size = this.world.large && this.below(4) === 0 ? 5_300_000 + this.below(500_000) : 5000 + this.below(100_000);
-      const png = Buffer.alloc(size, String(this.next++));
-      Buffer.from('89504e470d0a1a0a0000000d49484452000000100000001008060000001ff3ff61', 'hex').copy(png);
-      const r = await this.call(account, 'PUT', this.key(ws, '/assets'), png, { ws, expect: [201, 404], headers: { 'Content-Type': 'image/png' } });
-      if (r.status !== 201) return;
-      this.problemIf(r.json.hash !== sha(png), `an upload of ${sha(png)} was answered ${r.body}`);
-      ws.assets.set(sha(png), png);
+    if (hash) {
+      const at = this.below(body.length), end = Math.min(body.length - 1, at + this.below(4000));
+      const range = this.below(2) ? { Range: `bytes=${at}-${end}` } : {};
+      const expected = range.Range ? 206 : 200;
+      const r = await this.call(account, 'GET', this.key(ws, `/assets/${hash}`), undefined, { ws, headers: range, expect: [expected, 404] });
+      if (r.outcome === undefined || r.json?.message === 'no such workspace') return;
+      const want = range.Range ? body.subarray(at, end + 1) : body;
+      this.problemIf(r.status !== expected || !r.body.equals(want), `the file ${hash} was answered ${r.status} at ${r.from}, with ${r.body.length} bytes`);
       return;
     }
-    const at = this.below(body.length), end = Math.min(body.length - 1, at + this.below(4000));
-    const range = this.below(2) ? { Range: `bytes=${at}-${end}` } : {};
-    const r = await this.call(account, 'GET', this.key(ws, `/assets/${hash}`), undefined, { ws, headers: range });
-    if (r.outcome === undefined || r.json?.message === 'no such workspace') return;
-    const want = range.Range ? body.subarray(at, end + 1) : body;
-    this.problemIf(!r.body.equals(want), `the file ${hash} was answered ${r.status} at ${r.from}, with ${r.body.length} bytes`);
+
+    const size = large || (this.world.large && this.below(4) === 0) ? 5_300_000 + this.below(500_000) : 5000 + this.below(100_000);
+    const png = Buffer.alloc(size, String(this.next++));
+    Buffer.from('89504e470d0a1a0a0000000d49484452000000100000001008060000001ff3ff61', 'hex').copy(png);
+    const base = await this.snapshot(ws, account);
+    if (!base) return;
+    const upload_id = this.hexId('asset'), digest = sha(png), options = { ws, expect: [200, 404, 409] };
+    const stage = this.key(ws, `/stages/${upload_id}`);
+    const plan = { upload_id, kind: 'asset', size, sha256: digest, members_rev: base.members_rev };
+    const start = await this.sure(account, 'POST', this.key(ws, '/stages'), plan, options);
+    if (!start.outcome) return;
+    const partSize = start.json.part_bytes;
+    if (!Number.isSafeInteger(partSize) || partSize < 1) throw Error('invalid upload part size');
+    for (let offset = 0; offset < size; offset += partSize) {
+      const chunk = png.subarray(offset, offset + partSize);
+      const part = await this.sure(account, 'PUT', `${stage}/parts/${offset}`, chunk,
+        { ...options, headers: { 'Content-Type': 'application/octet-stream' } });
+      if (!part.outcome) return;
+      this.problemIf(part.json.next_offset !== offset + chunk.length, `stage ${upload_id} advanced past the sent bytes`);
+    }
+    const seal = await this.sure(account, 'POST', `${stage}/seal`, {}, options);
+    if (!seal.outcome) return;
+    const operations = [[this.id('op'), [], ['asset.publish', upload_id, digest, 'png', null, [base.members_rev, 0]]]];
+    const batch = { replica_id: this.id('replica'), batch_id: 1, consumed: 0, cursor: base.cursor, digest: sha(JSON.stringify(operations)), operations };
+    const path = this.key(ws, '/sync/push');
+    const push = await this.sure(account, 'POST', path, batch, options);
+    if (!push.outcome) return;
+    if (push.json.status === 'rejected') {
+      this.problemIf(this.truth.of(ws.id).commit.members_rev === base.members_rev, `unchanged audience rejected an asset: ${push.body}`);
+      return;
+    }
+    this.problemIf(push.json.status !== 'committed', `an asset batch was answered ${push.body}`);
+    if (push.json.status !== 'committed') return;
+    const receipt = push.json.receipt;
+    const durable = this.truth.receipt(ws.id, account.userId, `${batch.replica_id}/${batch.batch_id}`);
+    this.problemIf(durable?.decision.status !== 'committed' || !sameCursor(durable.cursor, receipt.cursor)
+      || receipt.digest !== batch.digest || !this.truth.hasCursor(ws.id, receipt.cursor, 0, push.to) || !this.truth.of(ws.id).assets.has(digest),
+      `asset ${digest} was acknowledged without its published bytes and receipt`);
+    const query = { replica_id: batch.replica_id, batch_id: batch.batch_id, digest: batch.digest, cursor: base.cursor };
+    const status = await this.sure(account, 'POST', this.key(ws, '/sync/status'), query, options);
+    if (status.outcome) this.problemIf(status.json.status !== 'committed' || status.json.receipt?.digest !== batch.digest
+      || !sameCursor(status.json.receipt.cursor, receipt.cursor), `asset ${digest} receipt changed after publication`);
+    ws.assets.set(digest, png);
   }
 
   /** The events of a workspace: `seen` gets the name and the data of each. */
@@ -493,7 +619,6 @@ class Users {
           if (!name) continue;
           const event = JSON.parse(data);
           this.world.log(`event at ${ip}: ${name} ${data}`);
-          this.problemIf(name === 'doc.changed' && !this.truth.had(ws.id, event.path, event.rev), `an event of ${ws.id} at ${this.now} has what was never stored: ${data}`);
           seen.push({ name, ...event });
         }
       },
@@ -527,79 +652,243 @@ class Users {
 
   /** What the users were told, what the store has, and what every replica says. */
   async verify() {
-    const { world, truth } = this;
-    for (const { line, ws, what } of this.added) this.problemIf(!truth.gone.has(line) && !truth.of(ws.id).places.get(line), `${what} was confirmed, and ${line} is nowhere`);
-    // What another replica takes away before the one that wrote it has looked at it again is answered 404: the new file,
-    // or the old one of a rename.
-    for (const { line, ws, op, status, what } of this.refused) {
-      const first = truth.ever.get(line);
-      this.problemIf(first && !(status === 404 && [op.path, first.path].some((path) => truth.rivalled(ws.id, op, path))), `${what} was refused, and ${line} is in ${first?.path} at ${first?.at}`);
-    }
+    const required = ['absent:200', 'absent:412', 'matching:200', 'matching:412', 'read'];
+    const probes = [...this.world.store.probes.values()];
+    for (const { ip } of this.world.replicas) this.problemIf(
+      !probes.some((probe) => probe.by === ip && required.every((step) => probe.steps.has(step))),
+      `${ip} started without verifying conditional S3 publication`);
     for (const ws of this.workspaces) await this.live(ws);
-    await Promise.all(world.replicas.map(async ({ ip }) => {
+    for (const { line, ws, what } of this.added) {
+      this.problemIf(!this.truth.gone.has(line) && !this.truth.of(ws.id).places.has(line), `${what} was confirmed but ${line} is missing`);
+    }
+    for (const { line, what } of this.refused) {
+      const first = this.truth.ever.get(line);
+      this.problemIf(first, `${what} was refused but ${line} was published in ${first?.path} at ${first?.at}`);
+    }
+    for (const ws of this.workspaces) if (this.world.redis) await this.verifyIndex(ws);
+    await Promise.all(this.world.replicas.map(async ({ ip }) => {
       for (const ws of this.workspaces) await this.verifyWorkspace(ws, ip);
       for (const account of this.accounts) {
         const { json } = await this.call(account, 'GET', '/tokens', undefined, { ip, expect: [200] });
         for (const id of account.kept) this.problemIf(!json?.tokens?.some((t) => t.id === id), `token ${id} is not in the list of ${account.id} at ${ip}`);
         const { json: mine } = await this.call(account, 'GET', '/workspaces', undefined, { ip, expect: [200] });
-        for (const ws of this.workspaces) if (ws.members.get(account) !== undefined) this.problemIf(mine?.workspaces?.some((x) => x.id === ws.id) !== ws.members.get(account), `the list of ${account.id} at ${ip} is wrong about ${ws.id}`);
+        for (const ws of this.workspaces) {
+          const expected = Boolean(ws.members.get(account));
+          const published = this.truth.of(ws.id).commit.workspace.members.some((member) => member.user_id === account.userId);
+          this.problemIf(expected !== published, `workspace membership of ${account.id} in ${ws.id} differs from the confirmed changes`);
+          this.problemIf(mine?.workspaces?.some((item) => item.id === ws.id) !== published,
+            `the list of ${account.id} at ${ip} is wrong about ${ws.id}`);
+        }
       }
     }));
   }
 
-  /** Whoever listens hears of a change: at its replica, and with Redis at every one. */
+  async verifyIndex(ws) {
+    const path = this.key(ws, '/search?q=paper');
+    const index = this.world.redis, state = this.truth.of(ws.id);
+    const cursorKey = `kozo:idx:v1:${ws.id}:sync_cursor`;
+    const readCursor = () => JSON.parse(index.get(cursorKey) ?? 'null')?.cursor;
+    const deadline = this.now + 370_000; // 300 s abandoned lock, plus the 60 s retry cooldown.
+    do {
+      await this.call(ws.owner, 'GET', path, undefined,
+        { ws, expect: [200], unavailable: ['index_building', 'search_unavailable'] });
+      if (sameCursor(readCursor(), state.commit.cursor)) break;
+      await this.sleep(5000);
+    } while (this.now < deadline);
+    this.problemIf(!sameCursor(readCursor(), state.commit.cursor), `Redis index for ${ws.id} did not catch up`);
+    const paths = this.truth.files(ws.id), folders = [...state.folders];
+    const utf8 = (bytes) => Buffer.from(bytes, 'latin1').toString('utf8');
+    const latin1 = (text) => Buffer.from(text, 'utf8').toString('latin1');
+    const prefix = `kozo:idx:v1:${ws.id}:`;
+    const docPrefix = `kozo:idx:v1:doc:${ws.id}:`;
+    const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+    this.problemIf(!same([...(index.get(`${prefix}all:docs`) ?? [])].map(utf8), paths) || !same([...(index.get(`${prefix}all:dirs`) ?? [])].map(utf8), folders),
+      `Redis index for ${ws.id} does not equal the published directory`);
+    this.problemIf(!same([...index.keys.keys()].filter((key) => key.startsWith(docPrefix)).map((key) => utf8(key.slice(docPrefix.length))), paths),
+      `Redis hashes for ${ws.id} contain missing or stale paths`);
+    for (const path of paths) {
+      const row = index.get(docPrefix + latin1(path));
+      const body = Buffer.from(state.current.get(path).text);
+      let end = Math.min(body.length, REDIS_SNIPPET_BYTES);
+      while (end < body.length && (body[end] & 0xc0) === 0x80) end--;
+      this.problemIf(row?.get('ws') !== ws.id || row?.get('path') !== latin1(path)
+        || row?.get('snippet_src') !== body.subarray(0, end).toString('latin1'),
+      `Redis indexed the wrong workspace, path or Markdown snippet for ${path} of ${ws.id}`);
+    }
+  }
+
+  /** A lost conditional write response must be established by the same key.
+   * A listener wakes and pulls the published commit from its own replica. */
   async live(ws) {
     const { replicas } = this.world, heard = replicas.map(() => []);
+    const first = replicas[0].ip, second = replicas[1].ip;
+    const at = { expect: [200] };
+    if (!ws.assets.size) await this.assetWork(ws, ws.owner, this.world.large && ws.n === 0);
+    this.world.trace?.(`linear memory bytes after staging an original in ${ws.id}: ${memoryOf(replicas)}`);
+    const [hash, asset] = [...ws.assets][0] ?? [];
+    if (!hash) throw Error(`workspace ${ws.id} has no published staged original`);
+    const base = await this.snapshot(ws, ws.owner, at);
+    if (!base) return;
     const closes = replicas.map(({ ip }, i) => this.listen(ws, ws.owner, ip, heard[i]));
     await this.sleep(2000);
-    const line = this.line(), text = `# Last\n\n${line}\nend\n`;
-    const r = await this.change(ws, ws.owner, 'POST', '/docs', { title: 'Last', content: text }, { expect: [200] });
+    const line = this.line(), text = `# Last\n\n${'Paper and ink. '.repeat(3500)}\n\n![](assets/${hash.slice(0, 2)}/${hash}.png)\n\n${line}\nend\n`;
+    const object_id = this.id('last-doc');
+    const path = `${object_id}.md`;
+    this.world.loseHeadReply = ws.id;
+    const r = await this.change(ws, ws.owner, 'PUT', '/doc', { path, content: text }, base, { object_id, parent_id: null }, { ...at, ip: first });
+    this.wrote(ws, r, line, path, text, r.json?.doc?.content);
+    this.problemIf(this.world.loseHeadReply !== undefined, `the selected head response for ${ws.id} was not lost`);
+    this.world.loseHeadReply = undefined;
     await this.sleep(10_000);
     for (const close of closes) close();
-    if (r.status !== 200) return;
-    replicas.forEach(({ ip }, i) => {
-      if (ip !== r.ip && !this.world.redis) return;
-      this.problemIf(!heard[i].some((e) => e.name === 'doc.changed' && e.rev === sha(text)), `nobody heard at ${ip} of what was written at ${r.ip} at ${r.from}: ${JSON.stringify(heard[i])}`);
-    });
+    if (!r.outcome) return;
+
+    const published = await this.snapshot(ws, ws.owner, at);
+    const { seq: after, epoch, commit_id } = base.cursor;
+    for (const [i, { ip }] of replicas.entries()) {
+      if (ip === r.ip || this.world.redis) this.problemIf(
+        !heard[i].some((e) => e.name === 'workspace.changed' && e.reason === 'sync'),
+        `nobody heard at ${ip} of the publication by ${r.ip} at ${r.from}`);
+      const pulled = await this.call(ws.owner, 'POST', this.key(ws, '/sync/pull'),
+        { epoch, after, commit_id, through: published.cursor }, { ws, ip, ...at });
+      const commits = pulled.json?.commits ?? [];
+      this.problemIf(pulled.json?.status !== 'ok' || pulled.json.next_page_token || !sameCursor(pulled.json.cursor, published.cursor)
+        || commits.length !== 1 || commits[0].parent_commit_id !== commit_id
+        || !commits[0].changes.some((item) => item.object_id === object_id && item.body?.sha256 === sha(text)),
+      `a pull from ${ip} did not return exactly the new commit and body for ${ws.id}`);
+    }
+
+    const doc = published.live.get(path);
+    const shared = await this.change(ws, ws.owner, 'POST', '/shares', { path }, published,
+      { ...target(doc), nonce: this.hexId('share') }, { ...at, ip: first });
+    if (!shared.outcome) return;
+    const share = { token: shared.json.share.token, ws, object_id };
+    this.shares.set(share.token, share);
+    const folder = this.id('folder'), folderId = this.id('dir');
+    const folderBase = await this.snapshot(ws, ws.owner, at);
+    await this.change(ws, ws.owner, 'POST', '/folders', { path: folder }, folderBase,
+      { object_id: folderId, parent_id: null }, { ...at, ip: second });
+    const beforeMove = await this.snapshot(ws, ws.owner, at);
+    const to = `${folder}/${object_id}-moved.md`;
+    await this.change(ws, ws.owner, 'POST', '/doc/move', { from: path, to }, beforeMove,
+      { ...target(beforeMove.live.get(path)), parent_id: folderId }, { ...at, ip: second });
+    // Reuse the original path with different bytes. The public link must
+    // continue showing its own object after the move on the other replica.
+    const afterMove = await this.snapshot(ws, ws.owner, at);
+    const replacement = this.line(), bytes = `# Replacement\n\n${replacement}\nend\n`;
+    const replaced = await this.change(ws, ws.owner, 'PUT', '/doc', { path, content: bytes }, afterMove,
+      { object_id: this.id('replacement'), parent_id: null }, { ...at, ip: first });
+    this.wrote(ws, replaced, replacement, path, bytes, replaced.json?.doc?.content);
+    const publicRead = await this.open(share, { ip: first, expect: [200] });
+    this.problemIf(publicRead.body.toString() !== text, `share ${share.token} no longer follows ${object_id} after path reuse`);
+    const original = `/s/${share.token}/assets/${hash}.png`;
+    this.world.trace?.(`linear memory bytes before downloading ${asset.length} public asset bytes in ${ws.id}: ${memoryOf(replicas)}`);
+    const sharedAsset = await this.call(undefined, 'GET', original, undefined, { raw: true, ip: first, expect: [200] });
+    this.problemIf(!sharedAsset.body.equals(asset), `share ${share.token} returned altered or missing original bytes`);
+    const beforeRevoke = await this.snapshot(ws, ws.owner, at);
+    const revoked = await this.change(ws, ws.owner, 'DELETE', `/shares/${share.token}`, {}, beforeRevoke,
+      target(beforeRevoke.live.get(to)), { ...at, ip: second });
+    if (revoked.outcome) {
+      share.revoked = true;
+      await this.open(share, { ip: first, expect: [404] });
+      await this.call(undefined, 'GET', original, undefined, { raw: true, ip: first, expect: [404] });
+    }
+    const frozen = await this.snapshot(ws, ws.owner, at);
+    const candidate = frozen.live.get(path);
+    const write = async (ip) => {
+      const line = this.line(), content = bytes.replace(/end\n$/, `${line}\nend\n`);
+      const result = await this.change(ws, ws.owner, 'PUT', '/doc', { path, content }, frozen,
+        target(candidate), { ip, expect: [200, 409] });
+      this.wrote(ws, result, line, result.json?.doc?.path, content, result.json?.doc?.content);
+      return result.status;
+    };
+    const outcomes = (await Promise.all([write(first), write(second)])).sort();
+    this.problemIf(outcomes[0] !== 200 || outcomes[1] !== 409,
+      `a two-replica write to ${candidate.object_id} revision ${candidate.content_rev} returned ${outcomes}`);
   }
 
   async verifyWorkspace(ws, ip) {
-    const { world, truth } = this, { owner } = ws, at = { ws, ip, expect: [200] };
-    const paths = truth.files(ws.id), docs = new Map(), same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
-    for (const path of paths) docs.set(path, await this.read(ws, owner, path, at));
-    const folders = new Set(), listed = [];
+    const { truth } = this, { owner } = ws, at = { ws, ip, expect: [200] };
+    const stored = truth.of(ws.id), paths = truth.files(ws.id);
+    const same = (a, b) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+    const pages = async (path) => {
+      const visited = new Set(), pages = [];
+      let cursor;
+      do {
+        const suffix = cursor ? `&cursor=${q(cursor)}` : '';
+        const { json } = await this.call(owner, 'GET', this.key(ws, path + suffix), undefined, at);
+        if (!json) break;
+        pages.push(json);
+        cursor = json.next_cursor;
+        if (cursor && visited.has(cursor)) throw Error(`repeated cursor for ${path} of ${ws.id}`);
+        visited.add(cursor);
+      } while (cursor);
+      return pages;
+    };
+    const folders = new Set(), listed = new Map();
     const walk = async (folder) => {
-      const { json } = await this.call(owner, 'GET', this.key(ws, `/docs?recursive=false&folder=${q(folder)}`), undefined, at);
-      for (const d of json?.docs ?? []) listed.push(d.path);
-      for (const f of json?.folders ?? []) { folders.add(f.path); await walk(f.path); }
+      for (const page of await pages(`/docs?recursive=false&detail=true&limit=100&folder=${q(folder)}`)) {
+        for (const doc of page.docs) {
+          if (listed.has(doc.path)) throw Error(`repeated document ${doc.path} of ${ws.id}`);
+          listed.set(doc.path, doc);
+        }
+        for (const child of page.folders) {
+          if (folders.has(child.path)) throw Error(`repeated directory ${child.path} of ${ws.id}`);
+          folders.add(child.path);
+          await walk(child.path);
+        }
+      }
     };
     await walk('');
-    this.problemIf(!same(listed, paths), `${ws.id} lists ${listed} at ${ip}, not ${paths}`);
-    this.problemIf(!same(folders, truth.folders(world.store.objects, ws.id)), `${ws.id} lists the folders ${[...folders]} at ${ip}, not ${truth.folders(world.store.objects, ws.id)}`);
-    const trash = await this.call(owner, 'GET', this.key(ws, '/trash'), undefined, at);
-    this.problemIf(!same(trash.json?.trash?.map((t) => `.trash/${t.name}.md`) ?? [], truth.files(ws.id, true)), `the trash of ${ws.id} is ${trash.body} at ${ip}, not ${truth.files(ws.id, true)}`);
-    if (world.redis) {
-      const r = await this.call(owner, 'GET', this.key(ws, '/docs'), undefined, at);
-      const facts = (d) => JSON.stringify([d.path, d.title, d.size, d.tags, d.updated_at]);
-      this.problemIf(!same((r.json?.docs ?? []).map(facts), [...docs.values()].filter(Boolean).map(facts)), `the index of ${ws.id} at ${ip} has ${(r.json?.docs ?? []).map(facts)}, not ${[...docs.values()].filter(Boolean).map(facts)}`);
+    this.problemIf(!same(listed.keys(), paths), `${ws.id} lists ${[...listed.keys()]} at ${ip}, not ${paths}`);
+    this.problemIf(!same(folders, stored.folders), `${ws.id} lists the folders ${[...folders]} at ${ip}, not ${[...stored.folders]}`);
+    const trash = (await pages('/trash?limit=100')).flatMap((page) => page.trash);
+    const trashFacts = (item) => JSON.stringify([item.name, item.original_path, item.size]);
+    this.problemIf(!same(trash.map(trashFacts), [...stored.trash.values()].map(trashFacts)),
+      `the trash of ${ws.id} at ${ip} differs from storage`);
+    for (const path of paths) {
+      const doc = await this.read(ws, owner, path, at);
+      const facts = (item) => [item.path, item.title, item.size, item.tags, item.updated_at];
+      const summary = listed.get(path);
+      this.problemIf(!doc || !summary || JSON.stringify(facts(summary)) !== JSON.stringify(facts(doc)),
+        `the published list and document read disagree for ${path} of ${ws.id} at ${ip}`);
+      if (!doc || !this.world.redis || ip !== this.world.replicas[0].ip) continue;
+      const key = Buffer.from(`kozo:idx:v1:doc:${ws.id}:${path}`).toString('latin1');
+      const row = this.world.redis.get(key);
+      this.problemIf(row?.get('title') !== Buffer.from(doc.title).toString('latin1'),
+        `Redis indexed the wrong title for ${path} of ${ws.id}`);
     }
-    for (const [hash, body] of ws.assets) {
+    const snapshot = await this.snapshot(ws, owner, at);
+    const documents = snapshot?.entries.filter((item) => item.kind === 'doc') ?? [];
+    this.problemIf(!same(documents.map((item) => item.object_id), stored.docs.keys()), `snapshot of ${ws.id} at ${ip} has different document identities`);
+    this.problemIf(!same(snapshot?.entries.filter((item) => item.kind === 'folder' && item.deleted_at === null).map((item) => item.path) ?? [], stored.folders),
+      `snapshot of ${ws.id} at ${ip} has different folders`);
+    for (const item of documents) {
+      const expected = stored.docs.get(item.object_id);
+      this.problemIf(!expected || (item.deleted_at === null ? item.path : null) !== expected.path || item.generation !== expected.generation
+        || (await this.pinnedBody(ws, owner, item, at)) !== expected.text, `snapshot body or identity differs for ${item.object_id} at ${ip}`);
+    }
+    const assets = (await pages('/assets?limit=100')).flatMap((page) => page.assets);
+    this.problemIf(!same(assets.map((item) => item.hash), stored.assets.keys()), `asset listing in ${ws.id} at ${ip} differs from storage`);
+    for (const [hash, asset] of stored.assets) {
       const r = await this.call(owner, 'GET', this.key(ws, `/assets/${hash}`), undefined, at);
-      this.problemIf(!r.body?.equals(body), `the file ${hash} is ${r.status} at ${ip}`);
+      this.problemIf(r.body.length !== asset.size || sha(r.body) !== hash || (ws.assets.has(hash) && !r.body.equals(ws.assets.get(hash))),
+        `the original asset ${hash} does not match at ${ip}`);
     }
-    const { json } = await this.call(owner, 'GET', this.key(ws, '/shares'), undefined, at);
-    const known = [...this.shares.values()].filter((s) => s.ws === ws);
-    for (const share of known) {
-      const found = json?.shares?.find((s) => s.token === share.token), path = this.shared(share);
-      const r = await this.open(share, { ip });
-      if (share.revoked && !share.relisted) this.problemIf(found, `the share ${share.token} is listed at ${ip}, after it was revoked at ${share.revokedAt}`);
-      if (share.touched || !path || truth.contended(ws.id, share)) continue;
-      this.problemIf(found?.path !== path, `the share ${share.token} of ${path} is listed as ${JSON.stringify(found)} at ${ip}`);
-      this.problemIf((r.status === 200) !== (truth.text(ws.id, path) !== null), `the share ${share.token} of ${path} is answered ${r.status} at ${ip}`);
+    const shares = (await pages('/shares?limit=100')).flatMap((page) => page.shares);
+    this.problemIf(!same(shares.map((share) => share.token), stored.liveShares.keys()), `share listing in ${ws.id} at ${ip} differs from storage`);
+    for (const share of shares) {
+      const expected = stored.liveShares.get(share.token);
+      this.problemIf(share.path !== expected?.path || share.object_id !== expected?.id, `share ${share.token} has the wrong path or object at ${ip}`);
+    }
+    for (const share of this.shares.values()) if (share.ws === ws) {
+      this.problemIf(share.revoked && stored.liveShares.has(share.token), `revoked share ${share.token} returned to storage`);
+      await this.open(share, { ip });
     }
   }
 }
 
+const memoryOf = (replicas) => replicas.map(({ ip, node }) => `${ip}=${node?.wasm?.memory.buffer.byteLength ?? 'stopped'}`).join(' ');
 const outputOf = (r) => r.node.output.split('\n').filter(Boolean).map((line) => `${r.ip} ${line}\n`).join('');
 
 export async function simulate(module, seed, { faults = FAULTS, deadline = Infinity } = {}) {
@@ -615,16 +904,26 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
     // Retries and new connections need a moment after the last fault.
     calmAt: () => world.brokenUntil + 45_000 };
   if (process.env.LOG === '3') world.trace = world.log;
-  const end = START_MS + ACTIVE_MS, lastFault = end - QUIET_MS;
+  let end = START_MS + ACTIVE_MS, scheduledFault = false;
+  const lastFault = () => end - QUIET_MS;
   const broken = (ms) => { world.brokenUntil = Math.max(world.brokenUntil, network.now + ms); };
   const trouble = (kind, odds) => () => {
-    if (!faults.includes(kind) || network.now < START_MS || network.now > lastFault || network.below(odds)) return undefined;
+    if (!faults.includes(kind) || network.now < START_MS || network.now > lastFault() || network.below(odds)) return undefined;
     const how = ['503', 'lost', 'cut', 'slow'][network.below(4)];
     broken(how === 'slow' ? 40_000 : 0);
     return how;
   };
   const storeTrouble = trouble('store', 60);
-  world.trouble = () => (network.now < world.outageUntil ? '503' : storeTrouble());
+  world.trouble = ({ method, url, head }) => {
+    if (world.loseHeadReply && method === 'PUT' && /^if-match:/im.test(head) &&
+        new URL(url, 'http://store').pathname.startsWith(`/store/kozo/workspaces/${world.loseHeadReply}/.kozo/sync/`) && url.endsWith('/head')) {
+      world.log(`lose the response to the conditional publication of ${world.loseHeadReply}`);
+      world.loseHeadReply = undefined;
+      broken(0);
+      return 'lost';
+    }
+    return network.now < world.outageUntil ? '503' : storeTrouble();
+  };
   world.truth = new Truth(world);
   world.store = objectStore(world);
   const hub = gitHub(world, { trouble: trouble('hub', 6) });
@@ -659,8 +958,13 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
   };
   supervise();
 
+  const scheduleFault = (ms) => {
+    scheduledFault = true;
+    network.after(ms, fault);
+  };
   const fault = () => {
-    if (network.now > lastFault) return;
+    scheduledFault = false;
+    if (network.now > lastFault()) return;
     const kinds = faults.filter((f) => !['skew', 'store', 'hub'].includes(f));
     if (!kinds.length) return;
     const kind = kinds[network.below(kinds.length)], r = world.replicas[network.below(world.replicas.length)];
@@ -687,9 +991,9 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
       world.redis.service.reset();
       if (empty) world.redis.flush();
     }
-    network.after(1000 + network.below(25_000), fault);
+    scheduleFault(1000 + network.below(25_000));
   };
-  network.after(START_MS + 5000, fault);
+  scheduleFault(START_MS + 5000);
 
   const users = new Users(world);
   users.pause = size.pause;
@@ -697,14 +1001,14 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
   const main = async () => {
     await users.sleep(START_MS - 5000);
     await users.setUp(size);
+    world.trace?.(`linear memory bytes after setup: ${memoryOf(world.replicas)}`);
+    // Setup can outlast a client timeout during a fault. Give the workload
+    // its full active period after the accounts and workspaces are ready.
+    end = network.now + ACTIVE_MS;
+    if (!scheduledFault) scheduleFault(5000);
     await Promise.all(Array.from({ length: size.users }, () => users.work(end)));
+    world.trace?.(`linear memory bytes after workload: ${memoryOf(world.replicas)}`);
     await users.sleep(Math.max(0, world.calmAt() - network.now) + 1000);
-    // The index is made anew once the lock of a dead replica is over (300 s), and then read again.
-    // An index that Redis lost is built again when somebody asks for it, once the lock of a dead replica is over.
-    for (let i = 0; redis && i < 4; ++i) {
-      for (const ws of users.workspaces) await users.client.fetch(users.pick(world.replicas).ip, 'GET', `/api/v1${users.key(ws, '/docs')}`, { token: ws.owner.token });
-      await users.sleep(120_000);
-    }
     await users.verify();
     verified = true;
   };
@@ -714,14 +1018,15 @@ export async function simulate(module, seed, { faults = FAULTS, deadline = Infin
       until: () => verified || (leftOut = Date.now() > deadline) || network.now > end + 3_600_000 || (process.env.STOP && network.now > Number(process.env.STOP)) });
     if (!verified && !leftOut) world.problems.push('the run does not end');
   } catch (error) {
-    world.problems.unshift(error.stack.slice(0, 1500));
+    world.problems.unshift(`${error.stack.slice(0, 1500)}
+    virtual time ${network.now}; linear memory bytes: ${memoryOf(world.replicas)}`);
   }
   for (const r of world.replicas) if (r.node) output += outputOf(r);
   const crash = /CRASH REPORT|crashed|\b(?:badmatch|function_clause|let_assert|case_clause|undef)\b/.exec(output);
   if (crash) world.problems.push(`the output has a crash: ${output.slice(Math.max(0, crash.index - 300), crash.index + 900)}`);
   const hash = sha(`${network.now} ${network.sequence} ${lines.join('\n')} ${output}`).slice(0, 12);
   const stats = `${size.replicas} replicas${sticky ? ' sticky' : ''}${redis ? ' redis' : ''} ${size.users} users ${size.accounts} accounts ${size.workspaces} workspaces ${size.pause} ms ${faults.join(',') || 'no faults'}: ` +
-    `${users.added.length} lines ${world.truth.gone.size} gone ${users.shares.size} shares ${world.store.objects.size} objects ${world.store.uploads.size} open uploads ${Object.entries(world.count).map(([s, n]) => `${s}x${n}`).join(' ')}`;
+    `${users.added.length} lines ${world.truth.gone.size} gone ${users.shares.size} shares ${world.store.objects.size} objects ${world.store.uploads.size} open uploads ${[...world.truth.workspaces.values()].reduce((n, ws) => n + ws.receipts.size, 0)} durable receipts ${Object.entries(world.count).map(([s, n]) => `${s}x${n}`).join(' ')}`;
   hub.reset();
   return { problems: world.problems, leftOut, hash, lines, output, stats, now: network.now };
 }

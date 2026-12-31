@@ -101,7 +101,6 @@ pub fn refresh(
   lock: String,
   token: String,
   lease: String,
-  now: Int,
   rebuild_current: Bool,
 ) -> Result(Counts, String) {
   let id = state.workspace(view).id
@@ -121,7 +120,7 @@ pub fn refresh(
         storage_result(state.open(view.space, view.location)),
       )
       case state.cursor(published) == current {
-        True -> refresh_rows(work, view, old, now)
+        True -> refresh_rows(work, view, old)
         False -> Error("pinned publication is older than the active workspace")
       }
     }
@@ -132,7 +131,6 @@ fn refresh_rows(
   work: Work,
   view: View,
   old: Option(Cursor),
-  now: Int,
 ) -> Result(Counts, String) {
   let id = work.id
   let current = state.cursor(view)
@@ -140,7 +138,7 @@ fn refresh_rows(
   // watermark is gone, so resumption starts from a clean snapshot.
   use _ <- result.try(
     apply(work, [
-      ["DEL", index.state_key(id), index.sync_cursor_key(id)],
+      ["DEL", index.sync_cursor_key(id)],
     ]),
   )
   let _ = index.ensure_fts(work.index)
@@ -159,9 +157,7 @@ fn refresh_rows(
   use counts <- result.try(totals(work, reindexed, removed))
   use _ <- result.map(
     apply(work, [
-      ["SET", index.state_key(id), "ready"],
       ["SET", index.sync_cursor_key(id), indexed_json(current, work.token)],
-      ["SET", index.reconciled_key(id), int.to_string(now)],
       ["SADD", index.workspaces_key, id],
       ["DEL", index.cooldown_key(id), work.lock],
     ]),
@@ -427,13 +423,7 @@ fn change_one(
 }
 
 fn read_doc(view: View, at: String) -> Result(service.Doc, String) {
-  let ws =
-    service.workspace(
-      state.workspace(view).id,
-      published.files(view, view.space),
-      fn(_) { Nil },
-      fn(_) { Ok(Nil) },
-    )
+  let ws = service.workspace(published.files(view, view.space))
   service.get(ws, at) |> result.map_error(string.inspect)
 }
 
@@ -441,33 +431,16 @@ fn storage_result(value: Result(a, problem.Problem)) -> Result(a, String) {
   result.map_error(value, string.inspect)
 }
 
-/// Reuse the ordinary index mutation commands, with the lock condition
-/// checked in the same script so an expired worker cannot alter newer rows.
-const apply_script = "-- kozo:sync-index v1
+/// Check the lock in the same script so an expired worker cannot update rows.
+const apply_script =
+  "-- kozo:sync-index v1
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
 redis.call('EXPIRE', KEYS[1], ARGV[2])
-local function assets(KEYS, ARGV)
-" <> index.assets_script <> "
-end
-for _, cmd in ipairs(cjson.decode(ARGV[3])) do
-  if cmd[1] == 'ASSETS' then
-    assets({cmd[2], cmd[3]}, {cmd[4], cmd[5], cmd[6]})
-  else
-    redis.call(unpack(cmd))
-  end
-end
+for _, cmd in ipairs(cjson.decode(ARGV[3])) do redis.call(unpack(cmd)) end
 return 1"
 
 fn apply(work: Work, commands: List(List(String))) -> Result(Nil, String) {
-  let data =
-    json.array(commands, fn(command) {
-      let command = case command {
-        ["EVAL", _, "2", ..args] -> ["ASSETS", ..args]
-        other -> other
-      }
-      json.array(command, json.string)
-    })
-    |> json.to_string
+  let data = json.array(commands, json.array(_, json.string)) |> json.to_string
   case
     redis.command(work.index.client, [
       "EVAL", apply_script, "1", work.lock, work.token, work.lease, data,

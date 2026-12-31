@@ -62,8 +62,7 @@ public final class Bridge {
         core.setReplicaRoot(copy);
         followNetwork(app, core);
         try {
-            media = new MediaProxy(core.client(), core::workspace);
-            media.setLocal(core);
+            media = new MediaProxy(core);
             core.setMediaRoot(media.root());
         } catch (IOException e) {
             Log.w(TAG, "media reader: " + e);

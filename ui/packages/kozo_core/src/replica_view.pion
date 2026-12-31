@@ -177,9 +177,6 @@ fn Entry::adopt_persisted(local : Entry, current : Entry) -> Unit {
   local.updated_at = current.updated_at
   local.sync_created = current.sync_created
   local.sent = current.sent
-  local.auto_named = current.auto_named
-  local.wanted = current.wanted
-  local.number = current.number
   local.revocation_batch = current.revocation_batch
   local.revocation_digest = current.revocation_digest
 }

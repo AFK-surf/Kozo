@@ -374,7 +374,6 @@ static void send_json(KZReq *r, int status, NSString *json, NSArray *headers) {
 
 @interface KZPlatform : NSObject <KozoPlatform>
 @property(atomic) int wakes, picks, pickImports;
-@property(atomic) long long lastPickUid;
 @property(atomic, copy) NSString *lastPickWs, *lastPickImportWs, *origin, *token, *cookies, *loginUrl, *savedName;
 @property(atomic, strong) NSData *saved;
 @property(atomic, strong) NSMutableArray *media;  // [rid, data, total, more]
@@ -398,10 +397,9 @@ static void send_json(KZReq *r, int status, NSString *json, NSArray *headers) {
 - (void)keepCookies:(NSString *)c {
   self.cookies = c;
 }
-- (void)pick:(NSString *)ws uid:(long long)uid {
+- (void)pick:(NSString *)ws {
   self.picks++;
   self.lastPickWs = ws;
-  self.lastPickUid = uid;
 }
 - (void)pickImport:(NSString *)ws {
   self.pickImports++;
@@ -547,7 +545,6 @@ static void stores(void) {
     KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:root];
     id r = commit(s, [NSString stringWithFormat:@"%@,%@", doc(key, 0, YES, words), doc([LIN stringByAppendingString:@"/ws_1/clean.md"], 0, NO, @"c")], @"");
     CHECK(KozoBool(r, @"ok") && [r[@"seqs"] isEqual:(@[ @1, @2 ])], @"%@", r);
-    CHECK(KozoBool(ask(s, @"keep_folder", @{@"key" : [LIN stringByAppendingString:@"/ws_1/"], @"value" : @"{}"}), @"ok"), @"folder");
     CHECK(KozoBool(ask(s, @"keep_session", @{@"key" : @"o", @"value" : @"{\"u\":1}"}), @"ok"), @"session");
     KozoLocalStore *t = [[KozoLocalStore alloc] initWithRoot:root];
     NSArray *docs = docs_of(t, LIN);
@@ -557,18 +554,15 @@ static void stores(void) {
               !body_of_doc(t, [LIN stringByAppendingString:@"/x"]),
           @"each whole");
     CHECK([KozoStr(ask(t, @"session", @{@"key" : @"o"}), @"value") isEqualToString:@"{\"u\":1}"], @"session read");
-    NSArray *folders = ask(t, @"open", @{@"owner" : LIN})[@"folders"];
-    CHECK(folders.count == 1 && [KozoStr(folders[0], @"value") isEqualToString:@"{}"], @"%@", folders);
     CHECK([commit(t, doc(key, 1, YES, [words stringByAppendingString:@"2"]), @"")[@"seqs"] isEqual:@[ @3 ]], @"counted on");
   });
 
-  test(@"store: nothing of one person's is another's; signing out keeps what is unsent", ^{
+  test(@"store: old sources are scoped to their owner", ^{
     KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:root];
     CHECK(docs_of(s, MIRA).count == 0 && docs_of(s, @"https%3A%2F%2Fother.example/usr_1").count == 0, @"nothing");
     commit(s, doc([MIRA stringByAppendingString:@"/ws_1/a.md"], 0, NO, @"mira"), @"");
-    ask(s, @"forget", @{@"owner" : LIN});
     NSArray *left = docs_of(s, LIN);
-    CHECK(left.count == 1 && [KozoStr(left[0], @"body") isEqualToString:[words stringByAppendingString:@"2"]], @"%@", left);
+    CHECK(left.count == 2 && [body_of_doc(s, key) isEqualToString:[words stringByAppendingString:@"2"]], @"%@", left);
     CHECK(docs_of(s, MIRA).count == 1, @"hers untouched");
   });
 
@@ -588,11 +582,23 @@ static void stores(void) {
     [latest writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:NULL];
     NSString *partial = [file_of(r2, LIN, [LIN stringByAppendingString:@"/ws_1/partial.md"]) stringByAppendingString:@".tmp"];
     [@"partial" writeToFile:partial atomically:NO encoding:NSUTF8StringEncoding error:NULL];
+    NSString *folderKey = [LIN stringByAppendingString:@"/ws_1/"];
+    NSString *folderDir = [[f.stringByDeletingLastPathComponent stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"folders"];
+    [NSFileManager.defaultManager createDirectoryAtPath:folderDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *folderFile = [folderDir stringByAppendingPathComponent:[KozoLocalStore name:folderKey]];
+    [KozoJsonString(@{@"key" : folderKey, @"value" : @"{}"}) writeToFile:folderFile atomically:YES encoding:NSUTF8StringEncoding error:NULL];
     @autoreleasepool {
       KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:r2];
       id saved = docs_of(s, LIN).firstObject;
       CHECK([KozoStr(saved, @"body") isEqualToString:body] && [KozoStr(saved, @"head") isEqualToString:head] &&
             KozoNum(saved, @"seq", 0) == 21, @"v1 metadata and texts");
+      NSArray *folders = ask(s, @"open", @{@"owner" : LIN})[@"folders"];
+      CHECK(folders.count == 1 && [KozoStr(folders[0], @"value") isEqual:@"{}"], @"legacy folder listing imported");
+      NSString *recovery = [LIN stringByAppendingString:@"/ws_1/%00sync%2Fobject%2Frecovery"];
+      NSString *stale = KozoJsonString(@{@"key" : key, @"to" : recovery, @"seq" : @20});
+      id refused = commit(s, doc(recovery, 0, YES, body), stale);
+      CHECK(!KozoBool(refused, @"ok") && KozoNum(KozoList(refused, @"clash").firstObject, @"seq", 0) == 21 &&
+            [body_of_doc(s, key) isEqual:body] && !body_of_doc(s, recovery), @"stale source aborts the entire adoption");
       CHECK(KozoBool(commit(s, doc(key, 21, YES, @"changed in SQLite"), @""), @"ok"), @"post-migration edit");
     }
     KozoLocalStore *reopened = [[KozoLocalStore alloc] initWithRoot:r2];
@@ -606,7 +612,7 @@ static void stores(void) {
   test(@"store: real SQLite rollback and tombstones prevent partial rename and stale resurrection", ^{
     KozoLocalStore *s = [[KozoLocalStore alloc] initWithRoot:root];
     NSString *b = [LIN stringByAppendingString:@"/ws_1/b.md"];
-    long long seq = KozoNum(docs_of(s, LIN).firstObject, @"seq", 0);
+    long long seq = KozoNum(ask(s, @"get", @{@"key" : key})[@"doc"], @"seq", 0);
     NSString *del = KozoJsonString(@{@"key" : key, @"to" : b, @"seq" : @(seq)});
     NSString *path = [root stringByAppendingPathComponent:@"copy.sqlite3"];
     sqlite3 *db = NULL;
@@ -632,7 +638,7 @@ static void stores(void) {
     CHECK(!KozoBool(commit(s, doc(key, 0, YES, @"x"), @""), @"ok") && docs_of(s, LIN).count == 0, @"not kept");
     CHECK([[s answer:@"{"] containsString:@"\"ok\":false"], @"answered");
     KozoLocalStore *none = [[KozoLocalStore alloc] initWithRoot:nil];
-    for (NSString *op in @[ @"session", @"keep_session", @"keep_folder", @"open", @"get", @"forget" ]) {
+    for (NSString *op in @[ @"session", @"keep_session", @"open", @"get" ]) {
       id r = ask(none, op, @{@"key" : key, @"owner" : LIN, @"value" : @"v"});
       CHECK(!KozoBool(r, @"ok") && KozoNum(r, @"store", 0) == 7, @"%@: %@", op, r);
     }
@@ -734,15 +740,26 @@ static void replica_files(void) {
       NSDictionary *unlocked = KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]);
       NSString *generation = KozoStr(unlocked, @"generation");
       CHECK(generation.length > 0, @"verified account unlocked");
-      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithClient:core.client workspace:^NSString * { return @""; } error:NULL];
-      [proxy setReplica:replica];
+      NSString *sourceKey = [LIN stringByAppendingString:@"/ws_adoption/old.md"];
+      NSString *recoveryKey = [LIN stringByAppendingString:@"/ws_adoption/%00sync%2Fobject%2Frecovery"];
+      CHECK(KozoBool(commit(store, doc(sourceKey, 0, YES, @"device draft"), @""), @"ok"), @"legacy draft");
+      NSDictionary *adoption = @{@"op" : @"commit", @"owner" : LIN, @"generation" : generation,
+          @"put" : @[KozoJsonParse(doc(recoveryKey, 0, YES, @"device draft"))],
+          @"del" : @[@{@"key" : sourceKey, @"to" : recoveryKey, @"seq" : @1}]};
+      id adopted = KozoJsonParse([replica answer:adoption store:store]);
+      CHECK(KozoBool(adopted, @"ok") && !body_of_doc(store, sourceKey) &&
+            [body_of_doc(store, recoveryKey) isEqual:@"device draft"], @"guarded account-level adoption: %@", adopted);
+      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithReplica:replica error:NULL];
       replica.mediaRoot = proxy.root;
       NSMutableDictionary *request = [@{@"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation} mutableCopy];
-      id event = KozoJsonParse([replica picked:request kind:@"asset" name:@"test.mp4" type:@"video/mp4" source:[KZSource generated:48 << 20]]);
+      KZSource *clip = [KZSource generated:48 << 20];
+      long before = max_rss_mb();
+      id event = KozoJsonParse([replica picked:request kind:@"asset" name:@"test.mp4" type:@"video/mp4" source:clip]);
       request[@"op"] = @"asset_stage";
       request[@"source"] = KozoStr(KozoJsonParse(KozoStr(event, @"value")), @"source");
       NSDictionary *asset = KozoJsonParse([replica answer:request store:store])[@"asset"];
-      CHECK(KozoNum(asset, @"size", -1) == (48 << 20), @"original copied");
+      CHECK(KozoNum(asset, @"size", -1) == (48 << 20) && clip.done, @"original copied and picker source released");
+      CHECK(max_rss_mb() - before < 32, @"original streamed");
       request[@"op"] = @"asset_open";
       request[@"hash"] = asset[@"hash"];
       request[@"ext"] = @"mp4";
@@ -1254,86 +1271,34 @@ int main(void) {
       [core close];
     });
 
-    test(@"core: a 48 MB video streamed to PUT …/assets with its length, never held whole", ^{
+    test(@"core: pickers keep their local targets; import-only never takes media", ^{
       KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      [core tell:@"kozo.subscribe" arg:@""];
-      [core tell:@"kozo.pick" arg:@"ws_1\n42"];
-      CHECK(p.picks == 1 && [p.lastPickWs isEqualToString:@"ws_1"] && p.lastPickUid == 42, @"picker asked for ws_1, upload 42");
-      long long n = 48LL << 20;
-      long before = max_rss_mb();
-      KZSource *src = [KZSource generated:n];
-      [core upload:@"" uid:p.lastPickUid name:@"trip film.mp4" type:@"video/mp4" source:src];
-      NSString *a = await_answer(core, @"\"upload\"");
-      CHECK([a containsString:@"\"upload\":\"trip film.mp4\""] && [a containsString:@"\"status\":201"] && [a containsString:@"\"ws\":\"ws_1\""] &&
-                [a containsString:@"\"uid\":42"],
-            @"%@", a);
-      NSString *want = [NSString stringWithFormat:@"%lld", n];
-      CHECK(stub.uploaded == n && [stub.uploadLength isEqualToString:want], @"bytes %lld length %@", stub.uploaded,
-            stub.uploadLength);
-      CHECK([a containsString:@"name=trip%20film.mp4"], @"name encoded: %@", a);
-      CHECK(src.done, @"the source let go of once sent");
-      long grew = max_rss_mb() - before;
-      CHECK(grew < 32, @"streamed: the most memory grew by %ld MB", grew);
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"" cookies:@""];
+      NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      [core setReplica:replica];
+      NSString *owner = [[KozoPaths encode:stub.origin] stringByAppendingString:@"/local"];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : owner} store:store]), @"generation");
+      CHECK(generation.length, @"local workspace authorized");
+      NSString *first = KozoJsonString(@{@"owner" : owner, @"generation" : generation, @"ws" : @"ws_1", @"uid" : @11});
+      NSString *second = KozoJsonString(@{@"owner" : owner, @"generation" : generation, @"ws" : @"ws_2", @"uid" : @12});
+      [core tell:@"kozo.pick_import" arg:first];
+      [core tell:@"kozo.pick" arg:second];
+      CHECK(p.pickImports == 1 && p.picks == 1 && [p.lastPickImportWs isEqual:first] && [p.lastPickWs isEqual:second], @"frozen pickers");
+      CHECK(![core handlePicked:first name:@"photo.png" type:@"image/png" source:[KZSource generated:8] importOnly:YES], @"image not imported");
+      CHECK(![core handlePicked:first name:@"clip.mp4" type:@"video/mp4" source:[KZSource generated:8] importOnly:YES], @"video not imported");
+      CHECK([core handlePicked:second name:@"note.md" type:@"text/markdown" source:[KZSource bytes:@"# Draft\n"] importOnly:NO], @"markdown accepted");
+      id md = KozoJsonParse(KozoStr([KozoJsonParse(await_answer(core, @"note.md")) firstObject], @"value"));
+      CHECK([KozoStr(md, @"ws") isEqual:@"ws_2"] && KozoNum(md, @"uid", 0) == 12 && [KozoStr(md, @"kind") isEqual:@"markdown"], @"second pick retained");
+      CHECK([core handlePicked:first name:@"notes.zip" type:@"application/zip" source:[KZSource generated:10] importOnly:YES], @"zip accepted");
+      id zip = KozoJsonParse(KozoStr([KozoJsonParse(await_answer(core, @"notes.zip")) firstObject], @"value"));
+      CHECK([KozoStr(zip, @"ws") isEqual:@"ws_1"] && KozoNum(zip, @"uid", 0) == 11 && [KozoStr(zip, @"kind") isEqual:@"zip"], @"first pick retained");
+      CHECK([[KozoCore kindOf:@"IMG_1.HEIC" type:@"image/heic" importOnly:NO] isEqual:@"asset"] &&
+            [KozoCore kindOf:@"a.txt" type:@"text/plain" importOnly:NO].length == 0 &&
+            [[KozoCore kindOf:@"clip.MOV" type:nil importOnly:NO] isEqual:@"asset"], @"kinds");
       [core close];
-    });
-
-    test(@"core: Markdown and ZIP imports as import.markdown / import.zip; 64 MB the most", ^{
-      KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      [core tell:@"kozo.pick" arg:@"ws_1"];
-      [core importFile:@"" name:@"纸.md" source:[KZSource bytes:@"# 纸\n"]];
-      CHECK([await_answer(core, @"\"import\"") containsString:@"\"status\":200"], @"imported");
-      CHECK([stub.imported hasPrefix:@"markdown "] && [stub.imported containsString:@"\"content\":\"# 纸\\n\""], @"%@", stub.imported);
-      [core importFile:@"" name:@"notes.zip" source:[KZSource generated:10]];
-      await_answer(core, @"notes.zip");
-      CHECK([stub.imported hasPrefix:@"zip "] && [stub.imported containsString:@"\"data_base64\":\"a2tra2tra2traw==\""], @"%@", stub.imported);
-      [core importFile:@"" name:@"huge.zip" source:[KZSource generated:KozoCore.importMax + 1]];
-      NSString *a = await_answer(core, @"huge.zip");
-      CHECK([a containsString:@"\"status\":0"] && [a containsString:@"unreadable"] && [a containsString:@"larger than 64 MB"], @"%@", a);
-      CHECK([[KozoCore kindOf:@"IMG_1.HEIC" type:@"image/heic" importOnly:NO] isEqualToString:@"upload"] &&
-                [KozoCore kindOf:@"a.txt" type:@"text/plain" importOnly:NO].length == 0 &&
-                [[KozoCore kindOf:@"clip.MOV" type:nil importOnly:NO] isEqualToString:@"upload"],
-            @"kinds");
-      [core close];
-    });
-
-    test(@"core: kozo.pick_import uses import-only picker and rejects media uploads", ^{
-      KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      stub.uploaded = 0;
-      stub.imported = @"";
-      [core tell:@"kozo.pick_import" arg:@"ws_1"];
-      CHECK(p.pickImports == 1 && p.picks == 0, @"pickImport called instead of pick");
-      CHECK(![core handlePicked:@"ws_1" uid:0 name:@"photo.png" type:@"image/png" source:[KZSource generated:8] importOnly:YES], @"png rejected");
-      CHECK(![core handlePicked:@"ws_1" uid:0 name:@"clip.mp4" type:@"video/mp4" source:[KZSource generated:8] importOnly:YES], @"mp4 rejected");
-      CHECK(stub.uploaded == 0, @"no asset upload triggered");
-      CHECK([core handlePicked:@"ws_1" uid:0 name:@"note.md" type:@"text/markdown" source:[KZSource bytes:@"# Import\n"] importOnly:YES], @"md accepted");
-      CHECK([await_answer(core, @"note.md") containsString:@"\"status\":200"], @"md imported");
-      CHECK([stub.importedWs isEqualToString:@"ws_1"] && [stub.imported hasPrefix:@"markdown "] && [stub.imported containsString:@"\"name\":\"note.md\""],
-            @"%@", stub.imported);
-      [core close];
-    });
-
-    test(@"core: a pick's (workspace, uid) frozen: a cancelled import in ws_1 never takes a later pick in ws_2", ^{
-      KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      stub.imported = stub.importedWs = @"";
-      [core tell:@"kozo.pick_import" arg:@"ws_1"];
-      CHECK([p.lastPickImportWs isEqualToString:@"ws_1"], @"pickImport bound to ws_1");
-      [core tell:@"kozo.pick" arg:@"ws_2\n1"];
-      CHECK([p.lastPickWs isEqualToString:@"ws_2"], @"pick bound to ws_2");
-      // (what the platform was handed as it opened: the workspace and the upload's uid)
-      NSString *frozenWs = p.lastPickWs;
-      long long frozenUid = p.lastPickUid;
-      CHECK(frozenUid == 1, @"the uid handed with the pick: %lld", frozenUid);
-      [core tell:@"kozo.pick" arg:@"ws_1\n9"];  // another pick asked while the first one's picker was still open
-      CHECK(p.lastPickUid == 9 && frozenUid == 1, @"each pick its own uid");
-      CHECK([core handlePicked:frozenWs uid:frozenUid name:@"two.md" type:@"text/markdown" source:[KZSource bytes:@"# Two\n"] importOnly:NO],
-            @"md imported in ws_2");
-      CHECK([await_answer(core, @"two.md") containsString:@"\"status\":200"], @"import succeeded");
-      CHECK([stub.importedWs isEqualToString:@"ws_2"], @"import landed in ws_2, not ws_1: %@", stub.importedWs);
-      [core close];
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
     });
 
     test(@"core: an export saved where the person says, only its name answered", ^{
@@ -1354,9 +1319,16 @@ int main(void) {
     test(@"core: the workspace's events, by name and source ws, unknown ones dropped; resumed after a drop", ^{
       KZPlatform *p = [KZPlatform new];
       KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
+      NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      [core setReplica:replica];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSString *owner = [[KozoPaths encode:stub.origin] stringByAppendingString:@"/usr_1"];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : owner} store:store]), @"generation");
       [stub holdEvents];
       stub.eventStreams = 0;
-      [core tell:@"kozo.subscribe" arg:@"ws_1"];
+      [core tell:@"kozo.subscribe" arg:KozoJsonString(@{@"owner" : owner, @"generation" : generation, @"ws" : @"ws_1", @"server_ws" : @"ws_1"})];
       NSString *a = await_answer(core, @"workspace.changed");
       CHECK([a containsString:@"\"event\":\"doc.changed\""] && [a containsString:@"\"ws\":\"ws_1\""] && [a containsString:@"\\\"rev\\\":\\\"r2\\\""] &&
                 ![a containsString:@"something.else"] && [a containsString:@"folder.moved"],
@@ -1365,74 +1337,68 @@ int main(void) {
       [stub openEvents];  // the stream drops: followed again after a second, and said
       CHECK([await_answer(core, @"\"host\":\"resumed\"") containsString:@"resumed"] && stub.eventStreams >= 2, @"resumed");
       [core close];
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
     });
 
     test(@"events: a stream refused (401 even after a refresh) is not followed again", ^{
       KozoClient *k = [[KozoClient alloc] initWithJar:[KozoCookieJar new] credentials:[KZCreds new]];
       [k setOrigin:stub.origin];
       __block int heard = 0;
-      KozoEvents *e = [[KozoEvents alloc] initWithClient:k
-                                                    said:^(NSString *ws, NSString *ev, NSString *d) {
-                                                      heard++;
-                                                    }
-                                                 resumed:^{
-                                                 }];
-      [e follow:@"ws_none"];
+      KozoEvents *e = [[KozoEvents alloc] initWithClient:k];
+      [e follow:@"ws_none" binding:@"ws_none" headers:@{@"X-Kozo-Expected-User" : @"usr_1"}
+            said:^(NSString *ws, NSString *ev, NSString *d) { heard++; } resumed:^{}];
       usleep(300000);
       CHECK(heard == 0, @"nothing heard of a stream refused");
       [e stop];
     });
 
-    test(@"media reader: Range passed with the credential, 206 handed back, HEAD, no-store; strangers 404", ^{
+    test(@"media reader: verified offline Range, HEAD and same-port reopen; strangers 404; video pieces", ^{
       KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      [core tell:@"kozo.subscribe" arg:@"ws_1"];
-      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithClient:core.client
-                                                           workspace:^NSString * {
-                                                             return core.workspace;
-                                                           }
-                                                               error:NULL];
-      CHECK([proxy.root hasPrefix:@"http://127.0.0.1:"] && [proxy.root hasSuffix:@"/media"], @"%@", proxy.root);
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"" cookies:@""];
+      NSString *device = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:device client:core.client];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:device];
+      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithReplica:replica error:NULL];
+      replica.mediaRoot = proxy.root;
+      NSString *owner = [[KozoPaths encode:stub.origin] stringByAppendingString:@"/local"];
+      NSDictionary *unlock = KozoJsonParse([replica answer:@{@"owner" : owner, @"op" : @"unlock"} store:store]);
+      NSMutableDictionary *q = [@{@"owner" : owner, @"ws" : @"local_1", @"generation" : KozoStr(unlock, @"generation")} mutableCopy];
+      NSString *(^original)(NSString *, NSString *, NSString *, long long) =
+          ^(NSString *name, NSString *ext, NSString *type, long long size) {
+        id selected = KozoJsonParse([replica picked:q kind:@"asset" name:name type:type source:[KZSource generated:size]]);
+        q[@"source"] = KozoStr(KozoJsonParse(KozoStr(selected, @"value")), @"source");
+        q[@"op"] = @"asset_stage";
+        id metadata = KozoJsonParse([replica answer:q store:store])[@"asset"];
+        q[@"hash"] = KozoStr(metadata, @"hash");
+        q[@"ext"] = ext;
+        q[@"op"] = @"asset_open";
+        return KozoStr(KozoJsonParse([replica answer:q store:store]), @"url");
+      };
+      NSString *root = proxy.root;
+      NSString *image = original(@"image.png", @"png", @"image/png", 1000);
+      NSString *url = original(@"film.mp4", @"mp4", @"video/mp4", 600000);
+      CHECK(image.length && url.length, @"device image and video available offline");
       NSString *secret = [proxy.root componentsSeparatedByString:@"/"][3];
       CHECK(secret.length == 32, @"128 random bits: %@", secret);
       NSHTTPURLResponse *res;
-      NSData *b = fetch([proxy.root stringByAppendingString:@"/assets/7a/7a3f.png"], @{@"Range" : @"bytes=10-19"}, nil, &res);
+      NSData *b = fetch(image, @{@"Range" : @"bytes=10-19"}, nil, &res);
       CHECK(res.statusCode == 206 && [[res valueForHTTPHeaderField:@"Content-Range"] isEqualToString:@"bytes 10-19/1000"] &&
                 [[res valueForHTTPHeaderField:@"Cache-Control"] isEqualToString:@"no-store"],
             @"206: %ld", (long)res.statusCode);
       const uint8_t *x = b.bytes;
-      CHECK(b.length == 10 && x[0] == (uint8_t)70 && [stub.lastRange isEqualToString:@"bytes=10-19"], @"bytes");
-      b = fetch([proxy.root stringByAppendingString:@"/assets/7a/7a3f.png"], nil, @"HEAD", &res);
+      CHECK(b.length == 10 && x[0] == (uint8_t)'k', @"bytes");
+      b = fetch(image, nil, @"HEAD", &res);
       CHECK(res.statusCode == 200 && b.length == 0 && [[res valueForHTTPHeaderField:@"Content-Length"] isEqualToString:@"1000"], @"HEAD");
-      fetch([[proxy.root stringByReplacingOccurrencesOfString:@"/media" withString:@"x/media"] stringByAppendingString:@"/assets/7a/7a3f.png"], nil, nil, &res);
+      fetch([image stringByReplacingOccurrencesOfString:@"/media" withString:@"x/media"], nil, nil, &res);
       CHECK(res.statusCode == 404, @"wrong secret");
       fetch([proxy.root stringByAppendingString:@"/%2E%2E/%2E%2E/etc/passwd"], nil, nil, &res);
       CHECK(res.statusCode == 404, @"no way out of the workspace: %ld", (long)res.statusCode);
-      fetch([proxy.root stringByAppendingString:@"/assets/7a/7a3f.png"], nil, @"POST", &res);
+      fetch(image, nil, @"POST", &res);
       CHECK(res.statusCode == 405, @"GET and HEAD only");
-      CHECK([[proxy serverPath:[proxy.root stringByAppendingString:@"/assets/7a/7a3f.png"]] isEqualToString:@"/api/v1/workspaces/ws_1/assets/7a3f.png"], @"path");
-      CHECK(![proxy serverPath:@"https://kozo.example/assets/7a/7a3f.png"], @"another URL is not the reader's");
-      [proxy close];
-      [core close];
-    });
-
-    test(@"media reader: its socket taken back (an app suspended): listening again on the same port, root unchanged", ^{
-      KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      [core tell:@"kozo.subscribe" arg:@"ws_1"];
-      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithClient:core.client
-                                                           workspace:^NSString * {
-                                                             return core.workspace;
-                                                           }
-                                                               error:NULL];
-      NSString *root = proxy.root, *url = [root stringByAppendingString:@"/assets/7a/7a3f.png"];
-      NSHTTPURLResponse *res;
-      fetch(url, @{@"Range" : @"bytes=10-19"}, nil, &res);
-      CHECK(res.statusCode == 206, @"before: %ld", (long)res.statusCode);
       // The app back in front: found gone, opened again at once.
       [proxy dropListenerForTesting];
       CHECK([proxy ensureListening] && [proxy.root isEqualToString:root], @"listening again at %@", proxy.root);
-      NSData *b = fetch(url, @{@"Range" : @"bytes=10-19"}, nil, &res);
+      b = fetch(image, @{@"Range" : @"bytes=10-19"}, nil, &res);
       CHECK(res.statusCode == 206 && b.length == 10, @"after ensureListening: %ld", (long)res.statusCode);
       CHECK([proxy ensureListening] && proxy.reopens == 1, @"one that listens is left as it is: %ld", proxy.reopens);
       // Gone with no one to say so: the accept thread finds out and opens it again by itself.
@@ -1442,26 +1408,9 @@ int main(void) {
         usleep(50000);
         back = proxy.reopens >= 2;
       }
-      b = fetch(url, @{@"Range" : @"bytes=10-19"}, nil, &res);
+      b = fetch(image, @{@"Range" : @"bytes=10-19"}, nil, &res);
       CHECK(back && res.statusCode == 206 && b.length == 10 && [proxy.root isEqualToString:root], @"by itself: reopens %ld, %ld",
             proxy.reopens, (long)res.statusCode);
-      [proxy close];
-      [core close];
-    });
-
-    test(@"video reads (kozo.media_read): a range in pieces to the program, its total; stopped; unreadable said", ^{
-      KZPlatform *p = [KZPlatform new];
-      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"kozo_pat_good" cookies:@""];
-      [core tell:@"kozo.subscribe" arg:@"ws_1"];
-      KozoMediaProxy *proxy = [[KozoMediaProxy alloc] initWithClient:core.client
-                                                           workspace:^NSString * {
-                                                             return core.workspace;
-                                                           }
-                                                               error:NULL];
-      [core setMediaPath:^NSString *(NSString *url) {
-        return [proxy serverPath:url];
-      }];
-      NSString *url = [proxy.root stringByAppendingString:@"/assets/fi/film.mp4"];
       [core tell:@"kozo.media_read" arg:[NSString stringWithFormat:@"7\n1000\n300000\n%@", url]];
       NSMutableData *got = [NSMutableData new];
       double total = 0;
@@ -1481,9 +1430,8 @@ int main(void) {
         }
       }
       CHECK(ended && got.length == 300000 && total == 600000 && pieces >= 2, @"%lu bytes of 600000 in %d pieces, ended %d", (unsigned long)got.length, pieces, ended);
-      CHECK([stub.lastRange isEqualToString:@"bytes=1000-300999"], @"%@", stub.lastRange);
       const uint8_t *g = got.bytes;
-      CHECK(g[0] == (uint8_t)(1000 * 7 + 1000 / 256) && g[299999] == (uint8_t)(300999 * 7 + 300999 / 256), @"the right bytes");
+      CHECK(g[0] == (uint8_t)'k' && g[299999] == (uint8_t)'k', @"the right bytes");
       [core tell:@"kozo.media_read" arg:[NSString stringWithFormat:@"8\n0\n0\n%@", url]];
       [core tell:@"kozo.media_stop" arg:@"8"];
       usleep(300000);
@@ -1500,6 +1448,7 @@ int main(void) {
       }
       [proxy close];
       [core close];
+      [NSFileManager.defaultManager removeItemAtPath:device error:NULL];
     });
 
     [stub stop];

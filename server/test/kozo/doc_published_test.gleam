@@ -5,24 +5,29 @@ import gleam/http
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/string
 import kozo/auth/context
 import kozo/auth/tokens
+import kozo/doc/published
+import kozo/doc_service_test as fixture
 import kozo/http/router
 import kozo/http/transport
 import kozo/media/asset
 import kozo/media/stage
-import kozo/media/zip
 import kozo/media_fixtures as fx
+import kozo/mem_storage
 import kozo/sim
 import kozo/storage/port
+import kozo/store/control
 import kozo/store/model as account
+import kozo/store/workspace_record
 import kozo/support
 import kozo/sync/engine
 import kozo/sync/head
 import kozo/sync/model
 import kozo/sync/state
+import kozo/transfer_test
 import kozo/workspace/workspace
 
 pub fn retained_original_is_downloadable_and_in_the_workspace_archive_test_() {
@@ -39,7 +44,8 @@ fn retained_original_is_downloadable_and_in_the_workspace_archive() {
   let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
   let assert Ok(ws) = workspace.create_sync(ctx, "Archive", "new_archive")
   let assert Ok(actor) = context.sync_actor(ctx)
-  let assert Ok(token) = tokens.create(ctx, "reader", [account.ScopeRead], None)
+  let assert Ok(token) =
+    tokens.create_once(ctx, "reader", [account.ScopeRead], None, "reader")
   let assert Ok(initial) = state.current(root, ws.id, actor, account.Member)
   let members_rev = state.members_rev(initial)
   let #(upload, hash, bytes) = stage_image(root, ws.id, actor, members_rev)
@@ -115,7 +121,10 @@ fn retained_original_is_downloadable_and_in_the_workspace_archive() {
   let archive = request(http.Get, url) |> router.handle(services)
   assert archive.status == 200
   let assert Ok(files) =
-    support.unzip(sim.read_body_bits(archive), zip.default_limits)
+    transfer_test.unpack(
+      sim.read_body_bits(archive),
+      transfer_test.fixture_limits,
+    )
   assert list.key_find(files, path) == Ok(bytes)
   assert list.key_find(files, ".trash/" <> id <> ".md") == Ok(body)
 
@@ -124,6 +133,69 @@ fn retained_original_is_downloadable_and_in_the_workspace_archive() {
     |> sim.json_body(json.object([#("object_id", json.string(id))]))
     |> router.handle(services)
   assert single.status == 404
+}
+
+pub fn export_keeps_migrated_broken_links_without_attaching_later_uploads_test() {
+  let #(_, root) = mem_storage.new()
+  let c = control.new(root)
+  let actor = model.Actor("usr_TEST", account.all_scopes, fn() { Ok(Nil) })
+  let ws =
+    account.Workspace(
+      fixture.ws_id,
+      "Migrated",
+      actor.user_id,
+      1,
+      [
+        account.Membership(actor.user_id, account.Owner, 1),
+      ],
+      [],
+    )
+  let original = fx.decode(fx.png_37x21)
+  let hash = stage.digest(original)
+  let path = asset.path_of(hash, "png")
+  let body = <<"![Missing image](":utf8, path:utf8, ")\r\n":utf8>>
+  let id = "migrated_note"
+  let at = account.workspace_path(ws.id)
+  let assert Ok(_) = root.mkdir_p(".kozo/workspaces")
+  let assert Ok(_) =
+    root.write_atomic(at, <<json.to_string(account.workspace_to_json(ws)):utf8>>)
+  let assert Ok(workspace_record.Migrating(origin)) =
+    workspace_record.fence(c, ws)
+  let assert Ok(prepared) =
+    engine.prepare_migration(root, origin, stage.digest(body))
+  let assert Ok(with_doc) =
+    engine.import_items(prepared, [
+      model.ImportDocument(id, "", "Note.md", body, 1),
+    ])
+  let assert Ok(candidate) = engine.finish_migration(with_doc)
+  let checked = engine.prepared_view(candidate)
+  let assert Ok(location) =
+    workspace_record.verify_candidate(c, origin, checked.location)
+  let assert Ok(view) = engine.activate_migration(root, origin, location)
+  assert state.document_missing_asset(view, id, hash, "png") == Ok(True)
+
+  let originals = context.workspace_storage(root, ws.id)
+  let allow = fn() { Ok(Nil) }
+  let unpack = fn(view, destination, document) {
+    let assert Ok(source) =
+      published.export_zip(view, originals, root, destination, document, allow)
+    let assert Ok(bytes) = source.read(0, source.size)
+    let assert Ok(entries) =
+      transfer_test.unpack(bytes, transfer_test.fixture_limits)
+    assert list.key_find(entries, "Note.md") == Ok(body)
+    assert list.key_find(entries, path) == Error(Nil)
+  }
+  unpack(view, "workspace.zip", None)
+
+  let #(upload, _, _) = stage_image(root, ws.id, actor, state.members_rev(view))
+  let published =
+    fixture.submit(root, actor, view, "new_attachment", [
+      model.PublishAsset(upload, hash, "png", None, fixture.audience(view, 0)),
+    ])
+  let assert Ok(_) = state.asset(published, hash, "png")
+  assert state.document_references_asset(published, id, hash, "png")
+    == Ok(False)
+  unpack(published, "note.zip", Some(id))
 }
 
 pub fn removed_asset_can_be_downloaded_at_its_pull_cursor_until_revoked_test_() {
@@ -140,7 +212,8 @@ fn removed_asset_can_be_downloaded_at_its_pull_cursor_until_revoked() {
   let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
   let assert Ok(ws) = workspace.create_sync(ctx, "Assets", "new_assets")
   let assert Ok(actor) = context.sync_actor(ctx)
-  let assert Ok(token) = tokens.create(ctx, "reader", [account.ScopeRead], None)
+  let assert Ok(token) =
+    tokens.create_once(ctx, "reader", [account.ScopeRead], None, "reader")
   let assert Ok(initial) = state.current(root, ws.id, actor, account.Member)
   let members = state.members_rev(initial)
   let #(upload, hash, bytes) = stage_image(root, ws.id, actor, members)
@@ -291,7 +364,13 @@ fn published_history_keeps_identity_across_rename_and_rotation() {
   let assert Ok(ws) = workspace.create_sync(ctx, "History", "new_history")
   let assert Ok(actor) = context.sync_actor(ctx)
   let assert Ok(token) =
-    tokens.create(ctx, "history-reader", [account.ScopeRead], None)
+    tokens.create_once(
+      ctx,
+      "history-reader",
+      [account.ScopeRead],
+      None,
+      "history-reader",
+    )
   let assert Ok(initial) = state.current(root, ws.id, actor, account.Member)
   let parent = model.Target("", 0)
   let audience = model.Audience(state.members_rev(initial), 0)

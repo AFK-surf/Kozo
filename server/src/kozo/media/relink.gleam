@@ -24,27 +24,9 @@ pub fn is_junk(name: String) -> Bool {
   |> list.any(fn(s) { string.starts_with(s, ".") || s == "__MACOSX" })
 }
 
-/// `Export-123/a.md`, `Export-123/img/x.png` -> `a.md`, `img/x.png`.
-pub fn strip_common_root(files: List(#(String, a))) -> List(#(String, a)) {
-  let roots =
-    list.map(files, fn(f) {
-      case string.split_once(f.0, "/") {
-        Ok(#(root, _)) -> Ok(root)
-        Error(_) -> Error(Nil)
-      }
-    })
-  case list.unique(roots) {
-    [Ok(root)] ->
-      list.map(files, fn(f) {
-        #(string.drop_start(f.0, string.length(root) + 1), f.1)
-      })
-    _ -> files
-  }
-}
-
 /// The archive member a link in a document in `dir` points to: relative to the
 /// document, else to the archive root.
-pub fn find_linked(
+fn find_linked(
   others: Dict(String, a),
   dir: String,
   src: String,
@@ -85,35 +67,22 @@ pub fn normalize(name: String) -> Result(String, Nil) {
   |> result.map(fn(segments) { string.join(list.reverse(segments), "/") })
 }
 
-/// Rewrite the destinations of `![alt](dest)` in prose (not in code or raw
-/// blocks).  `place(dest)` answers `Error(Nil)` to leave a link alone,
-/// `Ok(Ok(new))` to rewrite it, `Ok(Error(warning))` to leave it and say why.
-/// Returns the new source, the destinations written, and the warnings.
-pub fn relink(
-  source: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-) -> #(String, List(String), List(String)) {
-  rewrite(source, place, fn(text) { string.split_once(text, "![") })
-}
-
 @external(erlang, "kozo_media_ffi", "next_media_link")
 fn next_media_link(text: String) -> Result(#(String, String), Nil)
 
 fn rewrite(
   source: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-  next: fn(String) -> Result(#(String, String), Nil),
-) -> #(String, List(String), List(String)) {
+  place: fn(String) -> Result(String, Nil),
+) -> #(String, List(String)) {
   case string.contains(source, "![") {
     // Nothing to rewrite: the source as it is (`serialize(parse(md)) == md`).
-    False -> #(source, [], [])
-    True -> relink_blocks(source, place, next)
+    False -> #(source, [])
+    True -> relink_blocks(source, place)
   }
 }
 
 pub fn sources(source: String) -> List(String) {
-  let #(_, placed, _) =
-    rewrite(source, fn(src) { Ok(Ok(src)) }, next_media_link)
+  let #(_, placed) = rewrite(source, Ok)
   list.unique(placed)
 }
 
@@ -123,20 +92,16 @@ pub fn relink_verified(
   directory: String,
   attachments: Dict(String, String),
 ) -> String {
-  let #(changed, _, _) =
-    rewrite(
-      source,
-      fn(src) {
-        let #(file, suffix) = link_suffix(src)
-        case canonical_asset(file) {
-          True -> Error(Nil)
-          False ->
-            find_linked(attachments, directory, src)
-            |> result.map(fn(found) { Ok(found.1 <> suffix) })
-        }
-      },
-      next_media_link,
-    )
+  let #(changed, _) =
+    rewrite(source, fn(src) {
+      let #(file, suffix) = link_suffix(src)
+      case canonical_asset(file) {
+        True -> Error(Nil)
+        False ->
+          find_linked(attachments, directory, src)
+          |> result.map(fn(found) { found.1 <> suffix })
+      }
+    })
   changed
 }
 
@@ -163,32 +128,28 @@ fn canonical_asset(file: String) -> Bool {
   }
 }
 
-/// `relink` by blocks, for any source.  On one without `![` it gives the
-/// source back byte for byte, which `relink` takes for granted.
+/// Rewrite prose source slices and keep code and raw blocks byte for byte.
 fn relink_blocks(
   source: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-  next: fn(String) -> Result(#(String, String), Nil),
-) -> #(String, List(String), List(String)) {
+  place: fn(String) -> Result(String, Nil),
+) -> #(String, List(String)) {
   let doc = markdown.parse(source)
   let head = option_raw(doc.frontmatter)
-  let #(parts, placed, warnings) =
-    list.fold(doc.blocks, #([], [], []), fn(acc, block) {
-      let #(parts, placed, warnings) = acc
+  let #(parts, placed) =
+    list.fold(doc.blocks, #([], []), fn(acc, block) {
+      let #(parts, placed) = acc
       case block.block {
         markdown.CodeBlock(..) | markdown.RawBlock -> #(
           [block.raw, ..parts],
           placed,
-          warnings,
         )
         _ -> {
-          let #(raw, placed, warnings) =
-            relink_text(block.raw, place, next, placed, warnings)
-          #([raw, ..parts], placed, warnings)
+          let #(raw, placed) = relink_text(block.raw, place, placed)
+          #([raw, ..parts], placed)
         }
       }
     })
-  #(head <> string.concat(list.reverse(parts)), placed, list.reverse(warnings))
+  #(head <> string.concat(list.reverse(parts)), placed)
 }
 
 fn option_raw(front: option.Option(markdown.Frontmatter)) -> String {
@@ -200,19 +161,16 @@ fn option_raw(front: option.Option(markdown.Frontmatter)) -> String {
 
 fn relink_text(
   text: String,
-  place: fn(String) -> Result(Result(String, String), Nil),
-  next: fn(String) -> Result(#(String, String), Nil),
+  place: fn(String) -> Result(String, Nil),
   placed: List(String),
-  warnings: List(String),
-) -> #(String, List(String), List(String)) {
-  let unchanged = #(text, placed, warnings)
-  case next(text) {
+) -> #(String, List(String)) {
+  let unchanged = #(text, placed)
+  case next_media_link(text) {
     Error(_) -> unchanged
     Ok(#(before, rest)) -> {
       let skip = fn() {
-        let #(rest, placed, warnings) =
-          relink_text(rest, place, next, placed, warnings)
-        #(before <> "![" <> rest, placed, warnings)
+        let #(rest, placed) = relink_text(rest, place, placed)
+        #(before <> "![" <> rest, placed)
       }
       case string.split_once(rest, "](") {
         Error(_) -> unchanged
@@ -225,17 +183,14 @@ fn relink_text(
                 Ok(#(src, title)) -> #(src, " " <> title)
                 Error(_) -> #(dest, "")
               }
-              let #(new, placed, warnings) = case place(src) {
-                Ok(Ok(new)) -> #(new, [new, ..placed], warnings)
-                Ok(Error(warning)) -> #(src, placed, [warning, ..warnings])
-                Error(_) -> #(src, placed, warnings)
+              let #(new, placed) = case place(src) {
+                Ok(new) -> #(new, [new, ..placed])
+                Error(_) -> #(src, placed)
               }
-              let #(tail, placed, warnings) =
-                relink_text(tail, place, next, placed, warnings)
+              let #(tail, placed) = relink_text(tail, place, placed)
               #(
                 before <> "![" <> alt <> "](" <> new <> title <> ")" <> tail,
                 placed,
-                warnings,
               )
             }
           }

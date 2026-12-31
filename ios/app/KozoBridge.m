@@ -90,20 +90,10 @@ void KozoBridgeInstall(void) {
   KozoReplica *replica = directory ? [[KozoReplica alloc] initWithRoot:directory client:core.client] : nil;
   if (replica) [core setReplica:replica];
   NSError *e = nil;
-  KozoCore *c = core;
-  media = [[KozoMediaProxy alloc] initWithClient:core.client
-                                       workspace:^NSString * {
-                                         return c.workspace;
-                                       }
-                                           error:&e];
+  media = replica ? [[KozoMediaProxy alloc] initWithReplica:replica error:&e] : nil;
   if (media) {
     [core setMediaRoot:media.root];
     replica.mediaRoot = media.root;
-    if (replica) [media setReplica:replica];
-    KozoMediaProxy *m = media;
-    [core setMediaPath:^NSString *(NSString *url) {
-      return [m serverPath:url];
-    }];
     // (suspended in the background, the app may find its listening socket taken back by the system: back in front, the
     // media reader listens again on the same port, so the program's media_root holds)
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification
@@ -111,7 +101,7 @@ void KozoBridgeInstall(void) {
                                                      queue:nil
                                                 usingBlock:^(NSNotification *n) {
                                                   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                                                    [m ensureListening];
+                                                    [media ensureListening];
                                                   });
                                                 }];
   } else {

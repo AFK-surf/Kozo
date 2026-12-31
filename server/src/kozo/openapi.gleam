@@ -70,7 +70,7 @@ fn operation(op: Op) -> Json {
         "responses",
         json.object([
           #("200", response("Success", op.returns)),
-          #("default", response("Error", error_ref())),
+          #("default", error_response()),
         ]),
       ),
     ],
@@ -104,6 +104,30 @@ fn response(description: String, schema: Json) -> Json {
 fn json_content(schema: Json) -> Json {
   json.object([
     #("application/json", json.object([#("schema", schema)])),
+  ])
+}
+
+fn error_response() -> Json {
+  json.object([
+    #("description", json.string("Error")),
+    #("content", json_content(error_ref())),
+    #(
+      "headers",
+      json.object([
+        #(
+          "Retry-After",
+          json.object([
+            #(
+              "description",
+              json.string(
+                "When the code is workspace_upgrading, retry after this many seconds.",
+              ),
+            ),
+            #("schema", ops.type_schema(ops.Int)),
+          ]),
+        ),
+      ]),
+    ),
   ])
 }
 

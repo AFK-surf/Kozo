@@ -28,6 +28,8 @@ import kozo/store/control
 import kozo/store/id
 import kozo/store/model
 import kozo/support
+import kozo/sync/state
+import kozo/workspace/access
 import kozo/workspace/workspace
 
 type Mock
@@ -287,15 +289,23 @@ pub fn web_sessions_test() {
   let assert Ok(Some(old)) =
     control.read(services.control, old_path, model.session_decoder())
   let assert Ok(Nil) =
-    control.write(
+    control.update(
       services.control,
       old_path,
-      model.session_to_json(
-        model.Session(
-          ..old,
-          rotated_at: old.rotated_at - session.reuse_grace_ms,
-        ),
-      ),
+      model.session_decoder(),
+      model.session_to_json,
+      fn(error) { error },
+      fn(_) {
+        Ok(#(
+          control.Put(
+            model.Session(
+              ..old,
+              rotated_at: old.rotated_at - session.reuse_grace_ms,
+            ),
+          ),
+          Nil,
+        ))
+      },
     )
   let replay = refresh(services, pair.refresh)
   assert replay.status == 401
@@ -342,7 +352,7 @@ pub fn personal_access_tokens_test() {
   let services = support.services()
   let pair = support.sign_in(services, 7, "lin")
   let create = fn(cred, body) {
-    simulate.request(Post, "/api/v1/tokens")
+    simulate.request(Post, "/api/v1/sync/tokens")
     |> cred
     |> simulate.json_body(body)
     |> router.handle(services)
@@ -352,6 +362,7 @@ pub fn personal_access_tokens_test() {
     json.object([
       #("name", json.string(name)),
       #("scopes", json.array(scopes, json.string)),
+      #("operation_id", json.string(id.new("test_op"))),
     ])
   }
 
@@ -381,9 +392,14 @@ pub fn personal_access_tokens_test() {
   assert me.status == 200
   assert body_at(me, ["scopes"], decode.list(decode.string)) == ["read"]
   let write =
-    simulate.request(Post, "/api/v1/workspaces")
+    simulate.request(Post, "/api/v1/sync/workspaces")
     |> bearer(read_pat)
-    |> simulate.json_body(json.object([#("name", json.string("x"))]))
+    |> simulate.json_body(
+      json.object([
+        #("name", json.string("x")),
+        #("creation_id", json.string("x")),
+      ]),
+    )
     |> router.handle(services)
   assert write.status == 403
   // A PAT is not a cookie.
@@ -461,10 +477,15 @@ pub fn cross_site_cookie_writes_are_refused_test() {
   let services = support.services()
   let pair = support.sign_in(services, 9, "lin")
   let r =
-    simulate.request(Post, "/api/v1/workspaces")
+    simulate.request(Post, "/api/v1/sync/workspaces")
     |> with_cookie(session.access_cookie, pair.access)
     |> request.set_header("sec-fetch-site", "cross-site")
-    |> simulate.json_body(json.object([#("name", json.string("x"))]))
+    |> simulate.json_body(
+      json.object([
+        #("name", json.string("x")),
+        #("creation_id", json.string("x")),
+      ]),
+    )
     |> router.handle(services)
   assert r.status == 403
 }
@@ -654,9 +675,17 @@ pub fn names_are_not_unique_test() {
   assert a.id != b.id
   assert a.name == "Lin" && b.name == "Lin"
   // Both are members of one workspace, told apart by id.
-  let assert Ok(ws) = workspace.create(lin_a, "Shared")
+  let assert Ok(ws) =
+    workspace.create_sync(lin_a, "Shared", "same-display-name-test")
+  let assert Ok(view) = access.resolve(lin_a, ws.id, model.Owner)
+  let guard =
+    workspace.WriteGuard(
+      "test-same-name-invite",
+      state.revision(view),
+      state.cursor(view),
+    )
   let assert Ok(#(_, secret)) =
-    workspace.create_invite(lin_a, ws.id, model.Member, 3600)
+    workspace.create_invite_guarded(lin_a, ws.id, model.Member, 3600, guard)
   let assert Ok(_) = workspace.accept_invite(lin_b, secret)
   let members =
     simulate.request(Get, "/api/v1/workspaces/" <> ws.id <> "/members")

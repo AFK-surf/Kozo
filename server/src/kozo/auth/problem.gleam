@@ -19,8 +19,10 @@ pub type Problem {
   PreconditionRequired(message: String)
   /// 504: the request may have published; consult its original receipt.
   OutcomeUnknown(message: String)
-  /// 502/503: a dependency (a sign-in provider, an SSH server) failed.
+  /// 502/503: a storage or sign-in dependency failed.
   Unavailable(message: String)
+  /// 503: the caller was authorized and migration is in progress.
+  WorkspaceUpgrading
 }
 
 pub fn storage_problem(e: StorageError) -> Problem {
@@ -30,13 +32,6 @@ pub fn storage_problem(e: StorageError) -> Problem {
     port.InvalidPath(m) -> Invalid(m)
     port.AlreadyExists -> Conflict("already exists")
     port.ConnectionFailed(m) -> Unavailable(m)
-    port.HostKeyMismatch(expected:, actual:) ->
-      Unavailable(
-        "host key mismatch: pinned "
-        <> expected
-        <> ", server offered "
-        <> actual,
-      )
     port.PreconditionFailed -> Conflict("the storage version changed")
     port.OutcomeUnknown(m) -> OutcomeUnknown(m)
     port.UnsupportedPublication ->

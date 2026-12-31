@@ -20,9 +20,10 @@ test "a folder's pages are complete and disjoint, and the top lists only its own
       Some(c) => c
       None => break
     }
-    for ev in m.handle(ApiCmd::ListFolder("ws_big", "t03", cursor, 7)) {
+    assert(m.workspace_command(ApiCmd::ListFolder("ws_big", "t03", cursor, 7)))
+    for ev in m.take_out() {
       match ev {
-        ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more) => {
+        SyncOut::Event(ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more)) => {
           debug_assert(folders.length() + docs.length() <= 7, "a page")
           small.page(f, c, folders, docs, next, has_more)
           pages += 1

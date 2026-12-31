@@ -5,8 +5,8 @@
 //
 //   tell kozo.request    HTTP through the native pool, with frozen owner, ws, generation, server_ws for sync
 //   tell kozo.store      device store and original byte ranges, with frozen owner, ws, generation
-//   tell kozo.subscribe  workspace ID or scoped JSON; an empty string cancels
-//   tell kozo.pick       media picker, carrying either frozen local JSON or the ordinary workspace and uid
+//   tell kozo.subscribe  scoped JSON; an empty string cancels
+//   tell kozo.pick       media picker with frozen local target, owner, generation and uid
 //   tell kozo.pick_import Markdown/ZIP picker, carrying the same target rules as kozo.pick
 //   tell kozo.pick_context frozen local drop target, or an empty string
 //   tell kozo.sign_in    login_url                    the server's sign-in page in a login screen, its cookies kept
@@ -22,7 +22,6 @@
 //                        "resumed", value }` (invite_elsewhere: an invite of another server than the one in use, not taken)
 //   said kozo.origin     the server chosen ("": none yet)
 //   said kozo.invite     an invite secret the app was opened with, or ""
-//   said kozo.media_root where media files are read from (the app's own loopback reader, which signs its requests)
 //   said kozo.fonts      the folder of the bundled fonts
 
 import "host"
@@ -121,7 +120,6 @@ pub fn main() -> Unit {
   let app = kozo_ui::App::new(
     worker,
     origin=hostapi::app_said("kozo.origin"),
-    media_root=hostapi::app_said("kozo.media_root"),
     choose_server=true,
   )
   transport.bind_app(app)

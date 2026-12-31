@@ -16,7 +16,8 @@ fn seed_big(server : kozo_core::MockServer, flat~ : Int = 0) -> Unit {
         folder = folder + "/f\{pad2(level)}"
       }
       for d in 0..<40 {
-        server.seed("ws_personal", "\{folder}/note-\{pad2(d)}.md", "# n\n")
+        let title = "note-" + pad2(d)
+        server.seed("ws_personal", "\{folder}/\{title}.md", "# \{title}\n")
       }
     }
   }
@@ -25,19 +26,28 @@ fn seed_big(server : kozo_core::MockServer, flat~ : Int = 0) -> Unit {
   }
 }
 
-fn drawer_tester(w : Double, h : Double, flat~ : Int = 0, big~ : Bool = true) -> (ui::Tester, App, kozo_core::MockServer) {
-  let (app, server) = mock_app()
-  if big {
-    seed_big(server, flat~)
-  } else {
-    for d in 0..<flat {
-      server.seed("ws_personal", "flat/page-\{d + 1000}.md", "# p\n")
+fn drawer_tester(w : Double, h : Double, flat~ : Int = 0, big~ : Bool = true, extra~ : Array[(String, String)] = []) -> (ui::Tester, App, kozo_core::MockServer) {
+  let seed = fn(server : kozo_core::MockServer) {
+    if big {
+      seed_big(server, flat~)
+    } else {
+      for d in 0..<flat { server.seed("ws_personal", "flat/page-\{d + 1000}.md", "# p\n") }
     }
+    for row in extra { server.seed("ws_personal", row.0, row.1) }
   }
-  // Listed again, as after `workspace.changed`.
-  app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  let (app, server) = mock_app(seed~)
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=w, h=h, theme=lg::ui_theme)
   t.frames(20)
+  if big {
+    let ws = app.workspace.untracked()
+    app.host_said("shell_ready", value="1")
+    for _ in 0..<80 {
+      if app.sync.v.storage_status(ws).ready { break }
+      t.frames(12)
+    }
+    let status = app.sync.v.storage_status(ws)
+    debug_assert(status.ready, "the large replica was kept before browsing; \{status.downloaded.documents} documents, reason=\{status.reason}")
+  }
   app.drawer.set(true)
   t.frames(40)
   (t, app, server)
@@ -137,48 +147,67 @@ test "a folder of 250 opens a page at a time, and filtering finds what is loaded
   t.dispose()
 }
 
+fn expect_folder_create(server : kozo_core::MockServer, path : String) -> Unit {
+  let ws = "ws_personal"
+  server.expect_push(ws, fn(push) {
+    if push.kind != "folder.create" || push.name != kozo_core::base_of(path) { return None }
+    let folder = kozo_core::folder_of(path)
+    let parent = if folder == "" { "" } else { fixture_row(server, ws, folder).id }
+    if push.parent != parent { return None }
+    let row = kozo_core::mock_row(push.target, "folder", path, parent, "")
+    let seq = server.next_revision(ws)
+    Some(kozo_core::mock_committed([kozo_core::MockSyncRow::{ ..row, location: seq, tree: seq }]))
+  })
+}
+
 test "folders are opened, made, filled, renamed, moved and deleted with the pointer" {
   let (t, app, server) = drawer_tester(390.0, 844.0, big=false)
   // Open a folder: its documents, by file name.
   t.click(view::Role::Button, label="Open folder journal")
   t.frames(20)
-  debug_assert(t.query(view::Role::Button, label="kyoto") is Some(_), "its document")
+  debug_assert(t.query(view::Role::Button, label="京都的雨") is Some(_), "its document")
   t.click(view::Role::Button, label="Close folder journal")
   t.frames(20)
-  debug_assert(t.query(view::Role::Button, label="kyoto") is None, "folded")
+  debug_assert(t.query(view::Role::Button, label="京都的雨") is None, "folded")
   // A new folder at the top.
   t.click(view::Role::Button, label="New folder")
   t.frames(40)
   debug_assert(app.sheet.untracked() == SheetKind::NewFolder, "the sheet")
   lg::assert_apple_ui(t, label="kozo_new_folder", allow_large_overlay=true)
+  expect_folder_create(server, "Projects 2026")
   t.type_text("Projects 2026")
   t.key(ui::key_enter)
   t.frames(40)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "made: \{app.notice.untracked()}")
-  debug_assert(t.query(view::Role::Button, has="projects-2026") is Some(_), "listed where it sorts")
+  debug_assert(t.query(view::Role::Button, has="Projects 2026") is Some(_), "listed where it sorts")
   // Its menu: a document in it.
-  t.click(view::Role::Button, label="Actions for projects-2026")
+  t.click(view::Role::Button, label="Actions for Projects 2026")
   t.frames(40)
   lg::assert_apple_ui(t, label="kozo_folder_menu", allow_large_overlay=true)
+  expect_create(server, "ws_personal", "Projects 2026", "")
   t.click(view::Role::Button, has="New document here")
   t.frames(40)
-  debug_assert(app.open_path().starts_with("projects-2026/"), "opened in it: \{app.open_path()}")
+  debug_assert(app.open_path().starts_with("Projects 2026/"), "opened in it: \{app.open_path()}")
   let doc = app.open_path()
   // Renamed via Rename…, then moved into a new folder via visual folder picker; the open document follows both.
   app.drawer.set(true)
   t.frames(40)
-  t.click(view::Role::Button, label="Actions for projects-2026")
+  t.click(view::Role::Button, label="Actions for Projects 2026")
   t.frames(40)
   t.click(view::Role::Button, has="Rename…")
   t.frames(40)
   debug_assert(app.sheet.untracked() == SheetKind::RenameFolder, "rename folder sheet")
-  debug_assert(app.folder_field.text() == "projects-2026", app.folder_field.text())
+  debug_assert(app.folder_field.text() == "Projects 2026", app.folder_field.text())
   lg::assert_apple_ui(t, label="kozo_rename_folder", allow_large_overlay=true)
+  let original = fixture_row(server, "ws_personal", "Projects 2026")
+  expect_move(server, "ws_personal", original.id, original.path, "old-projects")
   app.folder_field.set("old-projects")
   t.click(view::Role::Button, label="Rename")
   t.frames(40)
-  debug_assert(app.open_path() == "old-projects/" + kozo_core::base_of(doc), "open doc followed rename: \{app.open_path()}")
+  debug_assert(app.open_path() == "old-projects/" + kozo_core::base_of(doc),
+    "open doc followed rename: \{app.open_path()}, notice=\{app.notice.untracked()}, new-folder=\{server.row("ws_personal", "old-projects") is Some(_)}")
   // Create `archive`, then move `old-projects` into `archive` via the visual folder picker.
+  expect_folder_create(server, "archive")
   app.send(kozo_core::ApiCmd::CreateFolder(app.workspace.untracked(), "archive", 0))
   t.frames(20)
   app.drawer.set(true)
@@ -191,6 +220,7 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   // Self (`old-projects`) is excluded from the visual picker.
   debug_assert(t.query(view::Role::Button, label="Folder old-projects") is None, "self excluded from picker")
   lg::assert_apple_ui(t, label="kozo_move_folder", allow_large_overlay=true)
+  expect_move(server, "ws_personal", original.id, "old-projects", "archive/old-projects")
   t.click(view::Role::Button, label="Folder archive")
   t.frames(10)
   t.click(view::Role::Button, label="Move")
@@ -206,19 +236,21 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   t.click(view::Role::Button, has="Delete")
   t.frames(40)
   lg::assert_apple_ui(t, label="kozo_delete_folder", allow_large_overlay=true)
+  let archive = fixture_row(server, "ws_personal", "archive")
+  expect_delete(server, "ws_personal", archive.id, archive.path)
   t.click(view::Role::Button, label="Move to trash")
   t.frames(40)
   debug_assert(app.tree.index_of_key("f:archive") < 0, "gone from the tree")
   let mut trashed = false
   for e in app.trash.untracked() {
-    trashed = trashed || e.original_path == moved
+    trashed = trashed || e.original_path == "archive"
   }
-  debug_assert(trashed, "its document in the trash")
+  debug_assert(trashed && !app.available(moved), "the whole folder is in Trash and its document is hidden")
   debug_assert(app.open_path() != moved, "no longer open")
   // A folder cannot go into itself: said, nothing moved.
   app.folder_sheet(SheetKind::MoveFolder, "notes")
-  app.folder_field.set("notes/inner")
-  app.move_folder()
+  app.select_move_folder("notes")
+  app.move_folder_to_selected()
   t.frames(20)
   debug_assert(app.notice.untracked().contains("into itself"), app.notice.untracked())
   app.sheet.set(SheetKind::NoSheet)
@@ -329,7 +361,7 @@ test "restoring an offline folder brings back its expandable tree and original d
 }
 
 test "a deep document opened from a search opens its folders on the way" {
-  let (t, app, _) = drawer_tester(1440.0, 900.0)
+  let (t, app, _) = drawer_tester(1440.0, 900.0, big=false, extra=[("t03/f01/f02/f03/note-07.md", "# n\n")])
   app.open_doc("t03/f01/f02/f03/note-07.md")
   t.frames(30)
   for f in ["t03", "t03/f01", "t03/f01/f02", "t03/f01/f02/f03"] {
@@ -356,36 +388,37 @@ test "a deep document opened from a search opens its folders on the way" {
 }
 
 test "a document opened far down a list of 10,000 is brought into sight in the drawer" {
-  let (t, app, server) = drawer_tester(1440.0, 900.0)
-  server.seed("ws_personal", "t24/f01/f02/zz-far-away.md", "# far\n")
+  let (t, app, _) = drawer_tester(1440.0, 900.0, extra=[("t24/f01/f02/zz-far-away.md", "# Far-away document\n")])
   open_all(t, app)
-  debug_assert(t.query(view::Role::Button, label="zz-far-away") is None, "not in sight at first")
+  debug_assert(t.query(view::Role::Button, label="Far-away document") is None, "not in sight at first")
   // Opened with the drawer away (from a search, a link): it comes back with the document in sight.
   app.drawer.set(false)
   t.frames(40)
   app.open_doc("t24/f01/f02/zz-far-away.md")
   t.frames(30)
+  debug_assert(app.open_path() == "t24/f01/f02/zz-far-away.md", "opened the requested document")
   app.drawer.set(true)
   t.frames(60)
-  debug_assert(t.query(view::Role::Button, label="zz-far-away") is Some(_), "brought into sight")
+  debug_assert(t.query(view::Role::Button, label="Far-away document") is Some(_), "brought into sight")
   lg::assert_apple_ui(t, label="kozo_tree_brought", allow_large_overlay=true)
   t.dispose()
 }
 
 test "folder picker pagination: 101 subfolders load page 2 and move both doc and folder into 101st folder" {
-  let (app, server) = mock_app()
-  for i in 0..<101 {
-    let tag = if i < 10 {
-      "dir-00" + i.to_string()
-    } else if i < 100 {
-      "dir-0" + i.to_string()
-    } else {
-      "dir-" + i.to_string()
+  let seed = fn(server : kozo_core::MockServer) {
+    for i in 0..<101 {
+      let tag = if i < 10 {
+        "dir-00" + i.to_string()
+      } else if i < 100 {
+        "dir-0" + i.to_string()
+      } else {
+        "dir-" + i.to_string()
+      }
+      server.seed("ws_personal", tag + "/p.md", "# p\n")
     }
-    server.seed("ws_personal", tag + "/p.md", "# p\n")
+    server.seed("ws_personal", "movable.md", "# Movable\n")
   }
-  server.seed("ws_personal", "movable.md", "# Movable\n")
-  app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  let (app, server) = mock_app(seed~)
   let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
   t.frames(40)
 
@@ -407,6 +440,8 @@ test "folder picker pagination: 101 subfolders load page 2 and move both doc and
   t.click(view::Role::Button, label="Show more folders…")
   t.frames(30)
   debug_assert(t.query(view::Role::Button, label="Show more folders…") is None, "pagination row gone after page 2")
+  let document = fixture_row(server, "ws_personal", "movable.md")
+  expect_move(server, "ws_personal", document.id, document.path, "dir-100/movable.md")
   app.select_move_folder("dir-100")
   t.frames(10)
   t.click(view::Role::Button, label="Move")
@@ -415,6 +450,8 @@ test "folder picker pagination: 101 subfolders load page 2 and move both doc and
   debug_assert(app.tree.node("dir-100").docs.length() > 0 || app.tree.index_of_key("d:movable.md") < 0, "doc moved into 101st folder")
 
   // Move folder: `dir-000` moved into `dir-100`.
+  let folder = fixture_row(server, "ws_personal", "dir-000")
+  expect_move(server, "ws_personal", folder.id, folder.path, "dir-100/dir-000")
   app.folder_sheet(SheetKind::MoveFolder, "dir-000")
   t.frames(30)
   app.select_move_folder("dir-100")
@@ -432,12 +469,11 @@ test "folder picker pagination: 101 subfolders load page 2 and move both doc and
 
 test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid double-Create, stale DocMoved/FolderMoved, and double .md.md prefill" {
   let server = kozo_core::MockServer::new()
+  for path in ["a.md.md", "a.MD", "a.md.MD"] { server.seed("ws_personal", path, "# Example\n") }
   let hold_create = signals::ref_new(false)
-  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    if hold_create.v && cmd is kozo_core::ApiCmd::CreateFolder(_, _, _) {
-      return
-    }
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
     for ev in server.handle(cmd) {
+      if hold_create.v && ev is kozo_core::ApiEvent::Local(kozo_core::LocalEvent::Kept(_, _)) { continue }
       emit(ev)
     }
   })
@@ -464,11 +500,11 @@ test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid dou
   app.create_folder_in_picker()
   let n_b = app.action_seq.v
   // Stale reply n_a arrives first while n_b is still in flight: must NOT select folder-a or consume sheet B's ctx.
-  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "folder-a", name: "folder-a" }, n_a))
+  app.take_local_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "folder-a", name: "folder-a" }, n_a))
   t.frames(4)
   debug_assert(app.move_folder_selected.untracked() == "", "stale n_a did not hijack sheet B selection: \{app.move_folder_selected.untracked()}")
   // Sheet B's own reply n_b arrives next: selects folder-b and closes inline box.
-  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "folder-b", name: "folder-b" }, n_b))
+  app.take_local_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "folder-b", name: "folder-b" }, n_b))
   t.frames(4)
   debug_assert(app.move_folder_selected.untracked() == "folder-b", "matching n_b selected folder-b: \{app.move_folder_selected.untracked()}")
 
@@ -481,10 +517,10 @@ test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid dou
   app.move_new_folder_field.set("second-rapid")
   app.create_folder_in_picker()
   let n2 = app.action_seq.v
-  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "first-rapid", name: "first-rapid" }, n1))
+  app.take_local_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "first-rapid", name: "first-rapid" }, n1))
   t.frames(4)
   debug_assert(app.move_folder_selected.untracked() == "", "superseded n1 did not override pending n2")
-  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "second-rapid", name: "second-rapid" }, n2))
+  app.take_local_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "second-rapid", name: "second-rapid" }, n2))
   t.frames(4)
   debug_assert(app.move_folder_selected.untracked() == "second-rapid", "latest n2 selected second-rapid")
 
@@ -494,12 +530,12 @@ test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid dou
   app.create_folder_in_picker()
   let n_late = app.action_seq.v
   app.select_move_folder("notes")
-  app.on_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "late-folder", name: "late-folder" }, n_late))
+  app.take_local_event(kozo_core::ApiEvent::FolderCreated(ws, kozo_core::FolderMeta::{ path: "late-folder", name: "late-folder" }, n_late))
   t.frames(6)
   debug_assert(app.move_folder_selected.untracked() == "notes", "manual selection preserved over late FolderCreated")
 
   // 4. Stale DocMoved with old request number must NOT close a reopened Move sheet for the same doc.
-  app.on_event(kozo_core::ApiEvent::DocMoved(ws, "ideas.md", "notes/ideas.md", n_a))
+  app.take_local_event(kozo_core::ApiEvent::DocMoved(ws, "ideas.md", "notes/ideas.md", n_a))
   t.frames(6)
   debug_assert(app.sheet.untracked() == SheetKind::Move, "stale DocMoved (old req_n) did not close reopened Move sheet")
 
@@ -510,7 +546,7 @@ test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid dou
   app.on_event(kozo_core::ApiEvent::FolderMoved(ws, "notes", "old-notes", 0))
   t.frames(6)
   debug_assert(app.sheet.untracked() == SheetKind::RenameFolder && app.active_sheet_req.v == 99, "SSE FolderMoved (n=0) did not close RenameFolder or clear active_sheet_req")
-  app.on_event(kozo_core::ApiEvent::FolderMoved(ws, "notes", "renamed-notes", 99))
+  app.take_local_event(kozo_core::ApiEvent::FolderMoved(ws, "notes", "renamed-notes", 99))
   t.frames(6)
   debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "matching FolderMoved req_n closed RenameFolder")
 
@@ -537,6 +573,7 @@ test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid dou
   t.frames(4)
   debug_assert(app.move_destination() == "notes/a.md.MD" && app.can_submit_move(), "moving untouched a.md.MD preserves exact basename: \{app.move_destination()}")
   app.set_sheet(SheetKind::NoSheet)
+  lg::assert_apple_ui(t, label="kozo_sync_folder_sheet_requests")
   t.dispose()
 }
 

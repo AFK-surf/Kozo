@@ -23,10 +23,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)keepToken:(NSString *)token;
 /// Keeps the cookies (KozoCookieJar save).
 - (void)keepCookies:(NSString *)saved;
-/// The system's pickers for media, Markdown and ZIP files, for `workspace` and the upload `uid` the program asked
-/// for (handlePicked with both: frozen as the picker opens, whatever is asked after).
-- (void)pick:(NSString *)workspace uid:(long long)uid;
-/// The system's document picker restricted to Markdown and ZIP imports only.
+/// The system's picker for media, Markdown and ZIP with a frozen device target.
+- (void)pick:(NSString *)context;
+/// The system's picker restricted to Markdown and ZIP.
 - (void)pickImport:(NSString *)workspace;
 /// Saves an export where the person says (done(YES) once written, NO where they declined).
 - (void)save:(NSString *)name type:(NSString *)type data:(NSData *)data done:(void (^)(BOOL ok))done;
@@ -49,17 +48,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 @interface KozoCore : NSObject
 /// The most of a Markdown or ZIP file imported (it travels as JSON, as the web's import does): 64 MB.
-+ (long long)importMax;
 
 - (instancetype)initWithPlatform:(id<KozoPlatform>)platform
                           origin:(nullable NSString *)origin
                            token:(nullable NSString *)token
                          cookies:(nullable NSString *)cookies;
 - (KozoClient *)client;
-- (NSString *)workspace;
 - (void)setMediaRoot:(NSString *)root;
 /// Where a media URL of the program's is on the server (the loopback reader's mapping), nil for another URL.
-- (void)setMediaPath:(nullable NSString *_Nullable (^)(NSString *url))mediaPath;
 - (void)setFontsDir:(NSString *)dir;
 - (void)setStore:(nullable KozoLocalStore *)store;
 - (void)setReplica:(KozoReplica *)replica;
@@ -79,19 +75,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// The server chosen: everything of the one before (its cookies, a token) let go of.
 - (void)useServer:(NSString *)origin;
 
-/// Uploads a picked image or video into `targetWs` ("" the picker's) for the upload `uid`, streamed as it is read
-/// (PUT …/assets).
-- (void)upload:(NSString *)targetWs uid:(long long)uid name:(NSString *)name type:(nullable NSString *)type source:(id<KozoSource>)src;
-/// Imports a picked Markdown file (import.markdown) or ZIP (import.zip) into `targetWs` ("" the current one).
-- (void)importFile:(NSString *)targetWs name:(NSString *)name source:(id<KozoSource>)src;
-/// Routes a picked file into `targetWs`: only Markdown/ZIP imports where `importOnly`. NO: nothing of Kozo's.
-- (BOOL)handlePicked:(NSString *)targetWs
-                 uid:(long long)uid
+/// Routes the pick into the scoped device store, restricting importOnly to Markdown and ZIP.
+- (BOOL)handlePicked:(NSString *)context
                 name:(NSString *)name
                 type:(nullable NSString *)type
               source:(id<KozoSource>)src
           importOnly:(BOOL)importOnly;
-/// What a picked file is: "upload" (images, videos), "import" (Markdown, ZIP), or "" (nothing of Kozo's).
+/// The local picker kind: asset, markdown, zip, or an empty string for unsupported files.
 + (NSString *)kindOf:(NSString *)name type:(nullable NSString *)type importOnly:(BOOL)importOnly;
 /// An export's name as a file name in a folder of the app's own: no '/' or ':', never "", "." or ".." ("export").
 + (NSString *)fileName:(NSString *)name;

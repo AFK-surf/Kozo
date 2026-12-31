@@ -48,8 +48,6 @@
 
 @implementation KozoEvents {
   KozoClient *_client;
-  KozoEventListener _said;
-  void (^_resumed)(void);
   NSCondition *_cond;
   NSThread *_thread;
   KozoStream *_open;
@@ -61,22 +59,17 @@
   return @[ @"doc.changed", @"doc.moved", @"doc.deleted", @"folder.moved", @"folder.deleted", @"workspace.changed" ];
 }
 
-- (instancetype)initWithClient:(KozoClient *)client said:(KozoEventListener)said resumed:(void (^)(void))resumed {
+- (instancetype)initWithClient:(KozoClient *)client {
   if ((self = [super init])) {
     _client = client;
-    _said = [said copy];
-    _resumed = [resumed copy];
     _cond = [NSCondition new];
     _following = @"";
   }
   return self;
 }
 
-- (void)follow:(NSString *)ws {
-  [self follow:ws binding:nil headers:@{} said:_said];
-}
-
-- (void)follow:(NSString *)ws binding:(id)binding headers:(NSDictionary *)headers said:(KozoEventListener)said {
+- (void)follow:(NSString *)ws binding:(id)binding headers:(NSDictionary *)headers
+          said:(KozoEventListener)said resumed:(void (^)(void))resumed {
   [_cond lock];
   BOOL same = [ws isEqualToString:_following] && binding == _binding && _thread && !_thread.isFinished;
   [_cond unlock];
@@ -89,7 +82,7 @@
   NSMutableDictionary *accept = [headers mutableCopy];
   accept[@"Accept"] = @"text/event-stream";
   NSThread *t = [[NSThread alloc] initWithBlock:^{
-    [self run:ws headers:accept said:said];
+    [self run:ws headers:accept said:said resumed:resumed];
   }];
   t.name = @"kozo-events";
   _thread = t;
@@ -116,7 +109,7 @@
   return yes;
 }
 
-- (void)run:(NSString *)ws headers:(NSDictionary *)headers said:(KozoEventListener)said {
+- (void)run:(NSString *)ws headers:(NSDictionary *)headers said:(KozoEventListener)said resumed:(void (^)(void))resumed {
   double backoff = 1000;
   BOOL before = NO;
   NSString *path = [NSString stringWithFormat:@"/api/v1/workspaces/%@/events", [KozoPaths encode:ws]];
@@ -140,7 +133,7 @@
           return;
         }
         if (s.status == 200) {
-          if (before) _resumed();
+          if (before) resumed();
           before = YES;
           KozoSse *sse = [KozoSse new];
           for (NSString *line; [self current:ws] && (line = [s readLine]);) {

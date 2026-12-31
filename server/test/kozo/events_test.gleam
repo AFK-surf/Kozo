@@ -2,19 +2,29 @@
 
 import gleam/bytes_tree
 import gleam/erlang/process.{type Subject}
+import gleam/http
 import gleam/http/request
 import gleam/http/response
 import gleam/int
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
-import kozo/doc/service
+import kozo/auth/context
+import kozo/auth/session
 import kozo/events/event.{DocChanged, DocDeleted, WorkspaceChanged}
 import kozo/events/hub.{type Delivery, type Hub, Delivery}
+import kozo/events/hubs
 import kozo/events/sse
 import kozo/http/mist_adapter
+import kozo/http/router
 import kozo/http/transport
-import kozo/mem_storage
+import kozo/sim
+import kozo/store/model as account
+import kozo/support
+import kozo/sync/head
+import kozo/sync/state
+import kozo/workspace/workspace
 import mist
 
 fn hub() -> Hub {
@@ -139,31 +149,64 @@ pub fn frames_are_sse_test() {
   assert sse.last_event_id(request.new()) == None
 }
 
-/// The document service publishes through the hub.
-pub fn document_changes_reach_subscribers_test() {
-  let h = hub()
-  let #(_, storage) = mem_storage.new()
-  let ws =
-    service.workspace("events-test", storage, hub.publish(h, _), fn(_) {
-      Ok(Nil)
-    })
-  let inbox = listen(h, None)
-  let assert Ok(doc) =
-    service.create(ws, "", "Live", "one\n", None, [], "user:1")
-  let assert Ok(edited) =
-    service.edit(ws, doc.path, [service.Edit("one", "two")], None, "agent:7")
-  let assert Ok(_) = service.move(ws, doc.path, "kept/", "user:1")
-  let assert Ok(_) = service.delete(ws, "kept/live.md", "user:1")
-  let assert [
-    DocChanged("live.md", rev1, "user:1", _),
-    WorkspaceChanged("doc.created", "user:1", _),
-    DocChanged("live.md", rev2, "agent:7", _),
-    event.DocMoved("live.md", "kept/live.md", rev3, "user:1", _),
-    WorkspaceChanged("doc.moved", "user:1", _),
-    DocDeleted("kept/live.md", "user:1", _),
-    WorkspaceChanged("doc.deleted", "user:1", _),
-  ] = list.map(drain(inbox), fn(d) { d.event })
-  assert rev1 == doc.rev && rev2 == edited.rev && rev3 == edited.rev
+/// A successful document commit wakes a subscriber so it can read the root.
+pub fn published_document_changes_reach_subscribers_test() {
+  let services = support.services()
+  let login = support.sign_in(services, 1, "lin")
+  let ctx = support.ctx(services, login)
+  let assert Ok(ws) = workspace.create_sync(ctx, "Live", "live_workspace")
+  let assert Ok(actor) = context.sync_actor(ctx)
+  let assert Ok(hub) = hubs.of(services.events, ws.id)
+  let inbox = listen(hub, None)
+  let current = fn() {
+    let assert Ok(view) =
+      state.current(services.storage, ws.id, actor, account.Member)
+    view
+  }
+  let write = fn(view, key, body, versions) {
+    sim.request(http.Put, "/api/v1/workspaces/" <> ws.id <> "/doc")
+    |> sim.header("cookie", session.access_cookie <> "=" <> login.access)
+    |> sim.json_body(
+      json.object([
+        #("path", json.string("live.md")),
+        #("content", json.string(body)),
+        #(
+          "sync",
+          json.object([
+            #("cursor", head.cursor_json(state.cursor(view))),
+            #("idempotency_key", json.string(key)),
+            #("object_id", json.string("live_note")),
+            #("parent_id", json.null()),
+            #("members_rev", json.int(state.members_rev(view))),
+            ..versions
+          ]),
+        ),
+      ]),
+    )
+    |> router.handle(services)
+  }
+
+  let initial = current()
+  let created = write(initial, "create", "one\r\n", [])
+  assert created.status == 200 || created.status == 201
+  let assert Ok(Delivery(event: WorkspaceChanged("sync", _, _), ..)) =
+    process.receive(inbox, 2000)
+  let first = current()
+  let assert Ok(doc) = state.at_path(first, "live.md")
+  assert state.body(first, doc.id) == Ok(<<"one\r\n">>)
+
+  let versions = [
+    #("generation", json.int(doc.generation)),
+    #("content_rev", json.int(doc.content_rev)),
+    #("share_rev", json.int(doc.share_rev)),
+  ]
+  assert write(first, "edit", "two\n", versions).status == 200
+  let assert Ok(Delivery(event: WorkspaceChanged("sync", _, _), ..)) =
+    process.receive(inbox, 2000)
+  assert state.body(current(), doc.id) == Ok(<<"two\n">>)
+  assert write(first, "stale", "stale\n", versions).status == 409
+  assert drain(inbox) == []
+  assert state.body(current(), doc.id) == Ok(<<"two\n">>)
 }
 
 // --- over a real socket --------------------------------------------------------

@@ -28,6 +28,14 @@ npx wrangler deploy --var KOZO_PUBLIC_URL:https://kozo.example.com
 it); set it, and `KOZO_GITHUB_ALLOWED_USERS` if you sign in with GitHub, under `[vars]` in
 `wrangler.toml` to keep them across deploys. `KOZO_STORAGE` is `r2://` or `r2://<key prefix>`.
 
+## Upgrade a deployment
+
+Keep the existing R2 bucket and prefix. Drain the previous Kozo version across all
+continents and stop writes from external tools to the old workspace prefixes before
+routing traffic to this release. The first authorized access upgrades each workspace
+automatically. Existing workspace IDs and valid public links are preserved. Progress
+survives restarts, and the original source files remain in R2.
+
 ## Limits
 
 Every request of an object shares one 96 MiB linear memory, so this form has lower limits
@@ -37,6 +45,6 @@ media 100 MB (Cloudflare's request body limit on Free and Pro). At most `KOZO_MA
 out of memory answers what was waiting on it 503 `restarted` (retry): the next request
 starts a new one with the same data. A runtime defect (`beamc: internal:`) answers 500
 `internal` instead, not to be retried: a retry would only repeat it. Without `KOZO_REDIS_URL` (`rediss://…`, e.g. Upstash) there is no
-search, and a change reaches the event streams of the same continent's object only; with it,
-files changed in the bucket by another tool are searchable after `index.rebuild` (there is
-no periodic reconciliation here).
+search, and a change reaches the event streams of the same continent's object only. With
+Redis, search indexes the published workspace history. Workers do not run periodic index
+reconciliation.

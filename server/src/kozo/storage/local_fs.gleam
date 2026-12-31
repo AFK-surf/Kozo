@@ -1,7 +1,7 @@
 //// `LocalFs`: a `Storage` jailed in one directory (DESIGN.md D9).  Paths are
-//// resolved component by component below the root. Ordinary paths can
-//// follow links within the root. Private `.kozo` paths require real
-//// directories and files. `write_atomic` writes a temporary file in
+//// resolved component by component below the root. Ordinary workspace
+//// paths can follow links inside their workspace. Private `.kozo` paths
+//// require real directories and files. `write_atomic` writes a temporary file in
 //// the same directory, `datasync`s it and renames it over the target.
 
 import gleam/result

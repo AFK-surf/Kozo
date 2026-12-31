@@ -829,7 +829,7 @@ test "archive ZIP explicit restore commits a local-only workspace and retains a 
           archive_answer(engine, id, "zip_add", ",\"next_part\":\{part + 1}", ws=restored_ws)
         }
         SyncOut::Send(ApiCmd::Local(LocalCmd::Guarded(_, LocalCmd::CommitArchive(k, puts, _, manifest, 2, 0)))) => {
-          assert(saw_private && retained is Some(_) && !engine.is_sync(restored_ws))
+          assert(saw_private && retained is Some(_) && !engine.replicas.contains(restored_ws))
           assert(puts.length() == 1)
           let local = archive_fixture_json(puts[0].body)
           assert(b(local, "local_only") && s(local, "server_id") == "")

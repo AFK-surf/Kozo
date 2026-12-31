@@ -8,6 +8,7 @@
 # an object that fails answered 503, and the in-flight limit.
 #
 #   scripts/smoke-workers.sh          # builds with scripts/build-workers.sh unless KOZO_WORKERS_BUILT=1
+#   KOZO_WORKERS_UPGRADE_FROM=/old/kozo/workers scripts/smoke-workers.sh
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ "${KOZO_WORKERS_BUILT:-}" != 1 ]; then "$ROOT/scripts/build-workers.sh"; fi
@@ -16,3 +17,6 @@ cd "$ROOT/workers"
 # @beamc/wasm is the pinned beamc release's package (build/beamc-wasm), so install after the build.
 npm ci --no-audit --no-fund --loglevel=error
 node test/smoke.mjs
+if [ -n "${KOZO_WORKERS_UPGRADE_FROM:-}" ]; then
+  node "$ROOT/scripts/e2e-sync-workers.mjs" --upgrade "$KOZO_WORKERS_UPGRADE_FROM"
+fi

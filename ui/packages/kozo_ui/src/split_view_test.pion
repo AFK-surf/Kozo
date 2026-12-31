@@ -17,7 +17,7 @@ struct SplitRig {
   hold_net : signals::Ref[Bool]
 }
 
-fn split_rig(w : Double, h : Double) -> SplitRig {
+fn split_rig(w : Double, h : Double, extra~ : Array[(String, String, String)] = []) -> SplitRig {
   let server = kozo_core::MockServer::new()
   server.seed(
     "ws_personal",
@@ -29,10 +29,11 @@ fn split_rig(w : Double, h : Double) -> SplitRig {
     "notes/third-note.md",
     "# Third Note\n\nAnother independent document in the same workspace.\n",
   )
+  for row in extra { server.seed(row.0, row.1, row.2) }
   let net_q : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
   let hold_net = signals::ref_new(false)
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    if !(cmd is kozo_core::ApiCmd::Local(_)) && hold_net.v {
+    if is_push(cmd) && hold_net.v {
       net_q.push((cmd, emit))
     } else {
       for ev in server.handle(cmd) {
@@ -64,14 +65,15 @@ fn click_sem(t : ui::Tester, n : ui::SemNode) -> Unit {
   t.tap(n.rect.0 + n.rect.2 / 2.0, n.rect.1 + n.rect.3 / 2.0)
 }
 
-fn server_body(server : kozo_core::MockServer, ws : String, path : String) -> String {
-  for ev in server.handle(kozo_core::ApiCmd::OpenDoc(ws, path, 999999)) {
-    match ev {
-      kozo_core::ApiEvent::DocOpened(_, body, _, _) => return body
-      _ => ()
-    }
+fn pane_identity(pane : Pane) -> (String, Int) {
+  match pane.entry.v {
+    Some(entry) => (entry.object_id, entry.generation)
+    None => panic("the pane does not have a stable target")
   }
-  ""
+}
+
+fn finish_attachment(app : App, ws : String, uid : Int, target : (String, Int), name : String, src : String) -> Unit {
+  app.on_event(kozo_core::ApiEvent::SyncAssetUploaded(ws, uid, target.0, target.1, name, kozo_core::Asset::{ src, width: 400, height: 300 }))
 }
 
 fn focus_pane_block(t : ui::Tester, app : App, pane : Pane, i : Int) -> Unit {
@@ -127,13 +129,14 @@ test "split_view: desktop (1440x900) opens second doc, edits both panes independ
   debug_assert(r.app.route_path() == "/w/ws_personal/notes/paper-and-ink.md", "route_path switched to left pane: \{r.app.route_path()}")
   debug_assert(r.app.left.words.untracked() == left_words_before + 2, "left word count updated independently")
 
-  // Flush both panes and confirm MockServer received both documents' edits and both settled to Saved.
+  expect_write(r.server, "ws_personal", left_path, " left edit", containing=true)
+  expect_write(r.server, "ws_personal", right_path, " right edit", containing=true)
   r.app.flush()
-  r.t.frames(12)
+  r.t.frames(32)
   debug_assert(r.app.left.save.untracked() == SaveState::Saved, "left pane settled to Saved")
   debug_assert(r.app.right.save.untracked() == SaveState::Saved, "right pane settled to Saved")
-  debug_assert(server_body(r.server, "ws_personal", left_path).contains("left edit"), "server saved left edit")
-  debug_assert(server_body(r.server, "ws_personal", right_path).contains("right edit"), "server saved right edit")
+  debug_assert(r.server.body("ws_personal", left_path).contains("left edit"), "server saved left edit")
+  debug_assert(r.server.body("ws_personal", right_path).contains("right edit"), "server saved right edit")
 
   // Chrome hidden in split mode: 0 glass, both bottom-right sync capsules still visible.
   r.app.chrome.set(false)
@@ -212,6 +215,7 @@ test "split_view: keyboard shortcuts (⌘⇧\\, ⌘⌥←/→), swap_panes, clos
   debug_assert(r.app.left.open_path_untracked() == p_right, "swap moved right doc to left")
   debug_assert(r.app.right.open_path_untracked() == p_left, "swap moved left doc to right")
 
+  expect_write(r.server, "ws_personal", p_right, " saved before close", containing=true)
   // Edit left pane, then close left pane -> left edit is flushed to server, right pane promoted to left!
   focus_pane_block(r.t, r.app, r.app.left, 1)
   r.t.type_text(" saved before close")
@@ -220,8 +224,9 @@ test "split_view: keyboard shortcuts (⌘⇧\\, ⌘⌥←/→), swap_panes, clos
   r.t.frames(12)
   debug_assert(!r.app.split.untracked(), "closing left pane collapsed split")
   debug_assert(r.app.left.open_path_untracked() == p_left, "right pane smoothly promoted to left")
-  debug_assert(server_body(r.server, "ws_personal", p_right).contains("saved before close"), "closed left pane edits flushed to server")
+  debug_assert(r.server.body("ws_personal", p_right).contains("saved before close"), "closed left pane edits flushed to server")
 
+  expect_write(r.server, "ws_personal", "notes/third-note.md", " right flushed", containing=true)
   // Re-open split, edit right pane, close right pane via ⌘⇧\ -> right edit flushed to server!
   r.app.open_split(path="notes/third-note.md")
   r.t.frames(12)
@@ -231,48 +236,32 @@ test "split_view: keyboard shortcuts (⌘⇧\\, ⌘⌥←/→), swap_panes, clos
   r.t.key(ui::key_of_char('\\'), mods=ui::mod_cmd | ui::mod_shift_key)
   r.t.frames(12)
   debug_assert(!r.app.split.untracked(), "⌘⇧\\ closed split")
-  debug_assert(server_body(r.server, "ws_personal", "notes/third-note.md").contains("right flushed"), "closed right pane edits flushed to server")
+  debug_assert(r.server.body("ws_personal", "notes/third-note.md").contains("right flushed"), "closed right pane edits flushed to server")
 
   r.t.dispose()
 }
 
-test "split_view: right-pane Failed retry only hurries right pane; narrow window (< 900 pt) collapses safely and restores at 1440 pt" {
+test "split_view: right-pane retry only hurries right pane; narrow window (< 900 pt) collapses safely and restores at 1440 pt" {
   let r = split_rig(1440.0, 900.0)
   r.app.open_split(path="notes/second-draft.md")
   r.t.frames(12)
 
-  // Hold network writes, edit right pane, flush -> fail with 403.
-  r.hold_net.v = true
   focus_pane_block(r.t, r.app, r.app.right, 1)
   r.t.type_text(" retry right only")
-  r.t.frames(4)
   r.app.keep()
-  r.app.flush()
-  r.t.frames(4)
-  let write_n = match r.net_q[r.net_q.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
-    _ => 0
-  }
-  r.net_q.clear()
-  r.app.on_event(kozo_core::ApiEvent::WriteRefused("notes/second-draft.md", 403, "refused", write_n))
-  r.t.frames(6)
-  debug_assert(r.app.right.save.untracked() == SaveState::Failed, "right pane entered Failed")
-  debug_assert(r.app.left.save.untracked() == SaveState::Saved, "left pane stayed Saved")
-
-  // Click right pane retry button -> re-enqueues only right pane's WriteDoc.
-  let retry_right = r.t.get(view::Role::Button, label="Retry sync (right) · Saved locally · Not synced")
-  click_sem(r.t, retry_right)
-  r.t.frames(4)
-  debug_assert(r.net_q.length() == 1, "only right pane write re-enqueued: \{r.net_q.length()}")
-  let retried_path = match r.net_q[0].0 {
-    kozo_core::ApiCmd::WriteDoc(_, p, _, _, _, _) => p
-    _ => ""
-  }
-  debug_assert(retried_path == "notes/second-draft.md", "retried right doc: \{retried_path}")
+  r.t.frames(8)
+  debug_assert(r.app.right.save.untracked() == SaveState::Local && r.app.left.save.untracked() == SaveState::Saved, "only right has a draft")
+  expect_write(r.server, "ws_personal", "notes/second-draft.md", " retry right only", containing=true)
+  r.hold_net.v = true
+  click_sem(r.t, r.t.get(view::Role::Button, label="Retry sync (right) · Saved locally"))
+  r.t.frames(8)
+  debug_assert(r.net_q.length() == 1 && is_push(r.net_q[0].0), "one right-pane push is underway")
   r.hold_net.v = false
   r.drain()
-  r.t.frames(8)
-  debug_assert(r.app.right.save.untracked() == SaveState::Saved, "right pane settled to Saved after retry")
+  r.t.frames(15)
+  debug_assert(r.app.right.save.untracked() == SaveState::Saved, "right pane settled after retry")
+  debug_assert(r.server.body("ws_personal", "notes/second-draft.md").contains(" retry right only"), "the intended target changed")
+  debug_assert(r.server.body("ws_personal", "notes/paper-and-ink.md") == kozo_core::showcase_doc, "the other pane did not change")
 
   // Resize window below 900 pt -> safely collapses to single active pane while keeping split=true.
   r.t.resize(780.0, 800.0)
@@ -320,10 +309,10 @@ test "split_view: drawer 'Open in split' and command palette 'Split view' / 'Swa
   r.t.frames(8)
   r.app.drawer.set(true)
   r.t.frames(40)
-  let row_btn = r.t.get(view::Role::Button, label="third-note")
+  let row_btn = r.t.get(view::Role::Button, label="Third Note")
   r.t.move_to(row_btn.rect.0 + row_btn.rect.2 / 2.0, row_btn.rect.1 + row_btn.rect.3 / 2.0)
   r.t.frames(4)
-  r.t.click(view::Role::Button, label="Open third-note in split")
+  r.t.click(view::Role::Button, label="Open Third Note in split")
   r.t.frames(16)
   debug_assert(
     r.app.split.untracked(),
@@ -341,32 +330,29 @@ test "split_view: P1 regressions — delayed trash/move bound to original target
   r.app.open_split(path="notes/second-draft.md")
   r.t.frames(12)
 
-  // 1. Delayed trash while swapping panes / switching workspace: must never trash the wrong doc.
+  let path = "notes/second-draft.md"
+  let right = fixture_row(r.server, "ws_personal", path)
+  expect_write(r.server, "ws_personal", path, " pending trash edit", containing=true)
+  expect_delete(r.server, "ws_personal", right.id, path)
   r.hold_net.v = true
   focus_pane_block(r.t, r.app, r.app.right, 1)
   r.t.type_text(" pending trash edit")
-  r.t.frames(2)
+  r.app.flush()
+  r.t.frames(8)
   r.app.trash_doc()
-  // Swap panes while WriteDoc is still in flight, then switch workspace -> pending trash must cancel cleanly!
   r.app.swap_panes()
   r.app.switch_workspace("ws_team")
   r.hold_net.v = false
   r.drain()
-  r.t.frames(8)
-  debug_assert(
-    server_body(r.server, "ws_personal", "notes/second-draft.md") != "",
-    "switching workspace cancelled pending trash of notes/second-draft.md",
-  )
-  debug_assert(
-    server_body(r.server, "ws_personal", "notes/paper-and-ink.md") != "",
-    "swap + workspace switch never trashed left doc either",
-  )
+  r.t.frames(20)
+  debug_assert(r.server.body("ws_personal", "notes/paper-and-ink.md") == kozo_core::showcase_doc, "the other pane stayed untouched")
+  debug_assert(r.server.body("ws_team", "brief.md") == "# Studio brief\n\nShared notes for the team.\n", "the destination workspace stayed untouched")
 
   // Switch back to ws_personal and re-open split.
   r.app.switch_workspace("ws_personal")
   r.t.frames(12)
   r.app.open_doc_in(r.app.left, "notes/paper-and-ink.md")
-  r.app.open_split(path="notes/second-draft.md")
+  r.app.open_split(path="notes/third-note.md")
   r.t.frames(12)
 
   // 2. Move dialog freezes right pane's doc: trashing right doc closes dialog and submit_move never moves left doc!
@@ -375,51 +361,43 @@ test "split_view: P1 regressions — delayed trash/move bound to original target
   r.t.frames(6)
   debug_assert(r.app.sheet.untracked() == SheetKind::Move, "Move sheet opened for right pane")
   r.app.move_path.set("notes/renamed-wrongly.md")
-  r.app.on_event(kozo_core::ApiEvent::DocTrashed("ws_personal", "notes/second-draft.md"))
+  let third = fixture_row(r.server, "ws_personal", "notes/third-note.md")
+  r.server.publish("ws_personal", [kozo_core::MockSyncRow::{ ..third, deleted: true }])
+  r.app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
   r.t.frames(8)
   debug_assert(r.app.sheet.untracked() == SheetKind::NoSheet, "trashing target doc closed Move sheet")
   r.app.submit_move()
   r.t.frames(6)
   debug_assert(r.app.left.open_path_untracked() == "notes/paper-and-ink.md", "left doc was not moved")
 
-  // 3. Left-pane OpenDoc 404 (OpenFailed with request n) does NOT cancel right-pane's concurrent OpenDoc!
-  r.app.open_split(path="notes/third-note.md")
-  r.t.frames(10)
-  r.hold_net.v = true
+  r.app.open_split(path="notes/reading-list.md")
   r.app.open_doc_in(r.app.left, "notes/does-not-exist.md")
-  r.app.open_doc_in(r.app.right, "notes/reading-list.md")
-  debug_assert(r.net_q.length() == 2, "two concurrent OpenDoc requests queued: \{r.net_q.length()}")
-  // Deliver left's 404 first, then right's 200.
-  let (cmd0, emit0) = r.net_q[0]
-  kozo_core::arr_remove(r.net_q, 0)
-  for ev in r.server.handle(cmd0) {
-    emit0(ev)
-  }
-  r.t.frames(4)
-  debug_assert(r.app.right.opening.v == "notes/reading-list.md", "left 404 did not clear right pane's in-flight opening")
-  r.hold_net.v = false
-  r.drain()
-  r.t.frames(8)
-  debug_assert(r.app.right.open_path_untracked() == "notes/reading-list.md", "right pane still received its OpenDoc response")
+  r.app.open_doc_in(r.app.right, "journal/kyoto.md")
+  r.t.frames(20)
+  debug_assert(r.app.right.open_path_untracked() == "journal/kyoto.md", "the valid local open still completed")
+  debug_assert(r.app.left.open_path_untracked() == "notes/paper-and-ink.md", "the unavailable open kept the old pane")
 
   // 4. Media upload in-flight: closing right pane / switching doc prevents inserting into left pane.
   r.app.focus_pane(1)
+  let stale_target = pane_identity(r.app.right)
   let uid_stale = r.app.begin_upload()
   let left_blocks_before = r.app.left.doc.blocks.length()
   r.app.close_split()
   r.t.frames(6)
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", uid_stale, "", "photo.png", kozo_core::Asset::{ src: "assets/ab/abcdef.png", width: 800, height: 600 }))
+  finish_attachment(r.app, "ws_personal", uid_stale, stale_target, "photo.png", "assets/ab/abcdef.png")
   r.t.frames(6)
   debug_assert(r.app.left.doc.blocks.length() == left_blocks_before, "stale upload did not insert into left pane")
   debug_assert(r.app.notice.untracked().contains("changed"), "user notified of target document change")
+  lg::assert_apple_ui(r.t, label="kozo_split_target_identity")
 
   r.t.dispose()
 }
 
 test "split_view: P1/P2 regressions — undo & caret preserved across swap/promote, FolderDeleted preserves edits & recovered drafts, 900x800 extreme drag, ⌘S active-pane only, route_path deep-link safety" {
-  let r = split_rig(900.0, 800.0)
-  r.server.seed("ws_personal", "folderA/doc-a.md", "# Doc A\n\nAlpha body.\n")
-  r.server.seed("ws_personal", "folderB/doc-b.md", "# Doc B\n\nBeta body.\n")
+  let r = split_rig(900.0, 800.0, extra=[
+    ("ws_personal", "folderA/doc-a.md", "# Doc A\n\nAlpha body.\n"),
+    ("ws_personal", "folderB/doc-b.md", "# Doc B\n\nBeta body.\n"),
+  ])
   r.app.open_doc_in(r.app.left, "folderA/doc-a.md")
   r.app.open_split(path="folderB/doc-b.md")
   r.t.frames(12)
@@ -459,34 +437,66 @@ test "split_view: P1/P2 regressions — undo & caret preserved across swap/promo
   debug_assert(r.app.active_pane.untracked() == 1, "right pane active before ⌘S")
   r.t.key(ui::key_of_char('s'), mods=ui::mod_cmd)
   r.t.frames(6)
-  let mut flushed_right = false
-  let mut flushed_left = false
-  for item in r.net_q {
-    match item.0 {
-      kozo_core::ApiCmd::WriteDoc(_, p, _, _, _, _) =>
-      if p == "folderA/doc-a.md" {
-        flushed_right = true
-      } else if p == "folderB/doc-b.md" {
-        flushed_left = true
-      }
-      _ => ()
-    }
-  }
-  debug_assert(flushed_right && !flushed_left, "⌘S flushed only active pane (right=\{flushed_right}, left=\{flushed_left})")
-  r.hold_net.v = false
+  debug_assert(r.net_q.length() == 1 && is_push(r.net_q[0].0), "⌘S produced exactly one push")
+  expect_write(r.server, "ws_personal", "folderA/doc-a.md", " right-saved", containing=true)
   r.drain()
-  r.app.flush()
-  r.t.frames(8)
+  r.t.frames(10)
+  debug_assert(r.server.body("ws_personal", "folderA/doc-a.md").contains(" right-saved"), "⌘S published the active pane")
+  debug_assert(!r.server.body("ws_personal", "folderB/doc-b.md").contains(" left-unsaved"), "the other pane was not sent")
 
-  // FolderDeleted of left pane's folder while right pane has unsynced edits: right pane promotes to left with zero data loss!
+  // Once the first receipt is kept, the other pane can publish normally.
+  // A remote change received after both receipts must still advance the replica.
+  expect_write(r.server, "ws_personal", "folderB/doc-b.md", " left-unsaved", containing=true)
+  r.hold_net.v = false
+  r.app.flush_pane(r.app.left)
+  r.drain()
+  r.t.frames(20)
+  debug_assert(r.server.body("ws_personal", "folderB/doc-b.md").contains(" left-unsaved"), "the next batch published the other pane")
+  r.server.calls.clear()
+  let remote_body = "# Doc A\n\nChanged on another device.\n"
+  for ev in r.server.write_elsewhere("ws_personal", "folderA/doc-a.md", remote_body) { r.app.on_event(ev) }
+  r.t.frames(20)
+  debug_assert(fixture_any(r.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Pull }), "a new workspace hint requested a pull after both save receipts")
+  debug_assert(r.app.right.doc.to_markdown() == remote_body, "the same open pane showed the pulled body")
+
+  r.t.dispose()
+
+  // In a fresh replica session, the left document's folder disappears
+  // while both panes have unsubmitted typing.
+  let r = split_rig(900.0, 800.0, extra=[
+    ("ws_personal", "folderA/doc-a.md", "# Doc A\n\nAlpha body.\n"),
+    ("ws_personal", "folderB/doc-b.md", "# Doc B\n\nBeta body.\n"),
+  ])
+  r.app.open_doc_in(r.app.left, "folderB/doc-b.md")
+  r.app.open_split(path="folderA/doc-a.md")
+  r.t.frames(12)
+  focus_pane_block(r.t, r.app, r.app.left, 1)
+  r.t.type_text(" left-unsaved")
   focus_pane_block(r.t, r.app, r.app.right, 1)
   r.t.type_text(" keep-me-on-promote")
   r.t.frames(2)
-  r.app.on_event(kozo_core::ApiEvent::FolderDeleted("ws_personal", "folderB"))
-  r.t.frames(10)
-  debug_assert(!r.app.split.untracked(), "FolderDeleted promoted right pane and closed split")
+  let folder = fixture_row(r.server, "ws_personal", "folderB")
+  let document = fixture_row(r.server, "ws_personal", "folderB/doc-b.md")
+  r.app.keep()
+  r.t.frames(6)
+  r.server.calls.clear()
+  r.server.publish("ws_personal", [
+    kozo_core::MockSyncRow::{ ..folder, deleted: true },
+    kozo_core::MockSyncRow::{ ..document, deleted: true },
+  ])
+  r.app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  r.t.frames(20)
+  let pull = fixture_first(r.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Pull })
+  let push = fixture_first(r.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push })
+  debug_assert(pull is Some(_), "the workspace hint requested a real pull; any push=\{push is Some(_)}, reason=\{r.app.sync.v.storage_status("ws_personal").reason}")
+  debug_assert(!r.app.split.untracked(),
+    "FolderDeleted promoted right pane and closed split: left=\{r.app.left.open_path_untracked()}, right=\{r.app.right.open_path_untracked()}, target=\{r.app.sync.v.target_path("ws_personal", document.id, document.generation) is Some(_)}, notice=\{r.app.notice.untracked()}")
   debug_assert(r.app.left.open_path_untracked() == "folderA/doc-a.md", "right doc promoted to left")
   debug_assert(r.app.left.doc.to_markdown().contains("keep-me-on-promote"), "promote_right_to_left preserved right pane's uncaptured typing")
+
+  debug_assert(fixture_any(r.app.sync.v.action_items("ws_personal"), fn(item) {
+    item.path == "folderB/doc-b.md" && item.reason != ""
+  }), "the deleted pane's private edit remains in recovery")
 
   // route_path deep-link safety: SignedOut with unconsumed deep-link returns "" (does not clobber URL).
   r.app.open_workspace.v = "ws_team"
@@ -501,29 +511,30 @@ test "split_view: P1/P2 regressions — undo & caret preserved across swap/promo
 }
 
 test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, cross-workspace TrashDoc/MoveDoc isolation, concurrent CreateDoc, malformed 2xx OpenDoc, independent split fonts" {
-  let r = split_rig(1440.0, 900.0)
-  r.server.seed("ws_team", "notes/paper-and-ink.md", "# Team Paper\n\nSame path in workspace B.\n")
+  let r = split_rig(1440.0, 900.0, extra=[("ws_team", "notes/paper-and-ink.md", "# Team Paper\n\nSame path in workspace B.\n")])
   r.app.open_split(path="notes/second-draft.md")
   r.t.frames(12)
 
   // 1. Concurrent picker uploads in left & right panes + drop upload to closed doc + cross-workspace late upload.
   r.app.focus_pane(0)
+  let left_target = pane_identity(r.app.left)
   let uid_left = r.app.begin_upload()
   r.app.focus_pane(1)
+  let right_target = pane_identity(r.app.right)
   let uid_right = r.app.begin_upload()
   let left_before = r.app.left.doc.blocks.length()
   let right_before = r.app.right.doc.blocks.length()
   // Right finishes first, then left finishes — each lands in its own pane without cross-contamination!
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", uid_right, "", "r.png", kozo_core::Asset::{ src: "assets/r1/r1.png", width: 400, height: 300 }))
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", uid_left, "", "l.png", kozo_core::Asset::{ src: "assets/l1/l1.png", width: 400, height: 300 }))
+  finish_attachment(r.app, "ws_personal", uid_right, right_target, "r.png", "assets/r1/r1.png")
+  finish_attachment(r.app, "ws_personal", uid_left, left_target, "l.png", "assets/l1/l1.png")
   r.t.frames(6)
   debug_assert(r.app.left.doc.blocks.length() == left_before + 1 && r.app.left.doc.to_markdown().contains("assets/l1/l1.png"), "left upload landed only in left")
   debug_assert(r.app.right.doc.blocks.length() == right_before + 1 && r.app.right.doc.to_markdown().contains("assets/r1/r1.png"), "right upload landed only in right")
   // Drop upload targeting a document that is NOT open + cross-workspace late upload -> neither inserts!
   let left_after = r.app.left.doc.blocks.length()
   let right_after = r.app.right.doc.blocks.length()
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", 0, "notes/third-note.md", "drop.png", kozo_core::Asset::{ src: "assets/d1/d1.png", width: 400, height: 300 }))
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_team", 0, "notes/paper-and-ink.md", "ws.png", kozo_core::Asset::{ src: "assets/w1/w1.png", width: 400, height: 300 }))
+  finish_attachment(r.app, "ws_personal", 0, left_target, "drop.png", "assets/d1/d1.png")
+  finish_attachment(r.app, "ws_team", 0, left_target, "ws.png", "assets/w1/w1.png")
   r.t.frames(6)
   debug_assert(r.app.left.doc.blocks.length() == left_after && r.app.right.doc.blocks.length() == right_after, "wrong-doc drop and cross-ws upload did not insert")
 
@@ -537,33 +548,21 @@ test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, 
   debug_assert(pane_font(r.app, r.app.left) == left_font_before, "left pane kept its own font")
   debug_assert(r.app.font.untracked() == kozo_core::FontPreset::Sans, "global app.font untouched in split mode")
 
-  // 3. Malformed 2xx OpenDoc (missing `doc` field) decodes as OpenFailed and never leaves `opening` stuck!
-  let bad_evs = kozo_core::decode_answer(kozo_core::ApiCmd::OpenDoc("ws_personal", "notes/third-note.md", 777), 200, "{}")
-  debug_assert(bad_evs.length() == 1, "malformed 2xx OpenDoc emitted 1 event")
-  r.app.right.opening.v = "notes/third-note.md"
-  r.app.right.opening_n.v = 777
-  for ev in bad_evs {
-    r.app.on_event(ev)
-  }
-  debug_assert(r.app.right.opening.v == "", "malformed 2xx OpenDoc cleared right pane opening state")
+  r.app.open_doc_in(r.app.right, "notes/missing.md")
+  r.t.frames(8)
+  debug_assert(r.app.right.opening.v == "", "the unavailable open cleared the request")
+  debug_assert(r.app.right.open_path_untracked() == "notes/second-draft.md", "the old document stayed visible")
 
-  // 4. Concurrent CreateDoc requests & late cross-workspace DocCreated/DocTrashed/DocMoved never corrupt ws B!
-  r.app.flush()
-  r.t.frames(6)
   r.hold_net.v = true
-  r.net_q.clear()
   r.app.focus_pane(0)
   r.app.new_doc()
+  r.t.frames(8)
   r.app.focus_pane(1)
   r.app.new_doc()
-  let mut created_queued = 0
-  for item in r.net_q {
-    if item.0 is kozo_core::ApiCmd::CreateDoc(_, _, _, _) {
-      created_queued += 1
-    }
-  }
-  debug_assert(created_queued == 2, "two concurrent CreateDoc queued: \{created_queued}")
-  // Switch to ws_team (which also has notes/paper-and-ink.md) BEFORE ws_personal responses arrive!
+  r.t.frames(8)
+  let new_left = pane_identity(r.app.left)
+  let new_right = pane_identity(r.app.right)
+  debug_assert(new_left.0 != "" && new_right.0 != "" && new_left != new_right, "two new drafts have separate identities")
   r.hold_net.v = false
   r.app.switch_workspace("ws_team")
   r.t.frames(12)
@@ -573,8 +572,9 @@ test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, 
   debug_assert(r.app.left.open_path_untracked() == "notes/paper-and-ink.md", "ws_team doc open")
   // Drain stale ws_personal CreateDocs AND deliver stale ws_personal DocTrashed/DocMoved for same path!
   r.drain()
-  r.app.on_event(kozo_core::ApiEvent::DocTrashed("ws_personal", "notes/paper-and-ink.md"))
-  r.app.on_event(kozo_core::ApiEvent::DocMoved("ws_personal", "notes/paper-and-ink.md", "notes/moved-in-a.md", 0))
+  let original = fixture_row(r.server, "ws_personal", "notes/paper-and-ink.md")
+  r.server.publish("ws_personal", [kozo_core::MockSyncRow::{ ..original, path: "notes/moved-in-a.md", location: r.server.next_revision("ws_personal") }])
+  r.app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
   r.t.frames(8)
   debug_assert(r.app.workspace.untracked() == "ws_team", "still in ws_team")
   debug_assert(r.app.left.open_path_untracked() == "notes/paper-and-ink.md", "ws_team same-path doc was NOT closed or renamed by ws_personal events")
@@ -586,10 +586,11 @@ test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, 
   r.app.open_split(path="notes/second-draft.md")
   r.t.frames(12)
   r.app.focus_pane(1)
+  let batch_target = pane_identity(r.app.right)
   let batch_uid = r.app.begin_upload()
   let right_blocks_start = r.app.right.doc.blocks.length()
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", batch_uid, "", "img2.png", kozo_core::Asset::{ src: "assets/b2/b2.png", width: 400, height: 300 }))
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", batch_uid, "", "img1.png", kozo_core::Asset::{ src: "assets/b1/b1.png", width: 400, height: 300 }))
+  finish_attachment(r.app, "ws_personal", batch_uid, batch_target, "img2.png", "assets/b2/b2.png")
+  finish_attachment(r.app, "ws_personal", batch_uid, batch_target, "img1.png", "assets/b1/b1.png")
   r.t.frames(6)
   debug_assert(
     r.app.right.doc.blocks.length() == right_blocks_start + 2 &&
@@ -600,24 +601,44 @@ test "split_view: round-2 P1/P2 regressions — concurrent picker/drop uploads, 
   let left_blocks_before_late = r.app.left.doc.blocks.length()
   r.app.close_split()
   r.t.frames(6)
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", batch_uid, "", "img3.png", kozo_core::Asset::{ src: "assets/b3/b3.png", width: 400, height: 300 }))
+  finish_attachment(r.app, "ws_personal", batch_uid, batch_target, "img3.png", "assets/b3/b3.png")
   r.t.frames(6)
   debug_assert(r.app.left.doc.blocks.length() == left_blocks_before_late, "3rd late batch image after closing right pane was rejected")
 
-  // 6. Multi-select batch upload on a blank page (entry == None): first image triggers capture to create Entry, second image still lands in that newly created doc!
+  // A chooser can be cancelled on a blank page. Only the first accepted
+  // pick creates the target. Later files from the same chooser target it.
   r.app.close_pane_doc(r.app.left)
   r.t.frames(4)
-  debug_assert(r.app.left.entry.v is None, "blank page starts with entry == None")
+  let ws = "ws_personal"
+  let owner = r.app.sync.v.owner
+  let generation = r.app.sync.v.generation()
+  let first_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+  let second_hash = "2222222222222222222222222222222222222222222222222222222222222222"
+  r.server.store.seed_asset(owner, ws, first_hash, "png", 24L, "fixture:blank1", width=400, height=300)
+  r.server.store.seed_asset(owner, ws, second_hash, "png", 24L, "fixture:blank2", width=400, height=300)
+  r.app.focus_pane(0)
   let blank_uid = r.app.begin_upload()
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", blank_uid, "", "blank1.png", kozo_core::Asset::{ src: "assets/bl1/bl1.png", width: 320, height: 240 }))
-  r.app.on_event(kozo_core::ApiEvent::AssetUploaded("ws_personal", blank_uid, "", "blank2.png", kozo_core::Asset::{ src: "assets/bl2/bl2.png", width: 320, height: 240 }))
-  r.t.frames(6)
+  r.t.frames(10)
+  debug_assert(r.app.left.entry.v is None && r.app.left.doc.to_markdown() == "", "opening a chooser left the blank page unchanged")
+  let pick = fn(source : String, name : String) {
+    r.app.host_said("picked", value="{\"kind\":\"asset\",\"source\":\"\{source}\",\"name\":\"\{name}\",\"uid\":\{blank_uid}," +
+      "\"owner\":\"\{owner}\",\"ws\":\"\{ws}\",\"generation\":\"\{generation}\",\"object_id\":\"\",\"object_generation\":0}")
+  }
+  pick("fixture:blank1", "blank1.png")
+  r.t.frames(12)
+  let blank_target = pane_identity(r.app.left)
+  debug_assert(blank_target.0 != "" && r.app.left.doc.to_markdown().contains(first_hash), "first kept attachment established the document identity")
+  pick("fixture:blank2", "blank2.png")
+  r.t.frames(12)
   let blank_md = r.app.left.doc.to_markdown()
-  debug_assert(
-    r.app.left.entry.v is Some(_) && blank_md.contains("assets/bl1/bl1.png") && blank_md.contains("assets/bl2/bl2.png"),
-    "multi-select batch on blank page inserted both images into the newly created doc",
-  )
+  debug_assert(pane_identity(r.app.left) == blank_target && blank_md.contains(first_hash) && blank_md.contains(second_hash),
+    "both accepted attachments reached the same document")
+  r.app.close_pane_doc(r.app.left)
+  pick("fixture:blank2", "late.png")
+  r.t.frames(6)
+  debug_assert(r.app.left.entry.v is None, "a late attachment did not create a document in the replacement blank pane")
 
+  lg::assert_apple_ui(r.t, label="kozo_split_multi_upload_targets")
   r.t.dispose()
 }
 
@@ -631,6 +652,7 @@ test "split_view: editing right-pane heading auto-renames only right pane and up
   debug_assert(r.app.right.open_path_untracked() == "notes/second-draft.md", r.app.right.open_path_untracked())
   debug_assert(r.app.active_pane.untracked() == 1, "right pane active")
 
+  expect_write(r.server, "ws_personal", "notes/second-draft.md", "# Second Draft Final", containing=true, rename="second-draft-final")
   focus_pane_block(r.t, r.app, r.app.right, 0)
   r.t.type_text(" Final")
   r.t.frames(4)
@@ -639,15 +661,15 @@ test "split_view: editing right-pane heading auto-renames only right pane and up
 
   let expected_right = r.app.right.open_path_untracked()
   debug_assert(
-    expected_right.starts_with("notes/second-draft-final-") && expected_right.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(expected_right)) != "",
+    expected_right == "notes/second-draft-final.md",
     "right pane renamed: \{expected_right}",
   )
   debug_assert(r.app.route_path() == "/w/ws_personal/\{expected_right}", "URL updated for active right pane: \{r.app.route_path()}")
   debug_assert(r.app.left.open_path_untracked() == left_before, "left pane path untouched: \{r.app.left.open_path_untracked()}")
   debug_assert(r.app.left.doc.to_markdown() == left_body_before, "left pane content untouched")
   debug_assert(r.app.notice.untracked() == "", "silent auto-rename in split view: \{r.app.notice.untracked()}")
-  debug_assert(server_body(r.server, "ws_personal", expected_right).contains("# Second Draft Final"), "server has renamed right doc")
-  debug_assert(server_body(r.server, "ws_personal", "notes/second-draft.md") == "", "old right path gone on server")
+  debug_assert(r.server.body("ws_personal", expected_right).contains("# Second Draft Final"), "server has renamed right doc")
+  debug_assert(r.server.body("ws_personal", "notes/second-draft.md") == "", "old right path gone on server")
   lg::assert_apple_ui(r.t, label="kozo_split_auto_rename")
   r.t.dispose()
 }

@@ -60,10 +60,13 @@ test "sync v1 cold move reads the existing Markdown before any put and retains i
   apply_local_outputs(engine, store)
   apply_local_outputs(engine, store)
   let restored = Sync::new(replica_owner)
+  restored.unlocked = "fixture-generation"
   restored.configure_workspace("ws_demo", "ws_demo", "sync_v1")
   for ev in store.handle("same-window", LocalCmd::OpenBook(replica_owner)) {
     match ev { LocalEvent::Book(_, works, records, folders) => restored.book(works, records, folders); _ => () }
   }
+  assert(restored.workspace_command(ApiCmd::OpenDoc("ws_demo", "B.md", 43)))
+  apply_local_outputs(restored, store)
   let result = must(restored.find_object("ws_demo", "d7"))
   assert(result.path == "B.md")
   assert(result.local_body == entry.local_body)
@@ -72,17 +75,121 @@ test "sync v1 cold move reads the existing Markdown before any put and retains i
 }
 
 test "sync v1 workspace creation uses the dedicated route and leaves path writes disabled" {
-  let route = ApiCmd::CreateSyncWorkspace("Drafts", "local_1").route()
+  let command = ApiCmd::CreateSyncWorkspace("Drafts", "local_1")
+  let route = command.route()
+  assert(command.name() == "workspace.create")
   assert(route.path == "/api/v1/sync/workspaces")
   assert(route.body == "{\"name\":\"Drafts\",\"creation_id\":\"local_1\"}")
-  let engine = Sync::new(replica_owner)
-  engine.configure_workspace("ws_demo", "ws_demo", "sync_v1")
-  engine.configure_workspace("ws_demo", "ws_demo", "files")
-  assert(engine.is_sync("ws_demo"))
-  assert(engine.workspace_command(ApiCmd::WriteDoc("ws_demo", "A.md", "私稿", "", 17, false)))
-  for out in engine.take_out() {
-    assert(!(out is SyncOut::Send(ApiCmd::WriteDoc(_, _, _, _, _, _))))
+  assert(ApiCmd::CreateDoc("ws_demo", "", "Private draft", 17).route().method == "")
+}
+
+test "offline folder rename and move reproject an open nested draft through restart" {
+  let ws = "ws_demo"
+  let owner = replica_owner
+  let original = "Projects 2026/weekly/note.md"
+  let renamed = "old-projects/weekly/note.md"
+  let moved = "archive/old-projects/weekly/note.md"
+  let base = "# Notes\r\n\n上次保存。\r\n"
+  let draft = base + "\n这次断网写的。"
+  let store = MockStore::new()
+  let folder = new_entry(1, ws, "Projects 2026")
+  folder.object_id = "project"
+  folder.generation = 1
+  folder.entry_kind = "folder"
+  let nested = new_entry(2, ws, "Projects 2026/weekly")
+  nested.object_id = "weekly"
+  nested.generation = 1
+  nested.entry_kind = "folder"
+  nested.parent_id = folder.object_id
+  let archive = new_entry(3, ws, "archive")
+  archive.object_id = "archive"
+  archive.generation = 1
+  archive.entry_kind = "folder"
+  let note = new_entry(4, ws, original)
+  note.object_id = "note"
+  note.generation = 1
+  note.parent_id = nested.object_id
+  note.base_body = base
+  note.local_body = base
+  let rows = [folder.stored(owner), nested.stored(owner), archive.stored(owner), note.stored(owner)]
+  assert(store.handle("seed", LocalCmd::Commit(1, rows, []))[0] is LocalEvent::Kept(1, _))
+
+  let engine = Sync::new(owner)
+  engine.online = false
+  engine.unlocked = "fixture-generation"
+  engine.configure_workspace(ws, ws, "sync_v1")
+  for ev in store.handle("editor", LocalCmd::OpenBook(owner)) {
+    if ev is LocalEvent::Book(_, works, docs, folders) { engine.book(works, docs, folders) }
   }
+  assert(engine.workspace_command(ApiCmd::OpenDoc(ws, original, 11)))
+  apply_local_outputs(engine, store)
+  assert(engine.find(ws, original) is Some(_))
+  let opened = must(engine.find(ws, original))
+  assert(opened.local_body == base && opened.object_id == note.object_id)
+  engine.show(opened, true)
+  engine.edited(opened, draft, "Notes")
+
+  // Opening the cached folder's body, when needed, is still a scoped device read.
+  assert(engine.workspace_command(ApiCmd::MoveFolder(ws, "Projects 2026", "old-projects", 12)))
+  if opened.path == original { apply_local_outputs(engine, store) }
+  assert(opened.path == renamed)
+  assert(engine.find(ws, original) is None)
+  assert(engine.find(ws, renamed) is Some(entry) && entry.object_id == note.object_id)
+  let mut followed_rename = false
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Renamed(entry, from, to) if entry.id == opened.id =>
+      followed_rename = from == original && to == renamed
+      SyncOut::Send(ApiCmd::Local(cmd)) => {
+        for ev in store.handle("editor", cmd) { engine.store_said(ev) }
+      }
+      _ => ()
+    }
+  }
+  assert(followed_rename && opened.local_body == draft)
+
+  assert(engine.workspace_command(ApiCmd::MoveFolder(ws, "old-projects", "archive/old-projects", 13)))
+  if opened.path == renamed { apply_local_outputs(engine, store) }
+  assert(opened.path == moved && engine.find(ws, renamed) is None)
+  assert(engine.find(ws, moved) is Some(entry) && entry.object_id == note.object_id)
+  let mut followed_move = false
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Renamed(entry, from, to) if entry.id == opened.id =>
+      followed_move = from == renamed && to == moved
+      SyncOut::Send(ApiCmd::Local(cmd)) => {
+        for ev in store.handle("editor", cmd) { engine.store_said(ev) }
+      }
+      _ => ()
+    }
+  }
+  assert(followed_move && opened.pending.length() == 1 && opened.pending[0].kind == "doc.write")
+
+  let reopened = Sync::new(owner)
+  reopened.online = false
+  reopened.unlocked = "fixture-generation"
+  reopened.configure_workspace(ws, ws, "sync_v1")
+  for ev in store.handle("restart", LocalCmd::OpenBook(owner)) {
+    if ev is LocalEvent::Book(_, works, docs, folders) { reopened.book(works, docs, folders) }
+  }
+  assert(reopened.find(ws, original) is None && reopened.find(ws, renamed) is None)
+  assert(reopened.find(ws, moved) is Some(_))
+  assert(reopened.workspace_command(ApiCmd::OpenDoc(ws, moved, 14)))
+  reopened.request_entry_body(must(reopened.find_object(ws, folder.object_id)))
+  apply_local_outputs(reopened, store)
+  assert(reopened.find(ws, moved) is Some(_))
+  let restored = must(reopened.find(ws, moved))
+  assert(restored.object_id == note.object_id && restored.parent_id == nested.object_id)
+  assert(restored.local_body == draft && restored.base_body == base)
+  assert(restored.pending.length() == 1 && restored.pending[0].text == draft)
+  assert(reopened.find_object(ws, folder.object_id) is Some(parent) && parent.pending.length() == 2)
+  let mut opened_again = false
+  for out in reopened.take_out() {
+    if out is SyncOut::Event(ApiEvent::SyncDocOpened(entry, 14)) {
+      opened_again = entry.path == moved && entry.local_body == draft
+    }
+  }
+  assert(opened_again)
 }
 
 test "sync v1 uses each commit's identity when the write reply is lost and the old path is reused" {
@@ -845,15 +952,28 @@ test "sync invite reconciles a concurrent save by exact link and keeps the diffe
   assert(second.workspace_command(ApiCmd::AcceptInvite("invite-fixture-different")))
   apply_local_outputs(first, store, page="left")
   assert(saved_invites(first.take_out()) == ["invite-fixture-same"])
-  apply_local_outputs(second, store, page="right")
-  apply_local_outputs(second, store, page="right")
-  assert(saved_invites(second.take_out()) == ["invite-fixture-same"])
+  let saved : Array[String] = []
+  // Drive the clash, workspace head read, exact body reads, and recovery commit.
+  for _ in 0..<8 {
+    let outputs = second.take_out()
+    saved.extend(saved_invites(outputs))
+    for output in outputs {
+      if output is SyncOut::Send(ApiCmd::Local(local)) {
+        for reply in store.handle("right", local) { second.store_said(reply) }
+      }
+    }
+  }
+  assert(saved == ["invite-fixture-same"])
   let control = must(second.find_object(account_space_id, account_control_id))
   assert(control.pending.length() == 1 && control.has_queued_invite("{\"secret\":\"invite-fixture-same\"}"))
   assert(control.local_events.length() == 0)
   for key in second.docs.keys() {
     if second.docs.get(key) is Some(entry) && entry.conflict {
       assert(entry.pending.length() == 1 && entry.has_queued_invite("{\"secret\":\"invite-fixture-different\"}"))
+      assert(entry.kept())
+      let persisted = must(entry_of(replica_owner, 0, must(store.doc(replica_owner + "/" + entry.key()))))
+      assert(persisted.conflict && persisted.pending.length() == 1 &&
+        persisted.has_queued_invite("{\"secret\":\"invite-fixture-different\"}"))
       return
     }
   }
@@ -874,7 +994,7 @@ test "workspace list waits for the first valid online list before selecting a wo
   let live = "{\"workspaces\":[{\"id\":\"ws_joined\",\"name\":\"From the deep link\",\"role\":\"member\",\"sync_mode\":\"sync_v1\"}]}"
   assert(device.remote_said(ApiEvent::AccountReply(first, 200, live)))
   let selected = fixture_listed_workspaces(device.take_out())
-  assert(selected.length() == 1 && selected[0].id == "ws_joined" && device.is_sync("ws_joined"))
+  assert(selected.length() == 1 && selected[0].id == "ws_joined" && device.replicas.contains("ws_joined"))
   assert(!must(device.replicas.get("ws_joined")).selected)
 
   let unavailable = request_fixture_workspace_list(device)
@@ -919,7 +1039,7 @@ test "workspace list uses the authorized offline modes without reopening a denie
   device.open_offline_workspaces(legacy)
   let authorized = fixture_listed_workspaces(device.take_out())
   assert(authorized.length() == 3 && authorized[0].id == "ws_sync" && authorized[1].id == "local_bound" && authorized[2].id == "local_private")
-  assert(device.is_sync("ws_sync") && !must(device.replicas.get("ws_sync")).selected)
+  assert(device.replicas.contains("ws_sync") && !must(device.replicas.get("ws_sync")).selected)
   assert(must(device.replicas.get("local_bound")).server_id == "ws_bound" && lost.reason == "workspace_access_lost")
 
   device.online = true
@@ -1003,7 +1123,7 @@ test "workspace list waits for a cold account body and never falls back after th
       if output is SyncOut::Event(ApiEvent::Workspaces(rows)) {
         assert(!listed)
         if mode == "authorized" {
-          assert(rows.length() == 1 && rows[0].id == "ws_saved" && reopened.is_sync("ws_saved"))
+          assert(rows.length() == 1 && rows[0].id == "ws_saved" && reopened.replicas.contains("ws_saved"))
         } else {
           assert(rows.length() == 0)
         }

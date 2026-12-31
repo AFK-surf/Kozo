@@ -1,13 +1,15 @@
 //// `LocalFs`: the workspace jail (`..`, absolute paths, NUL bytes and
 //// symbolic links leading outside), atomic writes and ranged reads.
 
+import gleam/erlang/process
 import gleam/list
 import gleam/string
-import kozo/sshd
+import kozo/storage/instance
 import kozo/storage/local_fs
 import kozo/storage/port.{
   AlreadyExists, Entry, InvalidPath, IoError, NotFound, Stat,
 }
+import kozo/storage/s3
 import kozo/support
 import simplifile
 
@@ -121,6 +123,56 @@ pub fn symlinks_inside_the_jail_are_followed_test() {
   assert s.read_all("real/a.md") == Ok(<<"via link">>)
 }
 
+pub fn instance_storage_jails_workspace_links_test() {
+  let assert Ok(base) = real_root(support.tmp_dir())
+  let assert Ok(instance) = local_fs.open(base)
+  let left = port.scoped(instance, "workspaces/ws_left")
+  let right = port.scoped(instance, "workspaces/ws_right")
+  let assert Ok(Nil) = left.mkdir_p("notes")
+  let assert Ok(Nil) = right.mkdir_p("")
+  let assert Ok(Nil) = left.write_atomic("home.md", <<"left">>)
+  let assert Ok(Nil) = right.write_atomic("record.md", <<"right">>)
+  let left_dir = base <> "/workspaces/ws_left"
+  let right_dir = base <> "/workspaces/ws_right"
+  support.write_bytes(base <> "/outside.md", <<"instance">>)
+
+  support.symlink("../home.md", left_dir <> "/notes/relative.md")
+  support.symlink(left_dir <> "/home.md", left_dir <> "/absolute.md")
+  support.symlink(right_dir, left_dir <> "/other")
+  support.symlink("../../outside.md", left_dir <> "/outside.md")
+  support.symlink("ws_right", base <> "/workspaces/ws_alias")
+  assert left.read_all("notes/relative.md") == Ok(<<"left">>)
+  assert left.read_all("absolute.md") == Ok(<<"left">>)
+  let assert Ok(Nil) = left.write_atomic("notes/relative.md", <<"updated">>)
+  assert left.read_all("home.md") == Ok(<<"updated">>)
+  let assert Ok(entries) = left.list("")
+  assert list.map(entries, fn(entry) { entry.path })
+    == ["absolute.md", "home.md", "notes"]
+
+  let assert Error(InvalidPath(_)) = left.list("other")
+  let assert Error(InvalidPath(_)) = left.stat("outside.md")
+  let assert Error(InvalidPath(_)) = left.read_all("other/record.md")
+  let assert Error(InvalidPath(_)) = left.read_range("other/record.md", 0, 3)
+  let assert Error(InvalidPath(_)) =
+    left.write_atomic("other/record.md", <<"different">>)
+  let assert Error(InvalidPath(_)) = left.read_head("other/record.md")
+  let assert Error(InvalidPath(_)) =
+    left.publish("other/new.md", port.Absent, <<"different">>)
+  let assert Error(InvalidPath(_)) = left.delete("other/record.md")
+  let assert Error(InvalidPath(_)) = left.mkdir_p("other/subdir")
+  let assert Error(InvalidPath(_)) = left.open_temp_write("other")
+  let assert Ok(up) = left.open_temp_write("notes")
+  let assert Ok(Nil) = up.write(<<"different">>)
+  let assert Error(InvalidPath(_)) = up.commit("other/new.md")
+  let assert Error(InvalidPath(_)) =
+    instance.read_all("workspaces/ws_alias/record.md")
+  let assert Ok(Nil) = left.delete("other")
+  assert right.read_all("record.md") == Ok(<<"right">>)
+  assert right.stat("subdir") == Error(NotFound)
+  assert right.stat("new.md") == Error(NotFound)
+  assert instance.read_all("outside.md") == Ok(<<"instance">>)
+}
+
 pub fn private_paths_reject_aliases_at_every_level_test() {
   let #(base, s) = fresh()
   let root = base <> "/ws/w1"
@@ -184,11 +236,12 @@ pub fn streamed_writes_test() {
   let assert Error(InvalidPath(_)) = h.commit(".kozo-tmp-x")
   let assert Ok(h) = s.open_temp_write("")
   let assert Error(InvalidPath(_)) = h.commit("../outside")
-  sshd.spawn_holder(fn() {
-    let assert Ok(h) = s.open_temp_write("uploads")
-    let assert Ok(Nil) = h.write(<<"orphan">>)
-    Nil
-  })
+  let _ =
+    process.spawn_unlinked(fn() {
+      let assert Ok(h) = s.open_temp_write("uploads")
+      let assert Ok(Nil) = h.write(<<"orphan">>)
+      Nil
+    })
   support.sleep(200)
   let assert Ok([]) = simplifile.read_directory(root <> "/uploads")
   let assert Ok(names) = simplifile.read_directory(root)
@@ -314,4 +367,18 @@ pub fn listing_rejects_broken_links_and_ancestor_cycles_test() {
 
   support.symlink("missing", root <> "/broken")
   let assert Error(IoError(_)) = s.list("")
+}
+
+pub fn instance_storage_urls_test() {
+  let local = support.tmp_dir()
+  let assert Ok(spec) = instance.parse("local://" <> local)
+  let assert Ok(storage) = instance.open(spec, s3.no_settings)
+  let assert Ok(Nil) = storage.write_atomic("note.md", <<"local">>)
+  assert storage.read_all("note.md") == Ok(<<"local">>)
+  assert instance.parse("s3://bucket/name") == Ok(instance.S3("bucket", "name"))
+  let assert Error(_) = instance.parse("local://")
+  let assert Error(_) = instance.parse("s3://")
+  assert instance.parse("ssh://user:example@host/private/path")
+    == Error("KOZO_STORAGE must be local:///path or s3://bucket[/prefix]")
+  let assert Error(_) = instance.parse("https://host/path")
 }

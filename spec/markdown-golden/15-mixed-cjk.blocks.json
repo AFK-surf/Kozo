@@ -27,8 +27,8 @@
     {
       "type": "bullet_item",
       "indent": 0,
-      "text": "远程 SSH / SFTP",
-      "raw": "- 远程 SSH / SFTP\n\n"
+      "text": "远程 S3 / R2",
+      "raw": "- 远程 S3 / R2\n\n"
     },
     {
       "type": "ordered_item",

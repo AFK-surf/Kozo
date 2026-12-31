@@ -259,8 +259,6 @@ pub enum ApiCmd {
   // workspaces
   ListWorkspaces
   GetWorkspace(String)
-  ///| Name: all a workspace needs.
-  CreateWorkspace(String)
   ///| Name and durable client creation ID for a new sync-v1 workspace.
   CreateSyncWorkspace(String, String)
   ///| Workspace, new name.
@@ -293,10 +291,6 @@ pub enum ApiCmd {
   ListTrash(String)
   ///| Workspace, path, the question's number (its answer carries it).
   OpenDoc(String, String, Int)
-  ///| Workspace, path, Markdown, the rev it was based on ("": only create), the write's number (its answer
-  ///| carries it: one that comes late, after the write was given up and another sent, is told from the other's),
-  ///| and whether the server should atomically rename the file in its folder to match its title.
-  WriteDoc(String, String, String, String, Int, Bool)
   ///| Workspace, folder, title.
   ///| `CreateDoc(workspace, folder, title, request_n)`.
   CreateDoc(String, String, String, Int)
@@ -311,10 +305,6 @@ pub enum ApiCmd {
   // media
   ///| Workspace, sha256: its type, size and pixel size.
   AssetInfo(String, String)
-  ///| Workspace, file name, the file's bytes (held in a `String` so a command can cross to the worker's thread).
-  ///| On the web the page sends a picked file's bytes itself (`PUT` of the raw body).
-  ///| `UploadAsset(workspace, upload_uid, target_path, name, bytes)`.
-  UploadAsset(String, Int, String, String, String)
   // interchange
   ///| Workspace, file name, its content: a `.md` file's text (`import.markdown`), or a `.zip` archive as base64
   ///| (`import.zip`).
@@ -402,10 +392,6 @@ pub enum ApiEvent {
   LocalAssetReady(String, String, String)
   ///| `OpenDoc` failed for `(workspace, path, request_n, message)`.
   OpenFailed(String, String, Int, String)
-  ///| The document, the write's number (0: an edit's).
-  DocSaved(DocMeta, Int)
-  ///| Our write was based on an old rev: path, the current rev and content, the write's number.
-  DocConflict(String, String, String, Int)
   DocCreated(String, DocMeta, Int)
   ///| Our move: workspace, the path it had, the path it has now, client request number (0: SSE/untracked).
   DocMoved(String, String, String, Int)
@@ -417,8 +403,6 @@ pub enum ApiEvent {
   Found(String, Array[SearchHit])
   ///| An asset's pixel size (`asset.info`).
   AssetSized(Asset)
-  ///| Workspace, upload uid, drop target path, file name, the asset.
-  AssetUploaded(String, Int, String, String, Asset)
   SyncAssetUploaded(String, Int, String, Int, String, Asset)
   SyncAssetUploadFailed(String, Int, String, Int, String)
   ///| The new documents' paths, and what the server warns about.
@@ -441,8 +425,6 @@ pub enum ApiEvent {
   ///| SSE `workspace.changed`: workspace (list again).
   WorkspaceChanged(String)
   DocumentHistoryChanged(String, String, Int)
-  ///| A write was refused (not for an old rev: `DocConflict`): path, HTTP status, why, the write's number.
-  WriteRefused(String, Int, String, Int)
   ///| The server could not be reached: what was asked. A write may have landed all the same.
   Offline(ApiCmd)
   ///| The device's own store said something.
@@ -522,13 +504,6 @@ fn str_array(items : Array[String]) -> String {
 }
 
 ///| `,"base_rev":"…"`, or nothing for "" (the argument is optional).
-fn base_rev_field(rev : String) -> String {
-  if rev == "" { "" } else { ",\"base_rev\":\{q(rev)}" }
-}
-
-///| The `/api/v1` request for a command, field for field as its `ops.gleam` operation declares it. A document's path
-///| travels as the `path` query or body argument (it holds `/`, so it is never a URL segment). An upload sends the
-///| file's bytes as the body itself (`body` empty here: the page sends them).
 pub fn ApiCmd::route(self : ApiCmd) -> Route {
   let ws = fn(id : String) -> String { "/api/v1/workspaces/\{url_encode(id)}" }
   let get = fn(path : String) -> Route { Route::{ method: "GET", path, body: "" } }
@@ -542,22 +517,13 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::SignOut => post("/auth/logout", "")
     ApiCmd::PasswordSignIn(url, password) => post(url, "{\"password\":\{q(password)}}")
     ApiCmd::ListTokens => get("/api/v1/tokens")
-    ApiCmd::CreateToken(name, scopes) => post("/api/v1/tokens", "{\"name\":\{q(name)},\"scopes\":\{str_array(scopes)}}")
     ApiCmd::RevokeToken(id) => del("/api/v1/tokens/\{url_encode(id)}")
     ApiCmd::ListWorkspaces => get("/api/v1/workspaces")
     ApiCmd::GetWorkspace(w) => get(ws(w))
-    ApiCmd::CreateWorkspace(name) => post("/api/v1/workspaces", "{\"name\":\{q(name)}}")
     ApiCmd::CreateSyncWorkspace(name, creation) =>
     post("/api/v1/sync/workspaces", "{\"name\":\{q(name)},\"creation_id\":\{q(creation)}}")
-    ApiCmd::RenameWorkspace(w, name) => Route::{ method: "PATCH", path: ws(w), body: "{\"name\":\{q(name)}}" }
-    ApiCmd::DeleteWorkspace(w) => del(ws(w))
     ApiCmd::ListMembers(w) => get(ws(w) + "/members")
-    ApiCmd::UpdateMemberRole(w, user, role) =>
-    Route::{ method: "PATCH", path: ws(w) + "/members/\{url_encode(user)}", body: "{\"role\":\{q(role)}}" }
-    ApiCmd::RemoveMember(w, user) => del(ws(w) + "/members/\{url_encode(user)}")
     ApiCmd::ListInvites(w) => get(ws(w) + "/invites")
-    ApiCmd::CreateInvite(w, role) => post(ws(w) + "/invites", "{\"role\":\{q(role)}}")
-    ApiCmd::RevokeInvite(w, id) => del(ws(w) + "/invites/\{url_encode(id)}")
     ApiCmd::AcceptInvite(secret) => post("/api/v1/invites/accept", "{\"secret\":\{q(secret)}}")
     // Titles, fonts and tags too (the start of each file), so the list reads as titles.
     ApiCmd::ListDocs(w) => get(ws(w) + "/docs?detail=true")
@@ -565,35 +531,15 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
       let from = if cursor == "" { "" } else { "&cursor=\{url_encode(cursor)}" }
       get(ws(w) + "/docs?folder=\{url_encode(folder)}&recursive=false&limit=\{limit}\{from}")
     }
-    ApiCmd::CreateFolder(w, p, _) => post(ws(w) + "/folders", "{\"path\":\{q(p)}}")
-    ApiCmd::MoveFolder(w, from, to, _) => post(ws(w) + "/folders/move", "{\"from\":\{q(from)},\"to\":\{q(to)}}")
-    ApiCmd::DeleteFolder(w, p, recursive) => del(ws(w) + "/folders?path=\{url_encode(p)}&recursive=\{recursive}")
     ApiCmd::ListTrash(w) => get(ws(w) + "/trash")
     ApiCmd::OpenDoc(w, p, _) => get(ws(w) + "/doc?path=\{url_encode(p)}")
-    ApiCmd::WriteDoc(w, p, md, rev, _, auto_rename) => {
-      let ar = if auto_rename { ",\"auto_rename\":true" } else { "" }
-      Route::{ method: "PUT", path: ws(w) + "/doc", body: "{\"path\":\{q(p)},\"content\":\{q(md)}\{base_rev_field(rev)}\{ar}}" }
-    }
-    ApiCmd::CreateDoc(w, folder, title, _) => post(ws(w) + "/docs", "{\"folder\":\{q(folder)},\"title\":\{q(title)}}")
-    ApiCmd::MoveDoc(w, from, to, _) => post(ws(w) + "/doc/move", "{\"from\":\{q(from)},\"to\":\{q(to)}}")
-    ApiCmd::TrashDoc(w, p) => del(ws(w) + "/doc?path=\{url_encode(p)}")
-    ApiCmd::RestoreDoc(w, name) => post(ws(w) + "/trash/restore", "{\"name\":\{q(name)}}")
     ApiCmd::Search(w, query) => get(ws(w) + "/search?q=\{url_encode(query)}")
     ApiCmd::AssetInfo(w, hash) => get(ws(w) + "/assets/\{url_encode(hash)}/info")
-    ApiCmd::UploadAsset(w, _, _, name, _) => Route::{ method: "PUT", path: ws(w) + "/assets?name=\{url_encode(name)}", body: "" }
-    ApiCmd::Import(w, name, content) =>
-    if ascii_lower(name).ends_with(".zip") {
-      post(ws(w) + "/import/zip", "{\"data_base64\":\{q(content)}}")
-    } else {
-      post(ws(w) + "/import/markdown", "{\"name\":\{q(name)},\"content\":\{q(content)}}")
-    }
     ApiCmd::Export(w, p, f) => {
       let format = if f == ExportFormat::Zip { "zip" } else { "md" }
       get(ws(w) + "/export/doc?path=\{url_encode(p)}&format=\{format}")
     }
     ApiCmd::ListShares(w) => get(ws(w) + "/shares")
-    ApiCmd::CreateShare(w, p) => post(ws(w) + "/shares", "{\"path\":\{q(p)}}")
-    ApiCmd::RevokeShare(w, token) => del(ws(w) + "/shares/\{url_encode(token)}")
     ApiCmd::Subscribe(w) => get(ws(w) + "/events")
     ApiCmd::PrepareImport(w, upload, _) => post(ws(w) + "/import/prepare", "{\"upload_id\":\{q(upload)},\"name\":\"Kozo.zip\"}")
     ApiCmd::MediaStage(w, seal, _, body) =>
@@ -601,7 +547,12 @@ pub fn ApiCmd::route(self : ApiCmd) -> Route {
     ApiCmd::WorkspaceSync(w, rpc, _, body) => post(ws(w) + "/sync/" + rpc.segment(), body)
     ApiCmd::Scoped(_, cmd) => cmd.route()
     ApiCmd::AccountCall(_, _, route) => route
-    ApiCmd::Local(_) => Route::{ method: "", path: "", body: "" }
+    ApiCmd::RenameWorkspace(_, _) | ApiCmd::DeleteWorkspace(_) | ApiCmd::UpdateMemberRole(_, _, _) |
+    ApiCmd::RemoveMember(_, _) | ApiCmd::CreateInvite(_, _) | ApiCmd::RevokeInvite(_, _) |
+    ApiCmd::CreateToken(_, _) | ApiCmd::CreateFolder(_, _, _) | ApiCmd::MoveFolder(_, _, _, _) |
+    ApiCmd::DeleteFolder(_, _, _) | ApiCmd::CreateDoc(_, _, _, _) | ApiCmd::MoveDoc(_, _, _, _) |
+    ApiCmd::TrashDoc(_, _) | ApiCmd::RestoreDoc(_, _) | ApiCmd::Import(_, _, _) | ApiCmd::CreateShare(_, _) |
+    ApiCmd::RevokeShare(_, _) | ApiCmd::Local(_) => Route::{ method: "", path: "", body: "" }
   }
 }
 
@@ -619,8 +570,7 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::RevokeToken(_) => "token.revoke"
     ApiCmd::ListWorkspaces => "workspace.list"
     ApiCmd::GetWorkspace(_) => "workspace.get"
-    ApiCmd::CreateWorkspace(_) => "workspace.create"
-    ApiCmd::CreateSyncWorkspace(_, _) => "workspace.create_sync"
+    ApiCmd::CreateSyncWorkspace(_, _) => "workspace.create"
     ApiCmd::RenameWorkspace(_, _) => "workspace.update"
     ApiCmd::DeleteWorkspace(_) => "workspace.delete"
     ApiCmd::UpdateMemberRole(_, _, _) => "workspace.members.update_role"
@@ -632,24 +582,22 @@ pub fn ApiCmd::name(self : ApiCmd) -> String {
     ApiCmd::AcceptInvite(_) => "workspace.invites.accept"
     ApiCmd::ListDocs(_) => "doc.list"
     ApiCmd::ListFolder(_, _, _, _) => "doc.list"
+    ApiCmd::ListTrash(_) => "doc.trash.list"
     ApiCmd::CreateFolder(_, _, _) => "folder.create"
     ApiCmd::MoveFolder(_, _, _, _) => "folder.move"
     ApiCmd::DeleteFolder(_, _, _) => "folder.delete"
-    ApiCmd::ListTrash(_) => "doc.trash.list"
+    ApiCmd::CreateShare(_, _) => "share.create"
+    ApiCmd::RevokeShare(_, _) => "share.revoke"
     ApiCmd::OpenDoc(_, _, _) => "doc.get"
-    ApiCmd::WriteDoc(_, _, _, _, _, _) => "doc.write"
     ApiCmd::CreateDoc(_, _, _, _) => "doc.create"
     ApiCmd::MoveDoc(_, _, _, _) => "doc.move"
     ApiCmd::TrashDoc(_, _) => "doc.delete"
     ApiCmd::RestoreDoc(_, _) => "doc.trash.restore"
     ApiCmd::Search(_, _) => "doc.search"
     ApiCmd::AssetInfo(_, _) => "asset.info"
-    ApiCmd::UploadAsset(_, _, _, _, _) => "asset.upload"
     ApiCmd::Import(_, name, _) => if ascii_lower(name).ends_with(".zip") { "import.zip" } else { "import.markdown" }
     ApiCmd::Export(_, _, _) => "export.doc"
     ApiCmd::ListShares(_) => "share.list"
-    ApiCmd::CreateShare(_, _) => "share.create"
-    ApiCmd::RevokeShare(_, _) => "share.revoke"
     ApiCmd::Subscribe(_) => "events"
     ApiCmd::MediaStage(_, _, _, _) => "stage"
     ApiCmd::PrepareImport(_, _, _) => "import.prepare"

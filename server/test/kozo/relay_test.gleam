@@ -14,6 +14,7 @@ import kozo/events/hub.{type Delivery}
 import kozo/events/hubs.{type Hubs}
 import kozo/events/relay.{type Relay}
 import kozo/index/redis
+import kozo/store/id
 import kozo/support
 
 fn replica(settings: redis.Settings) -> #(Hubs, Relay) {
@@ -137,9 +138,9 @@ pub fn a_redis_that_is_away_never_holds_up_publishing_test() {
   let ws = "ws_relay_" <> support.unique()
   let inbox = listen(a, ws)
   let changed = DocChanged("notes/a.md", "r1", "lin", 1)
-  let t = now_ms()
+  let t = id.now_ms()
   list.each(support.seq(1, 100), fn(_) { hubs.publish(a, ws, changed) })
-  assert now_ms() - t < 1000
+  assert id.now_ms() - t < 1000
   assert next(inbox) == changed
 }
 
@@ -182,6 +183,3 @@ fn wait_until(ok: fn() -> Bool, tries: Int) -> Nil {
     }
   }
 }
-
-@external(erlang, "kozo_doc_ffi", "now_ms")
-fn now_ms() -> Int

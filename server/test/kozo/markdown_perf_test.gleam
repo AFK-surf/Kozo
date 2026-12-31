@@ -10,12 +10,14 @@
 
 import gleam/int
 import gleam/list
-import gleam/option.{None}
 import gleam/string
 import kozo/doc/markdown
-import kozo/doc/service
+import kozo/doc_service_test as fixture
 import kozo/storage/local_fs
 import kozo/support
+import kozo/sync/engine
+import kozo/sync/model
+import kozo/sync/state
 
 @external(erlang, "kozo_perf_test_ffi", "measure")
 fn measure(work: fn() -> a) -> #(Int, Int)
@@ -139,21 +141,33 @@ pub fn parse_is_linear_in_work_and_memory_test() {
     }
 }
 
-/// A whole write (parse, name, rev, the file) of 1 MiB: one paragraph on a
+/// A whole synchronized publish (verify digest, store body, publish root) of 1 MiB: one paragraph on a
 /// single line (the shape that cost 60× its size before), the same in
 /// Chinese, and Chinese paragraphs.
 pub fn writing_a_long_document_stays_small_test() {
   let assert Ok(storage) = local_fs.open(support.tmp_dir())
-  let ws = service.workspace("perf", storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
+  let #(actor, _) = fixture.initialize(storage)
   use #(name, source) <- list.each([
     #("one line", repeat_to("word ", 1024 * kib)),
     #("一行中文", repeat_to("中文的字", 1024 * kib)),
     #("中文段落", repeat_to(string.repeat("中文段落里的一句话，", 12) <> "\n\n", 1024 * kib)),
   ])
+  let view = fixture.current(storage, actor)
+  let key = "publish_" <> int.to_string(state.cursor(view).seq)
+  let batch =
+    fixture.batch(view, key, [
+      model.CreateDocument(
+        key,
+        fixture.workspace_root,
+        name <> ".md",
+        model.Inline(<<source:utf8>>),
+        fixture.audience(view, 0),
+      ),
+    ])
   let #(_, peak) =
-    measure(fn() {
-      let assert Ok(_) = service.write(ws, name <> ".md", source, None, "perf")
-    })
+    measure(fn() { engine.push(storage, fixture.ws_id, actor, batch) })
+  let reopened = fixture.current(storage, actor)
+  assert state.body(reopened, key) == Ok(<<source:utf8>>)
   let ratio = peak / byte_size(source)
   assert ratio <= 6
     as {

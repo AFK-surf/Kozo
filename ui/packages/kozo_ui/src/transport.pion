@@ -18,7 +18,6 @@ pub struct Transport {
   pending : Map[Int, TransportRequest]
   mut next : Int
   mut emit : Option[(kozo_core::ApiEvent) -> Unit]
-  mut workspace : String
   mut subscription : Option[kozo_core::SyncScope]
   mut scope_live : (kozo_core::SyncScope) -> Bool
   mut session_epoch : () -> Int
@@ -68,14 +67,8 @@ pub fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo
   }
   self.emit = Some(emit)
   match cmd {
-    kozo_core::ApiCmd::Subscribe(ws) => {
-      self.subscription = None
-      self.workspace = ws
-      hostapi::app_tell("kozo.subscribe", ws)
-    }
     kozo_core::ApiCmd::Scoped(frozen, kozo_core::ApiCmd::Subscribe(_)) => {
       self.subscription = Some(frozen)
-      self.workspace = frozen.ws
       hostapi::app_tell("kozo.subscribe", "{" + scope_fields(frozen) + "}")
     }
     kozo_core::ApiCmd::Local(l) => {
@@ -179,7 +172,7 @@ fn Transport::poll_answers(self : Transport, said : String) -> Unit {
         }
         let workspace = match self.subscription {
           Some(frozen) => if self.scope_matches(frozen, a) { frozen.server_ws } else { "" }
-          None => if a.get_str("owner") is None { a.get_str("ws").unwrap_or("") } else { "" }
+          None => ""
         }
         if workspace != "" {
           match kozo_core::decode_sse(workspace, event, data) {
@@ -215,31 +208,15 @@ fn Transport::poll_answers(self : Transport, said : String) -> Unit {
       }
       None => ()
     }
-    let cmd = match (a.get_i64("id"), a.get_str("upload"), a.get_str("import")) {
-      (Some(id), _, _) =>
-      match self.pending_command(id.to_int()) {
-        Some(c) if self.answer_matches(c, a) => {
-          self.pending.remove(id.to_int())
-          c
-        }
-        _ => continue
+    let id = match a.get_i64("id") {
+      Some(id) => id.to_int()
+      None => continue
+    }
+    let cmd = match self.pending_command(id) {
+      Some(c) if self.answer_matches(c, a) => {
+        self.pending.remove(id)
+        c
       }
-      (_, Some(name), _) => {
-        let u_ws = match a.get_str("ws") {
-          Some(w) if w != "" => w
-          _ => self.workspace
-        }
-        let uid = match a.get_i64("uid") {
-          Some(u) => u.to_int()
-          None => 0
-        }
-        let target_path = match a.get_str("target_path") {
-          Some(p) => p
-          None => ""
-        }
-        kozo_core::ApiCmd::UploadAsset(u_ws, uid, target_path, name, "")
-      }
-      (_, _, Some(name)) => kozo_core::ApiCmd::Import(self.workspace, name, "")
       _ => continue
     }
     for ev in kozo_core::decode_answer(cmd, status, body) {
@@ -272,31 +249,26 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
     frozen.owner == app.sync.v.owner && frozen.generation == app.sync.v.generation()
   }
   app.pick_media.v = fn() {
-    let ws = app.workspace.untracked()
-    let managed = app.sync.v.is_sync(ws)
-    if managed {
-      if app.sync.v.generation() == "" {
-        app.notice.set("The device copy must be open before adding an attachment.")
-        return
-      }
-      if app.active_untracked().entry.v is None { app.new_doc() }
-      let target = match app.active_untracked().entry.v {
-        Some(e) => app.sync.v.ensure_upload_target(e)
-        None => None
-      }
-      if target is None {
-        app.notice.set("The document is preparing. Try adding the attachment again when it opens.")
-        return
-      }
+    if app.workspace.untracked() == "" || app.sync.v.generation() == "" {
+      app.notice.set("Open a workspace before adding an attachment.")
+      return
+    }
+    let pane = app.active_untracked()
+    let ready = match pane.entry.v {
+      Some(e) => app.sync.v.ensure_upload_target(e) is Some(_)
+      None => pane.opening.v == ""
+    }
+    if !ready {
+      app.notice.set("The document is preparing. Try adding the attachment again when it opens.")
+      return
     }
     let uid = app.begin_upload()
-    let context = if managed { document_picker_context(app, uid) } else { "\{ws}\n\{uid}" }
-    hostapi::app_tell("kozo.pick", context)
+    hostapi::app_tell("kozo.pick", document_picker_context(app, uid))
   }
   app.pick_import.v = fn() {
-    let ws = app.workspace.untracked()
-    let context = if app.sync.v.is_sync(ws) { document_picker_context(app, 0) } else { ws }
-    hostapi::app_tell("kozo.pick_import", context)
+    if app.workspace.untracked() != "" && app.sync.v.generation() != "" {
+      hostapi::app_tell("kozo.pick_import", document_picker_context(app, 0))
+    }
   }
   app.pick_restore.v = fn() {
     match app.sync.v.prepare_restore() {
@@ -322,15 +294,14 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
     }
     let (old_owner, old_generation, _, _, _, _, _) = last.v
     last.v = context
-    if old_owner != app.sync.v.owner || old_generation != generation {
-      match self.subscription {
-        Some(frozen) if !(self.scope_live)(frozen) => {
-          self.subscription = None
-          self.workspace = ""
-          hostapi::app_tell("kozo.subscribe", "")
-        }
-        _ => ()
+    match self.subscription {
+      Some(frozen) if frozen.ws != ws || !(self.scope_live)(frozen) => {
+        self.subscription = None
+        hostapi::app_tell("kozo.subscribe", "")
       }
+      _ => ()
+    }
+    if old_owner != app.sync.v.owner || old_generation != generation {
       for id in self.pending.keys() {
         match self.pending.get(id) {
           Some(request) =>
@@ -342,7 +313,7 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
         }
       }
     }
-    let shown = if app.sync.v.is_sync(ws) && generation != "" {
+    let shown = if ws != "" && generation != "" {
       document_picker_context(app, app.begin_upload())
     } else {
       ""
@@ -353,5 +324,5 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
 
 ///| A transport with nothing sent yet.
 pub fn Transport::new() -> Transport {
-  Transport::{ pending: Map::new(), next: 0, emit: None, workspace: "", subscription: None, scope_live: fn(_) { false }, session_epoch: fn() { 0 }, host_said: None }
+  Transport::{ pending: Map::new(), next: 0, emit: None, subscription: None, scope_live: fn(_) { false }, session_epoch: fn() { 0 }, host_said: None }
 }

@@ -6,23 +6,10 @@
 ///| `<server's origin>/<user id>/<workspace id>/<path>`, each part percent-encoded. One person's documents are never
 ///| asked for, shown, sent or cleared for another on the same device.
 ///|
-///| A document's record (`head` the small part, `body` the texts):
-///|
-///|   head  { path, folder, title, base_rev, dirty, pending_create, local_updated_at, auto_named, wanted, number, conflict }
-///|   body  { base_body, local_body, sent: [text] }
-///|
-///|   base_rev, base_body   the file as it last was on the server as far as this device knows: what both sides' changes
-///|                         are counted from (`merge3`)
-///|   local_body            the words as they are here
-///|   dirty                 `local_body` is not on the server (or not known to be)
-///|   pending_create        made here, not yet on the server (`base_rev` "")
-///|   sent                  texts sent and never answered: the server may have taken one. When it turns out to hold one
-///|                         of them, that was our write, not someone else's
-///|   auto_named            its path was made from its words: made again from them as it is first sent
-///|   wanted, number        the path it asked for, and which of `<wanted>`, `<wanted>-2`, … it has
-///|
-///| The host keeps two more things by the same keys: each listed folder's lines (`FolderSnap`), and by origin who was
-///| last signed in (`SessionSnap`), so the app can start with no server in reach.
+///| The host stores a small record head and the separate Markdown payload.
+///| Pre-replica documents are decoded by the same reader during conversion.
+///| Keep their original text, merge base and unconfirmed submitted versions.
+///| A SessionSnap lets an authenticated device open its replica offline.
 
 import "json"
 
@@ -65,10 +52,6 @@ pub enum LocalCmd {
   Commit(Int, Array[StoredDoc], Array[LocalDel])
   ///| Publish a fully staged import with the same workspace CAS as a regular commit.
   CommitArchive(Int, Array[StoredDoc], Array[LocalDel], String, Int, Int)
-  ///| Key, value.
-  KeepFolder(String, String)
-  ///| Owner: everything of it that is on the server anyway (signed out). Unsent words stay.
-  ForgetClean(String)
   ///| A host primitive. Arguments begin with a comma when the operation has fields.
   Host(Int, String, String)
   Guarded(SyncScope, LocalCmd)
@@ -140,7 +123,7 @@ pub struct Entry {
   pub id : Int
   pub ws : String
   pub mut path : String
-  ///| Stable within a sync-v1 workspace. Empty for ordinary file workspaces.
+  ///| Stable within its workspace. Private recovery uses a separate ID namespace.
   pub mut object_id : String
   pub mut generation : Int
   mut parent_id : String
@@ -179,9 +162,6 @@ pub struct Entry {
   pub mut pending_create : Bool
   pub mut updated_at : Int64
   pub mut sent : Array[String]
-  pub mut auto_named : Bool
-  pub mut wanted : String
-  pub mut number : Int
   ///| A conflict copy, as yet untouched since it was made.
   pub mut conflict : Bool
   // --- of this page alone, never kept ---
@@ -199,26 +179,11 @@ pub struct Entry {
   ///| `kept_body` is of the record at its key: what another page writes there is made from it. Not of one just moved to
   ///| a key where another page may have its own.
   pub mut kin : Bool
-  ///| Counts the times it became another document (a conflict copy, a recovered one): an answer to a write of the one
-  ///| it was is not its own.
-  pub mut birth : Int
-  ///| Answers 409 in a row.
-  pub mut tries : Int
-  ///| Not sent before this moment (another page's words, or a server in trouble).
-  pub mut hold : Int64
-  ///| The server's refusal ("" none): not sent again until it changes or the connection comes back.
+  ///| The last refusal that stopped this entry's queued operation.
   pub mut stuck : String
-  ///| The revision last heard of (SSE).
-  pub mut heard : String
-  ///| To be sent as soon as it can be, also while it is in the editor.
+  ///| The editor is ready to offer the current change for publication.
   pub mut due : Bool
-  ///| The file is asked for again (one such question at a time: an answer is of the moment it was asked).
-  pub mut asking : Bool
-  ///| `base_rev` as it was asked for, and whether it should be asked for once more after.
-  pub mut asked : String
-  ///| The question's number.
-  pub mut question : Int
-  pub mut ask_again : Bool
+
 }
 
 ///| Titles say which is which: a conflict copy has its original's words.
@@ -289,9 +254,6 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     pending_create: false,
     updated_at: 0L,
     sent: [],
-    auto_named: false,
-    wanted: path,
-    number: 1,
     conflict: false,
     open: false,
     seq: 0,
@@ -301,16 +263,8 @@ fn new_entry(id : Int, ws : String, path : String) -> Entry {
     kept_body_known: false,
     kept_rev: "",
     kin: false,
-    birth: 0,
-    tries: 0,
-    hold: 0L,
     stuck: "",
-    heard: "",
     due: false,
-    asking: false,
-    asked: "",
-    question: 0,
-    ask_again: false,
   }
 }
 
@@ -351,7 +305,7 @@ pub fn Entry::stored(self : Entry, owner : String) -> StoredDoc {
   let body = "{\"base_body\":\{encode_stored_text(self.base_body, anchor)},\"local_body\":\{q(self.local_body)},\"sent\":\{str_array(self.sent)},\"pending\":[\{pending.to_string()}],\"media\":[\{media.to_string()}]}"
   let head = "{\"path\":\{q(self.path)},\"folder\":\{q(folder_of(self.path))},\"title\":\{q(self.title)},\"base_title\":\{q(self.base_title)},\"base_rev\":\{q(self.base_rev)}," +
   "\"dirty\":\{self.dirty},\"pending_create\":\{self.pending_create},\"local_updated_at\":\{self.updated_at}," +
-  "\"auto_named\":\{self.auto_named},\"wanted\":\{q(self.wanted)},\"number\":\{self.number},\"conflict\":\{self.conflict}," +
+  "\"conflict\":\{self.conflict}," +
   "\"object_id\":\{q(self.object_id)},\"generation\":\{self.generation},\"parent_id\":\{q(self.parent_id)}," +
   "\"published_path\":\{q(self.published_path)},\"published_parent\":\{q(self.published_parent)},\"published_trashed\":\{self.published_trashed}," +
   "\"location_rev\":\{self.location_rev},\"content_rev\":\{self.content_rev},\"share_rev\":\{self.share_rev},\"share_expanded_rev\":\{self.share_expanded_rev},\"tree_rev\":\{self.tree_rev}," +
@@ -380,7 +334,7 @@ fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
   }
   let object_id = s(h, "object_id")
   let sync_created = h.get_bool("sync_created") == Some(true)
-  let path = if object_id == "" && !sync_created { suffix } else { s(h, "path") }
+  let path = h.get_str("path").unwrap_or(suffix)
   let record_kind = if object_id != "" { "object/" + object_id } else { "draft/" + path }
   if reserved is Some(_) && reserved != Some((ws, record_kind)) {
     return None
@@ -454,13 +408,8 @@ fn entry_of(owner : String, id : Int, r : StoredDoc) -> Option[Entry] {
   e.pending_create = h.get_bool("pending_create") == Some(true)
   e.sent = strs(b, "sent")
   // (what is not on the server is never taken for clean, whatever the record says of itself)
-  e.dirty = r.dirty || e.pending_create || e.local_body != e.base_body
+  e.dirty = if object_id.starts_with(legacy_copy_prefix) { r.dirty } else { r.dirty || e.pending_create || e.local_body != e.base_body }
   e.updated_at = n64(h, "local_updated_at")
-  e.auto_named = h.get_bool("auto_named") == Some(true)
-  let wanted = s(h, "wanted")
-  e.wanted = if wanted == "" { path } else { wanted }
-  let number = n(h, "number")
-  e.number = if number < 1 { 1 } else { number }
   e.conflict = h.get_bool("conflict") == Some(true)
   e.seq = r.seq
   e.kept_n = 0
@@ -662,8 +611,6 @@ pub fn LocalCmd::encode(self : LocalCmd, id : Int) -> String {
     LocalCmd::GetDoc(key) => "{\"id\":\{id},\"op\":\"get\",\"key\":\{q(key)}}"
     LocalCmd::GetAt(key, seq) => "{\"id\":\{id},\"op\":\"get\",\"key\":\{q(key)},\"seq\":\{seq}}"
     LocalCmd::ReadWorkspace(owner, _) => "{\"id\":\{id},\"op\":\"open\",\"owner\":\{q(owner)}}"
-    LocalCmd::KeepFolder(key, value) => "{\"id\":\{id},\"op\":\"keep_folder\",\"key\":\{q(key)},\"value\":\{q(value)}}"
-    LocalCmd::ForgetClean(owner) => "{\"id\":\{id},\"op\":\"forget\",\"owner\":\{q(owner)}}"
     LocalCmd::Guarded(owner, cmd) => {
       let plain = cmd.encode(id)
       let origin = if cmd is LocalCmd::OpenBook(_) || cmd is LocalCmd::ReadWorkspace(_, _) { "" } else { ",\"owner\":\{q(owner.owner)}" }
@@ -784,7 +731,7 @@ pub fn decode_store(cmd : LocalCmd, v : json::Json) -> Option[LocalEvent] {
       },
     )
     LocalCmd::Host(id, op, _) => Some(LocalEvent::HostReply(id, op, v))
-    LocalCmd::KeepSession(_, _) | LocalCmd::KeepFolder(_, _) | LocalCmd::ForgetClean(_) => None
+    LocalCmd::KeepSession(_, _) => None
   }
 }
 

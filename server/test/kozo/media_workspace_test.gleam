@@ -1,17 +1,21 @@
 import gleam/bit_array
+import gleam/erlang/process
 import gleam/http
 import gleam/int
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
 import kozo/auth/context
 import kozo/auth/problem
 import kozo/auth/tokens
+import kozo/doc/published as published_docs
+import kozo/http/mist_adapter
 import kozo/http/router
 import kozo/http/transport
 import kozo/media/asset
 import kozo/media/importer
 import kozo/media/stage
-import kozo/media/zip
 import kozo/media_fixtures as fx
 import kozo/mem_storage
 import kozo/sim
@@ -22,7 +26,9 @@ import kozo/support
 import kozo/sync/engine
 import kozo/sync/model
 import kozo/sync/state
+import kozo/transfer_test
 import kozo/workspace/workspace
+import mist
 
 @external(erlang, "kozo_test_ffi", "tmp_dir")
 fn tmp_dir() -> String
@@ -224,6 +230,35 @@ pub fn removing_assets_checks_references_added_in_the_current_batch_test() {
   assert read(0, size) == Ok(bytes)
 }
 
+fn stage_original(
+  scope: stage.Scope,
+  upload_id: String,
+  kind: stage.Kind,
+  bytes: BitArray,
+  members_rev: Int,
+  authorize: stage.Authorize,
+) -> Nil {
+  let size = bit_array.byte_size(bytes)
+  let plan =
+    stage.Plan(
+      kind,
+      stage.digest(bytes),
+      size,
+      stage.Audience(members_rev, None),
+    )
+  let assert Ok(_) = stage.start(scope, upload_id, plan, size, authorize)
+  let assert Ok(_) =
+    stage.put_part(
+      scope,
+      upload_id,
+      0,
+      fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) },
+      authorize,
+    )
+  let assert Ok(_) = stage.seal(scope, upload_id, authorize)
+  Nil
+}
+
 fn batch(
   key: String,
   view: state.View,
@@ -260,7 +295,9 @@ pub fn a_paged_zip_import_publishes_only_with_its_batch_receipt_test() {
   let raw = <<"# 原稿\r\n\r\nkeep & preserve\r\n":utf8>>
   let png = fx.decode(fx.png_37x21)
   let hash = stage.digest(png)
-  let linked = <<"![图](image.png)\r\n":utf8>>
+  let link_tail =
+    "\r\n\r\n`![示例](./image.png)` ![Remote](https://example.com/image.png) ![Missing](missing.png)\r\n"
+  let linked = <<"![图](./image.png \"原图\")":utf8, link_tail:utf8>>
   let deleted_asset = fx.decode(fx.jpeg_301x127)
   let deleted_hash = stage.digest(deleted_asset)
   let deleted_path = asset.path_of(deleted_hash, "jpg")
@@ -275,7 +312,7 @@ pub fn a_paged_zip_import_publishes_only_with_its_batch_receipt_test() {
     })
     |> list.reverse
   let assert Ok(bytes) =
-    zip.create(
+    transfer_test.fixture_zip(
       list.append(notes, [
         #("linked.md", linked),
         #("image.png", png),
@@ -285,23 +322,7 @@ pub fn a_paged_zip_import_publishes_only_with_its_batch_receipt_test() {
       ]),
     )
   let size = bit_array.byte_size(bytes)
-  let plan =
-    stage.Plan(
-      stage.Zip,
-      stage.digest(bytes),
-      size,
-      stage.Audience(visible.members_rev, None),
-    )
-  let assert Ok(_) = stage.start(scope, upload, plan, size, allow)
-  let assert Ok(_) =
-    stage.put_part(
-      scope,
-      upload,
-      0,
-      fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) },
-      allow,
-    )
-  let assert Ok(_) = stage.seal(scope, upload, allow)
+  stage_original(scope, upload, stage.Zip, bytes, visible.members_rev, allow)
   let assert Ok(manifest) =
     importer.prepare_recovery(
       scope,
@@ -348,11 +369,22 @@ pub fn a_paged_zip_import_publishes_only_with_its_batch_receipt_test() {
   let assert Ok(published) =
     state.current(root, workspace_id, actor, account.Member)
   assert state.cursor(published) == receipt.cursor
+  let duplicate =
+    batch("zip_duplicate", published, [
+      model.Operation("duplicate_import", [], import_command),
+    ])
+  let assert Ok(model.Receipt(decision: model.Rejected(_), ..)) =
+    engine.push(root, workspace_id, actor, duplicate)
   let assert Ok(note) = state.at_path(published, "paper-65.md")
   assert state.body(published, note.id) == Ok(raw)
   let assert Ok(linked) = state.at_path(published, "linked.md")
   assert state.body(published, linked.id)
-    == Ok(<<"![图](":utf8, asset.path_of(hash, "png"):utf8, ")\r\n":utf8>>)
+    == Ok(<<
+      "![图](":utf8,
+      asset.path_of(hash, "png"):utf8,
+      " \"原图\")":utf8,
+      link_tail:utf8,
+    >>)
   let assert Ok(model.Object(kind: model.Folder, ..)) =
     state.at_path(published, "empty")
   let assert Ok(model.Page(items: [deleted], ..)) =
@@ -384,6 +416,168 @@ pub fn a_paged_zip_import_publishes_only_with_its_batch_receipt_test() {
   assert #(recovery_asset.width, recovery_asset.height)
     == #(Some(301), Some(127))
   assert scoped.read_all(recovery_asset.payload_path) == Ok(deleted_asset)
+
+  let output = stage.export_storage(scope)
+  let authorize_export = fn() { Ok(Nil) }
+  let assert Ok(selected) =
+    published_docs.export_zip(
+      published,
+      scoped,
+      output,
+      "selection.zip",
+      Some(linked.id),
+      authorize_export,
+    )
+  let assert Ok(selected_bytes) = selected.read(0, selected.size)
+  let assert Ok(selected_files) =
+    transfer_test.unpack(selected_bytes, transfer_test.fixture_limits)
+  let assert Ok(linked_bytes) = state.body(published, linked.id)
+  assert list.key_find(selected_files, "linked.md") == Ok(linked_bytes)
+  assert list.key_find(selected_files, asset.path_of(hash, "png")) == Ok(png)
+  assert list.key_find(selected_files, "paper-65.md") == Error(Nil)
+  assert list.key_find(selected_files, deleted_path) == Error(Nil)
+
+  let assert Ok(all) =
+    published_docs.export_zip(
+      published,
+      scoped,
+      output,
+      "workspace.zip",
+      None,
+      authorize_export,
+    )
+  let assert Ok(all_bytes) = all.read(0, all.size)
+  let assert Ok(all_files) =
+    transfer_test.unpack(all_bytes, transfer_test.fixture_limits)
+  assert list.key_find(all_files, "paper-65.md") == Ok(raw)
+  assert list.key_find(all_files, ".trash/" <> deleted.id <> ".md")
+    == Ok(deleted_raw)
+  assert list.key_find(all_files, deleted_path) == Ok(deleted_asset)
+
+  let recovery_id = "ws_archivecopy"
+  let assert Ok(recovery) =
+    engine.initialize(root, account.Workspace(..workspace, id: recovery_id))
+  let recovery_audience = model.Audience(state.members_rev(recovery), 0)
+  let assert Ok(recovery_scope) = stage.make(root, recovery_id, author)
+  let recovery_upload = "fddd2345678901234567890123456789"
+  stage_original(
+    recovery_scope,
+    recovery_upload,
+    stage.Zip,
+    all_bytes,
+    recovery_audience.members_rev,
+    allow,
+  )
+  let assert Ok(prepared) =
+    importer.prepare_recovery(
+      recovery_scope,
+      recovery_upload,
+      "workspace.zip",
+      8192,
+      65_536,
+      allow,
+    )
+  assert importer.warnings(prepared) == []
+  let reference = importer.reference(prepared)
+  let recovered_command =
+    model.ImportManifest(
+      recovery_upload,
+      reference.key,
+      reference.sha256,
+      model.Target("", 0),
+      recovery_audience,
+    )
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(
+      root,
+      recovery_id,
+      actor,
+      batch("restore_zip", recovery, [
+        model.Operation("restore_archive", [], recovered_command),
+      ]),
+    )
+  let assert Ok(copy) = state.current(root, recovery_id, actor, account.Member)
+  let assert Ok(copied) = state.at_path(copy, "paper-65.md")
+  assert state.body(copy, copied.id) == Ok(raw)
+  let assert Ok(copied) = state.at_path(copy, "linked.md")
+  assert state.body(copy, copied.id) == state.body(published, linked.id)
+  let assert Ok(model.Page(items: [copied_deleted], ..)) =
+    state.trash(copy, None, 10)
+  assert state.body(copy, copied_deleted.id) == Ok(deleted_raw)
+  let assert Ok(copied_png) = state.asset(copy, hash, "png")
+  let assert Ok(copied_jpg) = state.asset(copy, deleted_hash, "jpg")
+  let copy_storage = port.scoped(root, "workspaces/" <> recovery_id)
+  assert copy_storage.read_all(copied_png.payload_path) == Ok(png)
+  assert copy_storage.read_all(copied_jpg.payload_path) == Ok(deleted_asset)
+}
+
+pub fn staged_markdown_publishes_the_original_bytes_and_name_test() {
+  let #(_, root) = mem_storage.new()
+  let workspace_id = "ws_markdown"
+  let author = "usr_author"
+  let actor = model.Actor(author, account.all_scopes, fn() { Ok(Nil) })
+  let workspace =
+    account.Workspace(
+      workspace_id,
+      "Markdown",
+      author,
+      1,
+      [account.Membership(author, account.Owner, 1)],
+      [],
+    )
+  let assert Ok(initial) = engine.initialize(root, workspace)
+  let assert Ok(scope) = stage.make(root, workspace_id, author)
+  let visible = model.Audience(state.members_rev(initial), 0)
+  let allow = fn(_) { Ok(Nil) }
+
+  let bad = "00000000000000000000000000000001"
+  stage_original(
+    scope,
+    bad,
+    stage.Markdown,
+    <<255>>,
+    visible.members_rev,
+    allow,
+  )
+  let assert Error(importer.InvalidText("Invalid.md")) =
+    importer.prepare(scope, bad, "Invalid.md", 4096, 4096, allow)
+  let assert Ok(original) = stage.original(scope, bad, stage.Markdown)
+  assert original.read(0, 1) == Ok(<<255>>)
+  let assert Error(problem.Missing(_)) = state.at_path(initial, "Invalid.md")
+
+  let upload = "00000000000000000000000000000002"
+  let bytes = <<0xEF, 0xBB, 0xBF, "# 标题\r\n\r\n正文\r\n":utf8>>
+  stage_original(
+    scope,
+    upload,
+    stage.Markdown,
+    bytes,
+    visible.members_rev,
+    allow,
+  )
+  let assert Ok(manifest) =
+    importer.prepare(scope, upload, "我的笔记.md", 4096, 4096, allow)
+  let ref = importer.reference(manifest)
+  let command =
+    model.ImportManifest(
+      upload,
+      ref.key,
+      ref.sha256,
+      model.Target("", 0),
+      visible,
+    )
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(
+      root,
+      workspace_id,
+      actor,
+      batch("markdown", initial, [
+        model.Operation("import_markdown", [], command),
+      ]),
+    )
+  let assert Ok(view) = state.current(root, workspace_id, actor, account.Member)
+  let assert Ok(doc) = state.at_path(view, "我的笔记.md")
+  assert state.body(view, doc.id) == Ok(bytes)
 }
 
 pub fn a_revoked_personal_token_cuts_off_the_open_media_route_test() {
@@ -430,7 +624,13 @@ pub fn a_revoked_personal_token_cuts_off_the_open_media_route_test() {
     engine.push(root, ws.id, actor, batch("authorize_media", view, commands))
 
   let assert Ok(issued) =
-    tokens.create(owner, "Download", [account.ScopeRead], None)
+    tokens.create_once(
+      owner,
+      "Download",
+      [account.ScopeRead],
+      None,
+      "issue-download",
+    )
   let request =
     sim.request(
       http.Get,
@@ -446,4 +646,126 @@ pub fn a_revoked_personal_token_cuts_off_the_open_media_route_test() {
   let assert Ok(Nil) = tokens.revoke(owner, issued.token.id)
   assert read(4, 4) == Error(Nil)
   assert router.handle(request, services).status == 401
+}
+
+@external(erlang, "kozo_media_test_ffi", "http")
+fn http_call(
+  method: http.Method,
+  url: String,
+  headers: List(#(String, String)),
+  body: BitArray,
+) -> #(Int, List(#(String, String)), BitArray)
+
+pub fn media_upload_and_download_use_the_workspace_routes_over_http_test() {
+  let #(tree, root) = mem_storage.new()
+  let services = support.services_on(root, "http://127.0.0.1:9")
+  let limit = 12_000_000
+  let services = context.Services(..services, max_asset_bytes: limit)
+  let owner = support.ctx(services, support.sign_in(services, 20, "library"))
+  let assert Ok(actor) = context.sync_actor(owner)
+  let assert Ok(ws) = workspace.create_sync(owner, "Media", "stream_setup")
+  let assert Ok(view) = state.current(root, ws.id, actor, account.Member)
+  let members_rev = state.members_rev(view)
+  let audience = model.Audience(members_rev, 0)
+  let assert Ok(issued) =
+    tokens.create_once(
+      owner,
+      "Stream",
+      [account.ScopeRead, account.ScopeWrite],
+      None,
+      "issue-stream",
+    )
+  let headers = [#("authorization", "Bearer " <> issued.secret)]
+  let inbox = process.new_subject()
+  let assert Ok(_) =
+    mist.new(mist_adapter.handler(router.handle(_, services)))
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.after_start(fn(port, _, _) { process.send(inbox, port) })
+    |> mist.start
+  let assert Ok(port) = process.receive(inbox, 2000)
+  let base =
+    "http://127.0.0.1:" <> int.to_string(port) <> "/api/v1/workspaces/" <> ws.id
+  let call = fn(method, path, extra, bytes) {
+    http_call(method, base <> path, list.append(headers, extra), bytes)
+  }
+  let start = fn(upload, hash, size) {
+    let plan =
+      json.object([
+        #("upload_id", json.string(upload)),
+        #("kind", json.string("asset")),
+        #("sha256", json.string(hash)),
+        #("size", json.int(size)),
+        #("members_rev", json.int(members_rev)),
+      ])
+    call(http.Post, "/stages", [#("content-type", "application/json")], <<
+      json.to_string(plan):utf8,
+    >>)
+  }
+  let movie = <<
+    24:size(32), "ftypisom":utf8, 512:size(32), "isomiso2":utf8,
+    0:size(83_886_080),
+  >>
+  let hash = stage.digest(movie)
+  let size = bit_array.byte_size(movie)
+  let upload = "12345678901234567890123456789011"
+  let original = "/assets/" <> hash
+  let parts = "/stages/" <> upload <> "/parts/"
+  let assert #(405, _, _) = call(http.Put, "/assets", [], <<>>)
+  let assert #(413, _, _) = start(upload, hash, limit + 1)
+  let assert #(400, _, _) = start(upload, hash, 0)
+  let assert #(200, _, _) = start(upload, hash, size)
+  int.range(
+    from: 0,
+    to: { size + stage.part_bytes - 1 } / stage.part_bytes,
+    with: Nil,
+    run: fn(_, index) {
+      let offset = index * stage.part_bytes
+      let length = int.min(stage.part_bytes, size - offset)
+      let assert Ok(part) = bit_array.slice(movie, offset, length)
+      let assert #(200, _, _) =
+        call(http.Put, parts <> int.to_string(offset), [], part)
+      Nil
+    },
+  )
+  let assert #(200, _, body) =
+    call(http.Post, "/stages/" <> upload <> "/seal", [], <<>>)
+  let assert Ok(text) = bit_array.to_string(body)
+  assert string.contains(text, "\"ext\":\"mp4\"")
+  assert mem_storage.largest_chunk(tree) <= stage.part_bytes
+  assert mem_storage.temps(tree) == 0
+  let assert #(404, _, _) = call(http.Get, original, [], <<>>)
+  let commands = [
+    model.Operation(
+      "publish_movie",
+      [],
+      model.PublishAsset(upload, hash, "mp4", None, audience),
+    ),
+  ]
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(root, ws.id, actor, batch("stream_movie", view, commands))
+  let assert #(200, response_headers, downloaded) =
+    call(http.Get, original, [], <<>>)
+  assert downloaded == movie
+  assert list.key_find(response_headers, "content-type") == Ok("video/mp4")
+  assert list.key_find(response_headers, "accept-ranges") == Ok("bytes")
+
+  let assert #(206, response_headers, downloaded) =
+    call(http.Get, original <> ".mp4", [#("range", "bytes=24-33")], <<>>)
+  assert bit_array.slice(movie, 24, 10) == Ok(downloaded)
+  assert list.key_find(response_headers, "content-range")
+    == Ok("bytes 24-33/" <> int.to_string(size))
+  let assert #(206, response_headers, downloaded) =
+    call(http.Get, original, [#("range", "bytes=0-")], <<>>)
+  assert bit_array.byte_size(downloaded) == asset.max_range_bytes
+  assert list.key_find(response_headers, "content-range")
+    == Ok(
+      "bytes 0-"
+      <> int.to_string(asset.max_range_bytes - 1)
+      <> "/"
+      <> int.to_string(size),
+    )
+  let assert #(304, _, _) =
+    call(http.Get, original, [#("if-none-match", "\"" <> hash <> "\"")], <<>>)
+  assert mem_storage.temps(tree) == 0
 }

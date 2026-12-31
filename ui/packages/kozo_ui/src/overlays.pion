@@ -202,16 +202,20 @@ fn workspace_switcher_actions(app : App) -> Array[lg::LiquidListRow] {
   ignore(app.sync_view_rev.get())
   let cur = app.workspace.get()
   let rows : Array[lg::LiquidListRow] = []
-  if app.local_workspace() {
+  if cur != "" {
     let status = app.sync.v.storage_status(cur)
-    let value = if status.ready { "Ready offline" } else if status.paused { "Paused" } else if status.preparing { "Preparing" } else { "Partially available" }
+    let value = if status.ready { "Ready offline" }
+    else if status.paused { "Paused" }
+    else if status.reason == "workspace_upgrading" { "Upgrading" }
+    else if status.preparing { "Preparing" }
+    else { "Partially available" }
     rows.push(lg::LiquidListRow::new(title="Offline availability", value~, icon=icon("download"), on_press=fn() {
       app.open_sheet(SheetKind::SyncDetails)
     }))
   }
   let mut connected_workspaces = 0
   for workspace in app.workspaces.get() {
-    if app.sync.v.is_sync(workspace.id) && app.sync.v.server_workspace_id(workspace.id) != "" {
+    if app.sync.v.server_workspace_id(workspace.id) != "" {
       connected_workspaces += 1
     }
   }
@@ -644,11 +648,9 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
       let visible : Map[String, Bool] = Map::new()
       for d in app.trash.get() { visible.set(d.name, true) }
       let result : Array[(String, Int, Int64, String)] = []
-      if app.local_workspace() {
-        for target in app.sync.v.trash_purge_targets(shown_workspace) {
-          if visible.contains(target.id) {
-            result.push((target.id, target.generation, target.tree_rev, target.path))
-          }
+      for target in app.sync.v.trash_purge_targets(shown_workspace) {
+        if visible.contains(target.id) {
+          result.push((target.id, target.generation, target.tree_rev, target.path))
         }
       }
       result
@@ -682,7 +684,8 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
             slot.padding((8.0, 16.0, 8.0, 16.0))
             slot.box(fn(w : view::View) -> Unit {
               w.words(fn() {
-                if app.local_workspace() && !app.sync.v.storage_status(shown_workspace).ready {
+                ignore(app.sync_view_rev.get())
+                if !app.sync.v.storage_status(shown_workspace).ready {
                   "No Trash items available on this device yet."
                 } else {
                   "Trash is empty."
@@ -697,12 +700,10 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
               fn(row_slot : view::View, item : signals::Signal[kozo_core::Trashed]) -> Unit {
                 let d = item.untracked()
                 let name = d.name
-                let target = if app.local_workspace() {
-                  match app.sync.v.find_object(shown_workspace, name) {
-                    Some(e) if e.trashed => Some(e.generation)
-                    _ => None
-                  }
-                } else { None }
+                let target = match app.sync.v.find_object(shown_workspace, name) {
+                  Some(e) if e.trashed => Some(e.generation)
+                  _ => None
+                }
                 row_slot.box(fn(row : view::View) -> Unit {
                   row
                   .row(true)
@@ -722,12 +723,10 @@ fn sidebar_trash_view(parent : view::View, app : App) -> Unit {
                   })
                   <lg::Button in={row} flat ghost height={lg::button_h} pad_x={8.0} label="Restore" on_press=>{
                     if still_here() {
-                      let valid = if app.sync.v.is_sync(shown_workspace) {
-                        match app.sync.v.find_object(shown_workspace, name) {
-                          Some(e) => e.trashed && target == Some(e.generation)
-                          None => false
-                        }
-                      } else { true }
+                      let valid = match app.sync.v.find_object(shown_workspace, name) {
+                        Some(e) => e.trashed && target == Some(e.generation)
+                        None => false
+                      }
                       if valid {
                         app.send(kozo_core::ApiCmd::RestoreDoc(shown_workspace, name))
                       } else {
@@ -1538,8 +1537,8 @@ fn text_mono(s : String) -> text::Run {
 fn copy_card(parent : view::View, app : App, value : () -> String, what : String, size~ : Double = 13.0) -> Unit {
   parent.box(fn(card : view::View) -> Unit {
     card
-    .padding((14.0, 10.0, 6.0, 10.0))
-    .radius(lg::r_block)
+    .padding((14.0, lg::r_card - lg::button_h / 2.0, lg::r_card - lg::button_h / 2.0, 10.0))
+    .radius(lg::r_card)
     .row(true)
     .align_items(view::Along::Start)
     .gap(8.0)
@@ -1577,15 +1576,16 @@ fn item_row(
   on_secondary~ : () -> Unit = fn() { () },
 ) -> Unit {
   parent.box(fn(row : view::View) -> Unit {
+    let inset = lg::r_card - lg::button_h / 2.0
     row
     .row(true)
     .align_items(view::Along::Middle)
     .gap(8.0)
-    .padding((14.0, 9.0, 8.0, 9.0))
-    .radius(lg::r_block)
+    .padding((14.0, inset, inset, inset))
+    .radius(lg::r_card)
     .ground(fn() { lg::alpha(lg::colors_in(row).content, 0.06) })
     row.box(fn(words : view::View) -> Unit {
-      words.grow(1.0).shrink(1.0).basis(0.0).min_width(0.0).gap(2.0)
+      words.grow(1.0).shrink(1.0).basis(0.0).min_width(0.0).gap(2.0).padding((0.0, 5.0, 0.0, 5.0))
       words.box(fn(w : view::View) -> Unit {
         w.words(title, look=lg::words_at(14.0, weight=600, wrap=true)).ink(fn() { lg::colors_in(w).content })
       })
@@ -1604,7 +1604,7 @@ fn item_row(
     })
     if action != "" || secondary != "" {
       row.box(fn(actions : view::View) {
-        actions.align_items(view::Along::End).gap(2.0)
+        actions.align_items(view::Along::End).gap(6.0)
         if secondary != "" {
           <lg::Button in={actions} flat height={lg::button_h} label={secondary} on_press={on_secondary} />
         }
@@ -1802,18 +1802,58 @@ fn me(app : App) -> String {
   }
 }
 
+fn upgrade_issue_description(reason : String) -> String {
+  let missing_asset = "legacy_asset_missing: "
+  match reason {
+    "document_too_large" => "Document exceeds the size limit."
+    "document_not_utf8" => "Document could not be read as UTF-8."
+    "asset_invalid" => "Attachment could not be verified."
+    "share_target_missing" => "Sharing link paused because its document could not be brought over."
+    "share_locator_mismatch" | "share_duplicate_share" => "Sharing link paused because it could not be verified."
+    _ if reason.starts_with(missing_asset) => "Attachment unavailable: " + reason.slice(missing_asset.length(), reason.length())
+    _ => reason
+  }
+}
+
+fn workspace_upgrade_issues(parent : view::View, app : App, ws : String, unlock : String) -> Unit {
+  let issues = signals::computed(fn(_) {
+    ignore(app.sync_view_rev.get())
+    if app.auth.get() != AuthState::SignedIn || app.offline.get() ||
+    app.workspace.get() != ws || app.sync.v.generation() != unlock {
+      return []
+    }
+    match app.current_workspace() {
+      Some(space) if space.role == "owner" => app.sync.v.workspace_upgrade_issues(ws)
+      _ => []
+    }
+  })
+  parent.show(fn() { issues.get().length() > 0 }, fn(report : view::View) {
+    report.gap(8.0)
+    caption(report, fn() { "Workspace upgrade" }, size=14.0)
+    caption(report, fn() { "Kozo kept the original files on the server." }, weight=450)
+    report.each(fn() { issues.get() }, fn(issue : kozo_core::WorkspaceUpgradeIssue) {
+      kozo_core::url_encode(issue.path) + "/" + issue.reason
+    }, fn(row : view::View, issue : signals::Signal[kozo_core::WorkspaceUpgradeIssue]) {
+      row.gap(3.0)
+      caption(row, fn() { issue.get().path })
+      caption(row, fn() { upgrade_issue_description(issue.get().reason) }, weight=450)
+    }, at_once=true)
+  }, at_once=true)
+}
+
 fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
   parent.box(loc=loc, fn(body : view::View) -> Unit {
     body.gap(16.0).padding((0.0, 0.0, 0.0, 24.0))
     let ws = app.workspace.untracked()
     let unlock = app.sync.v.generation()
     let target_is_current = fn() { ws == app.workspace.untracked() && unlock == app.sync.v.generation() }
+    workspace_upgrade_issues(body, app, ws, unlock)
     body.box(fn(sec : view::View) -> Unit {
       sec.gap(8.0)
       summary_date(sec, app, ws, "workspace.members.list")
       sec.show(fn() {
         ignore(app.sync_view_rev.get())
-        app.local_workspace() && app.members.get().length() == 0 &&
+        app.members.get().length() == 0 &&
         app.sync.v.account_snapshot_at(ws, "workspace.members.list") is None
       }, fn(missing : view::View) {
         caption(missing, fn() { "Member list unavailable on this device" }, weight=450)
@@ -1835,7 +1875,7 @@ fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::Vie
             })
           } else if !mine && app.can_admin() && mem.role != "owner" {
             let role = if mem.role == "admin" { "member" } else { "admin" }
-            let secondary = if app.local_workspace() { "Make " + role } else { "" }
+            let secondary = "Make " + role
             item_row(slot, name, detail, note~, action="Remove", on_action=fn() {
               if target_is_current() { app.request_account_change(kozo_core::ApiCmd::RemoveMember(ws, mem.user_id)) }
             }, secondary~, on_secondary=fn() {
@@ -1863,16 +1903,16 @@ fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::Vie
             app.invite_role.set(if i == 1 { "admin" } else { "member" })
           }} flat />
         })
-        <lg::Button in={row} flat prominent label_by=>{if app.local_workspace() { "Request link" } else { "Create link" }} on_press=>{
+        <lg::Button in={row} flat prominent label="Request link" on_press=>{
           if target_is_current() {
-            app.request_account_change(kozo_core::ApiCmd::CreateInvite(ws, app.invite_role.get()), review=app.local_workspace())
+            app.request_account_change(kozo_core::ApiCmd::CreateInvite(ws, app.invite_role.get()), review=true)
           }
         } />
       })
       summary_date(sec, app, ws, "workspace.invites.list")
       sec.show(fn() {
         ignore(app.sync_view_rev.get())
-        app.local_workspace() && app.invites.get().length() == 0 &&
+        app.invites.get().length() == 0 &&
         app.sync.v.account_snapshot_at(ws, "workspace.invites.list") is None
       }, fn(missing : view::View) {
         caption(missing, fn() { "Invitation list unavailable on this device" }, weight=450)
@@ -1900,8 +1940,8 @@ fn MembersBody(parent : view::View, app~ : App, loc~ : String = "") -> view::Vie
         )
       }, at_once=true)
     }, at_once=true)
-    body.show(fn() { app.local_workspace() && app.can_admin() && !app.guest.get() }, fn(settings : view::View) {
-      settings.gap(10.0)
+    body.show(fn() { app.can_admin() && !app.guest.get() }, fn(settings : view::View) {
+      settings.gap(16.0)
       caption(settings, fn() { "Workspace name" })
       let name = ui::Field::new()
       name.set(match app.current_workspace() { Some(space) => space.name; None => "" })
@@ -2083,6 +2123,7 @@ fn SyncDetailsBody(parent : view::View, app~ : App, loc~ : String = "") -> view:
       let current = status.get()
       if current.ready { "Ready offline" }
       else if current.paused { "Download paused" }
+      else if current.reason == "workspace_upgrading" { "Upgrading this workspace…" }
       else if current.preparing { "Preparing this workspace…" }
       else { "Partially available offline" }
     }, size=14.0)
@@ -2111,7 +2152,10 @@ fn SyncDetailsBody(parent : view::View, app~ : App, loc~ : String = "") -> view:
         None => "Available device space unknown"
       }
     }, weight=450)
-    body.show(fn() { status.get().reason != "" }, fn(reason : view::View) {
+    body.show(fn() {
+      let reason = status.get().reason
+      reason != "" && reason != "workspace_upgrading"
+    }, fn(reason : view::View) {
       caption(reason, fn() { status.get().reason }, weight=450)
     }, at_once=true)
     body.show(fn() { status.get().pending > 0 }, fn(pending : view::View) {
@@ -2144,14 +2188,14 @@ fn SyncDetailsBody(parent : view::View, app~ : App, loc~ : String = "") -> view:
         }
       }, at_once=true)
     }, at_once=true)
-    body.show(fn() { !status.get().ready && !app.guest.get() && app.sync.v.server_workspace_id(app.workspace.get()) != "" }, fn(download : view::View) {
-      <lg::Button in={download} flat height={lg::button_h} label_by=>{
-        let current = status.get()
-        if current.paused { "Continue download" } else if current.preparing { "Pause download" } else { "Download workspace" }
-      } on_press=>{
-        let current = status.get()
-        app.set_download_paused(current.preparing && !current.paused)
-      } />
+    body.show(fn() {
+      let current = status.get()
+      !current.ready && (current.paused || current.preparing || current.reason == "workspace_upgrading") &&
+      !app.guest.get() && app.sync.v.server_workspace_id(app.workspace.get()) != ""
+    }, fn(download : view::View) {
+      <lg::Button in={download} flat height={lg::button_h}
+        label_by=>{if status.get().paused { "Continue download" } else { "Pause download" }}
+        on_press=>{app.set_download_paused(!status.get().paused)} />
     }, at_once=true)
     <lg::Button in={body} flat height={lg::button_h} label="Workspace attachments" on_press=>{ app.open_sheet(SheetKind::WorkspaceAssets) } />
     <lg::Button in={body} flat height={lg::button_h} label="Export workspace ZIP" on_press=>{ app.export_workspace() } />
@@ -2531,6 +2575,7 @@ fn SyncAttentionBody(parent : view::View, app~ : App, history~ : Bool = false, l
       body.gap(12.0)
       let rows = signals::computed(fn(_) {
         ignore(app.sync_view_rev.get())
+        ignore(app.history_rev.get())
         let (ws, object, _) = app.history_object.v
         if history { app.sync.v.history(ws, object) } else { app.attention_items(app.workspace.get()) }
       })
@@ -2582,6 +2627,21 @@ fn SyncAttentionBody(parent : view::View, app~ : App, history~ : Bool = false, l
           }
         }
         let has = fn(action : kozo_core::SyncAction) { item.get().actions.contains(action) }
+        row.show(fn() {
+          ignore(app.sync_view_rev.get())
+          let current = item.get()
+          match app.sync.v.find_object(current.ws, current.id) {
+            Some(e) => e.entry_kind == "doc" && e.conflict
+            None => false
+          }
+        }, fn(edit : view::View) {
+          <lg::Button in={edit} flat height={lg::button_h} label="Open private draft" on_press=>{
+            if shown_in == app.sheet_gen.untracked() && generation == app.sync.v.generation() {
+              let target = item.untracked()
+              app.open_recovered_draft(target.ws, target.id)
+            }
+          } />
+        }, at_once=true)
         row.show(fn() { has(kozo_core::SyncAction::Compare) }, fn(recover : view::View) {
           recover.gap(8.0)
           <lg::Button in={recover} flat height={lg::button_h} label_by=>{if open.get() { "Hide comparison" } else { "Compare versions" }}
@@ -2619,6 +2679,10 @@ fn SyncAttentionBody(parent : view::View, app~ : App, history~ : Bool = false, l
           actions.show(fn() { has(kozo_core::SyncAction::Cancel) }, fn(cancel : view::View) {
             <lg::Button in={cancel} flat height={lg::button_h} label="Cancel request" on_press=>{ choose(kozo_core::SyncAction::Cancel) } />
           }, at_once=true)
+          actions.show(fn() { item.get().id.starts_with("intent:") && item.get().actions.length() == 0 }, fn(pending : view::View) {
+            pending.min_height(lg::button_h).justify(view::Lies::Middle)
+            caption(pending, fn() { "Request pending" }, weight=450)
+          }, at_once=true)
         })
         row.box(fn(actions : view::View) {
           actions.row(true).gap(6.0)
@@ -2647,7 +2711,7 @@ fn create_workspace(app : App) -> Unit {
   }
 }
 
-///| A name, and nothing else: where its files live is the server's business.
+///| Create the workspace on this device.
 fn build_new_workspace_sheet(root : view::View, app : App) -> Unit {
   <lg::Sheet
     in={root}
@@ -2680,17 +2744,6 @@ fn NewWorkspaceBody(parent : view::View, app~ : App, loc~ : String = "") -> view
         false
       }
     })
-    body.show(fn() { !app.guest.get() }, fn(options : view::View) -> Unit {
-      options.gap(8.0)
-      <lg::Segmented in={options} labels={["Offline sync", "Ordinary files"]} selected_by=>{if app.new_ws_offline.get() { 0 } else { 1 }} on_select={fn(i : Int) { app.new_ws_offline.set(i == 0) }} flat />
-      caption(options, fn() {
-        if app.new_ws_offline.get() {
-          "Work from a device copy. Use import and export to edit outside Kozo."
-        } else {
-          "Keep Markdown in the server’s folders for editing outside Kozo."
-        }
-      }, weight=450)
-    }, at_once=true)
   })
 }
 
@@ -3173,9 +3226,7 @@ fn DocumentPropertiesBody(parent : view::View, app~ : App, loc~ : String = "") -
       note.min_height(lg::button_h)
       caption(note, fn() {
         let error = app.properties_error.get()
-        if error != "" { error } else if !app.local_workspace() {
-          "Changing the title can also change the file name."
-        } else { "" }
+        if error != "" { error } else { "Changing the title can also change the file name." }
       }, weight=450)
     })
   })
@@ -3473,10 +3524,10 @@ fn LeaveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View 
     // (said once, as the sheet opens)
     let n = app.sync.v.unsent()
     let what = if n == 1 { "1 document has" } else { "\{n} documents have" }
-    let words = if app.sync.v.unkept() {
-      "\{what} changes that are neither on the server nor on this device, which is not keeping any. They are lost when this page closes."
+    let words = if app.at_risk() {
+      "Some changes are only in memory. Keep this window open or copy the text before signing out."
     } else {
-      "\{what} changes that are not on the server yet. They stay on this device, for your account only, and are sent when you sign in here again."
+      "\{what} changes saved on this device. Sign in again to access them."
     }
     caption(body, fn() { words }, size=13.0, weight=450, alpha=0.75)
   })
@@ -3548,11 +3599,7 @@ fn DeleteFolderBody(parent : view::View, app~ : App, loc~ : String = "") -> view
       body,
       fn() {
         let folder = app.folder_target.get()
-        if app.local_workspace() {
-          "The folder \{folder} and its contents will move to Trash, where you can restore them together."
-        } else {
-          "\{folder} and the folders in it go. Its documents go to the trash: restore any of them from there, back to its folder."
-        }
+        "The folder \{folder} and its contents will move to Trash, where you can restore them together."
       },
       size=13.0,
       weight=450,

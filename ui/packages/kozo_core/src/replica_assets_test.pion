@@ -250,10 +250,16 @@ test "sync asset cleanup keeps a cold Trash original while its purge awaits conf
   apply_local_outputs(engine, store)
   apply_local_outputs(engine, store)
   let restored = Sync::new(owner)
+  restored.unlocked = "fixture-generation"
+  restored.online = false
   restored.configure_workspace("w", "w", "sync_v1")
   for ev in store.handle("same-window", LocalCmd::OpenBook(owner)) {
     match ev { LocalEvent::Book(_, works, records, folders) => restored.book(works, records, folders); _ => () }
   }
+  let head = must(restored.find_object("w", doc.object_id))
+  assert(!head.body_present)
+  restored.request_entry_body(head)
+  apply_local_outputs(restored, store)
   let kept = must(restored.find_object("w", doc.object_id))
   assert(kept.local_body == doc.local_body)
   assert(kept.pending.length() == 1 && kept.pending[0].awaiting_confirmation)

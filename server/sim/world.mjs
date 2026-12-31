@@ -12,7 +12,6 @@ export const replica = (network, module, { ip, clock = 0, env = {} }) => new Nod
   ip, clock, seed: network.random(), env: {
     KOZO_BIND: '0.0.0.0', KOZO_PORT: '8080', KOZO_PUBLIC_URL: 'http://10.0.0.1:8080', KOZO_PASSWORD: PASSWORD, KOZO_STORAGE: 's3://store/kozo',
     KOZO_S3_ENDPOINT: 'http://10.0.0.200:9000', KOZO_S3_ACCESS_KEY_ID: 'id', KOZO_S3_SECRET_ACCESS_KEY: 'secret', KOZO_S3_PART_SIZE: '5242880',
-    KOZO_S3_PUBLICATION: 'head',
     KOZO_GITHUB_CLIENT_ID: 'client', KOZO_GITHUB_CLIENT_SECRET: 'secret', KOZO_GITHUB_AUTHORIZE_URL: 'http://10.0.0.202/login/oauth/authorize',
     KOZO_GITHUB_TOKEN_URL: 'http://10.0.0.202/login/oauth/access_token', KOZO_GITHUB_API_URL: 'http://10.0.0.202/api', ...env } });
 
@@ -50,9 +49,10 @@ export function httpServer(world, { ip, port, trouble, answer }) {
       if (!got) return;
       input = input.subarray(got.end);
       const [, method, url] = /^(\S+) (\S+)/.exec(head);
-      const how = trouble();
+      const request = { method, url, head, body: got.body, by };
+      const how = trouble(request);
       busy = true;
-      const [status, data = Buffer.alloc(0), headers = {}] = how === '503' ? [503] : answer({ method, url, head, body: got.body, by });
+      const [status, data = Buffer.alloc(0), headers = {}] = how === '503' ? [503] : answer(request);
       world.network.after(1 + world.network.below(how === 'slow' ? 40_000 : 30), () => {
         busy = false;
         if (gone) return;
@@ -78,11 +78,11 @@ const byBytes = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
  */
 export function objectStore(world) {
   const { network } = world;
-  const objects = new Map(), uploads = new Map();
+  const objects = new Map(), uploads = new Map(), probes = new Map();
   const put = (key, body, by) => {
     const etag = '"' + sha(body).slice(0, 32) + '"';
-    world.stored?.(key, body, by);
     objects.set(key, { body, etag, at: Math.floor((EPOCH + network.now) / 1000) * 1000 });
+    world.stored?.(key, by);
     return { ETag: etag };
   };
   const wrong = (status, code) => [status, Buffer.from(`<Error><Code>${code}</Code><Message>${code}</Message></Error>`)];
@@ -142,7 +142,7 @@ export function objectStore(world) {
       put(key, source.body, by);
       return [200, Buffer.from('<CopyObjectResult></CopyObjectResult>')];
     }
-    if (method === 'DELETE') { world.stored?.(key, null, by); objects.delete(key); return [204]; }
+    if (method === 'DELETE') { objects.delete(key); world.stored?.(key, by); return [204]; }
     if (method !== 'GET' && method !== 'HEAD') { world.problems.push(`the object store does not know ${method} ${url}`); return wrong(501, 'NotImplemented'); }
     if (!have) return wrong(404, 'NoSuchKey');
     const range = /^range: *bytes=(\d+)-(\d+)/im.exec(head), meta = { 'Last-Modified': http(have.at), ETag: have.etag };
@@ -150,12 +150,22 @@ export function objectStore(world) {
     const part = have.body.subarray(Number(range[1]), Number(range[2]) + 1);
     return part.length ? [206, part, { ...meta, 'Content-Range': `bytes ${range[1]}-${Number(range[1]) + part.length - 1}/${have.body.length}` }] : wrong(416, 'InvalidRange');
   };
-  const service = httpServer(world, { ip: '10.0.0.200', port: 9000, trouble: () => world.trouble?.(), answer: (request) => {
+  const service = httpServer(world, { ip: '10.0.0.200', port: 9000, trouble: (request) => world.trouble?.(request), answer: (request) => {
     const answered = answer(request);
-    world.trace?.(`s3 ${request.method} ${request.url}: ${answered[0]}`);
+    const pathname = new URL(request.url, 'http://store').pathname;
+    if (/^\/store\/kozo\/\.kozo\/\.publication-probes\/[^/]+\/record$/.test(pathname)) {
+      const probe = probes.get(pathname) ?? { by: request.by, steps: new Set() };
+      if (request.method === 'PUT') {
+        const condition = /^if-none-match:/im.test(request.head) ? 'absent' : /^if-match:/im.test(request.head) ? 'matching' : 'unconditional';
+        probe.steps.add(`${condition}:${answered[0]}`);
+      } else if (request.method === 'GET' && answered[0] === 200) probe.steps.add('read');
+      probes.set(pathname, probe);
+    }
+    const range = /^range: *([^\r\n]+)/im.exec(request.head)?.[1];
+    world.trace?.(`s3 ${request.by} ${request.method} ${request.url}: ${answered[0]} ${answered[1]?.length ?? 0} bytes${range ? ` (${range})` : ''}`);
     return answered;
   } });
-  return { service, objects, uploads };
+  return { service, objects, uploads, probes };
 }
 
 /** GitHub's sign-in. The code that a browser brings back names the account, and works once. */

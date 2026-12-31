@@ -166,6 +166,12 @@ public final class SQLiteReplicaTest {
                 for (int n = offset; n < offset + 250; n++) docs.add(doc(OWNER + "/ws_1/" + n + ".md", 0, false, "原件\r\n"));
                 check(Json.bool(commit(store, String.join(",", docs), ""), "ok"), "page " + offset);
             }
+            String recovery = OWNER + "/ws_1/%00sync%2Fobject%2Frecovery";
+            String staleSource = Json.object("key", KEY, "to", recovery, "seq", 0);
+            Object refused = commit(store, doc(recovery, 0, true, LARGE), staleSource);
+            check(!Json.bool(refused, "ok") && ((Map<?, ?>) refused).containsKey("clash")
+                    && get(store, recovery) == null && LARGE.equals(Json.str(get(store, KEY), "body")),
+                    "stale source rejects full adoption transaction");
             String renamed = OWNER + "/ws_1/rename.md";
             String del = Json.object("key", KEY, "to", renamed, "seq", 1);
             File database = new File(root, "copy.sqlite3");

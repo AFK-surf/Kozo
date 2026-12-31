@@ -12,6 +12,9 @@
 //   POST /__test/dispose           end the VM only (the object stays): the next request
 //                                  starts a new VM in it
 //   PUT  /__test/r2put?key=K       put the body into the bucket as object K
+//   GET  /__test/r2get?key=K       read the precise stored bytes of object K
+//   POST /__test/upgrade?prefix=K  pause this object's third migration slot write
+//   GET  /__test/upgrade           check that its second migration slot reached R2
 //   POST /__test/r2slow?ms=N        hold every multipart part back N ms before it goes up (0
 //                                  ends it), and answer how far uploads' bytes ran ahead of
 //                                  the parts that went up, at most, since the last call
@@ -34,17 +37,29 @@ const instantiate = WebAssembly.instantiate.bind(WebAssembly);
 };
 
 let partDelayMs = 0;
-const ahead = { now: 0, max: 0 };
+let failPart = 0;
+const ahead = { now: 0, max: 0, started: 0 };
 
 const bound = (target: any, name: PropertyKey) => {
   const value = target[name];
   return typeof value === 'function' ? value.bind(target) : value;
 };
 
-/** The bucket, with multipart parts held back and counted out of `ahead` once up. */
-function slowParts(bucket: R2Bucket): R2Bucket {
+interface UpgradeBarrier {
+  prefix?: string;
+  checkpoint?: string;
+  paused?: boolean;
+}
+
+/** Real R2 with two test controls for interrupting and measuring writes. */
+function testBucket(bucket: R2Bucket, upgrade: UpgradeBarrier): R2Bucket {
   const upload = (u: R2MultipartUpload) => new Proxy(u, {
     get: (target, name) => name !== 'uploadPart' ? bound(target, name) : async (n: number, value: Uint8Array) => {
+      ahead.started++;
+      if (n === failPart) {
+        failPart = 0;
+        throw new Error('test R2 multipart write failure');
+      }
       if (partDelayMs > 0) await new Promise(r => setTimeout(r, partDelayMs));
       const part = await target.uploadPart(n, value);
       ahead.now -= value.byteLength;
@@ -52,15 +67,38 @@ function slowParts(bucket: R2Bucket): R2Bucket {
     },
   });
   return new Proxy(bucket, {
-    get: (target, name) => name !== 'createMultipartUpload' ? bound(target, name)
-      : async (...args: Parameters<R2Bucket['createMultipartUpload']>) => upload(await target.createMultipartUpload(...args)),
+    get(target, name) {
+      if (name === 'createMultipartUpload') {
+        return async (...args: Parameters<R2Bucket['createMultipartUpload']>) => upload(await target.createMultipartUpload(...args));
+      }
+      if (name === 'put') {
+        return async (...args: Parameters<R2Bucket['put']>) => {
+          const key = args[0];
+          const migrating = upgrade.prefix && key.startsWith(upgrade.prefix);
+          if (migrating && key.endsWith('/migration/slots/3')) {
+            upgrade.paused = true;
+            // The test aborts this Durable Object before the slot reaches R2.
+            await new Promise<never>(() => {});
+          }
+          const written = await target.put(...args);
+          if (migrating && written && key.endsWith('/migration/slots/2')) {
+            upgrade.checkpoint = key;
+          }
+          return written;
+        };
+      }
+      return bound(target, name);
+    },
   });
 }
 
 let constructed = 0;
 export class KozoTestReactor extends KozoReactor {
+  private readonly upgrade: UpgradeBarrier;
   constructor(ctx: DurableObjectState, env: Env) {
-    super(ctx, { ...env, KOZO_BUCKET: slowParts(env.KOZO_BUCKET) });
+    const upgrade: UpgradeBarrier = {};
+    super(ctx, { ...env, KOZO_BUCKET: testBucket(env.KOZO_BUCKET, upgrade) });
+    this.upgrade = upgrade;
     constructed++;
   }
 
@@ -96,11 +134,30 @@ export class KozoTestReactor extends KozoReactor {
         // for Kozo to open, say).
         await this.env.KOZO_BUCKET.put(url.searchParams.get('key') ?? '', await request.arrayBuffer());
         return new Response(null, { status: 204 });
+      case '/__test/r2get': {
+        const stored = await this.env.KOZO_BUCKET.get(url.searchParams.get('key') ?? '');
+        return stored ? new Response(stored.body) : new Response(null, { status: 404 });
+      }
+      case '/__test/upgrade': {
+        if (request.method === 'POST') {
+          this.upgrade.prefix = url.searchParams.get('prefix') ?? undefined;
+          return new Response(null, { status: 204 });
+        }
+        const checkpoint = this.upgrade.checkpoint;
+        return Response.json({
+          checkpoint,
+          durable: checkpoint ? (await this.env.KOZO_BUCKET.head(checkpoint)) !== null : false,
+          paused: this.upgrade.paused ?? false,
+        });
+      }
       case '/__test/r2slow': {
+        if (request.method === 'GET') return Response.json({ started: ahead.started });
         const max = ahead.max;
         partDelayMs = Number(url.searchParams.get('ms') ?? '0');
+        failPart = Number(url.searchParams.get('fail') ?? '0');
         ahead.now = 0;
         ahead.max = 0;
+        ahead.started = 0;
         return Response.json({ ahead: max });
       }
       case '/__test/memory':

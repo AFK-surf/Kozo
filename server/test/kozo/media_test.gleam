@@ -1,25 +1,17 @@
-//// Sniffing, header sizes, content-addressed storage, Range answers and
-//// `asset.import_url`.
+//// Media detection, verified storage, and byte ranges for published assets.
 
 import gleam/bit_array
-import gleam/bytes_tree
-import gleam/erlang/process
-import gleam/http
-import gleam/http/request
-import gleam/http/response
-import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
 import kozo/doc/service
-import kozo/http/mist_adapter
-import kozo/http/transport
-import kozo/media/asset.{Bytes, From, Reply, Suffix, Whole}
-import kozo/media/http as media_http
+import kozo/media/asset.{Bytes, From, Stored, Suffix, Whole}
 import kozo/media/sniff
+import kozo/media/stage
 import kozo/media_fixtures as fx
 import kozo/mem_storage
-import mist
+import kozo/storage/port.{type Storage}
 
 pub fn kinds_come_from_the_first_bytes_test() {
   let cases = [
@@ -94,29 +86,43 @@ pub fn extensions_map_to_kinds_test() {
   assert sniff.of_ext("jpeg") == Ok(sniff.Jpeg)
 }
 
-pub fn put_stores_by_content_and_ignores_the_name_test() {
+fn write_verified(storage: Storage, bytes: BitArray) {
+  use upload <- result.try(asset.begin_at(
+    storage,
+    "",
+    bit_array.byte_size(bytes),
+  ))
+  use upload <- result.try(asset.feed(upload, bytes))
+  asset.finish_as(upload, Some(stage.digest(bytes)), stage.payload_path)
+}
+
+pub fn verified_payloads_use_the_content_address_and_verify_retries_test() {
   let #(tree, storage) = mem_storage.new()
   let png = fx.decode(fx.png_37x21)
-  let assert Ok(stored) = asset.put(storage, png)
+  let assert Ok(stored) = write_verified(storage, png)
   let hash = service.rev_of(png)
   assert stored
     == asset.Asset(hash, "png", "image/png", 113, Some(37), Some(21))
   let at = "assets/" <> string.slice(hash, 0, 2) <> "/" <> hash <> ".png"
   assert asset.path_of(hash, "png") == at
-  assert storage.read_all(at) == Ok(png)
+  let payload = stage.payload_path(hash, "png")
+  assert storage.read_all(payload) == Ok(png)
+  assert storage.read_all(at) == Error(port.NotFound)
   assert asset.markdown(stored, "图") == "![图](" <> at <> ")"
   // The same bytes again: found, not written.
-  let writes = mem_storage.writes(tree)
-  assert asset.put(storage, png) == Ok(stored)
-  assert mem_storage.writes(tree) == writes
-  assert asset.ext_of(storage, hash) == Ok("png")
-  assert asset.describe(storage, hash, "png") == Ok(stored)
-  assert asset.describe(storage, hash, "gif") == Error(asset.NotFound)
-  assert asset.ext_of(storage, string.repeat("0", 64)) == Error(asset.NotFound)
-  assert asset.ext_of(storage, "../../etc") == Error(asset.NotFound)
+  assert write_verified(storage, png) == Ok(stored)
+  assert asset.describe_at(storage, payload, hash, "png") == Ok(stored)
+  assert asset.describe_at(storage, payload, hash, "html")
+    == Error(asset.NotFound)
+  assert asset.describe_at(storage, payload, "../../etc", "png")
+    == Error(asset.NotFound)
+  let assert Ok(corrupt) = bit_array.slice(png, 1, bit_array.byte_size(png) - 1)
+  let assert Ok(_) = storage.write_atomic(payload, <<0, corrupt:bits>>)
+  assert write_verified(storage, png) == Error(asset.HashMismatch)
+  assert mem_storage.temps(tree) == 0
 
-  assert asset.put(storage, <<>>) == Error(asset.Empty)
-  assert asset.put(storage, <<"<html>":utf8>>) == Error(asset.Unsupported)
+  assert write_verified(storage, <<>>) == Error(asset.Empty)
+  assert write_verified(storage, <<"<html>":utf8>>) == Error(asset.Unsupported)
   let video = <<
     24:size(32),
     "ftypisom":utf8,
@@ -124,7 +130,7 @@ pub fn put_stores_by_content_and_ignores_the_name_test() {
     "isomiso2":utf8,
     0:size(800),
   >>
-  let assert Ok(v) = asset.put(storage, video)
+  let assert Ok(v) = write_verified(storage, video)
   assert v.ext == "mp4" && v.mime == "video/mp4" && v.width == None
 }
 
@@ -172,36 +178,39 @@ pub fn serve_answers_200_206_304_416_404_test() {
   >>
   let size = bit_array.byte_size(bytes)
   assert size == 34
-  let assert Ok(a) = asset.put(storage, bytes)
-  let get = fn(range, etag) { asset.serve(storage, a.hash, a.ext, range, etag) }
+  let assert Ok(a) = write_verified(storage, bytes)
+  let at = stage.payload_path(a.hash, a.ext)
+  let get = fn(range, etag) {
+    asset.serve_published(storage, at, a.hash, a.ext, range, etag)
+  }
 
   let whole = get(None, None)
-  assert whole.status == 200 && whole.body == Bytes(bytes)
+  assert whole.status == 200 && read_reply(whole) == bytes
   assert header(whole, "content-type") == Ok("video/mp4")
   assert header(whole, "accept-ranges") == Ok("bytes")
   assert header(whole, "etag") == Ok("\"" <> a.hash <> "\"")
-  assert header(whole, "cache-control")
-    == Ok("public, max-age=31536000, immutable")
+  assert header(whole, "cache-control") == Ok("no-store")
   assert header(whole, "x-content-type-options") == Ok("nosniff")
   assert header(whole, "content-range") == Error(Nil)
 
   let part = get(Some("bytes=24-27"), None)
-  assert part.status == 206 && part.body == Bytes(<<"0123":utf8>>)
+  assert part.status == 206 && read_reply(part) == <<"0123":utf8>>
   assert header(part, "content-range") == Ok("bytes 24-27/34")
   assert header(part, "etag") == Ok("\"" <> a.hash <> "\"")
   // The first and the last byte, an open end, a suffix, an end past the file.
-  let assert Reply(206, _, Bytes(<<0>>)) = get(Some("bytes=0-0"), None)
+  let first = get(Some("bytes=0-0"), None)
+  assert first.status == 206 && read_reply(first) == <<0>>
   let last = get(Some("bytes=33-33"), None)
-  assert last.body == Bytes(<<"9":utf8>>)
+  assert read_reply(last) == <<"9":utf8>>
   assert header(last, "content-range") == Ok("bytes 33-33/34")
   let open = get(Some("bytes=30-"), None)
-  assert open.body == Bytes(<<"6789":utf8>>)
+  assert read_reply(open) == <<"6789":utf8>>
   assert header(open, "content-range") == Ok("bytes 30-33/34")
   let suffix = get(Some("bytes=-2"), None)
-  assert suffix.body == Bytes(<<"89":utf8>>)
+  assert read_reply(suffix) == <<"89":utf8>>
   assert header(suffix, "content-range") == Ok("bytes 32-33/34")
   let over = get(Some("bytes=30-999"), None)
-  assert over.status == 206 && over.body == Bytes(<<"6789":utf8>>)
+  assert over.status == 206 && read_reply(over) == <<"6789":utf8>>
   assert header(get(Some("bytes=0-"), None), "content-range")
     == Ok("bytes 0-33/34")
 
@@ -218,11 +227,24 @@ pub fn serve_answers_200_206_304_416_404_test() {
     == 304
   assert get(None, Some("\"other\"")).status == 200
 
-  assert asset.serve(storage, a.hash, "png", None, None).status == 404
-  assert asset.serve(storage, string.repeat("0", 64), "mp4", None, None).status
+  let missing = stage.payload_path(a.hash, "png")
+  assert asset.serve_published(storage, missing, a.hash, "png", None, None).status
     == 404
-  assert asset.serve(storage, "../../../etc/passwd", "mp4", None, None).status
+  assert asset.serve_published(
+      storage,
+      at,
+      "../../../etc/passwd",
+      "mp4",
+      None,
+      None,
+    ).status
     == 404
+}
+
+fn read_reply(reply: asset.Reply) -> BitArray {
+  let assert Stored(read:, size:) = reply.body
+  let assert Ok(bytes) = read(0, size)
+  bytes
 }
 
 pub fn an_svg_is_served_inert_and_nothing_as_html_test() {
@@ -230,33 +252,39 @@ pub fn an_svg_is_served_inert_and_nothing_as_html_test() {
   let svg = <<
     "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>":utf8,
   >>
-  let assert Ok(a) = asset.put(storage, svg)
+  let assert Ok(a) = write_verified(storage, svg)
   assert a.ext == "svg"
-  let reply = asset.serve(storage, a.hash, "svg", None, None)
+  let reply =
+    asset.serve_published(
+      storage,
+      stage.payload_path(a.hash, "svg"),
+      a.hash,
+      "svg",
+      None,
+      None,
+    )
   assert header(reply, "content-type") == Ok("image/svg+xml")
   assert header(reply, "content-security-policy")
     == Ok("sandbox; default-src 'none'")
   assert header(reply, "x-content-type-options") == Ok("nosniff")
-  // A file put into assets/ by hand under an extension Kozo does not know.
+  // A corrupt record with an unknown extension is never served as HTML.
   let hash = service.rev_of(<<"<html>":utf8>>)
   mem_storage.plant(tree, asset.path_of(hash, "html"), "<html>")
-  let reply = asset.serve(storage, hash, "html", None, None)
+  let reply =
+    asset.serve_published(
+      storage,
+      asset.path_of(hash, "html"),
+      hash,
+      "html",
+      None,
+      None,
+    )
   assert reply.status == 200
   assert header(reply, "content-type") == Ok("application/octet-stream")
   assert header(reply, "x-content-type-options") == Ok("nosniff")
 }
 
 // --- streamed uploads ----------------------------------------------------------
-
-/// An MP4 header followed by `size` patterned bytes.
-fn video(megabytes: Int) -> BitArray {
-  let block = <<0:size(8192), 1:size(8192), 2:size(8192), 3:size(8192)>>
-  let megabyte = bit_array.concat(list.repeat(block, 256))
-  bit_array.concat([
-    <<24:size(32), "ftypisom":utf8, 512:size(32), "isomiso2":utf8>>,
-    ..list.repeat(megabyte, megabytes)
-  ])
-}
 
 fn pieces(bytes: BitArray, size: Int) -> List(BitArray) {
   case bit_array.byte_size(bytes) <= size {
@@ -274,10 +302,10 @@ pub fn an_upload_is_hashed_and_sniffed_piece_by_piece_test() {
   let #(tree, storage) = mem_storage.new()
   let jpeg = fx.decode(fx.jpeg_301x127)
   // Fed 100 bytes at a time: the kind and the size are found all the same.
-  let assert Ok(upload) = asset.begin(storage, 10_000)
+  let assert Ok(upload) = asset.begin_at(storage, "", 10_000)
   let assert Ok(upload) = list.try_fold(pieces(jpeg, 100), upload, asset.feed)
   assert mem_storage.temps(tree) == 1
-  let assert Ok(stored) = asset.finish(upload)
+  let assert Ok(stored) = asset.finish_as(upload, None, stage.payload_path)
   assert stored
     == asset.Asset(
       service.rev_of(jpeg),
@@ -287,163 +315,23 @@ pub fn an_upload_is_hashed_and_sniffed_piece_by_piece_test() {
       Some(301),
       Some(127),
     )
-  assert storage.read_all(asset.path_of(stored.hash, "jpg")) == Ok(jpeg)
+  assert storage.read_all(stage.payload_path(stored.hash, "jpg")) == Ok(jpeg)
   assert mem_storage.temps(tree) == 0 && mem_storage.largest_chunk(tree) == 100
 
   // Refused as soon as it is known, with nothing left behind.
-  let assert Ok(upload) = asset.begin(storage, 10_000)
+  let assert Ok(upload) = asset.begin_at(storage, "", 10_000)
   let assert Ok(upload) = asset.feed(upload, <<"<html>":utf8>>)
   let assert Error(asset.Unsupported) = asset.feed(upload, <<0:size(40_000)>>)
-  let assert Ok(upload) = asset.begin(storage, 1000)
+  let assert Ok(upload) = asset.begin_at(storage, "", 1000)
   let assert Error(asset.TooLarge(1000)) = asset.feed(upload, jpeg)
-  let assert Ok(upload) = asset.begin(storage, 1000)
-  let assert Error(asset.Empty) = asset.finish(upload)
-  let assert Ok(upload) = asset.begin(storage, 1000)
+  let assert Ok(upload) = asset.begin_at(storage, "", 1000)
+  let assert Error(asset.Empty) =
+    asset.finish_as(upload, None, stage.payload_path)
+  let assert Ok(upload) = asset.begin_at(storage, "", 1000)
   let assert Ok(upload) = asset.feed(upload, <<"short text":utf8>>)
-  let assert Error(asset.Unsupported) = asset.finish(upload)
-  let assert Ok(upload) = asset.begin(storage, 1000)
+  let assert Error(asset.Unsupported) =
+    asset.finish_as(upload, None, stage.payload_path)
+  let assert Ok(upload) = asset.begin_at(storage, "", 1000)
   asset.cancel(upload)
   assert mem_storage.temps(tree) == 0
-  let assert Ok([_]) = storage.list("assets")
 }
-
-@external(erlang, "kozo_media_test_ffi", "http")
-fn http_call(
-  method: http.Method,
-  url: String,
-  headers: List(#(String, String)),
-  body: BitArray,
-) -> #(Int, List(#(String, String)), BitArray)
-
-/// Uploads and downloads over a real socket, through the handlers.
-pub fn media_streams_both_ways_over_http_test() {
-  let #(tree, storage) = mem_storage.new()
-  let port_inbox = process.new_subject()
-  let assert Ok(_) =
-    mist.new(
-      mist_adapter.handler(fn(req) {
-        case req.method, request.path_segments(req) {
-          http.Put, ["assets"] -> media_http.upload(req, storage, 12_000_000)
-          http.Get, ["assets", name] -> media_http.download(req, storage, name)
-          _, _ ->
-            response.new(404)
-            |> response.set_body(transport.Bytes(bytes_tree.new()))
-        }
-      }),
-    )
-    |> mist.bind("127.0.0.1")
-    |> mist.port(0)
-    |> mist.after_start(fn(port, _, _) { process.send(port_inbox, port) })
-    |> mist.start
-  let assert Ok(port) = process.receive(port_inbox, 2000)
-  let base = "http://127.0.0.1:" <> int.to_string(port) <> "/assets"
-
-  // 10 MiB up: it reaches storage in pieces of at most 1 MiB.
-  let movie = video(10)
-  let hash = service.rev_of(movie)
-  let #(status, _, body) = http_call(http.Put, base, [], movie)
-  assert status == 201
-  let assert Ok(text) = bit_array.to_string(body)
-  assert string.contains(text, "\"hash\":\"" <> hash <> "\"")
-  assert string.contains(text, "\"ext\":\"mp4\"")
-  assert string.contains(text, "\"mime\":\"video/mp4\"")
-  assert string.contains(
-    text,
-    "\"markdown\":\"![](" <> asset.path_of(hash, "mp4") <> ")\"",
-  )
-  assert mem_storage.largest_chunk(tree) <= media_http.upload_read_bytes
-  assert mem_storage.temps(tree) == 0
-  let assert Ok(stat) = storage.stat(asset.path_of(hash, "mp4"))
-  assert stat.size == bit_array.byte_size(movie)
-
-  // The whole of it back without Range: sent in pieces, byte for byte.
-  let #(status, headers, body) =
-    http_call(http.Get, base <> "/" <> hash, [], <<>>)
-  assert status == 200
-  let assert asset.Stored(read:, size:) =
-    asset.serve(storage, hash, "mp4", None, None).body
-  let assert Ok(piece) = read(24, 10)
-  assert size == stat.size && Ok(piece) == bit_array.slice(movie, 24, 10)
-  assert list.key_find(headers, "content-type") == Ok("video/mp4")
-  assert list.key_find(headers, "accept-ranges") == Ok("bytes")
-  assert service.rev_of(body) == hash
-  // A range, by hash with and without the extension.
-  let #(status, headers, body) =
-    http_call(
-      http.Get,
-      base <> "/" <> hash <> ".mp4",
-      [#("range", "bytes=24-33")],
-      <<>>,
-    )
-  assert status == 206
-  assert list.key_find(headers, "content-range")
-    == Ok("bytes 24-33/" <> int.to_string(stat.size))
-  assert bit_array.slice(movie, 24, 10) == Ok(body)
-  // An open range is cut to what one answer may hold.
-  let #(status, headers, body) =
-    http_call(http.Get, base <> "/" <> hash, [#("range", "bytes=0-")], <<>>)
-  assert status == 206 && bit_array.byte_size(body) == asset.max_range_bytes
-  assert list.key_find(headers, "content-range")
-    == Ok(
-      "bytes 0-"
-      <> int.to_string(asset.max_range_bytes - 1)
-      <> "/"
-      <> int.to_string(stat.size),
-    )
-  let #(status, _, _) =
-    http_call(
-      http.Get,
-      base <> "/" <> hash,
-      [#("if-none-match", "\"" <> hash <> "\"")],
-      <<>>,
-    )
-  assert status == 304
-  let #(status, _, _) =
-    http_call(http.Get, base <> "/" <> string.repeat("0", 64), [], <<>>)
-  assert status == 404
-
-  // Refusals: not media, too large (declared), nothing.
-  let #(status, _, body) =
-    http_call(http.Put, base, [], <<"<html>hello</html>":utf8>>)
-  assert status == 415
-  let assert Ok(text) = bit_array.to_string(body)
-  assert string.contains(text, "\"code\":\"unsupported_media\"")
-  // Declared too large: answered before the body is sent at all.
-  let socket =
-    raw_open(
-      port,
-      "PUT /assets HTTP/1.1\r\nhost: localhost\r\ncontent-length: 12000001\r\n\r\n",
-    )
-  let assert Ok(answer) = raw_read_until(socket, "\r\n\r\n", 2000)
-  assert string.starts_with(answer, "HTTP/1.1 413")
-  assert string.contains(string.lowercase(answer), "connection: close")
-  raw_close(socket)
-  let #(status, _, _) = http_call(http.Put, base, [], <<>>)
-  assert status == 400
-  assert mem_storage.temps(tree) == 0
-  // A small image the usual way.
-  let png = fx.decode(fx.png_37x21)
-  let #(status, _, body) = http_call(http.Put, base, [], png)
-  assert status == 201
-  let assert Ok(text) = bit_array.to_string(body)
-  assert string.contains(text, "\"width\":37,\"height\":21")
-  let #(_, headers, body) =
-    http_call(http.Get, base <> "/" <> service.rev_of(png), [], <<>>)
-  assert body == png
-  assert list.key_find(headers, "content-length") == Ok("113")
-}
-
-type Socket
-
-@external(erlang, "kozo_events_test_ffi", "open")
-fn raw_open(port: Int, request: String) -> Socket
-
-@external(erlang, "kozo_events_test_ffi", "read_until")
-fn raw_read_until(
-  socket: Socket,
-  marker: String,
-  timeout_ms: Int,
-) -> Result(String, String)
-
-@external(erlang, "kozo_events_test_ffi", "close")
-fn raw_close(socket: Socket) -> Nil

@@ -2,8 +2,11 @@
 // its tests share: 25 top folders each nesting 10 deep, 40 documents in each of the 250.
 
 ///| `top/f00/…/f09/` × 25 top folders: 250 folders, 40 documents in each, every folder holding the next.
-pub fn big_server() -> MockServer {
-  let m = MockServer::new()
+pub fn big_server() -> Sync {
+  let m = Sync::new(owner_of("https://kozo.example", "usr_fixture"))
+  m.online = false
+  m.unlocked = "fixture-generation"
+  let mut id = 0
   let ws = "ws_big"
   for t in 0..<25 {
     let mut folder = "t\{pad2(t)}"
@@ -11,8 +14,15 @@ pub fn big_server() -> MockServer {
       if level > 0 {
         folder = folder + "/f\{pad2(level)}"
       }
+      id += 1
+      let section = m.internal_entry(ws, "folder_" + id.to_string(), folder, "folder")
+      m.index_local(section, folder)
       for d in 0..<40 {
-        m.seed(ws, "\{folder}/note-\{pad2(d)}.md", "# n\n")
+        id += 1
+        let path = "\{folder}/note-\{pad2(d)}.md"
+        let document = m.internal_entry(ws, "note_" + id.to_string(), path, "doc")
+        document.title = "n"
+        m.index_local(document, path)
       }
     }
   }
@@ -24,7 +34,7 @@ fn pad2(n : Int) -> String {
 }
 
 ///| Every page of `folder` into the tree, from the mock, as the app asks for them.
-pub fn load_all(t : FolderTree, m : MockServer, folder : String) -> Int {
+pub fn load_all(t : FolderTree, m : Sync, folder : String) -> Int {
   let mut pages = 0
   let mut more = false
   while true {
@@ -32,13 +42,14 @@ pub fn load_all(t : FolderTree, m : MockServer, folder : String) -> Int {
       Some(c) => c
       None => break
     }
-    for ev in m.handle(ApiCmd::ListFolder("ws_big", folder, cursor, folder_page)) {
+    assert(m.workspace_command(ApiCmd::ListFolder("ws_big", folder, cursor, folder_page)))
+    for ev in m.take_out() {
       match ev {
-        ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more) => {
+        SyncOut::Event(ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more)) => {
           t.page(f, c, folders, docs, next, has_more)
           pages += 1
         }
-        _ => debug_assert(false, "a page")
+        _ => ()
       }
     }
     more = true
@@ -46,7 +57,7 @@ pub fn load_all(t : FolderTree, m : MockServer, folder : String) -> Int {
   pages
 }
 
-pub fn open_all(t : FolderTree, m : MockServer, folder : String) -> Unit {
+pub fn open_all(t : FolderTree, m : Sync, folder : String) -> Unit {
   ignore(load_all(t, m, folder))
   match t.find(folder) {
     Some(n) => {

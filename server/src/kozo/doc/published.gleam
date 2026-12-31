@@ -394,6 +394,8 @@ pub fn storage_error(error: Problem) -> StorageError {
     problem.OutcomeUnknown(message) -> port.OutcomeUnknown(message)
     problem.PreconditionRequired(_) -> port.PreconditionFailed
     problem.Unavailable(message) -> port.ConnectionFailed(message)
+    problem.WorkspaceUpgrading ->
+      port.ConnectionFailed("workspace is upgrading")
   }
 }
 
@@ -535,18 +537,34 @@ fn export_references(
     bit_array.to_string(bytes)
     |> result.replace_error(archive.BadContents(at)),
   )
-  list.try_map(markdown.asset_refs(contents), fn(reference) {
-    state.asset(view, reference.0, reference.1)
-    |> result.map_error(fn(error) {
-      case error {
-        problem.Missing(_) ->
-          archive.Missing(
-            at <> " references " <> asset.path_of(reference.0, reference.1),
+  use assets <- result.map(
+    list.try_fold(markdown.asset_refs(contents), [], fn(assets, reference) {
+      let #(hash, ext) = reference
+      use missing <- result.try(
+        state.document_missing_asset(view, object.id, hash, ext)
+        |> result.map_error(archive_problem),
+      )
+      case missing {
+        True -> Ok(assets)
+        False -> {
+          use found <- result.map(
+            state.asset(view, hash, ext)
+            |> result.map_error(fn(error) {
+              case error {
+                problem.Missing(_) ->
+                  archive.Missing(
+                    at <> " references " <> asset.path_of(hash, ext),
+                  )
+                _ -> archive_problem(error)
+              }
+            }),
           )
-        _ -> archive_problem(error)
+          [found, ..assets]
+        }
       }
-    })
-  })
+    }),
+  )
+  list.reverse(assets)
 }
 
 fn archive_assets(

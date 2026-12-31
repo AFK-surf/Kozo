@@ -81,7 +81,7 @@ async function focusFirstLine() {
 
 async function openDocuments() {
   if (!await page.getByRole("button", { name: /^Switch workspace:/ }).isVisible()) {
-    await press(page.getByRole("button", { name: "Documents", exact: true }));
+    await click("Documents", "button");
   }
 }
 
@@ -244,6 +244,15 @@ const actions = {
     await click("Sign in", "button");
     await page.getByRole("button", { name: "Documents", exact: true }).waitFor();
   },
+  async signInGitHub() {
+    const [me] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/auth/me"
+        && response.status() === 200),
+      click("Continue with GitHub", "button"),
+    ]);
+    await actions.waitAuthenticated();
+    return { user: (await me.json()).user.id };
+  },
   async waitAuthenticated() {
     const me = (response) => new URL(response.url()).pathname === "/api/v1/auth/me" && response.status() === 200;
     if (!requests.some(([path, status]) => path === "/api/v1/auth/me" && status === 200)) {
@@ -403,6 +412,34 @@ const actions = {
     await page.keyboard.insertText(newText);
     await nodeMatch(newText);
   },
+  async legacyDraft({ workspace, path, text }) {
+    const draft = await page.evaluate(async ({ workspace, path, text }) => {
+      const keySuffix = "/" + encodeURIComponent(workspace) + "/" + encodeURIComponent(path);
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open("kozo_offline_v1");
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        const deadline = performance.now() + 15000;
+        while (performance.now() < deadline) {
+          const rows = await new Promise((resolve, reject) => {
+            const request = db.transaction("docs").objectStore("docs").getAll();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          const row = rows.find((row) => row.dirty && row.key.endsWith(keySuffix));
+          const body = row ? JSON.parse(row.body) : null;
+          if (body?.local_body.includes(text)) return body;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error("the released browser did not persist the edited legacy draft");
+      } finally {
+        db.close();
+      }
+    }, { workspace, path, text });
+    return { draft };
+  },
   async pick({ file }) {
     await page.keyboard.press("Control+k");
     await page.getByRole("dialog").waitFor();
@@ -497,11 +534,10 @@ const actions = {
     await page.getByRole("button", { name: "Switch workspace: Restored backup", exact: true })
       .waitFor({ timeout: 120000 });
   },
-  async openRecovery({ fileName, anotherFile }) {
-    await click("Documents", "button");
-    await click("Switch workspace: Travel plans", "button");
+  async openRecovery({ fileName, anotherFile, workspace = "Travel plans" }) {
+    await openWorkspacePicker(workspace);
     await click("Needs attention");
-    await recoveryItem(anotherFile).waitFor();
+    if (anotherFile) await recoveryItem(anotherFile).waitFor();
     const entry = recoveryItem(fileName);
     await click("Compare versions", "button", entry);
     await entry.getByText(/Your recovery copy/).waitFor();
@@ -514,9 +550,6 @@ const actions = {
   },
   async waitWorkspaceReady({ name }) {
     await openOfflineAvailability(name);
-    if (await page.getByRole("button", { name: "Download workspace", exact: true }).isVisible()) {
-      await click("Download workspace", "button");
-    }
     await page.getByRole("dialog", { name: "Offline availability", exact: true })
       .getByText(/Ready offline/).waitFor({ timeout: 240000 });
   },

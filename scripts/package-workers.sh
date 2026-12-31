@@ -16,7 +16,7 @@ check() {
   tarball="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
   dir="$(mktemp -d)"
   pid=""
-  trap 'if [ -n "$pid" ]; then kill -TERM -- "-$pid" 2> /dev/null || true; sleep 1; kill -KILL -- "-$pid" 2> /dev/null || true; fi; rm -rf "$dir"' EXIT
+  trap 'if [ -n "$pid" ]; then kill -TERM "$pid" 2> /dev/null || true; wait "$pid" 2> /dev/null || true; fi; rm -rf "$dir"' EXIT
   tar -C "$dir" -xzf "$tarball"
   cd "$dir/kozo-workers"
   if grep -rIl -e __test -e test-entry --exclude-dir=web --exclude-dir=beamc-wasm --exclude-dir=node_modules . ; then
@@ -38,12 +38,10 @@ check() {
   npm ci --no-audit --no-fund --loglevel=error
   port="$(node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
   log="$dir/wrangler.log"
-  set -m   # wrangler and its workerd in a process group of their own, ended as one
-  WRANGLER_SEND_METRICS=false CI=1 npx wrangler dev --local --ip 127.0.0.1 --port "$port" \
+  WRANGLER_SEND_METRICS=false CI=1 node node_modules/wrangler/wrangler-dist/cli.js dev --local --ip 127.0.0.1 --port "$port" \
     --persist-to "$dir/state" --show-interactive-dev-session=false --var KOZO_PASSWORD:pw \
     --var KOZO_PUBLIC_URL:http://localhost > "$log" 2>&1 &
   pid=$!
-  set +m
   status=0
   KOZO_CHECK_BASE="http://127.0.0.1:$port" node --input-type=module -e '
     const base = process.env.KOZO_CHECK_BASE;
@@ -65,9 +63,21 @@ check() {
       if (r.status !== 200) throw new Error(`${method} ${path}: ${r.status} ${t}`);
       return JSON.parse(t);
     };
-    const ws = (await json("POST", "/api/v1/workspaces", { name: "check" })).workspace.id;
-    await json("PUT", `/api/v1/workspaces/${ws}/doc`, { path: "hello.md", content: "# Hello\n\nFrom the release package.\n" });
-    const doc = await json("GET", `/api/v1/workspaces/${ws}/doc?path=hello.md`);
+    const { workspaces } = await json("GET", "/api/v1/workspaces");
+    if (workspaces.length !== 1 || workspaces[0].sync_mode !== "sync_v1") {
+      throw new Error("first sign-in did not create the default synchronized workspace");
+    }
+    const { workspace } = await json("POST", "/api/v1/sync/workspaces", {
+      name: "check", creation_id: crypto.randomUUID(),
+    });
+    const ws = `/api/v1/workspaces/${workspace.id}`;
+    const view = await json("POST", `${ws}/sync/snapshot`, {});
+    await json("PUT", `${ws}/doc`, {
+      path: "hello.md", content: "# Hello\n\nFrom the release package.\n",
+      sync: { cursor: view.snapshot, members_rev: view.members_rev,
+        idempotency_key: crypto.randomUUID(), object_id: crypto.randomUUID(), parent_id: null },
+    });
+    const doc = await json("GET", `${ws}/doc?path=hello.md`);
     if (!JSON.stringify(doc).includes("From the release package.")) throw new Error(`read back: ${JSON.stringify(doc)}`);
     const reset = await fetch(`${base}/__test/reset`, { method: "POST" });
     if (reset.status === 204) throw new Error("/__test/reset reached a test entry");

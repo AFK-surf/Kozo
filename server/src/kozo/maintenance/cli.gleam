@@ -12,8 +12,7 @@ import kozo/maintenance/backup
 import kozo/maintenance/legacy
 import kozo/maintenance/migrate
 import kozo/maintenance/restore
-import kozo/storage/instance.{type Spec, Local, S3, Ssh}
-import kozo/storage/otp_ssh
+import kozo/storage/instance.{type Spec, Local, S3}
 import kozo/storage/port.{type Storage}
 import kozo/sync/engine
 import kozo/sync/head
@@ -28,11 +27,6 @@ pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
     ["compare", workspace] ->
       with_source(cfg, fn(root) {
         migrate.compare_legacy(root, workspace) |> result.map(legacy.to_json)
-      })
-    ["migrate", workspace, digest, "--offline"] ->
-      with_source(cfg, fn(root) {
-        use view <- result.map(migrate.run(root, workspace, digest))
-        head.cursor_json(state.cursor(view))
       })
     ["backup", destination, "--offline"] ->
       with_archive(cfg, destination, True, fn(root, archive) {
@@ -57,6 +51,9 @@ pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
       )
     ["rotate", workspace] ->
       with_source(cfg, fn(root) {
+        use _ <- result.try(
+          head.verify_publication(root) |> result.map_error(string.inspect),
+        )
         use view <- result.try(active(root, workspace))
         use next <- result.map(
           engine.rotate(root, workspace, state.cursor(view))
@@ -74,7 +71,7 @@ pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
       })
     _ ->
       Error(
-        "usage: kozo sync plan|compare <workspace>; migrate <workspace> <plan-digest> --offline; backup <archive> --offline; verify-backup <archive>; restore <archive> <destination> --offline; rotate <workspace>; collect <workspace> <epoch> --offline",
+        "usage: kozo sync plan|compare <workspace>; backup <archive> --offline; verify-backup <archive>; restore <archive> <destination> --offline; rotate <workspace>; collect <workspace> <epoch> --offline",
       )
   }
 }
@@ -88,7 +85,6 @@ fn with_source(
     Local(path) -> require_local_directory(path)
     _ -> Ok(Nil)
   })
-  use _ <- result.try(start_storage())
   service.set_max_doc_bytes(cfg.max_doc_bytes)
   use root <- result.try(app.open_storage(cfg))
   use _ <- result.try(backup.ensure_ready(root))
@@ -104,7 +100,6 @@ fn with_archive(
   use source <- result.try(instance.parse(cfg.storage))
   use archive <- result.try(parse_location(location))
   use _ <- result.try(disjoint(source, archive))
-  use _ <- result.try(start_storage())
   use _ <- result.try(case source, create {
     Local(path), True -> require_local_directory(path)
     _, _ -> Ok(Nil)
@@ -112,12 +107,6 @@ fn with_archive(
   use archive <- result.try(open_archive(cfg, archive, create))
   use root <- result.try(app.open_storage(cfg))
   run(root, archive)
-}
-
-fn start_storage() -> Result(Nil, String) {
-  otp_ssh.start_supervisor()
-  |> result.map_error(string.inspect)
-  |> result.replace(Nil)
 }
 
 fn parse_location(location: String) -> Result(Spec, String) {
@@ -138,10 +127,6 @@ fn open_archive(
 ) -> Result(Storage, String) {
   use _ <- result.try(case spec {
     Local(path) -> archive_directory(path, create)
-    Ssh(..) ->
-      Error(
-        "backup archives require an independent local directory or S3 prefix",
-      )
     S3(..) -> Ok(Nil)
   })
   app.open_storage(config.Config(..cfg, storage: instance.spec_text(spec)))

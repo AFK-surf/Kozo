@@ -21,4 +21,4 @@ simplifile = ">= 2.4.0 and < 3.0.0"
 
 [erlang]
 # OTP applications the native release boots besides the Gleam dependencies.
-extra_applications = ["crypto", "public_key", "ssl", "ssh"]
+extra_applications = ["crypto", "public_key", "ssl"]

@@ -54,29 +54,29 @@ pub fn put(
   value: BitArray,
 ) -> Result(String, Problem) {
   let digest = hash(value)
+  let parent = domain <> "/" <> string.slice(digest, 0, 2)
   let path = key(domain, digest)
   case storage.publication {
-    port.AppendOnly -> put_append(storage, path, value, digest)
-    _ -> write(storage, domain, path, value, digest)
+    port.AppendOnly -> put_append(storage, parent, path, value, digest)
+    _ -> write(storage, parent, path, value, digest)
   }
 }
 
 fn write(
   storage: Storage,
-  domain: String,
+  parent: String,
   path: String,
   value: BitArray,
   digest: String,
 ) -> Result(String, Problem) {
-  use _ <- result.try(
-    io(storage.mkdir_p(domain <> "/" <> string.slice(digest, 0, 2))),
-  )
+  use _ <- result.try(io(storage.mkdir_p(parent)))
   use _ <- result.map(io(storage.write_atomic(path, value)))
   digest
 }
 
 fn put_append(
   storage: Storage,
+  parent: String,
   path: String,
   value: BitArray,
   digest: String,
@@ -84,6 +84,7 @@ fn put_append(
   case storage.read_all(path) {
     Ok(old) -> reuse(old, value, digest)
     Error(port.NotFound) -> {
+      use _ <- result.try(io(storage.mkdir_p(parent)))
       case storage.write_atomic(path, value) {
         Ok(_) -> Ok(digest)
         Error(error) ->

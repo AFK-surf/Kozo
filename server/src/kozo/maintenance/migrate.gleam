@@ -2,20 +2,20 @@
 //// the new workspace format, after comparison with a pinned candidate.
 
 import gleam/dict.{type Dict}
-import gleam/int
-import gleam/io
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import kozo/auth/problem
+import kozo/auth/problem.{type Problem}
 import kozo/doc/path
 import kozo/doc/service
 import kozo/maintenance/legacy.{type Plan}
 import kozo/maintenance/tree
 import kozo/media/stage
 import kozo/storage/port.{type Storage}
+import kozo/storage/verified_read
 import kozo/store/id
+import kozo/store/workspace_record.{type Origin}
 import kozo/sync/engine.{type Prepared}
 import kozo/sync/model
 import kozo/sync/reachability
@@ -32,76 +32,99 @@ pub fn plan(root: Storage, workspace_id: String) -> Result(Plan, String) {
   }
 }
 
+pub type Step {
+  More
+  Verified(View)
+}
+
+/// Bound the pending transaction independently of the number and size of
+/// documents in the legacy workspace. Large originals stream from storage.
+const batch_items = 128
+
+const batch_bytes = 4_194_304
+
+type Item {
+  Item(bytes: Int, load: fn() -> Result(model.MigrationItem, Problem))
+}
+
 pub fn run(
   root: Storage,
-  workspace_id: String,
-  approved: String,
-) -> Result(View, String) {
-  use active <- result.try(
-    state.probe(root, workspace_id) |> result.map_error(string.inspect),
+  origin: Origin,
+  plan: Plan,
+  all_batches: Bool,
+) -> Result(Step, Problem) {
+  let storage = legacy.source(root, plan.workspace.id)
+  use prepared <- result.try(engine.prepare_migration(root, origin, plan.digest))
+  let items = items(storage, plan)
+  let offset = engine.migration_offset(prepared)
+  use _ <- result.try(case offset <= list.length(items) {
+    True -> Ok(Nil)
+    False ->
+      Error(problem.Unavailable(
+        "migration checkpoint exceeds its source inventory",
+      ))
+  })
+  run_batches(
+    root,
+    origin,
+    plan,
+    prepared,
+    list.drop(items, offset),
+    all_batches,
   )
-  case active {
-    Some(view) -> activated(view, approved)
-    None -> {
-      use plan <- result.try(
-        timed("source_plan", fn() { legacy.read(root, workspace_id) }),
+}
+
+fn run_batches(
+  root: Storage,
+  origin: Origin,
+  plan: Plan,
+  prepared: Prepared,
+  items: List(Item),
+  all_batches: Bool,
+) -> Result(Step, Problem) {
+  case items {
+    [] -> {
+      use candidate <- result.try(engine.finish_migration(prepared))
+      let view = engine.prepared_view(candidate)
+      use _ <- result.try(compare(view, plan, True))
+      use current <- result.try(
+        legacy.read_known(root, origin.workspace)
+        |> result.map_error(problem.Unavailable),
       )
-      use _ <- result.try(require_approved(plan, approved))
-      use _ <- result.try(case plan.missing_media {
-        [] -> Ok(Nil)
-        _ -> Error("migration plan has missing attachments")
-      })
-      use prepared <- result.try(
-        timed("stage_payloads", fn() { prepare(root, plan) }),
-      )
-      use candidate <- result.try(
-        timed("build_records", fn() {
-          engine.finish_migration(prepared) |> result.map_error(string.inspect)
-        }),
-      )
-      use _ <- result.try(
-        timed("verify_candidate", fn() {
-          compare(engine.prepared_view(candidate), plan, True)
-        }),
-      )
-      // Check the frozen source again after staging and before publication.
-      use _ <- result.try(
-        timed("recheck_source", fn() {
-          use current <- result.try(legacy.read(root, workspace_id))
-          require_approved(current, approved)
-        }),
-      )
-      case timed("publish", fn() { engine.activate_migration(candidate) }) {
-        Ok(view) -> activated(view, approved)
-        Error(reason) ->
-          case state.probe(root, workspace_id) {
-            Ok(Some(view)) -> activated(view, approved)
-            _ -> Error(string.inspect(reason))
-          }
+      case current.digest == plan.digest {
+        True -> Ok(Verified(view))
+        False -> Error(problem.Conflict("migration_source_changed"))
+      }
+    }
+    _ -> {
+      use #(batch, remaining) <- result.try(load_batch(items, [], 0, 0))
+      use prepared <- result.try(engine.import_items(prepared, batch))
+      use prepared <- result.try(engine.checkpoint_migration(prepared))
+      case all_batches {
+        True ->
+          run_batches(root, origin, plan, prepared, remaining, all_batches)
+        False -> Ok(More)
       }
     }
   }
 }
 
-fn timed(label: String, run: fn() -> Result(a, e)) -> Result(a, e) {
-  let started = id.now_ms()
-  let answer = run()
-  let elapsed = int.to_string(id.now_ms() - started)
-  io.println_error("kozo sync migrate " <> label <> " " <> elapsed <> " ms")
-  answer
-}
-
-fn activated(view: View, approved: String) -> Result(View, String) {
-  case engine.migration_digest(view) {
-    Some(digest) if digest == approved -> Ok(view)
-    _ -> Error("workspace already uses an independently activated sync format")
-  }
-}
-
-fn require_approved(plan: Plan, approved: String) -> Result(Nil, String) {
-  case plan.digest == approved {
-    True -> Ok(Nil)
-    False -> Error("legacy source differs from the approved migration plan")
+fn load_batch(
+  items: List(Item),
+  batch: List(model.MigrationItem),
+  count: Int,
+  bytes: Int,
+) -> Result(#(List(model.MigrationItem), List(Item)), Problem) {
+  case items {
+    [] -> Ok(#(list.reverse(batch), []))
+    [item, ..]
+      if count >= batch_items
+      || { count > 0 && bytes + item.bytes > batch_bytes }
+    -> Ok(#(list.reverse(batch), items))
+    [item, ..rest] -> {
+      use item_value <- result.try(item.load())
+      load_batch(rest, [item_value, ..batch], count + 1, bytes + item.bytes)
+    }
   }
 }
 
@@ -121,76 +144,65 @@ fn folder_id(plan: Plan, at: String) -> String {
   }
 }
 
-fn prepare(root: Storage, plan: Plan) -> Result(Prepared, String) {
-  let storage = legacy.source(root, plan.workspace.id)
-  use candidate <- result.try(
-    engine.prepare_migration(root, plan.workspace, plan.digest)
-    |> result.map_error(string.inspect),
-  )
-  use candidate <- result.try(
-    list.try_fold(plan.folders, candidate, fn(candidate, folder) {
+fn items(storage: Storage, plan: Plan) -> List(Item) {
+  let folders =
+    list.map(plan.folders, fn(folder) {
       let #(parent, name) = path.split(folder.path)
-      import_item(
-        candidate,
-        model.ImportFolder(
+      Item(0, fn() {
+        Ok(model.ImportFolder(
           folder_id(plan, folder.path),
           folder_id(plan, parent),
           name,
-        ),
-      )
-    }),
-  )
-  use candidate <- result.try(
-    list.try_fold(plan.media, candidate, fn(candidate, media) {
-      let record = asset_record(media)
-      use _ <- result.try(tree.copy_file(
-        storage,
-        media.path,
-        storage,
-        record.payload_path,
-        media.size,
-        media.sha256,
-      ))
-      import_item(candidate, model.ImportAsset(record))
-    }),
-  )
-  use candidate <- result.try(
-    list.try_fold(plan.documents, candidate, fn(candidate, doc) {
-      use bytes <- result.try(read_verified(storage, doc))
-      let #(parent, name) = path.split(doc.path)
-      import_item(
-        candidate,
+        ))
+      })
+    })
+  let media =
+    list.map(plan.media, fn(media) {
+      Item(media.size, fn() {
+        let record = asset_record(media)
+        use _ <- result.try(case storage.stat(media.path) {
+          Ok(port.Stat(size:, is_dir: False, ..)) if size == media.size ->
+            Ok(Nil)
+          Ok(_) | Error(port.NotFound) ->
+            Error(problem.Conflict("migration_source_changed"))
+          Error(reason) -> Error(problem.storage_problem(reason))
+        })
+        use _ <- result.map(copy_media(storage, media, record.payload_path))
+        model.ImportAsset(record)
+      })
+    })
+  let documents =
+    list.map(plan.documents, fn(doc) {
+      Item(doc.size, fn() {
+        use bytes <- result.map(read_verified(storage, doc))
+        let #(parent, name) = path.split(doc.path)
         model.ImportDocument(
           stable_id(plan, "document", doc.path),
           folder_id(plan, parent),
           name,
           bytes,
           doc.mtime_ms,
-        ),
-      )
-    }),
-  )
-  use candidate <- result.try(
-    list.try_fold(plan.trash, candidate, fn(candidate, entry) {
-      use bytes <- result.try(read_verified(storage, entry.file))
-      import_item(
-        candidate,
+        )
+      })
+    })
+  let trash =
+    list.map(plan.trash, fn(entry) {
+      Item(entry.file.size, fn() {
+        use bytes <- result.map(read_verified(storage, entry.file))
         model.ImportTrash(
           stable_id(plan, "trash", entry.file.path),
           option.map(entry.original_path, path.split),
           bytes,
           entry.deleted_at_ms,
-        ),
-      )
-    }),
-  )
-  list.try_fold(plan.shares, candidate, fn(candidate, link) {
-    case link.target_rev {
-      Error(_) -> Ok(candidate)
-      Ok(_) -> {
-        let share = link.share
-        import_item(
-          candidate,
+        )
+      })
+    })
+  let shares =
+    list.filter_map(plan.shares, fn(link) {
+      use _ <- result.map(link.target_rev)
+      let share = link.share
+      Item(0, fn() {
+        Ok(
           model.ImportShare(model.Share(
             share.token,
             model.Target(stable_id(plan, "document", share.path), 1),
@@ -198,29 +210,62 @@ fn prepare(root: Storage, plan: Plan) -> Result(Prepared, String) {
             share.created_at,
           )),
         )
+      })
+    })
+  list.flatten([folders, media, documents, trash, shares])
+}
+
+fn copy_media(
+  storage: Storage,
+  media: legacy.Media,
+  destination: String,
+) -> Result(Nil, Problem) {
+  case
+    tree.copy_file(
+      storage,
+      media.path,
+      storage,
+      destination,
+      media.size,
+      media.sha256,
+    )
+  {
+    Ok(Nil) -> Ok(Nil)
+    Error(reason) ->
+      case verified_read.digest(storage, media.path, media.size) {
+        Ok(hash) if hash != media.sha256 ->
+          Error(problem.Conflict("migration_source_changed"))
+        Error(port.NotFound) ->
+          Error(problem.Conflict("migration_source_changed"))
+        Ok(_) -> Error(problem.Unavailable(reason))
+        Error(error) -> Error(problem.storage_problem(error))
       }
-    }
-  })
+  }
 }
 
 fn read_verified(
   storage: Storage,
   doc: legacy.Document,
-) -> Result(BitArray, String) {
+) -> Result(BitArray, Problem) {
+  let changed = problem.Conflict("migration_source_changed")
+  use _ <- result.try(case storage.stat(doc.path) {
+    Ok(port.Stat(size:, is_dir: False, ..)) if size == doc.size -> Ok(Nil)
+    Ok(_) | Error(port.NotFound) -> Error(changed)
+    Error(reason) -> Error(problem.storage_problem(reason))
+  })
   use bytes <- result.try(
-    storage.read_all(doc.path) |> result.map_error(tree.error(doc.path, _)),
+    storage.read_range(doc.path, 0, doc.size)
+    |> result.map_error(fn(reason) {
+      case reason {
+        port.NotFound -> changed
+        _ -> problem.storage_problem(reason)
+      }
+    }),
   )
   case service.rev_of(bytes) == doc.sha256 {
     True -> Ok(bytes)
-    False -> Error("source changed: " <> doc.path)
+    False -> Error(changed)
   }
-}
-
-fn import_item(
-  candidate: Prepared,
-  item: model.MigrationItem,
-) -> Result(Prepared, String) {
-  engine.import_item(candidate, item) |> result.map_error(string.inspect)
 }
 
 pub fn compare_legacy(
@@ -238,7 +283,9 @@ pub fn compare_legacy(
     state.at_sequence(view, 1) |> result.map_error(string.inspect),
   )
   use plan <- result.try(legacy.read_known(root, state.workspace(origin)))
-  use _ <- result.try(compare(view, plan, False))
+  use _ <- result.try(
+    compare(origin, plan, False) |> result.map_error(string.inspect),
+  )
   Ok(plan)
 }
 
@@ -250,26 +297,23 @@ fn compare(
   view: View,
   plan: Plan,
   require_dimensions: Bool,
-) -> Result(Nil, String) {
-  let comparison = {
-    use _ <- result.try(check(
-      state.workspace(view) == plan.workspace,
-      "workspace permissions",
-    ))
-    use missing <- result.try(reachability.verify_records(
-      view,
-      inventory(plan, require_dimensions),
-      compare_row,
-    ))
-    case dict.keys(missing) {
-      [] -> Ok(Nil)
-      [first, ..] -> {
-        let assert Ok(expected) = dict.get(missing, first)
-        check(False, expected.at)
-      }
+) -> Result(Nil, Problem) {
+  use _ <- result.try(check(
+    state.workspace(view) == plan.workspace,
+    "workspace permissions",
+  ))
+  use missing <- result.try(reachability.verify_records(
+    view,
+    inventory(plan, require_dimensions),
+    compare_row,
+  ))
+  case dict.keys(missing) {
+    [] -> Ok(Nil)
+    [first, ..] -> {
+      let assert Ok(expected) = dict.get(missing, first)
+      check(False, expected.at)
     }
   }
-  comparison |> result.map_error(string.inspect)
 }
 
 fn inventory(plan: Plan, require_dimensions: Bool) -> Dict(String, Check) {

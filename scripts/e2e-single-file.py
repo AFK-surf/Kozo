@@ -1,27 +1,25 @@
 """End-to-end run of the single-file executable, copied alone into an empty directory.
 
-    python3 -I scripts/e2e-single-file.py server/build/native/kozo [local|ssh|s3|sync-replay ...]
+    python3 -I scripts/e2e-single-file.py server/build/native/kozo [local|s3|sync-migration|sync-upgrade-s3|sync-replay ...]
 
-For each storage (default: all three) it starts `kozo serve` from that directory with an
+For each storage (default: local and S3) it starts `kozo serve` from that directory with an
 empty environment and walks what a person and an agent do: the embedded web app and
 fonts, GitHub sign-in (against a stand-in GitHub on loopback), a workspace, doc.write and
 doc.edit, a streamed media upload read back with Range, a public share page and its
 Markdown, a write arriving on the event stream, a personal access token and MCP doc.list /
 doc.get.
 
-`ssh` runs an OpenSSH sshd as this user on a loopback port (sshd and ssh-keygen must be
-installed) and points KOZO_STORAGE at it, pinned with `kozo ssh-fingerprint`.
 `s3` runs a loopback S3 here (path-style, region `auto` as Cloudflare R2) that checks
 every request's SigV4 signature itself, points KOZO_STORAGE=s3://kozo-test/prefix at it
 with the standard AWS_* credentials and 5 MiB parts, and uploads an image larger than a
 part so that it travels as a multipart upload. Its endpoint is a name, s3.kozo.test, that
 only a loopback UDP DNS server here answers (ERL_INETRC names it as the one nameserver):
 the run fails unless kozo asked it over UDP, as it asks a real resolver for R2's name.
-The ordinary-file walk uses only the standard library. `sync-replay` also runs
+The storage walk uses only the standard library. `sync-replay` also runs
 Chrome with the actual Web app and requires Node and playwright-core.
 `sync-reauth` covers the same frozen batch after the browser has lost its cookies.
 `sync-s3-head` and `sync-s3-append` run the same flow with a conditional S3
-endpoint. `sync-concurrent`, `sync-migrate` and `sync-scale` select concurrency,
+endpoint. `sync-concurrent`, `sync-migration` and `sync-scale` select concurrency,
 migration/restore and the 10,000-note corpus, respectively.
 """
 
@@ -104,19 +102,39 @@ class GitHub(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         length = int(self.headers.get("content-length", "0"))
-        body = self.rfile.read(length).decode()
-        if self.path == "/login/oauth/access_token" and "code=good" in body:
-            self.reply(200, {"access_token": "gho_e2e", "token_type": "bearer"})
+        fields = urllib.parse.parse_qs(self.rfile.read(length).decode())
+        code = fields.get("code", [""])[0]
+        if self.path == "/login/oauth/access_token" and code in {"good", "guest"}:
+            self.reply(200, {"access_token": f"gho_e2e_{code}", "token_type": "bearer"})
         else:
             self.reply(200, {"error": "bad_verification_code"})
 
     def do_GET(self):
-        if self.headers.get("authorization") != "Bearer gho_e2e":
+        incoming = urllib.parse.urlsplit(self.path)
+        if incoming.path == "/login/oauth/authorize":
+            query = urllib.parse.parse_qs(incoming.query)
+            callback = urllib.parse.urlsplit(query.get("redirect_uri", [""])[0])
+            state = query.get("state", [""])[0]
+            if (callback.scheme != "http" or callback.hostname != "127.0.0.1"
+                    or callback.path != "/auth/github/callback" or callback.query or not state):
+                return self.reply(400, {"message": "Invalid fixture authorization request"})
+            redirect = callback._replace(query=urllib.parse.urlencode({"code": "good", "state": state}))
+            self.send_response(303)
+            self.send_header("location", redirect.geturl())
+            self.end_headers()
+            return
+        account = {
+            "Bearer gho_e2e_good": (4242, "lin", "Lin"),
+            "Bearer gho_e2e_guest": (4243, "mei", "Mei"),
+        }.get(self.headers.get("authorization"))
+        if account is None:
             return self.reply(401, {"message": "Bad credentials"})
+        user_id, login, name = account
+        email = f"{login}@example.com"
         if self.path == "/api/user":
-            return self.reply(200, {"id": 4242, "login": "lin", "name": "Lin", "email": "lin@example.com"})
+            return self.reply(200, {"id": user_id, "login": login, "name": name, "email": email})
         if self.path == "/api/user/emails":
-            return self.reply(200, [{"email": "lin@example.com", "primary": True, "verified": True}])
+            return self.reply(200, [{"email": email, "primary": True, "verified": True}])
         self.reply(404, {})
 
 
@@ -501,14 +519,14 @@ def web_app(c, label):
        f"{font} {len(woff)} B immutable + 304, app pages fall back to index")
 
 
-def github_sign_in(c, label):
+def github_sign_in(c, label, code="good"):
     # GitHub sign-in: the redirect carries a state, the callback trades the code.
     status, h, _ = c.request("GET", "/auth/github?return_to=/")
     location = h.get("location", "")
     state = urllib.parse.parse_qs(urllib.parse.urlparse(location).query).get("state", [""])[0]
     if status != 303 or not state:
         fail(f"{label} /auth/github: {status} {location}")
-    status, h, body = c.request("GET", "/auth/github/callback?" + urllib.parse.urlencode({"code": "good", "state": state}))
+    status, h, body = c.request("GET", "/auth/github/callback?" + urllib.parse.urlencode({"code": code, "state": state}))
     if status != 303 or "kozo_access" not in c.cookies:
         fail(f"{label} sign-in callback: {status} {body[:300]!r}")
     return c.json("GET", "/api/v1/auth/me")
@@ -522,35 +540,46 @@ def walk(port, label, image_side=700):
         fail(f"{label} auth.providers: {providers}")
     me = github_sign_in(c, label)
     ok(f"{label} signed in with GitHub as {me['user']['name']}")
-    ws = c.json("POST", "/api/v1/workspaces", {"name": "E2E"})["workspace"]["id"]
+    ws = sync_workspace(c, "E2E")
     base = f"/api/v1/workspaces/{ws}"
     path = "notes/paper-and-ink.md"
-    doc = c.json("PUT", f"{base}/doc", {"path": path, "content": "# Paper and ink\n\nFirst draft.\n"})["doc"]
-    doc = c.json("POST", f"{base}/doc/edit", {"path": path, "base_rev": doc["rev"],
-                                              "edits": [{"old_text": "First draft.", "new_text": "纸与墨，第二稿。"}]})["doc"]
-    # Raw media: a streamed upload, read back whole and by Range.
+    _, cursor, members = sync_entry(c, base, None)
+    c.json("POST", f"{base}/folders", {"path": "notes",
+           "sync": sync_guard(cursor, object_id=uuid.uuid4().hex, parent_id=None, members_rev=members)})
+    folder, cursor, members = sync_entry(c, base, "notes")
+    c.json("PUT", f"{base}/doc", {"path": path, "content": "# Paper and ink\n\nFirst draft.\n",
+           "sync": sync_guard(cursor, object_id=uuid.uuid4().hex, parent_id=folder["object_id"],
+                              members_rev=members)})
+    doc, cursor, members = sync_entry(c, base, path)
+    c.json("POST", f"{base}/doc/edit", {
+        "path": path, "edits": [{"old_text": "First draft.", "new_text": "纸与墨，第二稿。"}],
+        "sync": sync_guard(cursor, **content_guard(doc, members)),
+    })
     image = png(image_side, image_side)
-    status, _, body = c.request("PUT", f"{base}/assets", body=image, headers={"content-type": "image/png"})
-    if status != 201:
-        fail(f"{label} asset upload: {status} {body[:300]!r}")
-    asset = json.loads(body)
-    status, h, part = c.request("GET", f"{base}/assets/{asset['hash']}", headers={"range": "bytes=1000-1999"})
+    image_hash, image_path = stage_asset(c, base, image)
+    status, h, part = c.request("GET", f"{base}/assets/{image_hash}", headers={"range": "bytes=1000-1999"})
     if status != 206 or part != image[1000:2000] or not h.get("content-range", "").startswith("bytes 1000-1999/"):
         fail(f"{label} asset Range: {status} {h.get('content-range')}")
-    doc = c.json("PUT", f"{base}/doc", {"path": path, "base_rev": doc["rev"],
-                                        "content": f"# Paper and ink\n\n纸与墨，第二稿。\n\n{asset['markdown']}\n"})["doc"]
-    ok(f"{label} workspace {ws}: doc.write, doc.edit, {len(image)} B PNG streamed up, Range 206 read back")
-    share = c.json("POST", f"{base}/shares", {"path": path})["share"]
+    doc, cursor, members = sync_entry(c, base, path)
+    content = f"# Paper and ink\n\n纸与墨，第二稿。\n\n![]({image_path})\n"
+    c.json("PUT", f"{base}/doc", {"path": path, "content": content,
+           "sync": sync_guard(cursor, **content_guard(doc, members))})
+    doc, cursor, members = sync_entry(c, base, path)
+    if read_sync_body(c, doc) != content.encode():
+        fail(f"{label} committed document does not match its written bytes")
+    ok(f"{label} workspace {ws}: doc.write, doc.edit, {len(image)} B PNG staged and published, Range 206 read back")
+    share = c.json("POST", f"{base}/shares", {"path": path,
+                   "sync": sync_guard(cursor, nonce=uuid.uuid4().hex, **content_guard(doc, members))})["share"]
     status, h, page = c.request("GET", f"/s/{share['token']}")
     if status != 200 or b'<link rel="stylesheet" href="/fonts/kozo-fonts.css">' not in page or "纸与墨".encode() not in page:
         fail(f"{label} share page: {status} {page[:400]!r}")
     if re.search(rb'<link[^>]+href="https?:', page) or re.search(rb'<script[^>]+src=', page):
         fail(f"{label} share page loads something from elsewhere")
     status, h, md = c.request("GET", f"/s/{share['token']}.md")
-    if status != 200 or md.decode() != doc["content"]:
+    if status != 200 or md != content.encode():
         fail(f"{label} share markdown: {status} {md[:200]!r}")
     ok(f"{label} public share /s/{share['token'][:6]}…: page with /fonts/kozo-fonts.css, .md is the file")
-    # Events: the stream opens with a keepalive, then a write arrives on it as doc.changed.
+    # Events wake clients, which read the published document through the same snapshot.
     events = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     events.request("GET", f"{base}/events", headers={
         "accept": "text/event-stream", "cookie": "; ".join(f"{k}={v}" for k, v in c.cookies.items())})
@@ -576,23 +605,26 @@ def walk(port, label, image_side=700):
             text += chunk.decode()
 
     read_until(lambda text: ": keepalive" in text)
-    c.json("PUT", f"{base}/doc", {"path": "notes/live.md", "content": "live\n"})
-    read_until(lambda text: ("doc.changed", "notes/live.md") in
-               [(name, data.get("path")) for name, data in frames(text) if isinstance(data, dict)])
+    _, cursor, members = sync_entry(c, base, None)
+    c.json("PUT", f"{base}/doc", {"path": "notes/live.md", "content": "live\n",
+           "sync": sync_guard(cursor, object_id=uuid.uuid4().hex, parent_id=folder["object_id"],
+                              members_rev=members)})
+    read_until(lambda text: any(name == "workspace.changed" for name, _ in frames(text)))
     events.close()
-    ok(f"{label} events: keepalive, then doc.changed for a write")
-    secret = c.json("POST", "/api/v1/tokens", {"name": "agent", "scopes": ["read"]})["secret"]
+    if read_sync_body(c, sync_entry(c, base, "notes/live.md")[0]) != b"live\n":
+        fail(f"{label} event did not lead to the durable edit")
+    ok(f"{label} events: keepalive, then workspace.changed and durable catch-up")
+    secret = issue_token(c, "agent", ["read"])
 
-    # One folder (one directory listing): without KOZO_REDIS_URL the whole tree is the
-    # index's alone and the storage is never walked for a request.
     folder = path.rsplit("/", 1)[0] if "/" in path else ""
     listed = c.tool("doc_list", {"workspace_id": ws, "folder": folder, "recursive": False}, secret)
     if path not in json.dumps(listed):
         fail(f"{label} MCP doc_list: {listed}")
     got = c.tool("doc_get", {"workspace_id": ws, "path": path}, secret)
-    if got["doc"]["content"] != doc["content"]:
+    if got["doc"]["content"].encode() != content.encode():
         fail(f"{label} MCP doc_get: {got}")
     ok(f"{label} PAT + MCP doc_list / doc_get")
+    return c, base, {path: content.encode(), "notes/live.md": b"live\n", image_path: image}
 
 
 def password_walk(port, label, storage_dir):
@@ -675,8 +707,8 @@ def serve(work, env, label, image_side=700, walker=None):
 
 
 @contextmanager
-def loopback(handler):
-    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+def loopback(handler, port=0):
+    with http.server.ThreadingHTTPServer(("127.0.0.1", port), handler) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -687,7 +719,7 @@ def loopback(handler):
 
 
 @contextmanager
-def sync_proxy(upstream):
+def sync_proxy(upstream, port=0):
     """Disable SSE and drop one committed write after reading its real reply."""
     class Proxy(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -801,7 +833,7 @@ def sync_proxy(upstream):
 
         do_GET = do_HEAD = do_POST = do_PUT = do_PATCH = do_DELETE = relay
 
-    with loopback(Proxy) as proxy:
+    with loopback(Proxy, port) as proxy:
         proxy.events_done = threading.Event()
         proxy.armed = proxy.frozen = False
         proxy.pushes_in_flight = 0
@@ -869,20 +901,58 @@ def sync_workspace(client, name):
     return workspace["id"]
 
 
-def workspace_modes(client):
+def check_only_sync_creation(client):
     path = "/api/v1/workspaces"
-    plain = client.json("POST", path, {"name": "ordinary-control"})["workspace"]
-    if plain["sync_mode"] != "files":
-        fail("an unspecified workspace creation did not choose ordinary files")
-    error = client.json("POST", f"{path}/{plain['id']}/sync/snapshot", {}, want=409)
-    if error.get("code") != "sync_not_enabled":
-        fail(f"ordinary space sync error: {error}")
     before = client.json("GET", path)
-    status, _, data = client.request("POST", path, {
-        "name": "must-not-appear", "sync_mode": "sync_v1", "creation_id": uuid.uuid4().hex,
+    status, _, data = client.request("POST", path, {"name": "must-not-appear"})
+    if status < 400 or before != client.json("GET", path):
+        fail(f"the retired creation endpoint changed the workspace list: {status} {data[:250]!r}")
+
+
+def issue_token(client, name, scopes):
+    request = {"name": name, "scopes": scopes, "operation_id": uuid.uuid4().hex}
+    issued = client.json("POST", "/api/v1/sync/tokens", request)
+    if client.request("POST", "/api/v1/sync/tokens", request)[0] != 409:
+        fail("repeating a completed issuance did not return a conflict")
+    status = client.json("GET", f"/api/v1/tokens/status?operation_id={request['operation_id']}")
+    if status["token"] != issued["token"] or "secret" in status:
+        fail("token issuance did not preserve the original receipt without repeating its secret")
+    return issued["secret"]
+
+
+def sync_guard(cursor, **preconditions):
+    return dict(preconditions, idempotency_key=uuid.uuid4().hex, cursor=cursor)
+
+
+def content_guard(doc, members_rev):
+    return {"object_id": doc["object_id"], "generation": doc["generation"], "content_rev": doc["content_rev"],
+            "share_rev": doc["share_rev"], "members_rev": members_rev}
+
+
+def stage_asset(client, base, image):
+    digest, upload = hashlib.sha256(image).hexdigest(), uuid.uuid4().hex
+    _, cursor, members = sync_entry(client, base, None)
+    media = f"{base}/stages"
+    stage = client.json("POST", media, {"upload_id": upload, "kind": "asset", "sha256": digest,
+                                       "size": len(image), "members_rev": members})
+    part_bytes = stage["part_bytes"]
+    for offset in range(0, len(image), part_bytes):
+        part = image[offset:offset + part_bytes]
+        status, _, body = client.request("PUT", f"{media}/{upload}/parts/{offset}", body=part,
+                                          headers={"content-type": "application/octet-stream"})
+        if status != 200 or json.loads(body)["next_offset"] != offset + len(part):
+            fail(f"asset stage did not persist part at byte {offset}: HTTP {status} {body[:250]!r}")
+    sealed = client.json("POST", f"{media}/{upload}/seal", {})
+    if not sealed["sealed"] or sealed["ext"] != "png":
+        fail(f"the PNG did not seal with its original type: {sealed}")
+    operations = [["publish-fixture-asset", [], ["asset.publish", upload, digest, "png", None, [members, 0]]]]
+    published = client.json("POST", f"{base}/sync/push", {
+        "replica_id": uuid.uuid4().hex, "batch_id": 1, "digest": batch_digest(operations), "cursor": cursor,
+        "consumed": 0, "operations": operations,
     })
-    if not 400 <= status < 500 or before != client.json("GET", path):
-        fail(f"ordinary creation path accepted explicit sync or changed workspace listing: {status} {data[:250]!r}")
+    if published.get("status") != "committed":
+        fail(f"the sealed asset did not publish: {published}")
+    return digest, f"assets/{digest[:2]}/{digest}.png"
 
 
 def sync_pages(client, base, limit):
@@ -955,6 +1025,111 @@ def batch_digest(operations):
     return hashlib.sha256(json.dumps(operations, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
+def legacy_fixture(destination, work, env):
+    """Capture a real released server's storage and browser profile for the upgrade."""
+    destination = Path(destination).resolve()
+    destination.mkdir()
+    origin_port = free_port()
+    origin = f"http://127.0.0.1:{origin_port}"
+    password = "only for the isolated upgrade test"
+    config = dict(env, KOZO_STORAGE=f"local://{destination / 'storage'}",
+                  KOZO_PASSWORD=password, KOZO_PUBLIC_URL=origin)
+    old_text = "Original upgrade fixture."
+    draft_text = "未上行旧稿 stays with its author."
+    path = "shared.md"
+    deleted_content = "Still restorable.\r\n"
+    image = png(128, 96)
+    with serving(work, config, "upgrade-old", origin_port) as port:
+        owner = Client(port)
+        owner_id = owner.json("POST", "/auth/password", {"password": password})["user"]["id"]
+        personal, = owner.json("GET", "/api/v1/workspaces")["workspaces"]
+        if personal["sync_mode"] != "files":
+            fail(f"wrong fixture baseline: the first sign-in creates {personal['sync_mode']}")
+        personal_base = f"/api/v1/workspaces/{personal['id']}"
+        personal_content = "Private original.\r\n"
+        owner.json("PUT", f"{personal_base}/doc", {"path": "private.md", "content": personal_content})
+        workspace = owner.json("POST", "/api/v1/workspaces", {"name": "Upgrade fixture"})["workspace"]
+        if workspace["sync_mode"] != "files":
+            fail("wrong fixture baseline: the new workspace is not in the old file format")
+        ws = workspace["id"]
+        base = f"/api/v1/workspaces/{ws}"
+        member = Client(port)
+        member_id = github_sign_in(member, "fixture member")["user"]["id"]
+        invite = owner.json("POST", f"{base}/invites", {"role": "member"})["secret"]
+        joined = member.json("POST", "/api/v1/invites/accept", {"secret": invite})["workspace"]
+        if joined["id"] != ws or joined["role"] != "member":
+            fail(f"the fixture member did not join the workspace: {joined}")
+        member.json("GET", personal_base, want=404)
+        pending = owner.json("POST", f"{base}/invites", {"role": "admin"})
+        owner.json("POST", f"{base}/folders", {"path": "empty"})
+        status, _, raw_asset = owner.request("PUT", f"{base}/assets", body=image,
+                                             headers={"content-type": "image/png"})
+        if status != 201:
+            fail(f"fixture asset: HTTP {status} {raw_asset[:250]!r}")
+        asset = json.loads(raw_asset)
+        original = old_text + "\r\n\r\n<!-- Preserve this CRLF block. -->\r\n\r\n" + asset["markdown"] + "\r\n"
+        owner.json("PUT", f"{base}/doc", {"path": path, "content": original})
+        owner.json("PUT", f"{base}/doc", {"path": "deleted.md", "content": deleted_content})
+        owner.json("DELETE", f"{base}/doc?path=deleted.md")
+        share = owner.json("POST", f"{base}/shares", {"path": path})["share"]["token"]
+        check_public(Client(port), share, original.encode())
+        status, _, fetched = member.request("GET", f"{base}/assets/{asset['hash']}")
+        if status != 200 or fetched != image:
+            fail(f"fixture member cannot read the original attachment: HTTP {status}")
+
+        synced = sync_workspace(owner, "Already synchronized")
+        synced_base = f"/api/v1/workspaces/{synced}"
+        _, cursor, members_rev = sync_entry(owner, synced_base, None)
+        synced_content = "Already synchronized.\r\n"
+        owner.json("PUT", f"{synced_base}/doc", {
+            "path": "already.md", "content": synced_content,
+            "sync": {"idempotency_key": uuid.uuid4().hex, "cursor": cursor,
+                     "object_id": uuid.uuid4().hex, "parent_id": None, "members_rev": members_rev},
+        })
+        synced_entry, synced_cursor, _ = sync_entry(owner, synced_base, "already.md")
+        if read_sync_body(owner, synced_entry) != synced_content.encode():
+            fail("fixture existing synchronized document bytes differ")
+
+        doc_url = f"{origin}/w/{ws}/{path}"
+        def record_draft(profile, edit, github=False):
+            with browser(str(destination / profile), str(destination / (profile + ".log"))) as phone:
+                phone("launch", origin=origin)
+                if github:
+                    if phone("signInGitHub")["user"] != member_id:
+                        fail("the old browser did not sign in as the invited GitHub member")
+                else:
+                    phone("signIn", password=password)
+                phone("open", url=doc_url)
+                phone("waitLine", text=old_text)
+                phone("offline", enabled=True)
+                phone("replaceLine", oldText=old_text, newText=edit)
+                draft = phone("legacyDraft", workspace=ws, path=path, text=edit)["draft"]
+                phone("close")
+            if draft["base_body"] != original or draft["local_body"] != original.replace(old_text, edit):
+                fail(f"the old browser {profile} did not durably keep the exact draft and base bytes")
+            return draft["local_body"]
+
+        draft = record_draft("profile", draft_text)
+        member_draft = record_draft("member-profile", "撤权前旧设备的私稿。", github=True)
+        check_public(Client(port), share, original.encode())
+
+    (destination / "original.png").write_bytes(image)
+    fixture = {
+        "origin": origin, "port": origin_port, "password": password,
+        "owner": owner_id, "member": member_id, "personal": personal["id"], "workspace": ws,
+        "path": path, "original": original, "personal_content": personal_content,
+        "deleted_content": deleted_content, "asset": asset["hash"], "share": share, "invite": pending["invite"]["id"],
+        "invite_secret": pending["secret"],
+        "synced": synced, "synced_entry": synced_entry["object_id"], "synced_cursor": synced_cursor,
+        "synced_content": synced_content, "draft": draft, "member_draft": member_draft,
+    }
+    (destination / "fixture.json").write_text(json.dumps(fixture, ensure_ascii=False, indent=2) + "\n")
+    ok(f"released fixture: memberships, personal and shared libraries, public Markdown, {len(image)} B original, "
+       f"trash, pending invitation, previous sync head, {len(draft.encode())} B unpublished Web draft "
+       f"and {len(member_draft.encode())} B member draft")
+    return fixture
+
+
 def replay_sync(top, work, env, local=False, reauth=False):
     password = "only for the isolated sync test"
     env = dict(env, KOZO_PASSWORD=password)
@@ -983,10 +1158,10 @@ def replay_sync(top, work, env, local=False, reauth=False):
             agent = Client(second)
             agent.json("POST", "/auth/password", {"password": password})
             if local:
-                workspace_modes(agent)
+                check_only_sync_creation(agent)
             ws = sync_workspace(agent, "Travel plans")
             base = f"/api/v1/workspaces/{ws}"
-            pat = agent.json("POST", "/api/v1/tokens", {"name": "fixture-agent", "scopes": ["read", "write", "share"]})["secret"]
+            pat = issue_token(agent, "fixture-agent", ["read", "write", "share"])
 
             def mcp(tool, args, cursor, **preconditions):
                 sync = dict(preconditions, idempotency_key=uuid.uuid4().hex, cursor=cursor)
@@ -1209,17 +1384,13 @@ def sync_s3(top, work, env, mode):
                        KOZO_S3_REGION="auto", KOZO_S3_PATH_STYLE="true",
                        KOZO_S3_ENDPOINT=f"http://127.0.0.1:{bucket.server_address[1]}",
                        AWS_ACCESS_KEY_ID=S3.ACCESS_KEY, AWS_SECRET_ACCESS_KEY=S3.SECRET_KEY)
-        plain = dict(options, KOZO_STORAGE=f"s3://kozo-test/plain-{mode}", KOZO_PASSWORD="isolated setup")
-        with serving(work, plain, f"s3-no-declaration-{mode}") as port:
+        verified = dict(options, KOZO_STORAGE=f"s3://kozo-test/verified-{mode}", KOZO_PASSWORD="isolated setup")
+        with serving(work, verified, f"s3-auto-verified-{mode}") as port:
             c = Client(port)
-            c.json("POST", "/auth/password", {"password": plain["KOZO_PASSWORD"]})
-            workspace_modes(c)
-            before = c.json("GET", "/api/v1/workspaces")
-            status, _, data = c.request("POST", "/api/v1/sync/workspaces", {
-                "name": "undeclared", "creation_id": uuid.uuid4().hex,
-            })
-            if status < 400 or before != c.json("GET", "/api/v1/workspaces"):
-                fail(f"s3 {mode}: undeclared endpoint enabled a space: {status} {data[:250]!r}")
+            c.json("POST", "/auth/password", {"password": verified["KOZO_PASSWORD"]})
+            check_only_sync_creation(c)
+            auto_ws = sync_workspace(c, "Automatically verified")
+            sync_entry(c, f"/api/v1/workspaces/{auto_ws}", None)
         replay_sync(top, work, dict(options, KOZO_S3_PUBLICATION=mode))
         if Bucket.stats["bad"] or Bucket.conditions["create"] == 0 or Bucket.conditions["mismatch"] == 0:
             fail(f"s3 {mode}: conditions were not verified: {Bucket.conditions}, {Bucket.stats}")
@@ -1230,25 +1401,21 @@ def sync_s3(top, work, env, mode):
         Bucket.conditional = False
         broken = dict(options, KOZO_STORAGE=f"s3://kozo-test/broken-{mode}",
                       KOZO_S3_PUBLICATION=mode, KOZO_PASSWORD="isolated setup")
-        with serving(work, broken, f"s3-missing-condition-{mode}") as port:
-            c = Client(port)
-            c.json("POST", "/auth/password", {"password": "isolated setup"})
-            before = c.json("GET", "/api/v1/workspaces")
-            status, _, data = c.request("POST", "/api/v1/sync/workspaces", {
-                "name": "unsafe", "creation_id": uuid.uuid4().hex,
-            })
-            if status < 400 or before != c.json("GET", "/api/v1/workspaces"):
-                fail(f"s3 {mode}: deployment ignoring conditions could enable a space: {status} {data[:250]!r}")
-        ok(f"s3 {mode}: opt-in could not enable a space when the endpoint ignored conditions")
+        result = subprocess.run(["./kozo", "serve"], cwd=work, env=dict(broken, KOZO_PORT=str(free_port())),
+                                capture_output=True, text=True, timeout=25)
+        if result.returncode == 0 or "condition" not in (result.stdout + result.stderr).lower():
+            fail(f"s3 {mode}: ignored conditions did not fail startup: {result.stdout} {result.stderr}")
+        if any(key.startswith(f"broken-{mode}/.kozo/workspaces/") for key in Bucket.objects):
+            fail(f"s3 {mode}: an endpoint ignoring conditions wrote a workspace")
+        ok(f"s3 {mode}: startup auto-probe rejected an endpoint ignoring conditions")
 
 
-def offline_cli(work, env, *args, success=True):
+def offline_cli(work, env, *args):
     completed = subprocess.run(["./kozo", "sync", *args], cwd=work, env=env,
                                capture_output=True, text=True, timeout=120)
-    if (completed.returncode == 0) != success:
+    if completed.returncode != 0:
         fail(f"kozo sync {args[0]}: {completed.returncode}, {completed.stdout[-1000:]} {completed.stderr[-1000:]}")
-    if completed.returncode == 0:
-        return json.loads(completed.stdout)
+    return json.loads(completed.stdout)
 
 
 def load_corpus(top):
@@ -1262,116 +1429,433 @@ def load_corpus(top):
         return manifest, {name: fixture.read(name) for name in fixture.namelist()}
 
 
-def migration_sync(top, work, env, scale=False):
-    root = Path(top, "migration-scale" if scale else "migration")
-    archive = Path(top, "backup-scale" if scale else "backup")
-    restored = Path(top, "restored-scale" if scale else "restored")
-    password = "isolated migration"
-    env = dict(env, KOZO_PASSWORD=password, KOZO_STORAGE=f"local://{root}")
-    shared_path = "note-00000.md" if scale else "shared.md"
-    if scale:
-        manifest, entries = load_corpus(top)
-    else:
-        entries = {shared_path: b"Original document.\r\n\r\n<!-- preserve verbatim -->\r\n"}
-    original = entries[shared_path]
-    with serving(work, env, "migration-files") as port:
-        client = Client(port)
-        client.json("POST", "/auth/password", {"password": password})
-        ws = client.json("POST", "/api/v1/workspaces", {"name": "Migration fixture"})["workspace"]["id"]
-        base = f"/api/v1/workspaces/{ws}"
-        if not scale:
-            client.json("PUT", f"{base}/doc", {"path": shared_path, "content": original.decode()})
-            client.json("PUT", f"{base}/doc", {"path": "deleted.md", "content": "Still restorable.\r\n"})
-            client.json("DELETE", f"{base}/doc?path=deleted.md")
-            token = client.json("POST", f"{base}/shares", {"path": shared_path})["share"]["token"]
-            check_public(Client(port), token, original)
-    files = root / "workspaces" / ws
-    if scale:
-        # The safe source is an empty ordinary-file fixture workspace. Populate
-        # it as an external editor would, before re-enabling its server.
-        for path, content in entries.items():
-            destination = files / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with destination.open("xb") as f:
-                f.write(content)
-        with serving(work, env, "scale-baseline-share") as port:
-            client.port = port
-            token = client.json("POST", f"{base}/shares", {"path": shared_path})["share"]["token"]
-            check_public(Client(port), token, original)
-        probes = (shared_path, "note-09999.md")
-    else:
-        # An approved plan is only valid for its exact source bytes.
-        reserved = files / "checked-source.md"
-        plan = offline_cli(work, env, "plan", ws)
-        reserved.write_bytes(b"Added after preparing the plan.\n")
-        offline_cli(work, env, "migrate", ws, plan["plan_digest"], "--offline", success=False)
-        entries[reserved.name] = reserved.read_bytes()
-        probes = (shared_path, reserved.name)
-    doc_paths = {path for path in entries if path.endswith(".md")}
-    plan = offline_cli(work, env, "plan", ws)
-    start = time.monotonic()
-    initial = offline_cli(work, env, "migrate", ws, plan["plan_digest"], "--offline")
-    migrate_ms = (time.monotonic() - start) * 1000
-    replay = offline_cli(work, env, "migrate", ws, plan["plan_digest"], "--offline")
-    if replay != initial:
-        fail("replaying the same migration produced a different published root")
+def legacy_corpus(destination, work, env):
+    destination = Path(destination).resolve()
+    destination.mkdir()
+    root = destination / "storage"
+    config = {"HOME": env["HOME"], "PATH": env["PATH"], "KOZO_STORAGE": f"local://{root}"}
+    manifest, entries = load_corpus(destination)
+    first, last = "note-00000.md", "note-09999.md"
+    name = "Migration fixture"
+    with serving(work, config, "scale-legacy-create") as port:
+        owner = Client(port)
+        password = (root / ".kozo" / "password").read_text().strip()
+        owner.json("POST", "/auth/password", {"password": password})
+        library = owner.json("POST", "/api/v1/workspaces", {"name": name})["workspace"]
+        if library["sync_mode"] != "files":
+            fail("scale corpus must start in the released file format")
+    workspace = library["id"]
+    storage = root / "workspaces" / workspace
+    for path, content in entries.items():
+        file = storage / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        with file.open("xb") as out:
+            out.write(content)
+    with serving(work, config, "scale-legacy-read") as port:
+        owner.port = port
+        base = f"/api/v1/workspaces/{workspace}"
+        for path in (first, last):
+            read = owner.json("GET", f"{base}/doc?path={path}")["doc"]
+            if read["content"].encode() != entries[path]:
+                fail(f"released corpus could not read original {path}")
+        token = owner.json("POST", f"{base}/shares", {"path": first})["share"]["token"]
+        check_public(Client(port), token, entries[first])
+        images = {path: hashlib.sha256(content).hexdigest() for path, content in entries.items()
+                  if path.startswith("assets/")}
+        for path, digest in images.items():
+            status, _, body = owner.request("GET", f"{base}/assets/{digest}")
+            if status != 200 or body != entries[path]:
+                fail(f"released corpus could not stream its original {path}: HTTP {status}")
+    fixture = {"workspace": workspace, "name": name, "first": first, "last": last,
+               "assets": images, "share": token}
+    (destination / "fixture.json").write_text(json.dumps(fixture, indent=2) + "\n")
+    ok(f"released corpus: {len(entries) - len(images)} notes and {len(images)} original assets")
+    return fixture, manifest, entries
 
-    with serving(work, env, "migration-published") as port:
-        client.port = port
-        workspace = client.json("GET", base)["workspace"]
-        if workspace["sync_mode"] != "sync_v1":
-            fail("migration did not atomically activate synchronized mode")
-        cursor, listing = all_sync_entries(client, base)
-        docs = {obj["path"]: obj for obj in listing.values()
-                if obj["kind"] == "doc" and obj["deleted_at"] is None}
-        if set(docs) != doc_paths:
-            fail(f"migrated snapshot lists {len(docs)} live docs vs {len(doc_paths)} source docs")
-        for name in doc_paths:
-            content = entries[name]
-            metadata = docs[name]["body"]
-            if metadata["sha256"] != hashlib.sha256(content).hexdigest() or metadata["size"] != len(content):
-                fail(f"migration changed bytes represented by {name}")
-        for name in probes:
-            if read_sync_body(client, docs[name]) != entries[name]:
-                fail(f"migrated original bytes changed for {name}")
-        if scale:
-            for path, content in entries.items():
-                if not path.startswith("assets/"):
-                    continue
-                asset = listing[f"asset:{Path(path).name}"]
-                status, _, data = client.request("GET", asset["url"])
-                if status != 200 or data != content:
-                    fail(f"migrated media differs for {path}: HTTP {status}")
-        else:
-            deleted = [obj for obj in listing.values() if obj["kind"] == "doc" and obj["deleted_at"] is not None]
-            if len(deleted) != 1 or read_sync_body(client, deleted[0]) != b"Still restorable.\r\n":
-                fail("migration did not preserve the trash document bytes")
-        for path, content in entries.items():
-            if (files / path).read_bytes() != content:
-                fail(f"migration modified its source file {path}")
-        check_public(Client(port), token, original)
-        wrong_cursor = {"epoch": cursor["epoch"], "after": cursor["seq"], "commit_id": "f" * 64}
-        fork = client.json("POST", f"{base}/sync/pull", wrong_cursor)
-        if fork.get("status") != "forked" or fork.get("commits"):
-            fail(f"an invalid cursor could read through divergent history: {fork}")
-        client.json("PUT", f"{base}/doc", {"path": shared_path, "content": "legacy mutation"}, want=428)
 
+def baseline_work(top):
+    executable = os.environ.get("KOZO_E2E_BASELINE")
+    if not executable:
+        fail("upgrade scenarios require KOZO_E2E_BASELINE pointing at released Kozo v2026.12.20")
+    work = Path(top, "released")
+    work.mkdir(exist_ok=True)
+    binary = work / "kozo"
+    if not binary.exists():
+        shutil.copy2(executable, binary)
+        version = subprocess.check_output([str(binary), "version"], text=True, timeout=10)
+        if version != "kozo v2026.12.20\n":
+            fail(f"upgrade baseline must be the v2026.12.20 release: {version!r}")
+    return work
+
+
+def s3_storage_upgrade(top, work, env, checkpoint):
+    label = "s3"
+    old = baseline_work(top)
+    config = dict(env, KOZO_PASSWORD="isolated remote upgrade")
+    image = png(128, 96)
+    with serving(old, config, f"{label}-released") as port:
+        owner = Client(port)
+        owner.json("POST", "/auth/password", {"password": config["KOZO_PASSWORD"]})
+        ws = owner.json("POST", "/api/v1/workspaces", {"name": "Remote upgrade fixture"})["workspace"]
+        if ws["sync_mode"] != "files":
+            fail(f"{label} did not create a released legacy workspace")
+        base = f"/api/v1/workspaces/{ws['id']}"
+        status, _, data = owner.request("PUT", f"{base}/assets", image, headers={"content-type": "image/png"})
+        if status != 201:
+            fail(f"{label} released image upload failed: HTTP {status} {data[:250]!r}")
+        asset = json.loads(data)
+        original = ("\ufeff# Remote fixture\r\n\r\n" + asset["markdown"] + "\r\n").encode()
+        owner.json("PUT", f"{base}/doc", {"path": "notes/source.md", "content": original.decode()})
+        share = owner.json("POST", f"{base}/shares", {"path": "notes/source.md"})["share"]["token"]
+        check_public(Client(port), share, original)
+    checkpoint.workspace = ws["id"]
+    config["KOZO_S3_PUBLICATION"] = "append"
+    try:
+        with serving(work, config, f"{label}-crashed-after-checkpoint", crash=True) as port:
+            owner.port = port
+            owner.json("POST", f"{base}/sync/snapshot", {}, want=503)
+            if not checkpoint.persisted.wait(35):
+                fail("no actual migration batch was durably staged before the S3 crash")
+    finally:
+        checkpoint.released.set()
+    ok("S3 migration persisted its first append checkpoint and lost the response before the replica was killed")
+    with serving(work, config, f"{label}-upgrade-a") as a, serving(work, config, f"{label}-upgrade-b") as b:
+        owner.port = a
+        second = Client(b)
+        second.cookies = owner.cookies.copy()
+        with ThreadPoolExecutor(max_workers=2) as parallel:
+            workspaces = [parallel.submit(await_upgrade, c, "POST", f"{base}/sync/snapshot", {})
+                          for c in (owner, second)]
+            heads = [json.loads(result.result())["snapshot"] for result in workspaces]
+        first, cursor, _ = sync_entry(owner, base, "notes/source.md")
+        if heads != [cursor, cursor] or sync_entry(second, base, "notes/source.md")[:2] != (first, cursor):
+            fail(f"{label} two replicas diverged during the same legacy conversion")
+        if read_sync_body(second, first) != original:
+            fail(f"{label} the original Markdown bytes changed")
+        public = Client(b)
+        check_public(public, share, original)
+        status, _, stored = public.request("GET", f"/s/{share}/assets/{asset['hash']}")
+        if status != 200 or stored != image:
+            fail(f"{label} the original public attachment changed: HTTP {status}")
+    with serving(work, config, f"{label}-upgrade-restarted") as port:
+        owner.port = port
+        reopened, latest, _ = sync_entry(owner, base, "notes/source.md")
+        if latest != cursor or reopened["object_id"] != first["object_id"]:
+            fail(f"{label} restarting the upgraded store republished its original identity or root")
+    ok(f"{label} upgraded the same backend in place on two replicas, retaining exact Markdown, media, share and root")
+
+
+def await_upgrade(client, method, path, body=None, deadline=45):
+    end = time.monotonic() + deadline
+    while True:
+        status, headers, data = client.request(method, path, body)
+        if status == 200:
+            return data
+        if status != 503 or headers.get("retry-after") != "1" or time.monotonic() >= end:
+            fail(f"{method} {path} did not complete an automatic upgrade: {status} {data[:400]!r}")
+        if "application/json" in headers.get("content-type", "") and json.loads(data).get("code") != "workspace_upgrading":
+            fail(f"{method} {path}: a 503 was not the workspace upgrade response: {data[:400]!r}")
+        time.sleep(1)
+
+
+def rejected_storage(top, work):
+    sandbox = Path(top, "unsupported-storage")
+    home, source, archive = (sandbox / name for name in ("home", "source", "backup"))
+    home.mkdir(parents=True)
+    source.mkdir()
+    marker = source / "original.md"
+    marker.write_bytes(b"Existing source bytes.\r\n")
+    expected = {"home", "source", "source/original.md"}
+    env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "KOZO_PORT": str(free_port())}
+    for uri in ("ssh://fixture@127.0.0.1:9/notes", "unknown://127.0.0.1/notes"):
+        cases = [
+            (["serve"], uri),
+            (["sync", "backup", str(archive), "--offline"], uri),
+            (["sync", "backup", uri, "--offline"], f"local://{source}"),
+        ]
+        for args, storage in cases:
+            result = subprocess.run(["./kozo", *args], cwd=work, env=dict(env, KOZO_STORAGE=storage),
+                                    capture_output=True, text=True, timeout=10)
+            message = result.stdout + result.stderr
+            if result.returncode == 0 or "KOZO_STORAGE must be local:///path or s3://" not in message:
+                fail(f"{args[0]} did not explicitly reject {uri}: {result.returncode}, {message!r}")
+            if ({str(path.relative_to(sandbox)) for path in sandbox.rglob("*")} != expected
+                    or marker.read_bytes() != b"Existing source bytes.\r\n"):
+                fail(f"{args[0]} left a storage or backup side effect after rejecting {uri}")
+            label = "serve" if args[0] == "serve" else f"sync backup ({'source' if storage == uri else 'destination'})"
+            ok(f"{label} rejected {uri.partition('://')[0]}: exit {result.returncode}, no empty library or backup")
+
+
+def backup_roundtrip(top, work, env, client, base, path, original, token, identity, cursor):
+    archive, restored = (Path(top, name) for name in ("upgrade-backup", "upgrade-restored"))
     offline_cli(work, env, "backup", str(archive), "--offline")
     offline_cli(work, env, "verify-backup", str(archive))
     offline_cli(work, env, "restore", str(archive), str(restored), "--offline")
-    with serving(work, dict(env, KOZO_STORAGE=f"local://{restored}"), "migration-restored") as port:
+    with serving(work, dict(env, KOZO_STORAGE=f"local://{restored}"), "upgrade-restored") as port:
         client.port = port
-        item, recovered, _ = sync_entry(client, base, shared_path)
+        item, recovered, _ = sync_entry(client, base, path)
         check_public(Client(port), token, original)
-        if item["object_id"] != docs[shared_path]["object_id"] or read_sync_body(client, item) != original:
+        if item["object_id"] != identity or read_sync_body(client, item) != original:
             fail("the restored storage lost document identity or bytes")
         if recovered["epoch"] == cursor["epoch"] or recovered["seq"] <= cursor["seq"]:
             fail("restoration did not publish a new epoch with a greater sequence")
-    proof = "both original assets" if scale else "trash bytes and stale-plan refusal"
-    ok(f"migration preserved {len(docs)} live docs, {sum(map(len, entries.values()))} B and public links; "
-       f"{proof}, source bytes, fork refusal and backup/restore verified, {migrate_ms:.1f} ms migration")
+
+
+def assert_redis_does_not_upgrade(top, work, env, root, workspace):
+    port, password = free_port(), uuid.uuid4().hex
+    indexed_workspaces = "kozo:idx:v1:workspaces"
+    registration = root / ".kozo" / "workspaces" / f"{workspace}.json"
+    before = registration.read_bytes()
+    with serving_redis(top, port, password):
+        if redis_command(port, password, "SADD", indexed_workspaces, workspace) != b":1":
+            fail("could not register the released workspace in the Redis fixture")
+        with redis_connection(port, password) as (redis, replies):
+            redis.sendall(redis_request("MONITOR"))
+            if replies.readline() != b"+OK\r\n":
+                fail("could not observe fixture Redis commands")
+            redis.settimeout(8)
+            watched = b'"SMEMBERS" "' + indexed_workspaces.encode() + b'"'
+            config = dict(env, KOZO_REDIS_URL=f"redis://:{password}@127.0.0.1:{port}/0",
+                          KOZO_REDIS_RECONCILE_SECONDS="1")
+            with serving(work, config, "upgrade-redis-patrol"):
+                sweeps = 0
+                while sweeps < 2:
+                    line = replies.readline()
+                    if not line:
+                        fail("Redis disconnected before it recorded a periodic sweep")
+                    if watched in line:
+                        sweeps += 1
+                if registration.read_bytes() != before:
+                    fail("the background Redis patrol attempted to migrate a legacy workspace")
+    ok("two observed Redis patrols over an older indexed workspace left its registration byte-identical")
+
+
+def assert_private_legacy_draft(phone, top, name, path, expected, output):
+    phone("openRecovery", workspace=name, fileName=path)
+    recovery = str(Path(top, output))
+    phone("download", name="Export Markdown", fileName=path, file=recovery)
+    if Path(recovery).read_bytes() != expected.encode():
+        fail("the old browser's private recovery did not preserve the original draft bytes")
+
+
+def migration_sync(top, work, env, scale=False):
+    old = baseline_work(top)
+    destination = Path(top, "upgrade-original")
     if scale:
-        scale_browser(top, work, env, ws, "Migration fixture", manifest, entries)
+        migration_scale(top, work, env, destination, old)
+        return
+    captured = os.environ.get("KOZO_E2E_LEGACY_FIXTURE")
+    if captured:
+        shutil.copytree(captured, destination)
+        fixture = json.loads((destination / "fixture.json").read_text())
+    else:
+        fixture = legacy_fixture(destination, old, env)
+    ws, share, path = (fixture[field] for field in ("workspace", "share", "path"))
+    root = destination / "storage"
+    base, personal = (f"/api/v1/workspaces/{fixture[field]}" for field in ("workspace", "personal"))
+    published = fixture["original"].encode()
+    original_image = (destination / "original.png").read_bytes()
+    config = dict(env, KOZO_PASSWORD=fixture["password"], KOZO_STORAGE=f"local://{root}",
+                  KOZO_PUBLIC_URL=fixture["origin"])
+    registry = root / ".kozo" / "workspaces" / f"{ws}.json"
+    old_registry = registry.read_bytes()
+    files = root / "workspaces" / ws
+    originals = {file.relative_to(files): file.read_bytes() for file in files.rglob("*") if file.is_file()}
+    assert_redis_does_not_upgrade(top, work, config, root, ws)
+    first, second = free_port(), free_port()
+    origin = fixture["origin"]
+    doc_url = f"{origin}/w/{ws}/{path}"
+    new_line = "The upgraded browser edited this offline."
+    expected = published.replace(published.splitlines()[0], new_line.encode(), 1)
+    with sync_proxy(first, fixture["port"]) as proxy, browser(
+        str(destination / "profile"), str(destination / "upgrade-chrome.log"),
+    ) as phone:
+        with serving(work, config, "upgrade-a", first, crash=True), serving(work, config, "upgrade-b", second, crash=True):
+            owner = Client(second)
+            if owner.json("POST", "/auth/password", {"password": config["KOZO_PASSWORD"]})["user"]["id"] != fixture["owner"]:
+                fail("the upgraded library no longer signs in as the original owner")
+            listed = owner.json("GET", "/api/v1/workspaces")["workspaces"]
+            if ws not in {item["id"] for item in listed} or registry.read_bytes() != old_registry:
+                fail("listing either lost the legacy workspace or upgraded it before first access")
+            public = Client(first)
+            public.json("POST", f"{base}/sync/snapshot", {}, want=401)
+            if public.request("GET", "/s/invalid-fixture-token")[0] != 404:
+                fail("a nonexistent public link did not return 404")
+            if registry.read_bytes() != old_registry:
+                fail("an unauthorized request migrated the old library")
+            html_path = f"/s/{share}"
+            status, headers, page = public.request("GET", html_path)
+            if status != 503 or headers.get("retry-after") != "1" or b"refresh" not in page.lower():
+                fail(f"the original public URL did not refresh on a temporary 503: HTTP {status} {page[:250]!r}")
+            with ThreadPoolExecutor(max_workers=2) as parallel:
+                public_ready = parallel.submit(await_upgrade, public, "GET", html_path)
+                snapshot = json.loads(await_upgrade(owner, "POST", f"{base}/sync/snapshot", {}))
+                if b"Original upgrade fixture" not in public_ready.result():
+                    fail("the same original public HTML link did not recover its document")
+            check_public(public, share, published)
+            item, initial, members_rev = sync_entry(owner, base, path)
+            if initial != snapshot["snapshot"] or read_sync_body(owner, item) != published:
+                fail("two instances did not converge on the original published document")
+            owner_on_a = Client(first)
+            owner_on_a.cookies = owner.cookies.copy()
+            if sync_entry(owner_on_a, base, path)[:2] != (item, initial):
+                fail("the competing instance observed a different upgraded identity or root")
+            ok("the original public link returned 503 with automatic refresh and recovered on the same published root as both replicas")
+            if owner.json("GET", base)["workspace"]["sync_mode"] != "sync_v1":
+                fail("the original ID did not become the single published format")
+            member = Client(second)
+            if github_sign_in(member, "upgraded member")["user"]["id"] != fixture["member"]:
+                fail("migration changed the original member identity")
+            if member.json("GET", base)["workspace"]["role"] != "member":
+                fail("migration changed the member's ACL")
+            member.json("GET", personal, want=404)
+            await_upgrade(owner, "POST", f"{personal}/sync/snapshot", {})
+            if read_sync_body(owner, sync_entry(owner, personal, "private.md")[0]) != fixture["personal_content"].encode():
+                fail("the personal library lost its original note")
+            invites = owner.json("GET", f"{base}/invites")["invites"]
+            if fixture["invite"] not in {item["id"] for item in invites}:
+                fail("the original pending invite was lost")
+            guest = Client(second)
+            github_sign_in(guest, "old invitation guest", code="guest")
+            accepted = guest.json("POST", "/api/v1/invites/accept", {"secret": fixture["invite_secret"]})["workspace"]
+            if accepted["id"] != ws or accepted["role"] != "admin":
+                fail("the original pending invitation no longer grants its intended role")
+            synced_base = f"/api/v1/workspaces/{fixture['synced']}"
+            existing, already, _ = sync_entry(owner, synced_base, "already.md")
+            if (already != fixture["synced_cursor"] or existing["object_id"] != fixture["synced_entry"]
+                    or read_sync_body(owner, existing) != fixture["synced_content"].encode()):
+                fail("first access republished the previously synchronized library")
+            _, inventory = all_sync_entries(owner, base)
+            deleted = [entry for entry in inventory.values() if entry["kind"] == "doc" and entry["deleted_at"] is not None]
+            if len(deleted) != 1 or read_sync_body(owner, deleted[0]) != fixture["deleted_content"].encode():
+                fail("migration lost the trash document bytes")
+            if sync_entry(owner, base, "empty")[0]["kind"] != "folder":
+                fail("migration lost the empty folder")
+            status, _, image = public.request("GET", f"/s/{share}/assets/{fixture['asset']}")
+            if status != 200 or image != original_image:
+                fail(f"the public original media changed after moving to the published root: {status}")
+            for relative, data in originals.items():
+                if (files / relative).read_bytes() != data:
+                    fail(f"automatic migration changed its retained source file: {relative}")
+            fork = owner.json("POST", f"{base}/sync/pull", {**initial, "after": initial["seq"], "commit_id": "f" * 64})
+            if fork.get("status") != "forked" or fork.get("commits"):
+                fail(f"an invalid cursor read through divergent history: {fork}")
+            owner.json("PUT", f"{base}/doc", {"path": path, "content": "old write"}, want=428)
+            _, current, members_rev = sync_entry(owner, base, None)
+            owner.json("DELETE", f"{base}/members/{fixture['member']}", {
+                "sync": sync_guard(current, if_revision=members_rev),
+            })
+            member.json("POST", f"{base}/sync/snapshot", {}, want=404)
+            ok("personal and existing synced libraries, original invitation and membership, trash, empty folder, "
+               "public original image, retained source and stale-write refusal verified")
+
+            phone("launch", origin=doc_url)
+            phone("waitAuthenticated")
+            phone("waitWorkspaceReady", name="Upgrade fixture", seconds=95)
+            phone("open", url=doc_url)
+            assert_private_legacy_draft(phone, top, "Upgrade fixture", path, fixture["draft"], "old-owner-draft.md")
+            check_public(public, share, published)
+            ok("the upgraded browser automatically prepared the original library and exported its private old draft verbatim")
+            phone("open", url=doc_url)
+            phone("waitLine", text=published.splitlines()[0].decode())
+            phone("offline", enabled=True)
+            phone("replaceLine", oldText=published.splitlines()[0].decode(), newText=new_line)
+            phone("waitText", text="Offline · Saved locally")
+            phone("waitPhoto", digest=fixture["asset"])
+            phone("crash")
+            phone("launch", origin=doc_url, offline=True)
+            phone("waitLine", text=new_line)
+            phone("waitPhoto", digest=fixture["asset"])
+            proxy.armed = True
+            phone("offline", enabled=False)
+            if not proxy.dropped.wait(45):
+                diagnostic = phone("diagnostics")
+                with proxy.delivery:
+                    relay = list(proxy.recent_requests)
+                fail("the upgraded browser did not commit its offline edit\n"
+                     f"browser {json.dumps(diagnostic, ensure_ascii=False)}\n"
+                     f"upstream {json.dumps(relay, ensure_ascii=False)}")
+            request, response = proxy.lost
+            phone("crash")
+            ok(f"cold Web restart read the offline edit and original media, then batch {request['batch_id']} "
+               "committed and the proxy dropped its successful reply")
+
+        with serving(work, config, "upgrade-a-restarted", first), serving(work, config, "upgrade-b-restarted", second):
+            query = {key: request[key] for key in ("replica_id", "batch_id", "digest", "cursor")}
+            receipt = owner.json("POST", f"{base}/sync/status", query)
+            if receipt.get("receipt") != response["receipt"] or owner.json("POST", f"{base}/sync/push", request) != response:
+                fail("the exact offline batch outcome was lost or duplicated across restarts")
+            saved, cursor, _ = sync_entry(owner, base, path)
+            if saved["object_id"] != item["object_id"] or read_sync_body(owner, saved) != expected:
+                fail("the other instance lost the offline edit, Markdown bytes or stable ID")
+            check_public(Client(second), share, expected)
+            with proxy.delivery:
+                proxy.armed = proxy.frozen = False
+                proxy.delivery.notify_all()
+            phone("launch", origin=doc_url)
+            phone("waitLine", text=new_line)
+            phone("waitText", text="Synced")
+            if not proxy.recovered.is_set():
+                fail("the restarted browser did not recover the original receipt")
+            with browser(str(destination / "member-profile"), str(destination / "revoked-chrome.log")) as removed:
+                removed("launch", origin=doc_url)
+                removed("waitAuthenticated")
+                assert_private_legacy_draft(removed, top, "Upgrade fixture", path,
+                                            fixture["member_draft"], "revoked-member-draft.md")
+            if sync_entry(owner, base, path)[1] != cursor:
+                fail("opening a revoked old profile attempted to post or alter the shared document")
+            check_public(Client(second), share, expected)
+    backup_roundtrip(top, work, config, owner, base, path, expected, share, item["object_id"], cursor)
+    ok("automatic original-library upgrade, 503 recovery, Redis isolation, private owner and revoked drafts, "
+       "offline cold restart, lost reply and exact bytes on two fresh instances")
+
+
+def migration_scale(top, work, env, destination, old):
+    captured = os.environ.get("KOZO_E2E_LEGACY_FIXTURE")
+    if captured:
+        shutil.copytree(captured, destination)
+        fixture = json.loads((destination / "fixture.json").read_text())
+        if not (destination / "corpus" / "manifest.json").is_file():
+            fail("the captured old corpus has no original manifest")
+        manifest, entries = load_corpus(destination)
+    else:
+        fixture, manifest, entries = legacy_corpus(destination, old, env)
+    root = destination / "storage"
+    ws, share, first, last = (fixture[name] for name in ("workspace", "share", "first", "last"))
+    password = (root / ".kozo" / "password").read_text().strip()
+    config = {"HOME": env["HOME"], "PATH": env["PATH"], "KOZO_STORAGE": f"local://{root}", "KOZO_PASSWORD": password}
+    start = time.monotonic()
+    with serving(work, config, "scale-automatic-upgrade") as port:
+        owner = Client(port)
+        owner.json("POST", "/auth/password", {"password": password})
+        base = f"/api/v1/workspaces/{ws}"
+        await_upgrade(owner, "POST", f"{base}/sync/snapshot", {}, deadline=210)
+        migrated_ms = (time.monotonic() - start) * 1000
+        cursor, listing = all_sync_entries(owner, base)
+        docs = {entry["path"]: entry for entry in listing.values() if entry["kind"] == "doc"}
+        if set(docs) != {path for path in entries if path.endswith(".md")}:
+            fail("the migrated corpus has missing or extra Markdown paths")
+        source = root / "workspaces" / ws
+        for path, content in entries.items():
+            if (source / path).read_bytes() != content:
+                fail(f"the upgrade changed source bytes for {path}")
+            digest = hashlib.sha256(content).hexdigest()
+            if path in docs:
+                body = docs[path]["body"]
+                if body["sha256"] != digest or body["size"] != len(content):
+                    fail(f"an upgraded note changed at {path}")
+            else:
+                asset = listing[f"asset:{Path(path).name}"]
+                status, _, bytes_read = owner.request("GET", asset["url"])
+                if status != 200 or bytes_read != content:
+                    fail(f"an upgraded original asset changed at {path}")
+        for path in (first, last):
+            if read_sync_body(owner, docs[path]) != entries[path]:
+                fail(f"the migrated body differs at {path}")
+        check_public(Client(port), share, entries[first])
+    backup_roundtrip(top, work, config, owner, base, first, entries[first], share, docs[first]["object_id"], cursor)
+    ok(f"automatic corpus upgrade: {len(docs)} notes, both original assets, {migrated_ms:.1f} ms to first snapshot")
+    scale_browser(top, work, config, ws, fixture["name"], manifest, entries)
 
 
 def prepared_scale(top, work, env):
@@ -1563,7 +2047,7 @@ def concurrent_sync(top, work, env):
     with serving(work, env, "concurrent-a") as a, serving(work, env, "concurrent-b") as b:
         reader = Client(a)
         reader.json("POST", "/auth/password", {"password": env["KOZO_PASSWORD"]})
-        pat = reader.json("POST", "/api/v1/tokens", {"name": "concurrent-agents", "scopes": ["read", "write"]})["secret"]
+        pat = issue_token(reader, "concurrent-agents", ["read", "write"])
         ws = sync_workspace(reader, "Concurrent fixture")
         base = f"/api/v1/workspaces/{ws}"
         _, cursor, members = sync_entry(reader, base, None)
@@ -1636,7 +2120,7 @@ def access_sync(top, work, env):
         def guard():
             view = owner.json("POST", f"{base}/sync/snapshot", {"limit": 1})
             return {"cursor": view["snapshot"], "idempotency_key": uuid.uuid4().hex,
-                    "if_revision": view["workspace_revision"]}
+                    "if_revision": view["members_rev"]}
 
         def new_invite():
             invite = owner.json("POST", f"{base}/invites", {"role": "member", "sync": guard()})
@@ -1671,15 +2155,26 @@ def access_sync(top, work, env):
         ok("two principals and two instances: revoke fenced a frozen batch and old body, rejoin left an explicit rejection")
 
 
-def redis_command(port, password, verb):
-    # Only called with a Redis process this fixture started on this port.
+def redis_request(*args):
+    parts = [arg.encode() for arg in args]
+    return f"*{len(parts)}\r\n".encode() + b"".join(
+        b"$%d\r\n%s\r\n" % (len(part), part) for part in parts
+    )
+
+
+@contextmanager
+def redis_connection(port, password):
+    # The supplied port belongs to this fixture's Redis.
     with socket.create_connection(("127.0.0.1", port), timeout=2) as sock, sock.makefile("rb") as f:
-        secret = password.encode()
-        command = verb.encode()
-        sock.sendall(b"*2\r\n$4\r\nAUTH\r\n$%d\r\n%s\r\n*1\r\n$%d\r\n%s\r\n"
-                     % (len(secret), secret, len(command), command))
+        sock.sendall(redis_request("AUTH", password))
         if f.readline() != b"+OK\r\n":
             fail("isolated Redis authentication failed")
+        yield sock, f
+
+
+def redis_command(port, password, *args):
+    with redis_connection(port, password) as (sock, f):
+        sock.sendall(redis_request(*args))
         return f.readline().strip()
 
 
@@ -1748,115 +2243,14 @@ def redis_sync(top, work, env):
         ok("real Redis flushed, stopped and restarted; both replicas served three original commits and their bytes")
 
 
-def sshd(work, home):
-    """An OpenSSH server as this user, publickey only, SFTP: what rsync.net-like hosts offer."""
-    sshd_bin = shutil.which("sshd") or next((p for p in ("/usr/sbin/sshd", "/usr/bin/sshd") if os.path.exists(p)), None)
-    if not sshd_bin or not shutil.which("ssh-keygen"):
-        fail("ssh: needs sshd and ssh-keygen")
-    d = os.path.join(work, "..", "sshd")
-    os.makedirs(d)
-    for name in ("host", "user"):
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", os.path.join(d, name)], check=True)
-    shutil.copy(os.path.join(d, "user.pub"), os.path.join(d, "authorized_keys"))
-    port = free_port()
-    config = os.path.join(d, "sshd_config")
-    with open(config, "w") as f:
-        f.write(f"""Port {port}
-ListenAddress 127.0.0.1
-HostKey {d}/host
-PidFile {d}/sshd.pid
-AuthorizedKeysFile {d}/authorized_keys
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-UsePAM no
-StrictModes no
-Subsystem sftp internal-sftp
-""")
-    proc = subprocess.Popen([sshd_bin, "-D", "-e", "-f", config], stdout=subprocess.DEVNULL, stderr=open(os.path.join(d, "sshd.log"), "wb"))
-    for _ in range(100):
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                break
-        except OSError:
-            time.sleep(0.05)
-    return proc, port, os.path.join(d, "user")
-
-
-
-def ssh_sync_walk(top, work, env):
-    """The SFTP deployment keeps files and can move their exact bytes to a verified volume."""
-    import base64
+def verify_snapshot_export(client, base, expected):
     import io
 
-    with serving(work, env, "ssh") as port:
-        walk(port, "ssh://")
-        client = Client(port)
-        github_sign_in(client, "SSH migration source")
-        workspace = client.json("POST", "/api/v1/workspaces", {"name": "SSH migration source"})["workspace"]
-        source = f"/api/v1/workspaces/{workspace['id']}"
-        if workspace["sync_mode"] != "files":
-            fail("SFTP did not create an ordinary-file workspace")
-        before = client.json("GET", "/api/v1/workspaces")
-        refused = client.json("POST", "/api/v1/sync/workspaces", {
-            "name": "SFTP cannot publish this workspace", "creation_id": uuid.uuid4().hex,
-        }, want=503)
-        if "cannot publish synchronized workspaces" not in json.dumps(refused) or before != client.json("GET", "/api/v1/workspaces"):
-            fail(f"SFTP sync denial did not preserve the exact workspace list: {refused}")
-        ok("SSH: explicit sync creation returned 503 and left the workspace list identical")
-
-        image = png(17, 19)
-        status, _, data = client.request("PUT", f"{source}/assets", image, headers={"content-type": "image/png"})
-        if status != 201:
-            fail(f"SFTP could not store the migration original: HTTP {status} {data[:300]!r}")
-        asset = json.loads(data)
-        image_path = asset["path"]
-        markdown = {
-            "guide.md": b"Separate source document.\r\n",
-            "notes/bytes.md": ("\ufeff# Exact source\r\n\r\n" + asset["markdown"] + "\r\n").encode(),
-        }
-        for path, content in markdown.items():
-            client.json("PUT", f"{source}/doc", {"path": path, "content": content.decode()})
-        exported = client.json("GET", f"{source}/export/workspace")
-        source_zip = base64.b64decode(exported["data_base64"], validate=True)
-
-    expected = {**markdown, image_path: image}
-    root = Path(top, "ssh-eligible-volume")
-    local = dict(env, KOZO_STORAGE=f"local://{root}")
-    with serving(work, local, "ssh-transfer-target-files") as port:
-        client = Client(port)
-        github_sign_in(client, "eligible transfer target")
-        ws = client.json("POST", "/api/v1/workspaces", {"name": "From SSH ordinary files"})["workspace"]["id"]
-    with zipfile.ZipFile(io.BytesIO(source_zip)) as archive:
-        if sorted(archive.namelist()) != sorted(expected):
-            fail(f"SFTP ordinary export had the wrong paths: {archive.namelist()}")
-        for path, original in expected.items():
-            exported = archive.read(path)
-            if exported != original:
-                fail(f"SFTP ordinary export changed an original: {path}")
-            file = root / "workspaces" / ws / path
-            file.parent.mkdir(parents=True, exist_ok=True)
-            with file.open("xb") as destination:
-                destination.write(exported)
-
-    plan = offline_cli(work, local, "plan", ws)
-    offline_cli(work, local, "migrate", ws, plan["plan_digest"], "--offline")
-    with serving(work, local, "ssh-transfer-target-synced") as port:
-        client.port = port
-        base = f"/api/v1/workspaces/{ws}"
-        if client.json("GET", base)["workspace"]["sync_mode"] != "sync_v1":
-            fail("the ordinary SFTP export did not migrate on the verified local volume")
-        cursor, objects = all_sync_entries(client, base)
-        live = {row["path"]: row for row in objects.values() if row["kind"] == "doc" and row["deleted_at"] is None}
-        if set(live) != set(markdown):
-            fail(f"the migrated snapshot has different document paths: {sorted(live)}")
-        for path, original in markdown.items():
-            if read_sync_body(client, live[path]) != original:
-                fail(f"the migration changed an SFTP Markdown original: {path}")
-        prepared = client.json("POST", f"{base}/export/snapshot", {"cursor": cursor})
-        status, _, package = client.request("GET", prepared["url"])
-        if status != 200 or prepared["cursor"] != cursor or len(package) != prepared["size"]:
-            fail(f"the fixed-root export disagreed with its download: HTTP {status} {prepared}")
+    cursor, _ = all_sync_entries(client, base)
+    prepared = client.json("POST", f"{base}/export/snapshot", {"cursor": cursor})
+    status, _, package = client.request("GET", prepared["url"])
+    if status != 200 or prepared["cursor"] != cursor or len(package) != prepared["size"]:
+        fail(f"the fixed-root export disagreed with its download: HTTP {status} {prepared}")
 
     with zipfile.ZipFile(io.BytesIO(package)) as archive:
         manifest_name = ".kozo-export.jsonl"
@@ -1874,8 +2268,7 @@ def ssh_sync_walk(top, work, env):
                 "path": path, "sha256": hashlib.sha256(original).hexdigest(), "size": len(original),
             }:
                 fail(f"the synchronized reverse export changed the data or manifest for {path}")
-        ok(f"SSH ordinary export → verified LocalFs migration → fixed-root export: "
-           f"{len(markdown)} exact Markdown files and {len(image)} B PNG sha256 {hashlib.sha256(image).hexdigest()}")
+        ok(f"fixed-root export: {len(expected)} exact files and original media")
 
 def main():
     if sys.argv[1:2] == ["corpus"]:
@@ -1884,8 +2277,9 @@ def main():
     if sys.argv[1:2] == ["verify-corpus"]:
         verify_corpus(sys.argv[2], sys.argv[3])
         return
-    exe = os.path.abspath(sys.argv[1])
-    storages = sys.argv[2:] or ["local", "ssh", "s3"]
+    fixture_only = sys.argv[1] in {"baseline-fixture", "baseline-corpus"}
+    exe = os.path.abspath(sys.argv[2] if fixture_only else sys.argv[1])
+    storages = [] if fixture_only else (sys.argv[2:] or ["local", "s3"])
     top = tempfile.mkdtemp(prefix="kozo-e2e-")
     work = os.path.join(top, "kozo-isolated-test")
     os.makedirs(work)
@@ -1904,10 +2298,14 @@ def main():
         "KOZO_GITHUB_TOKEN_URL": f"{gh}/login/oauth/access_token",
         "KOZO_GITHUB_API_URL": f"{gh}/api",
     }
-    daemon = None
     try:
         print(f"e2e: {exe} alone in {work}", flush=True)
-        if any(storage in {"local", "ssh", "s3"} for storage in storages):
+        if sys.argv[1] == "baseline-fixture":
+            legacy_fixture(sys.argv[3], work, base_env)
+        if sys.argv[1] == "baseline-corpus":
+            legacy_corpus(sys.argv[3], work, base_env)
+        if any(storage in {"local", "s3"} for storage in storages):
+            rejected_storage(top, work)
             zero = f"{top}/zero-config-storage"
             zero_env = {"HOME": home, "PATH": "/usr/bin:/bin", "KOZO_STORAGE": f"local://{zero}"}
             serve(work, zero_env, "zero-config", walker=lambda port, label, _: password_walk(port, label, zero))
@@ -1915,25 +2313,29 @@ def main():
                 fail("zero-config: no notice of the generated .kozo/password")
         for storage in storages:
             if storage == "local":
-                serve(work, dict(base_env, KOZO_STORAGE=f"local://{top}/local-storage"), "local://")
-            elif storage == "ssh":
-                daemon, port, key = sshd(work, home)
-                user = os.environ.get("USER") or subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
-                env = dict(base_env, KOZO_STORAGE=f"ssh://{user}@127.0.0.1:{port}{top}/ssh-storage", KOZO_SSH_KEY_FILE=key)
-                os.makedirs(f"{top}/ssh-storage")
-                fp = subprocess.run(["./kozo", "ssh-fingerprint"], cwd=work, env=env, capture_output=True, text=True, timeout=30)
-                if fp.returncode != 0 or not fp.stdout.startswith("SHA256:") or fp.stderr:
-                    fail(f"kozo ssh-fingerprint: {fp.returncode} {fp.stdout} {fp.stderr}")
-                want = subprocess.run(["ssh-keygen", "-lf", os.path.join(os.path.dirname(key), "host.pub")],
-                                      capture_output=True, text=True).stdout.split()[1]
-                if fp.stdout.strip() != want:
-                    fail(f"kozo ssh-fingerprint {fp.stdout.strip()} != ssh-keygen {want}")
-                ok(f"kozo ssh-fingerprint matches ssh-keygen ({want[:16]}…)")
-                ssh_sync_walk(top, work, dict(env, KOZO_SSH_HOST_KEY_FP=fp.stdout.strip()))
-                if not os.path.exists(f"{top}/ssh-storage/.kozo/signing_key.json"):
-                    fail("ssh:// wrote nothing to the storage")
-            elif storage == "s3":
-                s3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), S3)
+                env = dict(base_env, KOZO_STORAGE=f"local://{top}/local-storage")
+                with serving(work, env, "local://") as port:
+                    verify_snapshot_export(*walk(port, "local://"))
+            elif storage in {"s3", "sync-upgrade-s3"}:
+                class Bucket(S3):
+                    objects, uploads = {}, {}
+                    stats = {"requests": 0, "bad": 0, "multipart": 0, "copies": 0}
+                    conditions = {"create": 0, "update": 0, "mismatch": 0}
+                    persisted, released = threading.Event(), threading.Event()
+                    workspace = None
+
+                    def reply(self, status, body=b"", headers=None, head=False):
+                        path = urllib.parse.urlsplit(self.path).path
+                        if (self.workspace and self.command == "PUT" and status == 200
+                                and f"/workspaces/{self.workspace}/.kozo/sync/" in path
+                                and path.endswith("/migration/slots/2") and not self.persisted.is_set()):
+                            self.persisted.set()
+                            self.released.wait(45)
+                            self.close_connection = True
+                            return
+                        super().reply(status, body, headers, head)
+
+                s3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
                 threading.Thread(target=s3.serve_forever, daemon=True).start()
                 # The endpoint is a name only the loopback DNS server knows, asked over a
                 # connected UDP socket (beamc >= v2026.12.9 sends it to the socket's peer).
@@ -1955,18 +2357,22 @@ def main():
                 if bad.returncode == 0 or "SignatureDoesNotMatch" not in bad.stdout + bad.stderr:
                     fail(f"s3:// with a wrong secret: {bad.returncode} {bad.stdout[-500:]} {bad.stderr[-500:]}")
                 ok("s3:// with a wrong secret stops the start (SignatureDoesNotMatch)")
-                S3.stats["bad"] = 0
+                Bucket.stats["bad"] = 0
                 # 1500 x 1500 PNG: about 6.4 MiB, more than one 5 MiB part.
-                serve(work, env, "s3://", image_side=1500)
-                keys = sorted(S3.objects)
+                if storage == "sync-upgrade-s3":
+                    s3_storage_upgrade(top, work, env, Bucket)
+                else:
+                    serve(work, env, "s3://", image_side=1500)
+                keys = sorted(Bucket.objects)
                 if not any(k.startswith("kozo/e2e/.kozo/signing_key.json") for k in keys):
                     fail(f"s3:// wrote no signing key under the prefix: {keys[:10]}")
                 if any(not k.startswith("kozo/e2e/") or "/.uploads/" in k for k in keys):
                     fail(f"s3:// left keys outside the prefix or staging objects: {keys}")
-                if S3.stats["bad"] or S3.uploads or S3.stats["multipart"] < 1 or S3.stats["copies"] < 1:
-                    fail(f"s3:// loopback: {S3.stats}, open uploads {len(S3.uploads)}")
-                ok(f"s3:// {S3.stats['requests']} SigV4 requests all verified, {len(keys)} objects under "
-                   f"kozo/e2e/, {S3.stats['multipart']} multipart upload(s) completed and copied, none left open")
+                stats = Bucket.stats
+                if stats["bad"] or Bucket.uploads or (storage == "s3" and (stats["multipart"] < 1 or stats["copies"] < 1)):
+                    fail(f"s3:// loopback: {stats}, open uploads {len(Bucket.uploads)}")
+                ok(f"s3:// {stats['requests']} SigV4 requests all verified, {len(keys)} objects under "
+                   f"kozo/e2e/, {stats['multipart']} multipart upload(s) completed and copied, none left open")
                 if dns.queries.get(1, 0) < 1:
                     fail(f"s3:// endpoint s3.kozo.test was not resolved over UDP DNS: {dns.queries}")
                 ok(f"s3:// endpoint s3.kozo.test resolved by kozo over UDP DNS "
@@ -1980,8 +2386,8 @@ def main():
                 sync_s3(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"}, storage.removeprefix("sync-s3-"))
             elif storage == "sync-scale" and os.environ.get("KOZO_SCALE_STORAGE_ROOT"):
                 prepared_scale(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"})
-            elif storage in {"sync-migrate", "sync-scale"}:
-                migration_sync(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"},
+            elif storage in {"sync-migration", "sync-scale"}:
+                migration_sync(top, work, base_env,
                                scale=storage == "sync-scale")
             elif storage == "sync-concurrent":
                 concurrent_sync(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"})
@@ -1989,19 +2395,21 @@ def main():
                 access_sync(top, work, base_env)
             elif storage == "sync-redis":
                 redis_sync(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"})
+            elif storage == "reject-storage":
+                rejected_storage(top, work)
             else:
                 fail(f"unknown storage {storage}")
         if os.listdir(work) != ["kozo"]:
             fail(f"the server wrote beside itself: {os.listdir(work)}")
         print("e2e: all passed", flush=True)
     finally:
-        if daemon:
-            stop_fixture(daemon, signal.SIGTERM)
         github.shutdown()
         if destination := os.environ.get("KOZO_E2E_LOG_DIR"):
             logs = Path(destination)
             logs.mkdir(parents=True, exist_ok=True)
             for log in Path(top).glob("*.log"):
+                shutil.copy2(log, logs / log.name)
+            for log in Path(top, "upgrade-original").glob("*.log"):
                 shutil.copy2(log, logs / log.name)
             print(f"e2e: raw fixture logs copied to {logs}", flush=True)
         shutil.rmtree(top, ignore_errors=True)

@@ -31,14 +31,10 @@ import kozo/events/event
 import kozo/events/hubs
 import kozo/index/index
 import kozo/index/reconcile
+import kozo/maintenance/upgrade
 import kozo/media/asset
-import kozo/media/http as media_http
 import kozo/media/importer
 import kozo/media/stage
-import kozo/media/transfer
-import kozo/media/zip
-import kozo/share/share
-import kozo/share/store as share_store
 import kozo/storage/port
 import kozo/store/id
 import kozo/store/model
@@ -90,18 +86,22 @@ pub type Failure {
   Rejected(status: Int, code: String, message: String, details: Json)
 }
 
+pub const workspace_upgrade_retry_seconds = 1
+
 pub fn from_problem(p: Problem) -> Failure {
   case p {
     problem.Invalid(m) -> InvalidArgument(m)
     problem.Unauthenticated(m) -> Unauthenticated(m)
     problem.Forbidden(m) -> Forbidden(m)
     problem.Missing(m) -> NotFound(m)
-    problem.Conflict("sync_not_enabled") ->
+    problem.WorkspaceUpgrading ->
       Rejected(
-        409,
-        "sync_not_enabled",
-        "Workspace uses ordinary files.",
-        json.object([]),
+        503,
+        "workspace_upgrading",
+        "The workspace is being upgraded. Retry in one second.",
+        json.object([
+          #("retry_after", json.int(workspace_upgrade_retry_seconds)),
+        ]),
       )
     problem.Conflict(m) -> Conflict(m)
     problem.Unavailable(m) -> Unavailable(m)
@@ -538,7 +538,7 @@ fn synchronize(
 ) -> fn(AuthContext, Args) -> Result(Json, Failure) {
   fn(ctx, args) {
     use ws_id <- arg(str(args, "workspace_id"))
-    use _ <- with(access.valid_id(ws_id))
+    use _ <- with(access.resolve(ctx, ws_id, model.Member))
     use actor <- with(context.sync_actor(ctx))
     operation(
       ctx.services.storage,
@@ -765,18 +765,12 @@ fn stages() -> List(Op) {
           head.cursor_decoder(),
           "a commit cursor",
         ))
-        use root <- with(access.resolve(ctx, ws_id, model.Member))
-        case root {
-          access.Ordinary(_) ->
-            Error(from_problem(problem.Conflict("sync_not_enabled")))
-          access.Synced(current) -> {
-            use view <- with(case cursor {
-              None -> Ok(current)
-              Some(at) -> state.checked_view(current, at)
-            })
-            prepare_export(ctx, ws_id, view, object)
-          }
-        }
+        use current <- with(access.resolve(ctx, ws_id, model.Member))
+        use view <- with(case cursor {
+          None -> Ok(current)
+          Some(at) -> state.checked_view(current, at)
+        })
+        prepare_export(ctx, ws_id, view, object)
       },
     ),
   ]
@@ -866,23 +860,17 @@ pub fn stage_scope(
   use actor <- result.try(
     context.sync_actor(ctx) |> result.map_error(from_problem),
   )
-  use _ <- result.try(access.valid_id(ws_id) |> result.map_error(from_problem))
+  use _ <- result.try(
+    access.resolve(ctx, ws_id, model.Member) |> result.map_error(from_problem),
+  )
   use scope <- result.map(
     stage.make(ctx.services.storage, ws_id, actor.user_id)
     |> result.map_error(stage_failure),
   )
   #(scope, fn(audience: stage.Audience) {
-    use view <- result.try(stage_view(ctx, ws_id))
+    use view <- result.try(access.resolve(ctx, ws_id, model.Member))
     state.check_audience(view, audience.members_rev, audience.target)
   })
-}
-
-fn stage_view(ctx: AuthContext, ws_id: String) -> Result(state.View, Problem) {
-  use resolved <- result.try(access.resolve(ctx, ws_id, model.Member))
-  case resolved {
-    access.Synced(view) -> Ok(view)
-    access.Ordinary(_) -> Error(problem.Conflict("sync_not_enabled"))
-  }
 }
 
 /// A late or absent stage never reveals state after the caller loses access.
@@ -896,7 +884,8 @@ pub fn stage_result(
     Error(stage.Denied(error)) -> Error(from_problem(error))
     Error(error) -> {
       use _ <- result.try(
-        stage_view(ctx, ws_id) |> result.map_error(from_problem),
+        access.resolve(ctx, ws_id, model.Member)
+        |> result.map_error(from_problem),
       )
       Error(stage_failure(error))
     }
@@ -1051,24 +1040,6 @@ fn control_plane() -> List(Op) {
     Op(
       name: "token.create",
       method: Post,
-      path: "/api/v1/tokens",
-      summary: "Issue a personal access token for agents. Needs a web session or an admin token, and scopes cannot exceed the caller's.",
-      policy: admin,
-      params: token_issue_params,
-      returns: token_issue_response,
-      run: fn(ctx, args) {
-        case dict.has_key(args, "operation_id") {
-          True ->
-            Error(InvalidArgument(
-              "Use token.create_sync for issuance with an operation ID.",
-            ))
-          False -> issue_token(ctx, args, None)
-        }
-      },
-    ),
-    Op(
-      name: "token.create_sync",
-      method: Post,
       path: "/api/v1/sync/tokens",
       summary: "Issue a personal access token once under a stable operation ID. The secret is returned only by the first successful reply.",
       policy: admin,
@@ -1079,7 +1050,7 @@ fn control_plane() -> List(Op) {
       returns: token_issue_response,
       run: fn(ctx, args) {
         use operation <- arg(str(args, "operation_id"))
-        issue_token(ctx, args, Some(operation))
+        issue_token(ctx, args, operation)
       },
     ),
     Op(
@@ -1134,12 +1105,12 @@ fn control_plane() -> List(Op) {
       params: [],
       returns: object_schema([#("workspaces", array_schema(workspace_schema()))]),
       run: fn(ctx, _) {
-        use all <- with(workspace.list_mine_with_mode(ctx))
+        use all <- with(workspace.list_mine(ctx))
         Ok(
           json.object([
             #(
               "workspaces",
-              json.array(all, fn(p) { workspace.to_json_mode(p.0, p.1, p.2) }),
+              json.array(all, fn(p) { workspace.to_json(p.0, p.1) }),
             ),
           ]),
         )
@@ -1147,31 +1118,6 @@ fn control_plane() -> List(Op) {
     ),
     Op(
       name: "workspace.create",
-      method: Post,
-      path: "/api/v1/workspaces",
-      summary: "Create a workspace; the caller becomes its owner.",
-      policy: write,
-      params: [
-        Param("name", Body, Str, True, "Display name."),
-        Param("sync_mode", Body, Str, False, "Ordinary files: `files`."),
-      ],
-      returns: object_schema([#("workspace", workspace_schema())]),
-      run: fn(ctx, args) {
-        use name <- arg(str(args, "name"))
-        use mode <- arg(opt_str(args, "sync_mode"))
-        use _ <- arg(case mode {
-          None | Some("files") -> Ok(Nil)
-          Some(_) ->
-            Error(InvalidArgument(
-              "Use workspace.create_sync to create a synchronized workspace.",
-            ))
-        })
-        use ws <- with(workspace.create(ctx, name))
-        workspace_answer(ws, model.Owner, "files")
-      },
-    ),
-    Op(
-      name: "workspace.create_sync",
       method: Post,
       path: "/api/v1/sync/workspaces",
       summary: "Create a synchronized workspace using a stable creation ID.",
@@ -1192,7 +1138,7 @@ fn control_plane() -> List(Op) {
         use creation_id <- arg(str(args, "creation_id"))
         use ws <- with(workspace.create_sync(ctx, name, creation_id))
         use member <- with(access.check(ws, actor(ctx), model.Member))
-        workspace_answer(ws, member.role, "sync_v1")
+        workspace_answer(ws, member.role)
       },
     ),
     Op(
@@ -1202,11 +1148,42 @@ fn control_plane() -> List(Op) {
       summary: "One workspace the caller belongs to.",
       policy: read,
       params: [ws_param],
-      returns: object_schema([#("workspace", workspace_schema())]),
+      returns: json.object([
+        #("type", json.string("object")),
+        #("required", json.array(["workspace"], json.string)),
+        #(
+          "properties",
+          json.object([
+            #("workspace", workspace_schema()),
+            #(
+              "upgrade_issues",
+              array_schema(
+                object_schema([
+                  #("path", type_schema(Str)),
+                  #("reason", type_schema(Str)),
+                ]),
+              ),
+            ),
+          ]),
+        ),
+      ]),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
-        use #(ws, role, mode) <- with(workspace.get_with_mode(ctx, ws_id))
-        workspace_answer(ws, role, mode)
+        use #(view, role) <- with(workspace.get_view(ctx, ws_id))
+        use issues <- with(case role {
+          model.Owner -> upgrade.report(view)
+          _ -> Ok(None)
+        })
+        let details = case issues {
+          Some(issues) -> [#("upgrade_issues", issues)]
+          None -> []
+        }
+        Ok(
+          json.object([
+            #("workspace", workspace.to_json(state.workspace(view), role)),
+            ..details
+          ]),
+        )
       },
     ),
     Op(
@@ -1231,10 +1208,7 @@ fn control_plane() -> List(Op) {
           name,
           guard,
         ))
-        workspace_answer(ws, role, case guard {
-          Some(_) -> "sync_v1"
-          None -> "files"
-        })
+        workspace_answer(ws, role)
       },
     ),
     Op(
@@ -1248,10 +1222,7 @@ fn control_plane() -> List(Op) {
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
         use guard <- arg(account_guard(args))
-        use _ <- with(case guard {
-          None -> workspace.delete(ctx, ws_id)
-          Some(guard) -> workspace.delete_at(ctx, ws_id, guard)
-        })
+        use _ <- with(workspace.delete_at(ctx, ws_id, guard))
         // Its documents' text leaves the index with it (the periodic
         // reconciliation retries if Redis is away now).
         case ctx.services.index {
@@ -1271,31 +1242,20 @@ fn control_plane() -> List(Op) {
       summary: "The members of a workspace and their roles.",
       policy: read,
       params: [ws_param],
-      returns: json.object([
-        #("type", json.string("object")),
-        #(
-          "properties",
-          json.object([
-            #("members", array_schema(member_schema())),
-            #("members_rev", type_schema(Int)),
-          ]),
-        ),
-        #("required", json.array(["members"], json.string)),
+      returns: object_schema([
+        #("members", array_schema(member_schema())),
+        #("members_rev", type_schema(Int)),
       ]),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
         use #(ms, rev) <- with(workspace.members(ctx, ws_id))
-        let version = case rev {
-          Some(rev) -> [#("members_rev", json.int(rev))]
-          None -> []
-        }
         Ok(
           json.object([
             #(
               "members",
               json.array(ms, fn(p) { workspace.member_json(p.0, p.1) }),
             ),
-            ..version
+            #("members_rev", json.int(rev)),
           ]),
         )
       },
@@ -1425,11 +1385,8 @@ fn control_plane() -> List(Op) {
       returns: object_schema([#("workspace", workspace_schema())]),
       run: fn(ctx, args) {
         use secret <- arg(str(args, "secret"))
-        use #(ws, role, mode) <- with(workspace.accept_invite_with_mode(
-          ctx,
-          secret,
-        ))
-        workspace_answer(ws, role, mode)
+        use #(ws, role) <- with(workspace.accept_invite(ctx, secret))
+        workspace_answer(ws, role)
       },
     ),
     Op(
@@ -1463,7 +1420,7 @@ fn control_plane() -> List(Op) {
 fn issue_token(
   ctx: AuthContext,
   args: Args,
-  operation: Option(String),
+  operation: String,
 ) -> Result(Json, Failure) {
   use name <- arg(str(args, "name"))
   use names <- arg(str_list(args, "scopes"))
@@ -1474,10 +1431,7 @@ fn issue_token(
       |> result.replace_error(InvalidArgument("unknown scope: " <> name))
     }),
   )
-  use issued <- with(case operation {
-    None -> tokens.create(ctx, name, scopes, days)
-    Some(id) -> tokens.create_once(ctx, name, scopes, days, id)
-  })
+  use issued <- with(tokens.create_once(ctx, name, scopes, days, operation))
   Ok(
     json.object([
       #("token", tokens.to_json(issued.token)),
@@ -1499,25 +1453,15 @@ fn account_sync_param() -> Param {
         #("if_revision", type_schema(Int)),
       ]),
     ),
-    False,
+    True,
     "The confirmed workspace revision and stable operation identity.",
   )
 }
 
-fn account_guard(args: Args) -> Result(Option(workspace.WriteGuard), Failure) {
-  use fields <- result.try(sync_fields(args))
-  case fields {
-    None -> Ok(None)
-    Some(fields) -> {
-      use key <- result.try(guard_string(fields, "idempotency_key"))
-      use rev <- result.try(guard_int(fields, "if_revision"))
-      use cursor <- result.map(
-        decode_arg(fields, "cursor", head.cursor_decoder(), "a commit cursor")
-        |> result.try(sync_need(_, "sync.cursor")),
-      )
-      Some(workspace.WriteGuard(key, rev, cursor))
-    }
-  }
+fn account_guard(args: Args) -> Result(workspace.WriteGuard, Failure) {
+  use guard <- result.try(sync_write_preconditions(args))
+  use rev <- result.map(guard_int(guard.fields, "if_revision"))
+  workspace.WriteGuard(guard.key, rev, guard.base)
 }
 
 type SyncWrite {
@@ -1568,8 +1512,8 @@ fn sync_param() -> Param {
         #("required", json.array(["idempotency_key", "cursor"], json.string)),
       ]),
     ),
-    False,
-    "Stable operation ID, a verified cursor and the operation's object/version preconditions in synchronized workspaces.",
+    True,
+    "Stable operation ID, a verified cursor and the operation's object and version preconditions.",
   )
 }
 
@@ -1581,7 +1525,6 @@ fn write_op(
   policy policy: AuthPolicy,
   params params: List(Param),
   returns returns: Json,
-  run legacy: fn(AuthContext, Args, service.Workspace) -> Result(Json, Failure),
 ) -> Op {
   Op(
     name:,
@@ -1593,21 +1536,8 @@ fn write_op(
     returns:,
     run: fn(ctx, args) {
       use ws_id <- arg(str(args, "workspace_id"))
-      use resolved <- with(access.resolve(ctx, ws_id, model.Member))
-      case resolved {
-        access.Ordinary(storage) ->
-          case dict.has_key(args, "sync") {
-            True ->
-              Error(Rejected(
-                409,
-                "sync_not_enabled",
-                "Workspace uses ordinary files.",
-                json.object([]),
-              ))
-            False -> legacy(ctx, args, ordinary_docs(ctx, ws_id, storage))
-          }
-        access.Synced(view) -> synced_write(ctx, ws_id, view, name, args)
-      }
+      use view <- with(access.resolve(ctx, ws_id, model.Member))
+      synced_write(ctx, ws_id, view, name, args)
     },
   )
 }
@@ -1693,6 +1623,28 @@ fn guarded_target(fields: Args) -> Result(sync_model.Target, Failure) {
   sync_model.Target(object_id, generation)
 }
 
+/// Match the displayed path and expected kind in the caller's pinned view.
+fn checked_path_target(
+  fields: Args,
+  history: fn() -> Result(state.View, Failure),
+  kind: sync_model.Kind,
+  path: String,
+) -> Result(#(sync_model.Target, sync_model.Object), Failure) {
+  use target <- arg(guarded_target(fields))
+  use base <- arg(history())
+  use object <- with(state.object(base, target.id))
+  use at <- with(state.path_of(base, target.id))
+  case
+    object.kind == kind && object.generation == target.generation && at == path
+  {
+    True -> Ok(#(target, object))
+    False ->
+      Error(Conflict(
+        "The target does not match the selected path and generation.",
+      ))
+  }
+}
+
 fn guarded_audience(
   fields: Args,
   is_new: Bool,
@@ -1762,7 +1714,12 @@ fn synced_write(
       }
       sync_write_answer(ctx, ws_id, operation, args, outcomes, published_at)
     }
-    sync_model.Rejected(code) ->
+    sync_model.Rejected(reason) -> {
+      let code = case reason {
+        "asset is still referenced" -> "asset_in_use"
+        "folder is not empty" -> "folder_not_empty"
+        _ -> reason
+      }
       Error(Rejected(
         409,
         code,
@@ -1771,6 +1728,7 @@ fn synced_write(
           #("cursor", head.cursor_json(receipt.cursor)),
         ]),
       ))
+    }
     sync_model.Cancelled ->
       Error(Conflict("The original synchronized write was cancelled."))
   }
@@ -1868,13 +1826,22 @@ fn sync_commands(
       write_sync_document(args, fields, history, content)
     }
     "doc.move" | "folder.move" -> {
-      use target <- arg(guarded_target(fields))
+      use from <- arg(str(args, "from"))
+      let kind = case operation {
+        "doc.move" -> sync_model.Document
+        _ -> sync_model.Folder
+      }
+      use #(target, object) <- arg(checked_path_target(
+        fields,
+        history,
+        kind,
+        from,
+      ))
       use location_rev <- arg(guard_int(fields, "location_rev"))
       use parent <- arg(checked_parent(fields, history))
-      use from <- arg(str(args, "from"))
       use to <- arg(str(args, "to"))
       let dest = case operation, to == "" || string.ends_with(to, "/") {
-        "doc.move", True -> doc_path.split(from).1
+        "doc.move", True -> object.name
         "doc.move", False -> doc_path.split(to).1
         _, _ -> doc_path.split(to).1
       }
@@ -1901,7 +1868,12 @@ fn sync_commands(
       ])
     }
     "doc.delete" | "folder.delete" -> {
-      use target <- arg(guarded_target(fields))
+      use path <- arg(str(args, "path"))
+      let kind = case operation {
+        "doc.delete" -> sync_model.Document
+        _ -> sync_model.Folder
+      }
+      use #(target, _) <- arg(checked_path_target(fields, history, kind, path))
       use location_rev <- arg(guard_int(fields, "location_rev"))
       use content_rev <- arg(guard_int(fields, "content_rev"))
       use tree_rev <- arg(guard_int(fields, "tree_rev"))
@@ -1963,7 +1935,13 @@ fn sync_commands(
       Ok([sync_model.RemoveAsset(hash, found.ext, option.unwrap(force, False))])
     }
     "share.create" -> {
-      use target <- arg(guarded_target(fields))
+      use path <- arg(str(args, "path"))
+      use #(target, _) <- arg(checked_path_target(
+        fields,
+        history,
+        sync_model.Document,
+        path,
+      ))
       use content_rev <- arg(guard_int(fields, "content_rev"))
       use audience <- arg(guarded_audience(fields, False))
       use nonce <- arg(guard_string(fields, "nonce"))
@@ -2104,8 +2082,7 @@ fn sync_write_answer(
       use at <- with(state.path_of(view, id))
       use doc <- docs(service.get(synced_docs(ctx, ws_id, view), at))
       case operation {
-        "import.markdown" ->
-          imported_answer(Ok(transfer.Imported([doc.path], 0, [])))
+        "import.markdown" -> imported_answer([doc.path], 0)
         _ -> doc_answer(doc)
       }
     }
@@ -2223,9 +2200,7 @@ fn sync_write_answer(
           }
         }),
       )
-      imported_answer(
-        Ok(transfer.Imported(list.reverse(documents), assets, [])),
-      )
+      imported_answer(list.reverse(documents), assets)
     }
     _ -> ok()
   }
@@ -2255,46 +2230,12 @@ fn fold_committed_changes(
   }
 }
 
-/// The documents of a workspace the caller is a member of.  Events go to
-/// the workspace's listeners; a move takes the document's shares along.
 fn workspace_docs(
   ctx: AuthContext,
   ws_id: String,
 ) -> Result(service.Workspace, Failure) {
-  workspace_document_view(ctx, ws_id, model.Member)
-  |> result.map(fn(view) { view.0 })
-}
-
-fn workspace_document_view(
-  ctx: AuthContext,
-  ws_id: String,
-  role: model.Role,
-) -> Result(#(service.Workspace, Option(state.View)), Failure) {
-  use resolved <- result.map(
-    access.resolve(ctx, ws_id, role) |> result.map_error(from_problem),
-  )
-  case resolved {
-    access.Ordinary(storage) -> #(ordinary_docs(ctx, ws_id, storage), None)
-    access.Synced(view) -> #(synced_docs(ctx, ws_id, view), Some(view))
-  }
-}
-
-fn ordinary_docs(
-  ctx: AuthContext,
-  ws_id: String,
-  storage: port.Storage,
-) -> service.Workspace {
-  let ws =
-    service.workspace(
-      ws_id,
-      storage,
-      hubs.publish(ctx.services.events, ws_id, _),
-      share.follow_moves(share_store.shares(ctx.store), ws_id),
-    )
-  case ctx.services.index {
-    Some(idx) -> service.Workspace(..ws, index: index.indexer(idx, ws_id))
-    None -> ws
-  }
+  use view <- with(access.resolve(ctx, ws_id, model.Member))
+  Ok(synced_docs(ctx, ws_id, view))
 }
 
 fn synced_docs(
@@ -2303,12 +2244,7 @@ fn synced_docs(
   view: state.View,
 ) -> service.Workspace {
   let originals = context.workspace_storage(ctx.services.storage, ws_id)
-  service.workspace(
-    ws_id,
-    published.files(view, originals),
-    fn(_) { Nil },
-    fn(_) { Ok(Nil) },
-  )
+  service.workspace(published.files(view, originals))
 }
 
 /// The index, or 503 `search_unavailable` without `KOZO_REDIS_URL`: the
@@ -2363,20 +2299,6 @@ fn index_failure(error: index.IndexError) -> Failure {
   }
 }
 
-/// The workspace's ready index: a build starts in the background when it
-/// is not (503 `index_building` meanwhile).
-fn ready_index(
-  ctx: AuthContext,
-  ws: service.Workspace,
-) -> Result(index.Index, Failure) {
-  use idx <- result.try(the_index(ctx))
-  case reconcile.ensure(idx, ws) {
-    Ok(True) -> Ok(idx)
-    Ok(False) -> Error(index_failure(index.Building))
-    Error(e) -> Error(index_failure(e))
-  }
-}
-
 fn indexed(
   r: Result(a, index.IndexError),
   next: fn(a) -> Result(Json, Failure),
@@ -2398,16 +2320,6 @@ fn doc_failure(error: service.DocError) -> Failure {
   case error {
     service.NotFound -> NotFound("no such document")
     service.Invalid(message) -> InvalidArgument(message)
-    service.Conflict(current_rev:, current_content:) ->
-      Rejected(
-        409,
-        "conflict",
-        "the document changed: `base_rev` is not its current `rev`",
-        json.object([
-          #("current_rev", json.string(current_rev)),
-          #("current_content", json.string(current_content)),
-        ]),
-      )
     service.EditNoMatch(index:, old_text:) ->
       Rejected(
         422,
@@ -2444,26 +2356,6 @@ fn doc_failure(error: service.DocError) -> Failure {
         "not_text",
         "not UTF-8 text, or larger than 16 MiB: " <> path,
         json.object([#("path", json.string(path))]),
-      )
-    service.Exists(path:) ->
-      Rejected(
-        409,
-        "conflict",
-        "a folder is already there: " <> path,
-        json.object([#("path", json.string(path))]),
-      )
-    service.NotEmpty(path:, entries:) ->
-      Rejected(
-        409,
-        "folder_not_empty",
-        "the folder still holds "
-          <> int.to_string(entries)
-          <> " documents, folders or other files: "
-          <> path,
-        json.object([
-          #("path", json.string(path)),
-          #("entries", json.int(entries)),
-        ]),
       )
     service.Storage(e) -> from_problem(problem.storage_problem(e))
   }
@@ -2632,10 +2524,6 @@ fn share_schema() -> Json {
   ])
 }
 
-fn share_json(ctx: AuthContext, s: model.Share) -> Json {
-  json.object(share_fields(ctx, s))
-}
-
 fn share_fields(ctx: AuthContext, s: model.Share) -> List(#(String, Json)) {
   let url = ctx.services.public_url <> "/s/" <> s.token
   [
@@ -2679,12 +2567,15 @@ fn file_schema() -> Json {
   ])
 }
 
-fn file_answer(file: transfer.File) -> Result(Json, Failure) {
+fn markdown_answer(doc: service.Doc) -> Result(Json, Failure) {
   Ok(
     json.object([
-      #("name", json.string(file.name)),
-      #("content_type", json.string(file.content_type)),
-      #("data_base64", json.string(bit_array.base64_encode(file.bytes, True))),
+      #("name", json.string(doc_path.split(doc.path).1)),
+      #("content_type", json.string("text/markdown; charset=utf-8")),
+      #(
+        "data_base64",
+        json.string(bit_array.base64_encode(<<doc.content:utf8>>, True)),
+      ),
     ]),
   )
 }
@@ -2697,35 +2588,14 @@ fn imported_schema() -> Json {
   ])
 }
 
-fn imported_answer(
-  outcome: Result(transfer.Imported, transfer.TransferError),
-) -> Result(Json, Failure) {
-  case outcome {
-    Ok(done) ->
-      Ok(
-        json.object([
-          #("docs", json.array(done.docs, json.string)),
-          #("assets", json.int(done.assets)),
-          #("warnings", json.array(done.warnings, json.string)),
-        ]),
-      )
-    Error(transfer.Doc(e)) -> Error(doc_failure(e))
-    Error(transfer.NotText(name)) ->
-      Error(InvalidArgument("not UTF-8 text: " <> name))
-    Error(transfer.NoDocuments) ->
-      Error(InvalidArgument("the archive holds no .md file"))
-    Error(transfer.Zip(zip.UnsafePath(name))) ->
-      Error(InvalidArgument(
-        "the archive names a path outside itself, nothing was imported: "
-        <> name,
-      ))
-    Error(transfer.Zip(zip.TooLarge)) ->
-      Error(InvalidArgument("the archive unpacks to too many files or bytes"))
-    Error(transfer.Zip(zip.NotZip(reason))) ->
-      Error(InvalidArgument("cannot read the archive: " <> reason))
-    Error(transfer.Zip(zip.Damaged(name))) ->
-      Error(InvalidArgument("the archive is damaged at " <> name))
-  }
+fn imported_answer(paths: List(String), assets: Int) -> Result(Json, Failure) {
+  Ok(
+    json.object([
+      #("docs", json.array(paths, json.string)),
+      #("assets", json.int(assets)),
+      #("warnings", json.array([], json.string)),
+    ]),
+  )
 }
 
 const doc_path_param =
@@ -2861,14 +2731,14 @@ fn documents() -> List(Op) {
       Body,
       Str,
       False,
-      "The `rev` the caller last read; a mismatch answers 409 `conflict` with `details.current_rev` and `details.current_content`.",
+      "The document byte revision. Updates require the stable target and `sync.content_rev`.",
     )
   [
     Op(
       name: "doc.list",
       method: Get,
       path: ws_path("/docs"),
-      summary: "The documents (.md files) and folders of a workspace, or of one folder. A document is identified by its `path`. By default the whole tree below `folder`; `recursive=false` lists only the folder's own folders and documents. With `limit`, one page: folders first, then documents, each by path; pass `next_cursor` as `cursor` for the next page while `has_more`. With the Redis index (`KOZO_REDIS_URL`) ready, pages come from it (titles, fonts and tags included, nothing read from the storage); without it, `recursive=false` is one directory listing and `recursive=true` answers 503 `search_unavailable` (or `index_building` while the index is built): the whole tree is never walked for a request.",
+      summary: "Read one page of published documents and folders. Use `recursive=false` for direct children and pass `next_cursor` as `cursor` to continue. Use a synchronization snapshot to obtain stable IDs and versions for edits.",
       policy: read,
       params: [
         ws_param,
@@ -2891,7 +2761,7 @@ fn documents() -> List(Op) {
           Query,
           Int,
           False,
-          "1 to 500: at most this many folders and documents (together), then `next_cursor`. Default: all.",
+          "1 to 500: at most this many folders and documents together. Default: 100.",
         ),
         Param(
           "cursor",
@@ -2921,66 +2791,20 @@ fn documents() -> List(Op) {
         use limit <- arg(opt_int(args, "limit"))
         use cursor <- arg(opt_str(args, "cursor"))
         use detail <- arg(opt_bool(args, "detail"))
-        use #(ws, sync) <- arg(workspace_document_view(ctx, ws_id, model.Member))
-        let folder = option.unwrap(folder, "")
-        let recursive = option.unwrap(recursive, True)
-        use #(page, listed) <- arg(case sync {
-          Some(view) -> {
-            use limit <- result.try(
-              service.check_limit(limit) |> result.map_error(doc_failure),
-            )
-            published.list_page(
-              view,
-              folder,
-              recursive,
-              option.unwrap(limit, 100),
-              cursor,
-            )
-            |> result.map_error(from_problem)
-            |> result.map(summarize_page(ws, option.unwrap(detail, False), _))
-          }
-          None -> {
-            let from_index = case ctx.services.index, recursive {
-              // The whole tree is the index's alone.
-              _, True ->
-                Some({
-                  use _ <- result.try(the_index_for(
-                    ctx,
-                    "Listing the whole tree (`recursive=true`)",
-                  ))
-                  ready_index(ctx, ws)
-                })
-              Some(idx), False ->
-                case reconcile.ensure(idx, ws) {
-                  Ok(True) -> Some(Ok(idx))
-                  // Not built yet, or Redis away: one directory listing.
-                  _ -> None
-                }
-              None, False -> None
-            }
-            case from_index {
-              Some(Error(failure)) -> Error(failure)
-              Some(Ok(idx)) ->
-                index.list_page(
-                  idx,
-                  ws_id,
-                  folder:,
-                  recursive:,
-                  limit:,
-                  cursor:,
-                )
-                |> result.map_error(index_failure)
-              None ->
-                service.list_page(ws, folder:, limit:, cursor:)
-                |> result.map_error(doc_failure)
-                |> result.map(summarize_page(
-                  ws,
-                  option.unwrap(detail, False),
-                  _,
-                ))
-            }
-          }
-        })
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        use limit <- arg(
+          service.check_limit(limit) |> result.map_error(doc_failure),
+        )
+        use page <- with(published.list_page(
+          view,
+          option.unwrap(folder, ""),
+          option.unwrap(recursive, True),
+          option.unwrap(limit, 100),
+          cursor,
+        ))
+        let ws = synced_docs(ctx, ws_id, view)
+        let #(page, listed) =
+          summarize_page(ws, option.unwrap(detail, False), page)
         Ok(
           json.object([
             #("folders", json.array(page.folders, folder_json)),
@@ -3028,29 +2852,12 @@ fn documents() -> List(Op) {
         Param("tags", Body, StrList, False, "Written to the frontmatter."),
       ],
       returns: object_schema([#("doc", doc_schema())]),
-      run: fn(ctx, args, ws) {
-        use folder <- arg(opt_str(args, "folder"))
-        use title <- arg(str(args, "title"))
-        use content <- arg(opt_str(args, "content"))
-        use font <- arg(opt_font(args))
-        use tags <- arg(opt_str_list(args, "tags"))
-        use doc <- docs(service.create(
-          ws,
-          folder: option.unwrap(folder, ""),
-          title:,
-          body: option.unwrap(content, ""),
-          font:,
-          tags: option.unwrap(tags, []),
-          actor: actor(ctx),
-        ))
-        doc_answer(doc)
-      },
     ),
     write_op(
       name: "doc.write",
       method: Put,
       path: ws_path("/doc"),
-      summary: "Replace a document's whole content. Needs `base_rev` (409 `conflict` with the current file if it is stale); without `base_rev` it only creates a document that does not exist yet.",
+      summary: "Write the full Markdown of a stable document. Create with a fresh ID and explicit parent, or update with the existing generation, content revision and audience.",
       policy: write,
       params: [
         ws_param,
@@ -3066,21 +2873,6 @@ fn documents() -> List(Op) {
         ),
       ],
       returns: object_schema([#("doc", doc_schema())]),
-      run: fn(ctx, args, ws) {
-        use path <- arg(str(args, "path"))
-        use content <- arg(str(args, "content"))
-        use base_rev <- arg(opt_str(args, "base_rev"))
-        use auto_rename <- arg(opt_bool(args, "auto_rename"))
-        use doc <- docs(service.write_with(
-          ws,
-          path:,
-          content:,
-          base_rev:,
-          auto_rename: option.unwrap(auto_rename, False),
-          actor: actor(ctx),
-        ))
-        doc_answer(doc)
-      },
     ),
     write_op(
       name: "doc.edit",
@@ -3101,19 +2893,6 @@ fn documents() -> List(Op) {
         base_rev,
       ],
       returns: object_schema([#("doc", doc_schema())]),
-      run: fn(ctx, args, ws) {
-        use path <- arg(str(args, "path"))
-        use edits <- arg(edits_arg(args))
-        use base_rev <- arg(opt_str(args, "base_rev"))
-        use doc <- docs(service.edit(
-          ws,
-          path:,
-          edits:,
-          base_rev:,
-          actor: actor(ctx),
-        ))
-        doc_answer(doc)
-      },
     ),
     write_op(
       name: "doc.update",
@@ -3129,21 +2908,6 @@ fn documents() -> List(Op) {
         Param("tags", Body, StrList, False, "Replaces the tags."),
       ],
       returns: object_schema([#("doc", doc_schema())]),
-      run: fn(ctx, args, ws) {
-        use path <- arg(str(args, "path"))
-        use title <- arg(opt_str(args, "title"))
-        use font <- arg(opt_font(args))
-        use tags <- arg(opt_str_list(args, "tags"))
-        use doc <- docs(service.update_meta(
-          ws,
-          path:,
-          title:,
-          font:,
-          tags:,
-          actor: actor(ctx),
-        ))
-        doc_answer(doc)
-      },
     ),
     write_op(
       name: "doc.move",
@@ -3160,17 +2924,6 @@ fn documents() -> List(Op) {
         #("from", type_schema(Str)),
         #("to", type_schema(Str)),
       ]),
-      run: fn(ctx, args, ws) {
-        use from <- arg(str(args, "from"))
-        use to <- arg(str(args, "to"))
-        use moved <- docs(service.move(ws, from:, to:, actor: actor(ctx)))
-        Ok(
-          json.object([
-            #("from", json.string(moved.from)),
-            #("to", json.string(moved.to)),
-          ]),
-        )
-      },
     ),
     write_op(
       name: "doc.delete",
@@ -3180,11 +2933,6 @@ fn documents() -> List(Op) {
       policy: write,
       params: [ws_param, doc_path_param],
       returns: object_schema([#("trashed", trashed_schema())]),
-      run: fn(ctx, args, ws) {
-        use path <- arg(str(args, "path"))
-        use trashed <- docs(service.delete(ws, path, actor(ctx)))
-        Ok(json.object([#("trashed", trashed_json(trashed))]))
-      },
     ),
     Op(
       name: "doc.search",
@@ -3226,22 +2974,17 @@ fn documents() -> List(Op) {
         use q <- arg(str(args, "q"))
         use limit <- arg(opt_int(args, "limit"))
         use folder <- arg(opt_str(args, "folder"))
-        use #(ws, sync) <- arg(workspace_document_view(ctx, ws_id, model.Member))
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
         use _ <- arg(case string.trim(q) {
           "" -> Error(InvalidArgument("the query is empty"))
           _ -> Ok(Nil)
         })
-        use idx <- arg(case sync {
-          None -> ready_index(ctx, ws)
-          Some(_) -> the_index(ctx)
-        })
-        let search = fn() {
-          index.search(idx, ws_id, q, folder, option.unwrap(limit, 50))
-        }
-        use hits <- indexed(case sync {
-          None -> search()
-          Some(view) -> reconcile.read_sync(idx, view, search)
-        })
+        use idx <- arg(the_index(ctx))
+        use hits <- indexed(
+          reconcile.read_sync(idx, view, fn() {
+            index.search(idx, ws_id, q, folder, option.unwrap(limit, 50))
+          }),
+        )
         Ok(
           json.object([
             #(
@@ -3283,12 +3026,9 @@ fn documents() -> List(Op) {
       ]),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
-        use #(ws, sync) <- arg(workspace_document_view(ctx, ws_id, model.Admin))
+        use view <- with(access.resolve(ctx, ws_id, model.Admin))
         use idx <- arg(the_index_for(ctx, "The index"))
-        let rebuilt = case sync {
-          None -> reconcile.run(idx, ws)
-          Some(view) -> reconcile.run_sync(idx, view)
-        }
+        let rebuilt = reconcile.run_sync(idx, view)
         case rebuilt {
           Ok(done) ->
             Ok(
@@ -3312,18 +3052,13 @@ fn documents() -> List(Op) {
       name: "folder.create",
       method: Post,
       path: ws_path("/folders"),
-      summary: "Create a folder (and its parents). A new name is slugified as doc.create names folders; parts that exist are kept as they are. 409 `conflict` if a folder is already there. An empty folder holds a hidden `.keep` file, so it exists on every storage.",
+      summary: "Create a folder with a stable ID under the specified parent. A name already in use returns 409.",
       policy: write,
       params: [
         ws_param,
         Param("path", Body, Str, True, "The folder, e.g. `notes/daily`."),
       ],
       returns: object_schema([#("folder", folder_schema())]),
-      run: fn(ctx, args, ws) {
-        use at <- arg(str(args, "path"))
-        use folder <- docs(service.create_folder(ws, at:, actor: actor(ctx)))
-        Ok(json.object([#("folder", folder_json(folder))]))
-      },
     ),
     write_op(
       name: "folder.move",
@@ -3341,18 +3076,6 @@ fn documents() -> List(Op) {
         #("to", type_schema(Str)),
         #("docs", type_schema(Int)),
       ]),
-      run: fn(ctx, args, ws) {
-        use from <- arg(str(args, "from"))
-        use to <- arg(str(args, "to"))
-        use moved <- docs(service.move_folder(ws, from:, to:, actor: actor(ctx)))
-        Ok(
-          json.object([
-            #("from", json.string(moved.from)),
-            #("to", json.string(moved.to)),
-            #("docs", json.int(moved.docs)),
-          ]),
-        )
-      },
     ),
     write_op(
       name: "folder.delete",
@@ -3375,22 +3098,6 @@ fn documents() -> List(Op) {
         #("path", type_schema(Str)),
         #("trashed", type_schema(Int)),
       ]),
-      run: fn(ctx, args, ws) {
-        use at <- arg(str(args, "path"))
-        use recursive <- arg(opt_bool(args, "recursive"))
-        use #(at, trashed) <- docs(service.delete_folder(
-          ws,
-          at:,
-          recursive: option.unwrap(recursive, False),
-          actor: actor(ctx),
-        ))
-        Ok(
-          json.object([
-            #("path", json.string(at)),
-            #("trashed", json.int(trashed)),
-          ]),
-        )
-      },
     ),
     Op(
       name: "doc.trash.list",
@@ -3402,37 +3109,21 @@ fn documents() -> List(Op) {
       returns: page_array_schema("trash", trashed_schema()),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
-        use #(ws, synced) <- arg(workspace_document_view(
-          ctx,
-          ws_id,
-          model.Member,
-        ))
-        case synced {
-          None -> {
-            use trash <- docs(service.trash_list(ws))
-            Ok(json.object([#("trash", json.array(trash, trashed_json))]))
-          }
-          Some(view) -> {
-            use #(limit, cursor) <- arg(view_page_args(args))
-            use page <- with(state.trash(view, cursor, limit))
-            use included <- with(
-              list.try_map(page.items, fn(object) {
-                use origin <- result.map(case state.path_of(view, object.id) {
-                  Ok("") | Error(problem.Missing(_)) -> Ok(None)
-                  Ok(path) -> Ok(Some(path))
-                  Error(error) -> Error(error)
-                })
-                service.Trashed(
-                  object.id,
-                  origin,
-                  object.size,
-                  option.unwrap(object.deleted_at, object.updated_at),
-                )
-              }),
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        use #(limit, cursor) <- arg(view_page_args(args))
+        use page <- with(state.trash(view, cursor, limit))
+        use included <- with(
+          list.try_map(page.items, fn(object) {
+            use origin <- result.map(state.trash_origin(view, object.id))
+            service.Trashed(
+              object.id,
+              origin,
+              object.size,
+              option.unwrap(object.deleted_at, object.updated_at),
             )
-            Ok(paged_array("trash", included, trashed_json, page.next))
-          }
-        }
+          }),
+        )
+        Ok(paged_array("trash", included, trashed_json, page.next))
       },
     ),
     write_op(
@@ -3446,34 +3137,24 @@ fn documents() -> List(Op) {
         Param("name", Body, Str, True, "The trash entry's `name`."),
       ],
       returns: object_schema([#("doc", doc_schema())]),
-      run: fn(ctx, args, ws) {
-        use name <- arg(str(args, "name"))
-        use doc <- docs(service.trash_restore(ws, name, actor(ctx)))
-        doc_answer(doc)
-      },
     ),
     write_op(
       name: "doc.trash.purge",
       method: Post,
       path: ws_path("/trash/purge"),
-      summary: "Delete one trashed document for good, or all of them when no `name` is given.",
+      summary: "Permanently remove one explicitly versioned trash entry or a list of them.",
       policy: write,
       params: [
         ws_param,
         Param("name", Body, Str, False, "One trash entry; default all."),
       ],
       returns: object_schema([#("purged", type_schema(Int))]),
-      run: fn(_, args, ws) {
-        use name <- arg(opt_str(args, "name"))
-        use purged <- docs(service.trash_purge(ws, name))
-        Ok(json.object([#("purged", json.int(purged))]))
-      },
     ),
     Op(
       name: "asset.list",
       method: Get,
       path: ws_path("/assets"),
-      summary: "The stored images and videos. Upload with `PUT` of the raw bytes to this same URL; fetch bytes with `GET .../assets/{hash}` (Range supported).",
+      summary: "The published images and videos. Stage an original, then publish its reference. Fetch bytes with `GET .../assets/{hash}` (Range supported).",
       policy: read,
       params: [ws_param, view_page_limit, view_page_cursor],
       returns: page_array_schema(
@@ -3488,41 +3169,25 @@ fn documents() -> List(Op) {
       ),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
-        use #(ws, synced) <- arg(workspace_document_view(
-          ctx,
-          ws_id,
-          model.Member,
-        ))
-        case synced {
-          None -> {
-            use stored <- arg(
-              asset.all(ws.storage) |> result.map_error(media_failure),
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        let originals = context.workspace_storage(ctx.services.storage, ws_id)
+        use #(limit, cursor) <- arg(view_page_args(args))
+        use page <- with(state.assets(view, cursor, limit))
+        use items <- with(
+          list.try_map(page.items, fn(found) {
+            use stat <- result.map(
+              originals.stat(found.payload_path)
+              |> result.map_error(problem.storage_problem),
             )
-            Ok(
-              json.object([#("assets", json.array(stored, stored_asset_json))]),
+            asset.StoredAsset(
+              found.sha256,
+              found.ext,
+              found.size,
+              stat.mtime_ms,
             )
-          }
-          Some(view) -> {
-            use #(limit, cursor) <- arg(view_page_args(args))
-            use page <- with(state.assets(view, cursor, limit))
-            use items <- with(
-              list.try_map(page.items, fn(found) {
-                let path = asset.path_of(found.sha256, found.ext)
-                use stat <- result.map(
-                  ws.storage.stat(path)
-                  |> result.map_error(problem.storage_problem),
-                )
-                asset.StoredAsset(
-                  found.sha256,
-                  found.ext,
-                  found.size,
-                  stat.mtime_ms,
-                )
-              }),
-            )
-            Ok(paged_array("assets", items, stored_asset_json, page.next))
-          }
-        }
+          }),
+        )
+        Ok(paged_array("assets", items, stored_asset_json, page.next))
       },
     ),
     Op(
@@ -3536,41 +3201,25 @@ fn documents() -> List(Op) {
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
         use hash <- arg(str(args, "hash"))
-        use #(ws, synced) <- arg(workspace_document_view(
-          ctx,
-          ws_id,
-          model.Member,
-        ))
-        use found <- arg(case synced {
-          None -> {
-            use ext <- arg(
-              asset.ext_of(ws.storage, hash) |> result.map_error(media_failure),
-            )
-            asset.describe(ws.storage, hash, ext)
-            |> result.map_error(media_failure)
-          }
-          Some(view) -> {
-            use found <- result.map(
-              state.asset_by_hash(view, hash) |> result.map_error(from_problem),
-            )
-            asset.Asset(
-              hash: found.sha256,
-              ext: found.ext,
-              mime: found.mime,
-              size: found.size,
-              width: found.width,
-              height: found.height,
-            )
-          }
-        })
-        Ok(media_http.asset_json(found))
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        use found <- with(state.asset_by_hash(view, hash))
+        Ok(
+          asset.json(asset.Asset(
+            hash: found.sha256,
+            ext: found.ext,
+            mime: found.mime,
+            size: found.size,
+            width: found.width,
+            height: found.height,
+          )),
+        )
       },
     ),
     write_op(
       name: "asset.delete",
       method: Delete,
       path: ws_path("/assets/{hash}"),
-      summary: "Delete a stored asset. Refused with 409 `asset_in_use` (and the documents in `details.paths`) while a document mentions it, unless `force` is true. Which documents mention it comes from the Redis index: without it (503 `search_unavailable`) only `force` deletes.",
+      summary: "Remove a published asset. A referenced asset returns 409 `asset_in_use` unless `force` is set.",
       policy: write,
       params: [
         ws_param,
@@ -3578,38 +3227,6 @@ fn documents() -> List(Op) {
         Param("force", Query, Bool, False, "Delete even if documents use it."),
       ],
       returns: ok_schema(),
-      run: fn(ctx, args, ws) {
-        use ws_id <- arg(str(args, "workspace_id"))
-        use hash <- arg(str(args, "hash"))
-        use force <- arg(opt_bool(args, "force"))
-        use _ <- arg(
-          asset.ext_of(ws.storage, hash) |> result.map_error(media_failure),
-        )
-        use users <- arg(case option.unwrap(force, False) {
-          True -> Ok([])
-          False -> {
-            use idx <- result.try(ready_index(ctx, ws))
-            index.mentions(idx, ws_id, hash) |> result.map_error(index_failure)
-          }
-        })
-        case users {
-          [] -> {
-            use _ <- arg(
-              asset.delete(ws.storage, hash) |> result.map_error(media_failure),
-            )
-            ok()
-          }
-          _ ->
-            Error(Rejected(
-              409,
-              "asset_in_use",
-              "documents still mention this asset",
-              json.object([
-                #("paths", json.array(users, json.string)),
-              ]),
-            ))
-        }
-      },
     ),
     write_op(
       name: "share.create",
@@ -3619,22 +3236,6 @@ fn documents() -> List(Op) {
       policy: sharing,
       params: [ws_param, body_path],
       returns: object_schema([#("share", share_schema())]),
-      run: fn(ctx, args, ws) {
-        use ws_id <- arg(str(args, "workspace_id"))
-        use path <- arg(str(args, "path"))
-        case
-          share.create(
-            share_store.shares(ctx.store),
-            ws,
-            ws_id,
-            path,
-            actor(ctx),
-          )
-        {
-          Ok(made) -> Ok(json.object([#("share", share_json(ctx, made))]))
-          Error(e) -> Error(share_failure(e))
-        }
-      },
     ),
     Op(
       name: "share.list",
@@ -3646,26 +3247,13 @@ fn documents() -> List(Op) {
       returns: page_array_schema("shares", share_schema()),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
-        use resolved <- with(access.resolve(ctx, ws_id, model.Member))
-        case resolved {
-          access.Ordinary(_) -> {
-            case share.of_workspace(share_store.shares(ctx.store), ws_id) {
-              Ok(all) ->
-                Ok(
-                  json.object([#("shares", json.array(all, share_json(ctx, _)))]),
-                )
-              Error(e) -> Error(share_failure(e))
-            }
-          }
-          access.Synced(view) -> {
-            use #(limit, cursor) <- arg(view_page_args(args))
-            use page <- with(engine.shares(view, cursor, limit))
-            use entries <- with(
-              list.try_map(page.items, synced_share_json(ctx, view, _)),
-            )
-            Ok(paged_array("shares", entries, fn(entry) { entry }, page.next))
-          }
-        }
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        use #(limit, cursor) <- arg(view_page_args(args))
+        use page <- with(engine.shares(view, cursor, limit))
+        use entries <- with(
+          list.try_map(page.items, synced_share_json(ctx, view, _)),
+        )
+        Ok(paged_array("shares", entries, fn(entry) { entry }, page.next))
       },
     ),
     write_op(
@@ -3676,14 +3264,6 @@ fn documents() -> List(Op) {
       policy: sharing,
       params: [ws_param, Param("token", Path, Str, True, "The share's token.")],
       returns: ok_schema(),
-      run: fn(ctx, args, _) {
-        use ws_id <- arg(str(args, "workspace_id"))
-        use token <- arg(str(args, "token"))
-        case share.revoke(share_store.shares(ctx.store), ws_id, token) {
-          Ok(_) -> ok()
-          Error(e) -> Error(share_failure(e))
-        }
-      },
     ),
     Op(
       name: "export.doc",
@@ -3701,15 +3281,14 @@ fn documents() -> List(Op) {
         use ws_id <- arg(str(args, "workspace_id"))
         use path <- arg(str(args, "path"))
         use format <- arg(opt_str(args, "format"))
-        use #(ws, synced) <- arg(workspace_document_view(
-          ctx,
-          ws_id,
-          model.Member,
-        ))
-        case option.unwrap(format, "md"), synced {
-          "md", _ -> docs(transfer.export_markdown(ws, path), file_answer)
-          "zip", None -> docs(transfer.export_doc_zip(ws, path), file_answer)
-          "zip", Some(view) -> {
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        case option.unwrap(format, "md") {
+          "md" ->
+            docs(
+              service.get(synced_docs(ctx, ws_id, view), path),
+              markdown_answer,
+            )
+          "zip" -> {
             use object <- with(state.at_path(view, path))
             case object.kind, object.deleted_at {
               sync_model.Document, None ->
@@ -3717,7 +3296,7 @@ fn documents() -> List(Op) {
               _, _ -> Error(NotFound("No document at that path."))
             }
           }
-          _, _ -> Error(InvalidArgument("`format` must be md or zip"))
+          _ -> Error(InvalidArgument("`format` must be md or zip"))
         }
       },
     ),
@@ -3725,21 +3304,14 @@ fn documents() -> List(Op) {
       name: "export.workspace",
       method: Get,
       path: ws_path("/export/workspace"),
-      summary: "Export the entire workspace as one ZIP. In a synchronized workspace this includes server trash and published originals from the fixed commit.",
+      summary: "Export the workspace, including trash and published originals, as one ZIP at a fixed commit.",
       policy: read,
       params: [ws_param],
       returns: export_choice_schema(),
       run: fn(ctx, args) {
         use ws_id <- arg(str(args, "workspace_id"))
-        use #(ws, synced) <- arg(workspace_document_view(
-          ctx,
-          ws_id,
-          model.Member,
-        ))
-        case synced {
-          None -> docs(transfer.export_workspace_zip(ws), file_answer)
-          Some(view) -> prepare_export(ctx, ws_id, view, None)
-        }
+        use view <- with(access.resolve(ctx, ws_id, model.Member))
+        prepare_export(ctx, ws_id, view, None)
       },
     ),
     write_op(
@@ -3755,19 +3327,6 @@ fn documents() -> List(Op) {
         Param("content", Body, Str, True, "The file's text."),
       ],
       returns: imported_schema(),
-      run: fn(ctx, args, ws) {
-        use folder <- arg(opt_str(args, "folder"))
-        use name <- arg(str(args, "name"))
-        use content <- arg(str(args, "content"))
-        transfer.import_markdown(
-          ws,
-          folder: option.unwrap(folder, ""),
-          name:,
-          content: <<content:utf8>>,
-          actor: actor(ctx),
-        )
-        |> imported_answer
-      },
     ),
     write_op(
       name: "import.zip",
@@ -3775,43 +3334,10 @@ fn documents() -> List(Op) {
       path: ws_path("/import/zip"),
       summary: "Add every .md of a ZIP archive as documents, keeping its folders; images and videos they link to are stored as assets and the links rewritten.",
       policy: write,
-      params: [
-        ws_param,
-        Param("folder", Body, Str, False, "Default: the workspace root."),
-        Param(
-          "data_base64",
-          Body,
-          Str,
-          False,
-          "Required for ordinary workspaces. For synchronized workspaces use the prepared sync.manifest.",
-        ),
-      ],
+      params: [ws_param],
       returns: imported_schema(),
-      run: fn(ctx, args, ws) {
-        use folder <- arg(opt_str(args, "folder"))
-        use data <- arg(str(args, "data_base64"))
-        use archive <- arg(
-          bit_array.base64_decode(data)
-          |> result.replace_error(InvalidArgument("`data_base64` is not base64")),
-        )
-        transfer.import_zip(
-          ws,
-          folder: option.unwrap(folder, ""),
-          archive:,
-          actor: actor(ctx),
-        )
-        |> imported_answer
-      },
     ),
   ]
-}
-
-fn share_failure(error: share.ShareError) -> Failure {
-  case error {
-    share.Doc(e) -> doc_failure(e)
-    share.NotFound -> NotFound("no such share")
-    share.Store(reason) -> Unavailable(reason)
-  }
 }
 
 fn stored_asset_json(found: asset.Stored) -> Json {
@@ -3971,9 +3497,8 @@ fn workspace_schema() -> Json {
 fn workspace_answer(
   ws: model.Workspace,
   role: model.Role,
-  mode: String,
 ) -> Result(Json, Failure) {
-  Ok(json.object([#("workspace", workspace.to_json_mode(ws, role, mode))]))
+  Ok(json.object([#("workspace", workspace.to_json(ws, role))]))
 }
 
 fn member_schema() -> Json {

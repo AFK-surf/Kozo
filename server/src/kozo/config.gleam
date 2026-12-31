@@ -15,15 +15,9 @@ pub type Config {
     bind: String,
     /// `KOZO_PORT`, default 8080.
     port: Int,
-    /// `KOZO_STORAGE`: `local:///path`, `ssh://user@host[:port]/path` or
-    /// `s3://bucket[/prefix]` (see `kozo/storage/instance`).  Default
-    /// `local://$HOME/.kozo`.
+    /// KOZO_STORAGE names a local:///path or an s3://bucket[/prefix].
+    /// Defaults to local://$HOME/.kozo.
     storage: String,
-    /// `KOZO_SSH_KEY` (the key text) or the file `KOZO_SSH_KEY_FILE`.
-    ssh_key: Option(String),
-    ssh_key_file: Option(String),
-    /// `KOZO_SSH_HOST_KEY_FP`: `SHA256:...` of the storage server.
-    ssh_host_key_fp: Option(String),
     /// For `s3://`: `KOZO_S3_ENDPOINT` (else `AWS_ENDPOINT_URL_S3`,
     /// `AWS_ENDPOINT_URL`), `KOZO_S3_REGION` (else `AWS_REGION`,
     /// `AWS_DEFAULT_REGION`), `KOZO_S3_ACCESS_KEY_ID`,
@@ -84,9 +78,6 @@ pub fn load() -> Config {
     bind:,
     port:,
     storage: env("KOZO_STORAGE", "local://" <> env("HOME", ".") <> "/.kozo"),
-    ssh_key: optional("KOZO_SSH_KEY"),
-    ssh_key_file: optional("KOZO_SSH_KEY_FILE"),
-    ssh_host_key_fp: optional("KOZO_SSH_HOST_KEY_FP"),
     s3: s3.Settings(
       endpoint: first_of([
         "KOZO_S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL",

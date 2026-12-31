@@ -1,12 +1,12 @@
 // Kozo in the browser (wasm32 + WebGL2). The page's own `kozo.js` (ui/packages/kozo_web/web) does what only a page
-// can: `fetch` to /api/v1, the workspace's SSE stream, file picking, drag and drop and uploads (a file's bytes go
-// from the browser to the server and never through the program), downloads, and the self-hosted fonts. The program
+// can: `fetch` to /api/v1, the workspace's SSE stream, local file picking, drag and drop, byte streams, downloads,
+// and self-hosted fonts. The program
 // talks to it through the host's app calls:
 //
 //   tell kozo.request    { id, method, path, body, save, … }  authorized RPCs also carry owner, ws, generation, server_ws
-//   tell kozo.subscribe  workspace id or scoped JSON; an empty string closes the stream
-//   tell kozo.pick       scoped JSON for local media, workspace and uid for ordinary files
-//   tell kozo.pick_import scoped JSON for local Markdown or ZIP, workspace id for ordinary files
+//   tell kozo.subscribe  scoped JSON; an empty string closes the stream
+//   tell kozo.pick       scoped JSON for local media
+//   tell kozo.pick_import scoped JSON for local Markdown or ZIP
 //   tell kozo.pick_context frozen local drag and drop target, or an empty string
 //   tell kozo.sign_in    login_url                    go to a provider's sign-in (auth.providers), and back here
 //   tell kozo.invite_taken                            the invite in the address was used: take it out
@@ -15,7 +15,7 @@
 //                                                     before it is left
 //   tell kozo.font       "1,3,8"                      the faces the page in sight draws with (App::faces_in_use: a
 //                                                     font slice of another face arriving measures no words again)
-//   said kozo.answers    [{ id, status, body } | { sse, event } | { upload, status, body } | { import, status, body }
+//   said kozo.answers    [{ id, status, body } | { sse, event }
 //                         | { store: id, ok, … } | { stored | unstored: what another page of the browser wrote }
 //                         | { unauthenticated } | { host: "flush" (the page is hidden or going: save now), "online",
 //                         "offline" (the network), "resumed" (the events followed again after a gap), "signed_out" (by another page;
@@ -23,7 +23,7 @@
 //   said kozo.origin     the page's origin
 //   said kozo.invite     the invite secret the page was opened with (`/?invite=…`), or ""
 //
-// The page renews ordinary sessions with POST /auth/refresh. A scoped response echoes owner, ws, generation,
+// The page renews sessions with POST /auth/refresh. A scoped response echoes owner, ws, generation,
 // and server_ws, including when that request encounters an expired session.
 // Answers are read before each frame; the page asks for a frame as each arrives. The render thread never waits.
 

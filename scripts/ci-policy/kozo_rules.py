@@ -22,13 +22,12 @@ IOS = "ui/packages/kozo_ios/pion.toml"
 AGENTS = "AGENTS.md"
 OPS = "server/src/kozo/ops.gleam"
 SERVICE = "server/src/kozo/doc/service.gleam"
-FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, SIMULATION, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE]
-# The only server modules that may walk a whole workspace (`service.scan_all`): its
-# definition, the index's build/reconciliation, and the whole-workspace export.
-SCAN_ALLOWED = {SERVICE, "server/src/kozo/index/reconcile.gleam", "server/src/kozo/media/transfer.gleam"}
-# What a request's search must never do to the storage.
-STORAGE_SCANS = ["scan_all(", "service.list_page(", "storage.list(", ".list(\"\")", "read_all(",
-                 "service.get(", "walk("]
+PUBLISHED = "server/src/kozo/doc/published.gleam"
+LEGACY = "server/src/kozo/maintenance/legacy.gleam"
+FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, SIMULATION, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE, PUBLISHED]
+STORAGE_SCANS = ("scan_all(", "service.list_page(", ".list(", "read_all(",
+                 "service.get(", "list_directory(", "collect_children(")
+STORAGE_WRITES = (".write_atomic(", ".open_temp_write(", ".publish(", ".delete(", ".mkdir_p(")
 
 # release.yml android's Gradle cache, as android-caches.yml looks it up and saves it and release.yml restores it.
 ANDROID_GRADLE_CACHE = """          path: |
@@ -302,18 +301,43 @@ def check(files):
     for manifest in (UI, WEB, ANDROID, IOS):
         pinned(manifest, r'invar\.git", rev = "(\w+)"', "invar")
 
-    # No request scans the storage (AGENTS.md §1.1): search is the Redis index's alone,
-    # a folder's page is one listing, and only reconciliation and export walk a workspace.
+    # Listing uses the paged publication, search uses Redis, and only legacy
+    # maintenance may call the raw workspace walker (AGENTS.md §1.1).
     search = block(files[OPS], 'name: "doc.search"', "\n    Op(")
-    need("index.search(" in search, "doc.search must search the Redis index (index.search)")
-    for scan in STORAGE_SCANS:
+    need("reconcile.read_sync(" in search and "index.search(" in search,
+         "doc.search must query the Redis index for the pinned publication")
+    for scan in (*STORAGE_SCANS, "walk("):
         need(scan not in search, f"doc.search must never scan the storage: found `{scan}`")
-    need(not re.search(r"pub fn search\(", files[SERVICE]), f"{SERVICE}: no storage-scanning search")
-    need("walk(" not in block(files[SERVICE], "pub fn list_page(", "\n}\n"),
-         f"{SERVICE}: list_page lists one folder, never the tree below it")
-    for name, text in files.items():
-        if name.startswith("server/src/") and name not in SCAN_ALLOWED:
-            need("scan_all(" not in text, f"{name}: only the index's reconciliation and the export walk a workspace (scan_all)")
+
+    listing = block(files[OPS], 'name: "doc.list"', "\n    Op(")
+    need("service.check_limit(" in listing and "published.list_page(" in listing,
+         "doc.list must validate the page limit and query the published directory index")
+    for scan in (*STORAGE_SCANS, "walk(", "index.list_page("):
+        need(scan not in listing, f"doc.list must only page the published directory index: found `{scan}`")
+
+    page = block(files[PUBLISHED], "pub fn list_page(", "\n}\n")
+    walk = block(files[PUBLISHED], "fn walk(", "\n}\n")
+    need("walk(view, positions, recursive, limit," in page and "state.children(" in walk,
+         f"{PUBLISHED}: list_page must walk indexed children with the requested page budget")
+    for call in (*STORAGE_SCANS, *STORAGE_WRITES, "state.objects("):
+        need(call not in page and call not in walk,
+             f"{PUBLISHED}: directory paging may only read a page of indexed children: found `{call}`")
+
+    for name, source in files.items():
+        if not name.startswith(("server/src/", "workers/src/")):
+            continue
+        code = re.sub(r"^\s*//[^\n]*", "", source, flags=re.M)
+        need("service.list_page" not in code, f"{name}: the raw folder listing is retired")
+        if name == SERVICE:
+            need(not re.search(r"\bfn\s+(search|list_page)\s*\(", code),
+                 f"{SERVICE}: raw storage search and folder listing are retired")
+            code = re.sub(r"\bpub\s+fn\s+scan_all\s*\(", "", code, count=1)
+        if name != LEGACY:
+            need(not re.search(r"\bscan_all\b", code),
+                 f"{name}: only legacy maintenance may use the raw workspace walker (scan_all)")
+        if not name.startswith("server/src/kozo/maintenance/"):
+            need(not re.search(r"^import kozo/maintenance/(legacy|migrate|tree)\b", code, re.M),
+                 f"{name}: legacy source reads must stay in maintenance")
     return errors
 
 
@@ -335,12 +359,27 @@ def load(root):
     files = {name: (root / name).read_text(encoding="utf-8") for name in FILES}
     for path in sorted((root / ".github/workflows").iterdir()):
         files.setdefault(f".github/workflows/{path.name}", path.read_text(encoding="utf-8"))
-    for path in sorted((root / "server/src").rglob("*.gleam")):
-        files.setdefault(path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
+    for source in ("server/src", "workers/src"):
+        for path in sorted((root / source).rglob("*.gleam")):
+            files.setdefault(path.relative_to(root).as_posix(), path.read_text(encoding="utf-8"))
     return files
 
 
 def self_test(files):
+    search = block(files[OPS], 'name: "doc.search"', "\n    Op(")
+    listing = block(files[OPS], 'name: "doc.list"', "\n    Op(")
+    search_binding = re.search(r"\buse\s+\w+\s*<-\s*indexed\s*\(\s*reconcile\.read_sync\b", search)
+    assert search_binding, "doc.search must bind the pinned index read"
+    search_binding = search_binding[0]
+    workspace = "let ws = synced_docs(ctx, ws_id, view)\n        "
+    expected_errors = {
+        "search scans the storage": "doc.search must never scan the storage: found `scan_all(`",
+        "search falls back to a listing": "doc.search must never scan the storage: found `.list(`",
+        "search reads documents": "doc.search must never scan the storage: found `service.get(`",
+        "search without the index": "doc.search must query the Redis index for the pinned publication",
+        "search ignores the published cursor": "doc.search must query the Redis index for the pinned publication",
+        "doc.list accepts an unchecked page limit": "doc.list must validate the page limit and query the published directory index",
+    }
     mutations = [
         ("second job", CI, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
         ("ci-policy unpinned", CI, "reusable-ci-policy.yml@", "reusable-ci-policy.yml@main #"),
@@ -442,18 +481,34 @@ def self_test(files):
         ("simulation's OTP drifts", SIMULATION, 'OTP_VERSION: "', 'OTP_VERSION: "9'),
         ("a release with the simulation's beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          scripts/fetch-beamc.sh --simulation\n"),
         ("a workflow beside them", TESTFLIGHT, None, None),
-        ("search scans the storage", OPS, "let search = fn() {",
-         "use _ <- docs(service.scan_all(ws))\n        let search = fn() {"),
-        ("search falls back to a listing", OPS, "let search = fn() {",
-         "let _ = ws.storage.list(\"\")\n        let search = fn() {"),
-        ("search reads documents", OPS, "let search = fn() {",
-         "let _ = service.get(ws, q)\n        let search = fn() {"),
-        ("search without the index", OPS, "index.search(idx, ws_id, q, folder,",
-         "other.find(idx, ws_id, q, folder,"),
+        ("search scans the storage", OPS, search,
+         search.replace(search_binding, workspace + "let _ = service.scan_all(ws)\n        " + search_binding, 1)),
+        ("search falls back to a listing", OPS, search,
+         search.replace(search_binding, workspace + 'let _ = ws.storage.list("")\n        ' + search_binding, 1)),
+        ("search reads documents", OPS, search,
+         search.replace(search_binding, workspace + "let _ = service.get(ws, q)\n        " + search_binding, 1)),
+        ("search without the index", OPS, search, search.replace("index.search(", "other.find(", 1)),
+        ("search ignores the published cursor", OPS, search,
+         search.replace("reconcile.read_sync(", "other.read_sync(", 1)),
         ("a storage search in the service", SERVICE, None, "\npub fn search(ws) { scan_all(ws) }\n"),
-        ("list_page walks the tree", SERVICE, "result.map(children(ws.storage, folder))",
-         "result.map(walk(ws.storage, folder, 0))"),
+        ("raw folder listing restored", SERVICE, None, "\npub fn list_page(ws) { ws.storage.list(\"\") }\n"),
+        ("doc.list bypasses the published index", OPS, "with(published.list_page(",
+         "with(service.list_page("),
+        ("doc.list accepts an unchecked page limit", OPS, listing,
+         listing.replace("service.check_limit(", "other.unchecked_limit(", 1)),
+        ("doc.list adds a raw storage fallback", OPS, "use page <- with(published.list_page(",
+         'let _ = ws.storage.list("")\n        use page <- with(published.list_page('),
+        ("list_page bypasses its page budget", PUBLISHED, "walk(view, positions, recursive, limit,",
+         "walk(view, positions, recursive, 1000000,"),
+        ("list_page walks raw storage", PUBLISHED, "use page <- result.try(state.children(",
+         'let _ = view.storage.list("")\n      use page <- result.try(state.children('),
+        ("list_page mutates storage", PUBLISHED, "use page <- result.try(state.children(",
+         'let _ = view.storage.delete("")\n      use page <- result.try(state.children('),
         ("a request walks the workspace", OPS, None, "\nfn every(ws) { service.scan_all(ws) }\n"),
+        ("a request takes a reference to the workspace walker", OPS, None,
+         "\nfn every(ws) {\n  let scan = service.scan_all\n  scan(ws)\n}\n"),
+        ("a request imports legacy enumeration", OPS, "import gleam/bit_array",
+         "import kozo/maintenance/legacy as old\nimport gleam/bit_array"),
     ] + [(f"no `{c}`", LANES, c, "true") for c in LANE_COMMANDS]
     failed = 0
     for label, name, old, new in mutations:
@@ -465,7 +520,10 @@ def self_test(files):
         text = files[name]
         assert old is None or old in text, (label, old)
         mutated = text + new if old is None else text.replace(old, new)
-        rejected = bool(check({**files, name: mutated}))
+        assert mutated != text, (label, "mutation did not change source")
+        errors = check({**files, name: mutated})
+        expected = expected_errors.get(label)
+        rejected = expected in errors if expected else bool(errors)
         failed += not rejected
         print(("PASS" if rejected else "FAIL"), "rejects:", label)
     return failed

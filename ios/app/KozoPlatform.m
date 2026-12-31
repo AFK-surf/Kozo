@@ -49,7 +49,6 @@ static NSString *mime_of(NSString *name) {
 @interface KozoPick : NSObject <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property(nonatomic, weak) KozoCore *core;
 @property(nonatomic, copy) NSString *workspace;
-@property(nonatomic) long long uid;
 @property(nonatomic) BOOL importOnly;
 @property(nonatomic, copy, nullable) void (^gone)(void);
 @end
@@ -61,7 +60,7 @@ static NSString *mime_of(NSString *name) {
   f.url = url;
   f.dir = dir;
   KozoCore *core = self.core;
-  if (!core || ![core handlePicked:self.workspace uid:self.uid name:name type:mime_of(name) source:f importOnly:self.importOnly]) {
+  if (!core || ![core handlePicked:self.workspace name:name type:mime_of(name) source:f importOnly:self.importOnly]) {
     [f finished];
   }
 }
@@ -175,11 +174,10 @@ static NSString *mime_of(NSString *name) {
 }
 
 /// A picker for the next pick, frozen to the workspace and upload the program asked for.
-- (KozoPick *)pickFor:(NSString *)workspace uid:(long long)uid importOnly:(BOOL)importOnly {
+- (KozoPick *)pickFor:(NSString *)workspace importOnly:(BOOL)importOnly {
   KozoPick *p = [KozoPick new];
   p.core = self.core;
   p.workspace = workspace;
-  p.uid = uid;
   p.importOnly = importOnly;
   __weak KozoPlatform *weakSelf = self;
   __weak KozoPick *weakPick = p;
@@ -204,11 +202,11 @@ static NSString *mime_of(NSString *name) {
   return d;
 }
 
-- (void)pick:(NSString *)workspace uid:(long long)uid {
+- (void)pick:(NSString *)workspace {
   dispatch_async(dispatch_get_main_queue(), ^{
     UIViewController *front = KozoPlatform.front;
     if (!front) return;
-    KozoPick *p = [self pickFor:workspace uid:uid importOnly:NO];
+    KozoPick *p = [self pickFor:workspace importOnly:NO];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     [a addAction:[UIAlertAction actionWithTitle:@"Photo Library"
                                           style:UIAlertActionStyleDefault
@@ -249,7 +247,7 @@ static NSString *mime_of(NSString *name) {
   dispatch_async(dispatch_get_main_queue(), ^{
     UIViewController *front = KozoPlatform.front;
     if (!front) return;
-    [front presentViewController:[self filesFor:[self pickFor:workspace uid:0 importOnly:YES]] animated:YES completion:nil];
+    [front presentViewController:[self filesFor:[self pickFor:workspace importOnly:YES]] animated:YES completion:nil];
   });
 }
 

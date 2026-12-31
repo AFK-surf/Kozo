@@ -19,6 +19,7 @@ import kozo/index/index
 import kozo/maintenance/backup
 import kozo/storage/port.{type Storage}
 import kozo/store/control
+import kozo/sync/head
 
 pub const access_ttl_ms = 900_000
 
@@ -42,6 +43,9 @@ pub fn build(
   say: fn(String) -> Nil,
 ) -> Result(Services, String) {
   use _ <- result.try(backup.ensure_ready(storage))
+  use _ <- result.try(
+    head.verify_publication(storage) |> result.map_error(string.inspect),
+  )
   service.set_max_doc_bytes(cfg.max_doc_bytes)
   let c = control.new(storage)
   use keys <- result.try(

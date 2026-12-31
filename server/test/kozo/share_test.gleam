@@ -7,25 +7,27 @@ import gleam/http
 import gleam/http/request
 import gleam/http/response
 import gleam/int
+import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import kozo/auth/context
 import kozo/auth/problem
 import kozo/doc/published
-import kozo/doc/service.{type Workspace}
+import kozo/doc/service
 import kozo/http/mist_adapter
 import kozo/http/transport
 import kozo/media/asset.{Bytes, Reply}
 import kozo/media/stage
 import kozo/media_fixtures as fx
-import kozo/mem_storage.{type Tree}
+import kozo/mem_storage
 import kozo/share/html
 import kozo/share/http as share_http
-import kozo/share/share.{type Shares, Site}
+import kozo/share/share.{Site}
 import kozo/share/store
 import kozo/storage/port
 import kozo/store/control
+import kozo/store/id
 import kozo/store/model.{Share}
 import kozo/store/share_locator
 import kozo/store/workspace_record
@@ -37,30 +39,134 @@ import kozo/workspace/access
 import kozo/workspace/workspace as spaces
 import mist
 
-/// The real record store, on a control plane kept in memory.
-fn mem_shares() -> Shares {
-  let #(_, storage) = mem_storage.new()
-  store.shares(control.new(storage))
-}
-
 type World {
-  World(tree: Tree, ws: Workspace, shares: Shares)
+  World(ctx: context.AuthContext, ws_id: String)
 }
-
-@external(erlang, "erlang", "unique_integer")
-fn unique() -> Int
 
 fn world() -> World {
-  let #(tree, storage) = mem_storage.new()
-  let shares = mem_shares()
-  let ws =
-    service.workspace(
-      "share-" <> int.to_string(unique()),
-      storage,
-      fn(_) { Nil },
-      share.follow_moves(shares, "ws_1"),
+  let services = support.services()
+  let ctx = support.ctx(services, support.sign_in(services, 1, "owner"))
+  let assert Ok(ws) = spaces.create_sync(ctx, "Shares", "share-test")
+  World(ctx, ws.id)
+}
+
+fn current(w: World) -> state.View {
+  let assert Ok(view) = access.resolve(w.ctx, w.ws_id, model.Member)
+  view
+}
+
+fn submit(w: World, view: state.View, command: sync.Command) -> sync.Receipt {
+  let assert Ok(actor) = context.sync_actor(w.ctx)
+  let key = id.new("test_op")
+  let operations = [sync.Operation(key, [], command)]
+  let assert Ok(receipt) =
+    engine.push(
+      w.ctx.services.storage,
+      w.ws_id,
+      actor,
+      sync.Batch(
+        sync.Idempotent(key),
+        engine.digest(operations),
+        state.cursor(view),
+        0,
+        operations,
+      ),
     )
-  World(tree:, ws:, shares:)
+  receipt
+}
+
+fn put_doc(w: World, name: String, source: String) {
+  let view = current(w)
+  let assert sync.Receipt(decision: sync.Accepted(_), ..) =
+    submit(
+      w,
+      view,
+      sync.CreateDocument(
+        id.new("doc"),
+        sync.Target("", 0),
+        name,
+        sync.Inline(<<source:utf8>>),
+        sync.Audience(state.members_rev(view), 0),
+      ),
+    )
+  Nil
+}
+
+fn update_doc(w: World, path: String, source: String) {
+  let view = current(w)
+  let assert Ok(doc) = state.at_path(view, path)
+  let assert sync.Receipt(decision: sync.Accepted(_), ..) =
+    submit(
+      w,
+      view,
+      sync.Write(
+        sync.Target(doc.id, doc.generation),
+        doc.content_rev,
+        sync.Inline(<<source:utf8>>),
+        sync.Audience(state.members_rev(view), doc.share_rev),
+      ),
+    )
+  Nil
+}
+
+fn put_asset(w: World, bytes: BitArray, ext: String) -> asset.Asset {
+  let root = w.ctx.services.storage
+  let assert Ok(actor) = context.sync_actor(w.ctx)
+  let assert Ok(scope) = stage.make(root, w.ws_id, actor.user_id)
+  let upload = id.random_hex(16)
+  let hash = stage.digest(bytes)
+  let size = bit_array.byte_size(bytes)
+  let view = current(w)
+  let rev = state.members_rev(view)
+  let authorize = fn(audience: stage.Audience) {
+    state.check_audience(current(w), audience.members_rev, audience.target)
+  }
+  let assert Ok(_) =
+    stage.start(
+      scope,
+      upload,
+      stage.Plan(stage.Asset, hash, size, stage.Audience(rev, None)),
+      size,
+      authorize,
+    )
+  let reader = fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) }
+  let assert Ok(_) = stage.put_part(scope, upload, 0, reader, authorize)
+  let assert Ok(_) = stage.seal(scope, upload, authorize)
+  let assert sync.Receipt(decision: sync.Accepted(_), ..) =
+    submit(
+      w,
+      view,
+      sync.PublishAsset(upload, hash, ext, None, sync.Audience(rev, 0)),
+    )
+  let view = current(w)
+  let files = published.files(view, view.space)
+  let assert Ok(found) =
+    asset.describe_at(files, asset.path_of(hash, ext), hash, ext)
+  found
+}
+
+fn open_share(w: World, path: String) -> String {
+  let view = current(w)
+  let assert Ok(doc) = state.at_path(view, path)
+  let assert sync.Receipt(
+    decision: sync.Accepted([sync.Outcome(token: Some(token), ..)]),
+    ..,
+  ) =
+    submit(
+      w,
+      view,
+      sync.OpenShare(
+        sync.Target(doc.id, doc.generation),
+        id.random_hex(16),
+        doc.content_rev,
+        sync.Audience(state.members_rev(view), doc.share_rev),
+      ),
+    )
+  token
+}
+
+fn resolve(w: World, token: String) {
+  store.resolve_public(w.ctx.store, token)
 }
 
 const site =
@@ -69,20 +175,7 @@ const site =
 fn get(w: World, path: String, accept: option.Option(String)) -> asset.Reply {
   let segments = string.split(path, "/") |> list.filter(fn(s) { s != "" })
   case route(segments, accept) {
-    Ok(route) ->
-      share.respond(
-        w.shares,
-        fn(id) {
-          case id {
-            "ws_1" -> Ok(w.ws)
-            _ -> Error(share.NotFound)
-          }
-        },
-        site,
-        route,
-        range: None,
-        if_none_match: None,
-      )
+    Ok(route) -> share.respond_resolved(resolve(w, _), site, route, None, None)
     // Not a share route at all: the router answers 404.
     Error(_) -> Reply(404, [], Bytes(<<>>))
   }
@@ -112,44 +205,6 @@ fn header(reply: asset.Reply, name: String) -> Result(String, Nil) {
 
 // --- records ---------------------------------------------------------------------
 
-pub fn a_share_is_a_token_for_a_path_test() {
-  let w = world()
-  mem_storage.plant(w.tree, "Notes/Paper.md", "# Paper\n")
-  let assert Ok(made) =
-    share.create(w.shares, w.ws, "ws_1", "Notes/Paper.md", "u1")
-  assert made.workspace_id == "ws_1" && made.path == "Notes/Paper.md"
-  assert made.created_by == "u1"
-  assert string.length(made.token) == 32
-  assert list.all(string.to_graphemes(made.token), string.contains(
-    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
-    _,
-  ))
-  assert share.new_token() != share.new_token()
-  // Sharing again is the same share; sharing nothing is an error.
-  assert share.create(w.shares, w.ws, "ws_1", "Notes/Paper.md", "u2")
-    == Ok(made)
-  let assert Error(share.Doc(service.NotFound)) =
-    share.create(w.shares, w.ws, "ws_1", "Notes/Nope.md", "u1")
-  assert share.of_workspace(w.shares, "ws_1") == Ok([made])
-  assert share.of_workspace(w.shares, "ws_2") == Ok([])
-  // Sharing wrote nothing into the document.
-  assert w.ws.storage.read_all("Notes/Paper.md") == Ok(<<"# Paper\n":utf8>>)
-
-  // A move is followed: the same token serves the document at its new path.
-  let assert Ok(service.Moved(_, to)) =
-    service.move(w.ws, "Notes/Paper.md", "archive/Ink", "u1")
-  assert to == "archive/ink.md"
-  assert w.shares.get(made.token) == Ok(Share(..made, path: "archive/ink.md"))
-  assert get(w, "/s/" <> made.token, None).status == 200
-
-  // Another workspace cannot revoke it; its own can, and then it is gone.
-  assert share.revoke(w.shares, "ws_2", made.token) == Error(share.NotFound)
-  assert share.revoke(w.shares, "ws_1", made.token) == Ok(Nil)
-  assert share.revoke(w.shares, "ws_1", made.token) == Error(share.NotFound)
-  assert get(w, "/s/" <> made.token, None).status == 404
-  assert get(w, "/s/" <> made.token <> ".md", None).status == 404
-}
-
 pub fn routes_test() {
   assert route(["s", "tok"], None) == Ok(share.Page("tok"))
   assert route(["s", "tok.md"], None) == Ok(share.Markdown("tok"))
@@ -171,18 +226,18 @@ pub fn routes_test() {
 pub fn the_page_is_typeset_static_html_test() {
   let w = world()
   let png = fx.decode(fx.png_37x21)
-  let assert Ok(image) = asset.put(w.ws.storage, png)
+  let image = put_asset(w, png, "png")
   let movie = <<24:size(32), "ftypisom":utf8, 512:size(32), "isomiso2":utf8>>
-  let assert Ok(clip) = asset.put(w.ws.storage, movie)
+  let clip = put_asset(w, movie, "mp4")
   let source =
     "---\nfont: serif\ntags: [a]\n---\n\n# 纸与墨\n\n一段**中文**与 *English* 混排，`code` 和[链接](https://example.com/a?b=1&c=2)。\n\n"
     <> asset.markdown(image, "封面")
     <> "\n\n"
     <> asset.markdown(clip, "")
     <> "\n\n- one\n    - nested\n- [x] done\n\n3. three\n4. four\n\n> quoted\n\n```gleam\nlet x = 1 < 2\n```\n\n---\n\n| a | b |\n|---|---|\n"
-  mem_storage.plant(w.tree, "paper.md", source)
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "paper.md", "u")
-  let token = made.token
+  put_doc(w, "paper.md", source)
+  let made = open_share(w, "paper.md")
+  let token = made
 
   let reply = get(w, "/s/" <> token, Some("text/html"))
   assert reply.status == 200
@@ -259,10 +314,9 @@ pub fn the_page_is_typeset_static_html_test() {
 
   // A document without a heading of its own gets its title as one, in the
   // default font.
-  mem_storage.plant(w.tree, "Plain Note.md", "just text\n")
-  let assert Ok(plain) =
-    share.create(w.shares, w.ws, "ws_1", "Plain Note.md", "u")
-  let page = text(get(w, "/s/" <> plain.token, None))
+  put_doc(w, "Plain Note.md", "just text\n")
+  let plain = open_share(w, "Plain Note.md")
+  let page = text(get(w, "/s/" <> plain, None))
   // Named by its own first words: they are its title, not set again above it.
   assert string.contains(page, "<title>just text</title>")
   assert string.contains(page, "<main>\n<p>just text</p>")
@@ -277,9 +331,8 @@ pub fn the_page_is_typeset_static_html_test() {
   let assert Ok(etag) = header(reply, "etag")
   let assert Ok(route) = route(["s", token], None)
   let again =
-    share.respond(
-      w.shares,
-      fn(_) { Ok(w.ws) },
+    share.respond_resolved(
+      resolve(w, _),
       site,
       route,
       range: None,
@@ -287,15 +340,7 @@ pub fn the_page_is_typeset_static_html_test() {
     )
   assert again.status == 304 && again.body == Bytes(<<>>)
   // Live: an edit shows at once, under a new etag.
-  let assert Ok(doc) = service.get(w.ws, "paper.md")
-  let assert Ok(_) =
-    service.write(
-      w.ws,
-      path: doc.path,
-      content: string.replace(doc.content, "quoted", "changed"),
-      base_rev: Some(doc.rev),
-      actor: "u",
-    )
+  update_doc(w, "paper.md", string.replace(source, "quoted", "changed"))
   let now = get(w, "/s/" <> token, None)
   assert string.contains(text(now), "<p>changed</p>")
   assert header(now, "etag") != Ok(etag)
@@ -317,9 +362,9 @@ pub fn nothing_in_a_document_becomes_markup_or_script_test() {
     <> "```\"><script>alert(17)</script>\n</code></pre><script>alert(18)</script>\n```\n\n"
     <> "<div onclick=\"alert(19)\">\n<script>alert(20)</script>\n</div>\n\n"
     <> "<!-- --><script>alert(21)</script>\n"
-  mem_storage.plant(w.tree, "xss.md", source)
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "xss.md", "u")
-  let page = text(get(w, "/s/" <> made.token, None))
+  put_doc(w, "xss.md", source)
+  let made = open_share(w, "xss.md")
+  let page = text(get(w, "/s/" <> made, None))
   let has = string.contains(page, _)
 
   // Not one tag or attribute from the document.
@@ -412,15 +457,15 @@ pub fn inline_marks_test() {
 pub fn the_markdown_route_is_the_file_test() {
   let w = world()
   let source = "---\nfont: mono\n---\n\n# 原文\n\n<script>x</script>\n"
-  mem_storage.plant(w.tree, "raw.md", source)
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "raw.md", "u")
-  let reply = get(w, "/s/" <> made.token <> ".md", None)
+  put_doc(w, "raw.md", source)
+  let made = open_share(w, "raw.md")
+  let reply = get(w, "/s/" <> made <> ".md", None)
   assert reply.status == 200 && text(reply) == source
   assert header(reply, "content-type") == Ok("text/markdown; charset=utf-8")
   assert header(reply, "x-content-type-options") == Ok("nosniff")
   assert header(reply, "etag")
     == Ok("\"" <> service.rev_of(<<source:utf8>>) <> "\"")
-  let negotiated = get(w, "/s/" <> made.token, Some("text/markdown"))
+  let negotiated = get(w, "/s/" <> made, Some("text/markdown"))
   assert text(negotiated) == source
     && header(negotiated, "vary") == Ok("Accept")
   assert get(w, "/s/unknown-token.md", None).status == 404
@@ -430,38 +475,35 @@ pub fn the_markdown_route_is_the_file_test() {
 pub fn only_assets_the_document_uses_are_served_test() {
   let w = world()
   let png = fx.decode(fx.png_37x21)
-  let assert Ok(used) = asset.put(w.ws.storage, png)
-  let assert Ok(secret) = asset.put(w.ws.storage, fx.decode(fx.gif_5x9))
-  let assert Ok(other_docs) =
-    asset.put(w.ws.storage, fx.decode(fx.jpeg_301x127))
-  mem_storage.plant(w.tree, "shared.md", asset.markdown(used, "") <> "\n")
-  mem_storage.plant(
-    w.tree,
-    "private.md",
-    asset.markdown(other_docs, "") <> "\n",
-  )
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "shared.md", "u")
-  let base = "/s/" <> made.token <> "/assets/"
+  let used = put_asset(w, png, "png")
+  let secret = put_asset(w, fx.decode(fx.gif_5x9), "gif")
+  let other_docs = put_asset(w, fx.decode(fx.jpeg_301x127), "jpg")
+  put_doc(w, "shared.md", asset.markdown(used, "") <> "\n")
+  put_doc(w, "private.md", asset.markdown(other_docs, "") <> "\n")
+  let made = open_share(w, "shared.md")
+  let base = "/s/" <> made <> "/assets/"
 
   let reply = get(w, base <> used.hash, None)
-  assert reply.status == 200 && reply.body == Bytes(png)
+  assert reply.status == 200
+  let assert asset.Stored(read:, size:) = reply.body
+  assert read(0, size) == Ok(png)
   assert header(reply, "content-type") == Ok("image/png")
-  assert header(reply, "cache-control")
-    == Ok("public, max-age=31536000, immutable")
+  assert header(reply, "cache-control") == Ok("no-store")
   assert header(reply, "etag") == Ok("\"" <> used.hash <> "\"")
   assert get(w, base <> used.hash <> ".png", None).status == 200
   // Range passes through.
-  let assert Ok(route) = route(["s", made.token, "assets", used.hash], None)
+  let assert Ok(route) = route(["s", made, "assets", used.hash], None)
   let part =
-    share.respond(
-      w.shares,
-      fn(_) { Ok(w.ws) },
+    share.respond_resolved(
+      resolve(w, _),
       site,
       route,
       range: Some("bytes=1-3"),
       if_none_match: None,
     )
-  assert part.status == 206 && part.body == Bytes(<<"PNG":utf8>>)
+  assert part.status == 206
+  let assert asset.Stored(read:, size: 3) = part.body
+  assert read(0, 3) == Ok(<<"PNG":utf8>>)
   assert header(part, "content-range") == Ok("bytes 1-3/113")
 
   // In the workspace but not in this document: 404, whatever is tried.
@@ -483,29 +525,22 @@ pub fn only_assets_the_document_uses_are_served_test() {
   )
   // An unknown token never reaches storage; a removed reference stops at once.
   assert get(w, "/s/nope/assets/" <> used.hash, None).status == 404
-  let assert Ok(_) =
-    service.write(
-      w.ws,
-      "shared.md",
-      "no image any more\n",
-      Some(service.rev_of(<<asset.markdown(used, ""):utf8, "\n":utf8>>)),
-      "u",
-    )
+  update_doc(w, "shared.md", "no image any more\n")
   assert get(w, base <> used.hash, None).status == 404
 }
 
 /// Through the server: negotiation by header, and other paths left alone.
 pub fn the_routes_over_http_test() {
   let w = world()
-  mem_storage.plant(w.tree, "live.md", "# Live\n\nbody\n")
-  let assert Ok(made) = share.create(w.shares, w.ws, "ws_1", "live.md", "u")
+  put_doc(w, "live.md", "# Live\n\nbody\n")
+  let made = open_share(w, "live.md")
   let port_inbox = process.new_subject()
   let assert Ok(_) =
     mist.new(
       mist_adapter.handler(fn(req) {
         case route(request.path_segments(req), share_http.accept(req)) {
           Ok(route) ->
-            share_http.handle(req, w.shares, fn(_) { Ok(w.ws) }, site, route)
+            share_http.handle_resolved(req, resolve(w, _), site, route)
           Error(_) ->
             response.new(418)
             |> response.set_body(transport.Bytes(bytes_tree.new()))
@@ -518,25 +553,19 @@ pub fn the_routes_over_http_test() {
     |> mist.start
   let assert Ok(port) = process.receive(port_inbox, 2000)
   let base = "http://127.0.0.1:" <> int.to_string(port)
-  let #(status, headers, body) =
-    call(http.Get, base <> "/s/" <> made.token, [], <<>>)
+  let #(status, headers, body) = call(http.Get, base <> "/s/" <> made, [], <<>>)
   assert status == 200
   assert list.key_find(headers, "content-type")
     == Ok("text/html; charset=utf-8")
   let assert Ok(page) = bit_array.to_string(body)
   assert string.contains(page, "<h1>Live</h1>\n<p>body</p>")
   let #(_, headers, body) =
-    call(
-      http.Get,
-      base <> "/s/" <> made.token,
-      [#("accept", "text/markdown")],
-      <<>>,
-    )
+    call(http.Get, base <> "/s/" <> made, [#("accept", "text/markdown")], <<>>)
   assert body == <<"# Live\n\nbody\n":utf8>>
   assert list.key_find(headers, "content-type")
     == Ok("text/markdown; charset=utf-8")
   let #(status, _, body) =
-    call(http.Get, base <> "/s/" <> made.token <> ".md", [], <<>>)
+    call(http.Get, base <> "/s/" <> made <> ".md", [], <<>>)
   assert status == 200 && body == <<"# Live\n\nbody\n":utf8>>
   let #(status, _, _) = call(http.Get, base <> "/s/wrong", [], <<>>)
   assert status == 404
@@ -553,26 +582,30 @@ fn call(
 ) -> #(Int, List(#(String, String)), BitArray)
 
 pub fn a_prepared_share_locator_cannot_authorize_a_public_document_test() {
-  let #(_, storage) = mem_storage.new()
-  let c = control.new(storage)
-  let shares = store.shares(c)
-  let candidate = Share(share.new_token(), "ws_1", "private.md", "usr_1", 0)
-  assert share_locator.reserve_ordinary(c, candidate) == Ok(Nil)
-  assert shares.get(candidate.token) == Error(share.NotFound)
-  let published = Share(..candidate, token: share.new_token())
-  assert shares.add(published) == Ok(published)
-  assert shares.get(published.token) == Ok(published)
-  assert shares.remove(published.workspace_id, published.token) == Ok(Nil)
-  let assert Error(_) = store.locator(c, published.token)
-  let assert Error(_) = shares.add(Share(..published, path: "replacement.md"))
-  assert shares.get(published.token) == Error(share.NotFound)
+  let w = world()
+  put_doc(w, "private.md", "# Private")
+  let view = current(w)
+  let assert Ok(doc) = state.at_path(view, "private.md")
+  let assert Ok(actor) = context.sync_actor(w.ctx)
+  let assert Ok(token) =
+    share_locator.reserve_sync(
+      w.ctx.store,
+      view.location.namespace,
+      w.ws_id,
+      actor.user_id,
+      sync.Target(doc.id, doc.generation),
+      "staged-only",
+      id.random_hex(16),
+    )
+  let assert Error(problem.Missing(_)) = resolve(w, token)
+  assert get(w, "/s/" <> token, None).status == 404
 }
 
 pub fn synchronized_share_reservation_binds_the_actual_token_to_its_operation_test() {
   let #(_, storage) = mem_storage.new()
   let c = control.new(storage)
   let target = sync.Target("doc_1", 1)
-  let nonce = share.new_token()
+  let nonce = id.random_hex(16)
   let assert Ok(token) =
     share_locator.reserve_sync(
       c,
@@ -603,8 +636,12 @@ pub fn synchronized_share_reservation_binds_the_actual_token_to_its_operation_te
       "op_2",
       nonce,
     )
-  let assert Ok(Nil) =
-    share_locator.reserve_ordinary(c, Share(old, "ws_1", "old.md", "usr_1", 0))
+  let assert Ok(Nil) = storage.mkdir_p(".kozo/shares")
+  fixture_json(
+    storage,
+    model.share_path(old),
+    model.share_to_json(Share(old, "ws_1", "old.md", "usr_1", 0)),
+  )
   let assert Error(_) =
     share_locator.reserve_sync(
       c,
@@ -695,7 +732,7 @@ pub fn a_synchronized_share_stays_with_its_object_when_the_path_is_reused_test()
     )
   let before_share = current()
   let assert Ok(original) = state.object(before_share, target.id)
-  let nonce = share.new_token()
+  let nonce = id.random_hex(16)
   let opening =
     sync.Operation(
       "share-original",
@@ -761,19 +798,7 @@ pub fn a_synchronized_share_stays_with_its_object_when_the_path_is_reused_test()
         ),
       ),
     )
-  let resolve = fn(token) {
-    store.resolve_public(ctx.store, token, fn(view) {
-      let original_storage = context.workspace_storage(root, ws.id)
-      Ok(
-        service.workspace(
-          ws.id,
-          published.files(view, original_storage),
-          fn(_) { Nil },
-          fn(_) { Ok(Nil) },
-        ),
-      )
-    })
-  }
+  let resolve = store.resolve_public(ctx.store, _)
   let assert Ok(share.Resolved(doc: shared, ..)) = resolve(token)
   assert shared.path == "moved.md"
   assert shared.content == content
@@ -808,46 +833,130 @@ pub fn a_synchronized_share_stays_with_its_object_when_the_path_is_reused_test()
   assert share.respond_resolved(resolve, site, route, None, None).status == 404
 }
 
-pub fn missing_synchronized_tree_cannot_restore_an_ordinary_share_test() {
-  let services = support.services()
-  let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
-  let assert Ok(ws) = spaces.create(ctx, "Ordinary source")
-  let storage = context.workspace_storage(services.storage, ws.id)
-  let docs = service.workspace(ws.id, storage, fn(_) { Nil }, fn(_) { Ok(Nil) })
-  let assert Ok(_) =
-    service.write(
-      docs,
-      path: "paper.md",
-      content: "Original ordinary bytes",
-      base_rev: None,
-      actor: "fixture",
-    )
-  let assert Ok(link) =
-    share.create(store.shares(ctx.store), docs, ws.id, "paper.md", "fixture")
-  let resolve = fn() {
-    store.resolve_public(ctx.store, link.token, fn(_) {
-      panic as "a missing tree cannot be opened"
-    })
-  }
-  let assert Ok(share.Resolved(doc:, ..)) = resolve()
-  assert doc.content == "Original ordinary bytes"
+fn fixture_json(storage: port.Storage, path: String, record: json.Json) {
+  let assert Ok(Nil) =
+    storage.write_atomic(path, <<json.to_string(record):utf8>>)
+  Nil
+}
 
-  let assert Ok(#(renamed, _)) = spaces.rename(ctx, ws.id, "Approved source")
+pub fn a_missing_published_root_cannot_restore_the_old_share_test() {
+  let w = world()
+  let root = w.ctx.services.storage
+  let assert Ok(actor) = context.sync_actor(w.ctx)
+  let legacy_id = "ws_legacyshare"
+  let source = context.workspace_storage(root, legacy_id)
+  let original =
+    model.Workspace(
+      legacy_id,
+      "Legacy workspace",
+      actor.user_id,
+      0,
+      [model.Membership(actor.user_id, model.Owner, 0)],
+      [],
+    )
+  let token = id.random_hex(16)
+  let link = Share(token, legacy_id, "paper.md", actor.user_id, 0)
+  let assert Ok(Nil) = root.mkdir_p(".kozo/shares")
+  let assert Ok(Nil) = root.mkdir_p(".kozo/workspace_shares")
+  let assert Ok(Nil) = source.mkdir_p("")
+  let assert Ok(Nil) =
+    source.write_atomic("paper.md", <<"Original legacy bytes">>)
+  fixture_json(
+    root,
+    model.workspace_path(legacy_id),
+    model.workspace_to_json(original),
+  )
+  fixture_json(root, model.share_path(token), model.share_to_json(link))
+  fixture_json(
+    root,
+    model.workspace_shares_path(legacy_id),
+    model.shares_to_json([link]),
+  )
+  let assert Ok(workspace_record.Migrating(origin)) =
+    workspace_record.fence(w.ctx.store, original)
   let location =
     workspace_record.Location(
-      "0123456789abcdef0123456789abcdef",
-      workspace_record.Head,
-      Some("backup"),
+      origin.namespace,
+      origin.format,
+      Some(id.sha256_hex("legacy")),
     )
-  let assert Error(problem.Conflict(_)) =
-    workspace_record.activate(ctx.store, ws.id, Some(ws), location)
-  let assert Ok(_) = resolve()
-
-  // Simulate restoring the activation record without restoring its tree.
+  // Restore a registration pointing at an absent tree. The legacy source
+  // remains present but cannot authorize anything once the root was selected.
   let assert Ok(_) =
-    workspace_record.activate(ctx.store, ws.id, Some(renamed), location)
+    workspace_record.verify_candidate(w.ctx.store, origin, location)
+  let assert Ok(_) =
+    workspace_record.activate(w.ctx.store, legacy_id, Some(original), location)
   let assert Error(problem.Unavailable(_)) =
-    access.resolve(ctx, ws.id, model.Member)
-  let assert Error(problem.Unavailable(_)) = resolve()
-  assert storage.read_all("paper.md") == Ok(<<"Original ordinary bytes">>)
+    access.resolve(w.ctx, legacy_id, model.Member)
+  let assert Error(problem.Unavailable(_)) = resolve(w, token)
+  assert source.read_all("paper.md") == Ok(<<"Original legacy bytes">>)
+}
+
+pub fn ambiguous_or_retired_legacy_links_do_not_start_upgrade_test() {
+  let w = world()
+  let root = w.ctx.services.storage
+  let assert Ok(actor) = context.sync_actor(w.ctx)
+  let ws_id = "ws_oldshares"
+  let source =
+    model.Workspace(
+      ws_id,
+      "Legacy workspace",
+      actor.user_id,
+      0,
+      [model.Membership(actor.user_id, model.Owner, 0)],
+      [],
+    )
+  let token = id.random_hex(16)
+  let locator = Share(token, ws_id, "before.md", actor.user_id, 1)
+  let active = Share(..locator, path: "after.md")
+  let wrong = Share(..active, created_at: 2)
+  let assert Ok(Nil) = root.mkdir_p(".kozo/shares")
+  let assert Ok(Nil) = root.mkdir_p(".kozo/workspace_shares")
+  let loc = model.share_path(token)
+  let index = model.workspace_shares_path(ws_id)
+  fixture_json(
+    root,
+    model.workspace_path(ws_id),
+    model.workspace_to_json(source),
+  )
+  fixture_json(root, loc, model.share_to_json(locator))
+  assert share_locator.matches_legacy(locator, active)
+  fixture_json(root, index, model.shares_to_json([wrong]))
+  let assert Error(problem.Missing(_)) = resolve(w, token)
+  fixture_json(root, index, model.shares_to_json([active, active]))
+  let assert Error(problem.Missing(_)) = resolve(w, token)
+  fixture_json(root, index, model.shares_to_json([active]))
+  fixture_json(
+    root,
+    loc,
+    json.object([#("retired", json.bool(True)), ..model.share_fields(locator)]),
+  )
+  let assert Error(problem.Missing(_)) = resolve(w, token)
+  assert workspace_record.read(w.ctx.store, ws_id)
+    == Ok(Some(workspace_record.Ordinary(source)))
+}
+
+pub fn only_workspace_upgrading_refreshes_the_share_page_test() {
+  let route = share.Page("demo")
+  let reply =
+    share.respond_resolved(
+      fn(_) { Error(problem.WorkspaceUpgrading) },
+      site,
+      route,
+      None,
+      None,
+    )
+  assert reply.status == 503
+  assert header(reply, "retry-after") == Ok("1")
+  assert string.contains(text(reply), "http-equiv=\"refresh\"")
+  let unavailable =
+    share.respond_resolved(
+      fn(_) { Error(problem.Unavailable("storage unavailable")) },
+      site,
+      route,
+      None,
+      None,
+    )
+  assert unavailable.status == 503
+  assert !string.contains(text(unavailable), "http-equiv=\"refresh\"")
 }

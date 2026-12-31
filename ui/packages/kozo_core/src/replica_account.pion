@@ -50,7 +50,7 @@ fn account_read_scope(cmd : ApiCmd) -> Option[String] {
 fn Sync::account_command(self : Sync, cmd : ApiCmd) -> Bool {
   match account_intent(cmd) {
     Some(intent) => {
-      if intent.workspace != "" && !self.is_sync(intent.workspace) { return false }
+      if intent.workspace != "" && !self.replicas.contains(intent.workspace) { return false }
       if self.unlocked == "" || self.owner.ends_with("/local") {
         self.out.push(SyncOut::Say("Unlock the account to keep changes to access and credentials."))
         return true
@@ -61,7 +61,7 @@ fn Sync::account_command(self : Sync, cmd : ApiCmd) -> Bool {
     None =>
     match account_read_scope(cmd) {
       Some(ws) if self.unlocked != "" && !self.owner.ends_with("/local") &&
-      (ws == "" || self.is_sync(ws)) => {
+      (ws == "" || self.replicas.contains(ws)) => {
         self.read_account(cmd, ws)
         true
       }
@@ -111,18 +111,25 @@ fn account_request_route(cmd : ApiCmd, operation_id : String, guard_json : Strin
   let existing = cmd.route()
   match account_intent(cmd) {
     Some(intent) if intent.kind == "index.rebuild" => existing
-    Some(intent) if intent.workspace != "" => {
-      if guard_json == "" { return Route::{ method: "", path: "", body: "" } }
-      Route::{
-        method: existing.method, path: existing.path,
-        body: account_body_field(existing.body, "sync", guard_json),
+    Some(intent) if intent.workspace != "" && guard_json != "" => {
+      let workspace = "/api/v1/workspaces/" + url_encode(intent.workspace)
+      let (method, path, body) = match cmd {
+        ApiCmd::RenameWorkspace(_, name) => ("PATCH", workspace, "{\"name\":\{q(name)}}")
+        ApiCmd::DeleteWorkspace(_) => ("DELETE", workspace, "")
+        ApiCmd::UpdateMemberRole(_, user, role) =>
+        ("PATCH", workspace + "/members/" + url_encode(user), "{\"role\":\{q(role)}}")
+        ApiCmd::RemoveMember(_, user) => ("DELETE", workspace + "/members/" + url_encode(user), "")
+        ApiCmd::CreateInvite(_, role) => ("POST", workspace + "/invites", "{\"role\":\{q(role)}}")
+        ApiCmd::RevokeInvite(_, invite) => ("DELETE", workspace + "/invites/" + url_encode(invite), "")
+        _ => return Route::{ method: "", path: "", body: "" }
       }
+      Route::{ method, path, body: account_body_field(body, "sync", guard_json) }
     }
     Some(intent) if intent.kind == "token.create" => {
       if operation_id == "" { return Route::{ method: "", path: "", body: "" } }
       Route::{
-        method: existing.method, path: "/api/v1/sync/tokens",
-        body: account_body_field(existing.body, "operation_id", q(operation_id)),
+        method: "POST", path: "/api/v1/sync/tokens",
+        body: account_body_field(intent.args, "operation_id", q(operation_id)),
       }
     }
     _ => existing
