@@ -1474,3 +1474,264 @@ test "sync stale receipt cleanup does not block another window's Markdown commit
   assert(heads.get(other_record.key).unwrap_or(0) > other_record.seq)
   assert(must(device.replicas.get(ws)).consumed == batch.number)
 }
+
+test "sync v1 allows cancelling a wedged frozen batch on 413 or missing_objects and resets pagination on retry" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  let ws = "ws_demo"
+  engine.configure_workspace(ws, ws, "sync_v1")
+  let r = must(engine.replicas.get(ws))
+  r.selected = true
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  let base = SyncCursor::{ epoch: "e1", seq: 10L, commit_id: "c10" }
+  r.cursor = Some(base)
+  let doc = new_entry(1, ws, "Huge.md")
+  doc.object_id = "d_huge"
+  doc.generation = 1
+  doc.base_body = "old\n"
+  doc.local_body = "very large edit\n"
+  doc.content_rev = 10L
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  doc.media.push(ReplicaAsset::{ hash, ext: "png", size: 42L, upload_id: "1234567890abcdef1234567890abcdef", sealed: true, published: false })
+  engine.docs.set(doc.key(), doc)
+  engine.index_local(doc, doc.path)
+  engine.queue_text(r, doc)
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  r.frozen = Some(SyncBatch::{
+    number: 1L, base, operations: "[[\"op_1\",[],[\"doc.write\",[\"d_huge\",1],10,[\"inline\",\"very large edit\\n\"],[0,0]]]]",
+    digest, object_id: "d_huge", text: doc.local_body, intent: doc.pending[0].number, consumed: 0L,
+    receipt: None, outcome: "", kind: "doc.write", op_id: "op_1", args: "", result_token: "", reason: "", cancel: false,
+  })
+  r.batch_id = 1L
+  r.queried = true
+
+  // 200 missing_objects sets r.changed and offers Cancel (no futile Retry loop); unsealing occurs on cancel settlement.
+  engine.replica_answer(r, SyncRpc::Push, 200, "{\"status\":\"missing_objects\",\"missing\":[]}")
+  assert(r.reason == "missing_objects" && r.changed)
+  let items = engine.action_items(ws)
+  let mut found_cancel = false
+  for item in items {
+    if item.id == ws {
+      assert(!item.actions.contains(SyncAction::Retry) && item.actions.contains(SyncAction::Cancel))
+      found_cancel = true
+    }
+  }
+  assert(found_cancel)
+
+  // Cancelling the wedged workspace batch clears r.reason and sends cancel: true.
+  engine.action(ws, ws, SyncAction::Cancel)
+  assert(r.reason == "" && must(r.frozen).cancel && r.batch_changed && r.changed)
+  r.changed = false
+  r.batch_changed = false
+  r.stored = true
+  let mut sent_cancel = false
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Scoped(_, ApiCmd::WorkspaceSync(_, SyncRpc::Push, _, args))) => {
+        assert(args.contains("\"cancel\":true"))
+        sent_cancel = true
+      }
+      _ => ()
+    }
+  }
+  assert(sent_cancel)
+  let c11 = SyncCursor::{ epoch: "e1", seq: 11L, commit_id: "c11" }
+  engine.replica_answer(r, SyncRpc::Push, 200, "{\"status\":\"cancelled\",\"receipt\":{\"replica_id\":\"device_a\",\"batch_id\":1,\"digest\":\{q(digest)},\"cursor\":\{c11.encode()}}}")
+  let own = must(r.frozen)
+  assert(own.outcome == "cancelled" && own.receipt == Some(c11))
+  engine.apply_remote(r, ReplicaRead::{ cursor: c11, members_rev: 0L, members_expanded_rev: 0L, revision: 11L, inventory: None, rows: [], at: 0, receipt: Some(own), final_page: true })
+  assert(r.frozen is None && r.consumed == 1L)
+  assert(engine.find_object(ws, "recovery:d_huge:c11") is Some(rec) && rec.local_body == "very large edit\n" && !rec.media[0].sealed)
+
+  // Retry clears stale pagination tokens/bounds.
+  r.reason = "invalid_page_token"
+  r.snapshot = Some(c11)
+  r.snapshot_checkpoint = Some(c11)
+  r.snapshot_page_token = "expired_tok"
+  r.page = "expired_tok"
+  r.through = Some(c11)
+  r.fragment_at = Some(c11)
+  engine.action(ws, ws, SyncAction::Retry)
+  assert(r.reason == "" && r.page == "" && r.snapshot is None && r.snapshot_checkpoint is None &&
+    r.snapshot_page_token == "" && r.through is None && r.fragment_at is None && r.pull)
+
+  // Archived receipts are not retryable.
+  assert(!retryable_workspace("archived"))
+}
+
+test "sync multi-window adopt preserves unkept local media and extra intents and prunes deleted ghosts" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.online = false
+  engine.unlocked = "fixture-generation"
+  let ws = "ws_demo"
+  engine.configure_workspace(ws, ws, "sync_v1")
+  let r = must(engine.replicas.get(ws))
+  r.token = "device_fixture"
+  r.seq = 10
+  r.stored = true
+  r.changed = false
+
+  // Clean merge preserves unkept local media attached in this window.
+  let doc = new_entry(1, ws, "A.md")
+  doc.object_id = "d_media"
+  doc.generation = 1
+  doc.seq = 11
+  doc.base_body = "line 1\nline 2\nline 3\n"
+  doc.kept_body = doc.base_body
+  doc.kept_body_known = true
+  doc.local_body = "line 1\nline 2\nline 3\n![pic](assets/01/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png)\n"
+  let asset = ReplicaAsset::{
+    hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ext: "png", size: 99L, upload_id: "abcdef0123456789abcdef0123456789", sealed: false, published: false,
+  }
+  doc.media.push(asset)
+  engine.docs.set(doc.key(), doc)
+  engine.index_local(doc, doc.path)
+  engine.queue_text(r, doc)
+  engine.touch(doc)
+
+  let other = new_entry(0, ws, "A.md")
+  other.object_id = "d_media"
+  other.generation = 1
+  other.seq = 12
+  other.base_body = doc.base_body
+  other.local_body = "HEAD\nline 1\nline 2\nline 3\n"
+  other.kept_body = other.local_body
+  other.kept_body_known = true
+  engine.adopt_replica_entry(doc, other)
+  assert(doc.local_body.contains("HEAD\n") && doc.local_body.contains("![pic]("))
+  assert(doc.media.length() == 1 && doc.media[0].hash == asset.hash)
+
+  // Extra non-doc.write intent (doc.write + move) is NOT dropped silently; preserved in recovery.
+  let moved = new_entry(2, ws, "Moved.md")
+  moved.object_id = "d_move"
+  moved.generation = 1
+  moved.seq = 20
+  moved.base_body = "a\nb\nc\n"
+  moved.kept_body = moved.base_body
+  moved.kept_body_known = true
+  moved.local_body = "a\nb\nc\nd\n"
+  engine.docs.set(moved.key(), moved)
+  engine.index_local(moved, moved.path)
+  engine.queue_text(r, moved)
+  engine.queue_intent(r, moved, "move", "")
+  engine.touch(moved)
+  let moved_other = new_entry(0, ws, "Original.md")
+  moved_other.object_id = "d_move"
+  moved_other.generation = 1
+  moved_other.seq = 21
+  moved_other.base_body = moved.base_body
+  moved_other.local_body = "TOP\na\nb\nc\n"
+  moved_other.kept_body = moved_other.local_body
+  moved_other.kept_body_known = true
+  engine.adopt_replica_entry(moved, moved_other)
+  let mut has_recovery = false
+  for key in engine.docs.keys() {
+    if key.contains("recovery%3Ad_move%3Alocal%3A21") { has_recovery = true }
+  }
+  assert(has_recovery)
+
+  // local_view_next prunes clean persisted entries absent from ReadWorkspace, keeping unsaved seq == 0 entries.
+  let ghost = new_entry(3, ws, "Ghost.md")
+  ghost.object_id = "d_ghost"
+  ghost.generation = 1
+  ghost.seq = 30
+  ghost.kept_n = ghost.n
+  ghost.dirty = false
+  engine.docs.set(ghost.key(), ghost)
+  engine.index_local(ghost, ghost.path)
+  let unsaved = new_entry(4, ws, "Unsaved.md")
+  unsaved.object_id = "d_unsaved"
+  unsaved.generation = 1
+  unsaved.seq = 0
+  unsaved.dirty = true
+  engine.docs.set(unsaved.key(), unsaved)
+  engine.index_local(unsaved, unsaved.path)
+
+  engine.read_local_view(ws, 40)
+  engine.store_said(LocalEvent::WorkspaceBook(replica_owner, ws, true, [r.stored_record(replica_owner)]))
+  assert(engine.find_object(ws, "d_ghost") is None && engine.find(ws, "Ghost.md") is None)
+  assert(engine.find_object(ws, "d_unsaved") is Some(_))
+}
+
+test "sync next_wake_at respects store, readiness, local_only and pending batch guards" {
+  let engine = Sync::new(replica_owner)
+  engine.unlocked = "fixture-generation"
+  engine.now = 1000L
+  let ws = "ws_demo"
+  engine.configure_workspace(ws, ws, "sync_v1")
+  let r = must(engine.replicas.get(ws))
+  r.selected = true
+  r.stored = true
+  r.changed = false
+  r.next_probe = 500L
+
+  // Not ready yet -> 0L
+  assert(engine.next_wake_at() == 0L)
+  engine.ready = true
+  assert(engine.next_wake_at() == 500L)
+
+  // Store failure or !keeps schedules a retry wake (now + pause_ms) so storage failures self-heal without 0ms spinning.
+  engine.keeps = false
+  assert(engine.next_wake_at() == engine.now + pause_ms)
+  engine.keeps = true
+  engine.sync_store_failed = true
+  assert(engine.next_wake_at() == engine.now + pause_ms)
+  engine.sync_store_failed = false
+
+  // Unstored / changed / unloaded batch / local_only -> 0L
+  r.stored = false
+  assert(engine.next_wake_at() == 0L)
+  r.stored = true
+  r.changed = true
+  assert(engine.next_wake_at() == 0L)
+  r.changed = false
+  r.batch_id = 1L
+  assert(engine.next_wake_at() == 0L)
+  r.batch_id = 0L
+  r.server_id = ""
+  r.local_only = true
+  assert(engine.next_wake_at() == 0L)
+}
+
+test "sync CreateDoc refuses empty UUID pool and transient asset_open error does not mark asset missing" {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.online = false
+  engine.unlocked = "fixture-generation"
+  let ws = "ws_demo"
+  engine.configure_workspace(ws, ws, "sync_v1")
+
+  // Empty UUID pool -> Failed("doc.create", ...) instead of object_id == ""
+  assert(engine.workspace_command(ApiCmd::CreateDoc(ws, "", "Draft", 77)))
+  let mut failed_create = false
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Event(ApiEvent::Failed("doc.create", _)) => failed_create = true
+      SyncOut::Event(ApiEvent::DocCreated(_, _, _)) => panic("should not create doc without UUID")
+      _ => ()
+    }
+  }
+  assert(failed_create)
+
+  // Transient asset_open error (worker_unavailable) does NOT mark local asset missing and allows retry.
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let src = replica_asset_path(hash, "png")
+  let a = engine.asset_entry(ws, hash, "png")
+  a.asset_meta = Some(ReplicaAssetMeta::{ size: 12L, width: 10, height: 10, available: true, state: ReplicaAssetState::Staged })
+  ignore(engine.local_asset_url(ws, src))
+  let mut req_id = 0
+  for out in engine.take_out() {
+    if out is SyncOut::Send(ApiCmd::Local(LocalCmd::Host(id, "asset_open", _))) { req_id = id }
+  }
+  assert(req_id > 0)
+  test_host_reply(engine, req_id, "asset_open",
+    "{\"ok\":false,\"owner\":\{q(replica_owner)},\"ws\":\{q(ws)},\"generation\":\"fixture-generation\",\"error\":\"worker_unavailable\"}")
+  assert(must(a.asset_meta).available)
+  assert(!engine.media_requested.contains(inner_key(ws, src)))
+  assert(!engine.media_urls.contains(inner_key(ws, src)))
+}

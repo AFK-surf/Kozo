@@ -58,12 +58,38 @@ fn Sync::local_view_next(self : Sync, view : LocalReplicaView) -> Unit {
   }
   // Space binds the batch reference. Apply it first, then the frozen batch
   // and object rows. No new network requests run while the view is in flight.
+  let present : Map[String, Bool] = Map::new()
+  for r in view.records {
+    match reserved_record(self.owner, r.key) {
+      Some((ws, kind)) if ws == view.ws && (kind.starts_with("object/") || kind.starts_with("draft/")) =>
+      present.set(reserved_key(ws, kind), true)
+      _ => ()
+    }
+  }
   for r in view.records {
     if reserved_record(self.owner, r.key) == Some((view.ws, "space")) { ignore(self.replica_record(r)) }
   }
   match self.replicas.get(view.ws) { Some(replica) => replica.imports.clear(); None => () }
   for r in view.records {
     if reserved_record(self.owner, r.key) != Some((view.ws, "space")) { ignore(self.replica_record(r)) }
+  }
+  let removed : Array[String] = []
+  for key in self.docs.keys() {
+    match self.docs.get(key) {
+      Some(e) if e.ws == view.ws && !present.contains(key) && e.seq > 0 && e.kept() && !e.dirty && !e.open => removed.push(key)
+      _ => ()
+    }
+  }
+  for key in removed {
+    match self.docs.get(key) {
+      Some(e) => {
+        self.docs.remove(key)
+        self.active.remove(e.id)
+        let old_path = inner_key(e.ws, e.path)
+        if self.stable_paths.get(old_path) == Some(key) { self.stable_paths.remove(old_path) }
+      }
+      None => ()
+    }
   }
   self.rebuild_projection(view.ws)
   self.state_changed = true
@@ -99,8 +125,23 @@ fn Sync::adopt_replica_entry(self : Sync, local : Entry, current : Entry) -> Uni
   let base = local.kept_body
   let already_saved = self.accept_saved_invites(local, current)
   let changed_here = here is Some(_) && !already_saved
-  let can_merge = changed_here && current.body_present && local.generation == current.generation &&
-  !current.trashed && local.pending.length() > 0 && local.pending[0].kind == "doc.write" &&
+  let extra_media : Array[ReplicaAsset] = []
+  if changed_here {
+    for asset in local.media {
+      let mut found = false
+      for cur in current.media {
+        if cur.hash == asset.hash && cur.ext == asset.ext {
+          found = true
+          break
+        }
+      }
+      if !found { extra_media.push(ReplicaAsset::{ ..asset }) }
+    }
+  }
+  let media_only = changed_here && local.pending.length() == 0 && local.kept_body_known && previous == base &&
+  extra_media.length() > 0 && local.generation == current.generation && !current.trashed
+  let can_merge = changed_here && local.kept_body_known && current.body_present && local.generation == current.generation &&
+  !current.trashed && local.pending.length() == 1 && local.pending[0].kind == "doc.write" &&
   match self.replicas.get(local.ws) {
     Some(r) => audience_allows(local.draft_members, r.members_rev, r.members_expanded_rev) &&
     audience_allows(local.draft_share, current.share_rev, current.share_expanded_rev)
@@ -112,7 +153,7 @@ fn Sync::adopt_replica_entry(self : Sync, local : Entry, current : Entry) -> Uni
       Merge3::Conflict(_, _) => None
     }
   } else { None }
-  if changed_here && merged is None {
+  if changed_here && merged is None && !media_only {
     let suffix = "local:" + current.seq.to_string() + ":" + self.number().to_string()
     self.preserve_replica_draft(local, suffix, previous, local.base_body, "Another window made a different change to this document.")
   }
@@ -123,12 +164,23 @@ fn Sync::adopt_replica_entry(self : Sync, local : Entry, current : Entry) -> Uni
   local.kept_body_known = current.kept_body_known
   local.kept_rev = current.base_rev
   match (merged, self.replicas.get(local.ws)) {
-    (Some(text), Some(replica)) if text != current.local_body => {
-      local.local_body = text
-      self.queue_text(replica, local)
+    (Some(text), Some(replica)) => {
+      let mut touched = false
+      for asset in extra_media {
+        local.media.push(asset)
+        touched = true
+      }
+      if text != current.local_body {
+        local.local_body = text
+        self.queue_text(replica, local)
+        touched = true
+      }
+      if touched { self.touch(local) }
+    }
+    _ => if media_only {
+      for asset in extra_media { local.media.push(asset) }
       self.touch(local)
     }
-    _ => ()
   }
   self.track(local)
   self.observe_missing_asset(local)
