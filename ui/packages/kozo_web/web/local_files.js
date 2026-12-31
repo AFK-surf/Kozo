@@ -400,19 +400,29 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     return row;
   });
 
-  const openBlob = (c, row, signal) => {
+  const openBlob = (c, row, signal, lastBlock) => {
     let at = row.offset || 0;
     const end = at + row.size;
     return new ReadableStream({
       async pull(controller) {
         signal.throwIfAborted();
         if (at === end) { controller.close(); return; }
-        await verify(c);
-        const block = await D.block(row.blob, Math.floor(at / blockSize));
+        const index = Math.floor(at / blockSize);
+        let block;
+        if (lastBlock && lastBlock.blob === row.blob && lastBlock.index === index) {
+          block = lastBlock.bytes;
+        } else {
+          await verify(c);
+          signal.throwIfAborted();
+          block = await D.block(row.blob, index);
+          if (lastBlock) Object.assign(lastBlock, { blob: row.blob, index, bytes: block });
+        }
         const within = at % blockSize;
         const count = Math.min(end - at, block.size - within);
         if (count <= 0) throw fail('missing_chunk');
-        controller.enqueue(new Uint8Array(await block.slice(within, within + count).arrayBuffer()));
+        const bytes = await block.slice(within, within + count).arrayBuffer();
+        signal.throwIfAborted();
+        controller.enqueue(new Uint8Array(bytes));
         at += count;
         if (at === end) controller.close();
       },
@@ -628,6 +638,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       return Promise.all(Array.from({ length: count }, (_, offset) => asked(archives.get(key + ':' + (index + offset)))));
     });
     const items = [];
+    // Adjacent staged texts share blocks. Keep just the most recent one for this page.
+    const lastBlock = {};
     let bytes = 0;
     for (const row of rows) {
       if (!row) throw fail('missing_archive');
@@ -636,7 +648,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       const size = carry ? raw.size : 0;
       if (items.length && bytes + size > budget) break;
       signal.throwIfAborted();
-      const content = carry ? await readBody(c, signal, openBlob(c, raw, signal), size, raw.hash) : undefined;
+      const content = carry ? await readBody(c, signal, openBlob(c, raw, signal, lastBlock), size, raw.hash) : undefined;
       const item = { path, kind, content, asset, ...(kind === 'doc' ? { target_path: target } : {}) };
       if (c.op_id && (kind === 'doc' || kind === 'folder')) {
         item.object_id = objectId(c.op_id, kind === 'doc' ? 'document' : 'folder', target);

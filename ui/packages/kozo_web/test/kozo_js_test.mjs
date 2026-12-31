@@ -12,7 +12,7 @@ const src = ['vendor/sha256.js', 'vendor/zip-core.min.js', 'local_disk.js', 'loc
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
-const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore } = {}) => {
+const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore, onBlock } = {}) => {
   const H = {};
   const listeners = {};
   const on = (n, f) => { (listeners[n] = listeners[n] || []).push(f); };
@@ -70,6 +70,13 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
   ctx.window.document = ctx.document;
   vm.createContext(ctx);
   vm.runInContext(src, ctx);
+  if (onBlock) {
+    const { block } = ctx.KozoDisk;
+    ctx.KozoDisk.block = (blob, index) => {
+      onBlock(blob, index);
+      return block(blob, index);
+    };
+  }
   const heard = [];
   const read = () => { const a = H.appCalls.said('kozo.answers'); if (a) heard.push(...JSON.parse(a)); return heard; };
   const until = async (want) => {
@@ -409,7 +416,13 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
 
 // The same numbered backup records from a private draft export must remain readable by Restore.
 {
-  const page = pageOf({ idb: new FakeIndexedDB() });
+  const idb = new FakeIndexedDB();
+  const reads = [];
+  let onRead;
+  const page = pageOf({ idb, onBlock(blob, index) {
+    reads.push([blob, index]);
+    onRead?.();
+  } });
   const owner = 'https%3A%2F%2Fkozo.example/local';
   const { generation } = await page.ask('unlock', { owner });
   const scope = { owner, generation, ws: 'ws_private' };
@@ -438,7 +451,10 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
     text: JSON.stringify({ path, kind: 'doc', title: '', trashed: false, private: true, base_body: '', local_body,
       pending: [], assets: index === 0 ? [assetPath] : [] }),
   }));
-  const entries = [marker, { path: assetPath, asset: { hash, ext } }, ...drafts];
+  const blockSize = 1024 * 1024;
+  const padding = { path: 'Padding.md', text: 'p'.repeat(blockSize - Buffer.byteLength(marker.text) - 1) };
+  const split = { path: 'Split.md', text: '\uFEFF# A split BOM\r\n汉字\r\n' };
+  const entries = [marker, { path: assetPath, asset: { hash, ext } }, padding, split, ...drafts];
 
   const started = await page.ask('zip_begin', { ...scope, backup: true, name: 'private.zip' });
   assert.equal(started.ok, true, started.error);
@@ -455,17 +471,53 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   const staged = await page.ask('zip_stage', { ...restore, source });
   assert.equal(staged.ok, true, staged.error);
   assert.deepEqual([staged.restore, staged.workspace_version, staged.remaining], [true, 0, entries.length]);
-  const read = await page.ask('zip_page', { ...restore, manifest: staged.manifest, limit: 64, max_bytes: 1024 * 1024 });
+  const request = { ...restore, manifest: staged.manifest, limit: 64, max_bytes: blockSize };
+  const first = await page.ask('zip_page', request);
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.next, '3');
+  assert.deepEqual(first.items, [
+    { path: marker.path, kind: 'backup', content: marker.text },
+    { path: assetPath, kind: 'asset', asset: media.asset },
+    { path: padding.path, target_path: padding.path, kind: 'doc', content: padding.text },
+  ]);
+  reads.length = 0;
+  const read = await page.ask('zip_page', { ...request, after: first.next });
   assert.equal(read.ok, true, read.error);
   assert.equal(read.next, '');
-  assert.deepEqual(read.items, entries.map(({ path, text, asset }) => asset
-    ? { path, kind: 'asset', asset: media.asset }
-    : { path, kind: 'backup', content: text }));
+  assert.deepEqual(read.items, [
+    { path: split.path, target_path: split.path, kind: 'doc', content: split.text },
+    ...drafts.map(({ path, text }) => ({ path, kind: 'backup', content: text })),
+  ]);
+  const readIndexes = () => reads.map(([, index]) => index);
+  assert.deepEqual(readIndexes(), [0, 1], 'one read per block, including a UTF-8 character split across blocks');
+  assert.equal(reads[0][0], reads[1][0], 'all rows on the page were read from the staged text blob');
+  console.log('ok   ZIP Restore body page reads blocks [0, 1] exactly once');
   check(`private ZIP Restore reads ${versions.length} numbered records and preserves the original Markdown bytes`,
-    read.items.slice(2).map(({ content }) => {
+    read.items.slice(1).map(({ content }) => {
       const { path, local_body } = JSON.parse(content);
       return [path, Buffer.from(local_body)];
     }), versions.map(([path, body]) => [path, Buffer.from(body)]));
+
+  const chunks = idb.data.get('chunks');
+  const blockKey = reads[1][0] + ':000000000001';
+  const original = chunks.get(blockKey);
+  chunks.set(blockKey, { ...original, bytes: new Blob([original.bytes.slice(0, 2), '!', original.bytes.slice(3)]) });
+  const corrupt = await page.ask('zip_page', { ...request, after: first.next });
+  assert.deepEqual([corrupt.ok, corrupt.error, corrupt.items], [false, 'checksum_mismatch', undefined]);
+  idb.data.get('chunks').set(blockKey, original);
+  console.log('ok   ZIP Restore rejects changed staged bytes');
+
+  const locked = 'blocked:' + JSON.stringify([owner, restore.ws]);
+  for (const [after, index] of [[first.next, 0], ['4', 1]]) {
+    reads.length = 0;
+    // A persisted revocation can reach the store before this page receives any broadcast.
+    onRead = () => idb.data.get('access').set(locked, { key: locked });
+    const denied = await page.ask('zip_page', { ...request, after });
+    assert.deepEqual([denied.ok, denied.error, denied.items], [false, 'locked', undefined]);
+    assert.deepEqual(readIndexes(), [index]);
+    idb.data.get('access').delete(locked);
+  }
+  console.log('ok   ZIP Restore checks persisted revocation before the next block and before returning cached text');
 }
 
 const browserCache = new FakeCaches();
