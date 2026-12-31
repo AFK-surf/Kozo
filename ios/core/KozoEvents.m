@@ -53,6 +53,7 @@
   KozoStream *_open;
   NSString *_following;
   id _binding;
+  BOOL _reconnectRequested;
 }
 
 + (NSArray<NSString *> *)names {
@@ -90,6 +91,17 @@
   [t start];
 }
 
+- (void)reconnect {
+  KozoStream *s;
+  [_cond lock];
+  _reconnectRequested = YES;
+  s = _open;
+  _open = nil;
+  [_cond broadcast];
+  [_cond unlock];
+  [s close];
+}
+
 - (void)stop {
   [_cond lock];
   _following = @"";
@@ -117,7 +129,7 @@
   while ([self current:ws]) {
     BOOL heard = NO;
     @autoreleasepool {
-      KozoStream *s = [_client open:path headers:headers readTimeoutMs:0 error:NULL];
+      KozoStream *s = [_client open:path headers:headers readTimeoutMs:45000 error:NULL];
       if (s) {
         [_cond lock];
         BOOL still = _thread == NSThread.currentThread;
@@ -132,7 +144,8 @@
           [s close];
           return;
         }
-        if (s.status == 200) {
+        NSString *ct = [[s header:@"Content-Type"] lowercaseString];
+        if (s.status == 200 && [ct hasPrefix:@"text/event-stream"]) {
           if (before) resumed();
           before = YES;
           KozoSse *sse = [KozoSse new];
@@ -151,11 +164,16 @@
     if (heard) backoff = 1000;
     [_cond lock];
     NSDate *until = [NSDate dateWithTimeIntervalSinceNow:backoff / 1000.0];
-    while (_thread == NSThread.currentThread && [ws isEqualToString:_following]) {
+    while (_thread == NSThread.currentThread && [ws isEqualToString:_following] && !_reconnectRequested) {
       if (![_cond waitUntilDate:until]) break;
     }
+    if (_reconnectRequested) {
+      _reconnectRequested = NO;
+      backoff = 1000;
+    } else {
+      backoff = MIN(backoff * 2, 30000);
+    }
     [_cond unlock];
-    backoff = MIN(backoff * 2, 30000);
   }
 }
 

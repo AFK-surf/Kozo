@@ -29,20 +29,85 @@ static void require_zip(int code) {
   if (code != ZIP_OK) fail(code == ZIP_ERRNO && errno == ENOSPC ? @"quota" : @"invalid_archive");
 }
 
+static int full_sync_fd(int fd) {
+  if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+  return fsync(fd);
+}
+
 static void write_archive_value(id value, NSString *path, BOOL durable) {
   NSData *data = [KozoJsonString(value) dataUsingEncoding:NSUTF8StringEncoding];
-  if (!data || ![data writeToFile:path options:NSDataWritingAtomic error:NULL]) fail(@"storage");
-  if (!durable) return;
-  int file = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-  if (file < 0) fail(@"storage");
-  int synced = fsync(file);
-  close(file);
-  if (synced != 0) fail(@"storage");
-  int dir = open(path.stringByDeletingLastPathComponent.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-  if (dir < 0) fail(@"storage");
-  synced = fsync(dir);
-  close(dir);
-  if (synced != 0) fail(@"storage");
+  if (!data) fail(@"storage");
+  NSString *parent = path.stringByDeletingLastPathComponent;
+  NSString *tmp = [parent stringByAppendingPathComponent:[NSString stringWithFormat:@".archive-%@.tmp", NSUUID.UUID.UUIDString]];
+  int fd = open(tmp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
+  if (fd < 0) fail(errno == ENOSPC ? @"quota" : @"storage");
+  @try {
+    const uint8_t *p = data.bytes;
+    NSUInteger left = data.length;
+    while (left > 0) {
+      ssize_t n = write(fd, p, left);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) fail(errno == ENOSPC ? @"quota" : @"storage");
+      p += n;
+      left -= (NSUInteger)n;
+    }
+    int fileSync = durable ? full_sync_fd(fd) : fsync(fd);
+    if (fileSync != 0) fail(errno == ENOSPC ? @"quota" : @"storage");
+    int closed = close(fd);
+    fd = -1;
+    if (closed != 0) fail(errno == ENOSPC ? @"quota" : @"storage");
+    if (rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation) != 0) fail(@"storage");
+    if (durable) {
+      int dir = open(parent.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+      if (dir < 0) fail(@"storage");
+      int synced = full_sync_fd(dir);
+      close(dir);
+      if (synced != 0) fail(@"storage");
+    }
+  } @finally {
+    if (fd >= 0) close(fd);
+    unlink(tmp.fileSystemRepresentation);
+  }
+}
+
+/// Validates a file is well-formed UTF-8 in bounded 64 KiB chunks without loading the whole file into memory.
+static BOOL validate_utf8_file(NSString *path) {
+  int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return NO;
+  uint8_t buf[64 * 1024];
+  int needed = 0;
+  uint32_t codepoint = 0;
+  uint32_t min_cp = 0;
+  BOOL ok = YES;
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof buf);
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) { ok = NO; break; }
+    if (n == 0) break;
+    for (ssize_t i = 0; i < n; i++) {
+      uint8_t b = buf[i];
+      if (needed == 0) {
+        if (b < 0x80) continue;
+        if ((b & 0xE0) == 0xC0) { needed = 1; codepoint = b & 0x1F; min_cp = 0x80; }
+        else if ((b & 0xF0) == 0xE0) { needed = 2; codepoint = b & 0x0F; min_cp = 0x800; }
+        else if ((b & 0xF8) == 0xF0) { needed = 3; codepoint = b & 0x07; min_cp = 0x10000; }
+        else { ok = NO; break; }
+      } else {
+        if ((b & 0xC0) != 0x80) { ok = NO; break; }
+        codepoint = (codepoint << 6) | (b & 0x3F);
+        needed--;
+        if (needed == 0) {
+          if (codepoint < min_cp || codepoint > 0x10FFFF || (codepoint >= 0xD800 && codepoint <= 0xDFFF)) {
+            ok = NO;
+            break;
+          }
+        }
+      }
+    }
+    if (!ok) break;
+  }
+  close(fd);
+  return ok && needed == 0;
 }
 
 static void write_value(id value, NSString *path) {
@@ -306,121 +371,125 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
   NSString *inputPath = [self original:q hash:original[@"hash"] ext:@"zip"];
   NSString *manifest = [@"zip:" stringByAppendingString:NSUUID.UUID.UUIDString.lowercaseString];
   NSString *dir = [self folder:q manifest:manifest type:@"zip" create:YES];
-  NSMutableSet *entries = [NSMutableSet new], *files = [NSMutableSet new];
-  NSMutableDictionary *dirs = [NSMutableDictionary new], *targetDirs = [NSMutableDictionary new];
-  NSMutableSet *targetEntries = [NSMutableSet new], *targetFiles = [NSMutableSet new];
-  unzFile archive = unzOpen64(inputPath.fileSystemRepresentation);
-  if (!archive) fail(@"invalid_archive");
   unsigned long long count = 0;
   @try {
-    BOOL identified = unzLocateFile(archive, backup_header.UTF8String, 1) == UNZ_OK;
-    if (restore || identified) KozoMarkPrivateZip(inputPath);
-    if (identified && !restore) fail(@"backup_restore_required");
-    if (identified) {
-      unz_file_info64 header = {0};
-      require_zip(unzGetCurrentFileInfo64(archive, &header, NULL, 0, NULL, 0, NULL, 0));
-      if (header.uncompressed_size > LLONG_MAX) fail(@"invalid_backup");
-      require_zip(unzOpenCurrentFile(archive));
-      NSDictionary *text;
-      @try {
-        text = [self readText:q pull:^NSData * { return unzip_frame(archive); }
-                         size:(long long)header.uncompressed_size hash:@""];
-      } @catch (NSException *e) {
-        unzCloseCurrentFile(archive);
-        @throw e;
-      }
-      require_zip(unzCloseCurrentFile(archive));
-      id marker = KozoJsonParse(text[@"text"]);
-      if (![KozoStr(marker, @"format") isEqualToString:@"kozo-local-backup"] ||
-          KozoNum(marker, @"version", -1) != 1) fail(@"invalid_backup");
-    }
-    int code = unzGoToFirstFile(archive);
-    while (code == UNZ_OK) {
-      @autoreleasepool {
-        [self require:q];
-        unz_file_info64 info = {0};
-        require_zip(unzGetCurrentFileInfo64(archive, &info, NULL, 0, NULL, 0, NULL, 0));
-        if (!info.size_filename || info.size_filename > UINT16_MAX || (info.flag & 1) || info.disk_num_start ||
-            info.uncompressed_size > LLONG_MAX) fail(@"unsupported_archive_entry");
-        NSMutableData *nameBytes = [NSMutableData dataWithLength:info.size_filename + 1];
-        require_zip(unzGetCurrentFileInfo64(archive, &info, nameBytes.mutableBytes, (uLong)nameBytes.length, NULL, 0, NULL, 0));
-        NSString *path = [[NSString alloc] initWithBytes:nameBytes.bytes length:info.size_filename encoding:NSUTF8StringEncoding];
-        BOOL directory = [path hasSuffix:@"/"];
-        if (directory) path = [path substringToIndex:path.length - 1];
-        unsigned mode = (unsigned)((info.external_fa >> 16) & S_IFMT);
-        if (!path || (mode && mode != (directory ? S_IFDIR : S_IFREG))) fail(@"unsupported_archive_entry");
-        path_entry(path, directory, entries, files, dirs);
-        NSDictionary *row = nil;
-        if (directory) {
-          path_entry(path, YES, targetEntries, targetFiles, targetDirs);
-        } else {
-          NSString *ext = ext_of(path);
-          BOOL markdown = [ext isEqualToString:@"md"] || [ext isEqualToString:@"markdown"];
-          BOOL trash = trash_path(path);
-          if (trash && !markdown) fail(@"unsupported_archive_entry");
-          NSString *privateHash = original_hash(path);
-          if (privateHash.length && !identified) fail(@"invalid_backup");
-          BOOL backup = !privateHash.length && (backup_path(path) || trash);
-          BOOL doc = !backup && !media_directory(path) && markdown;
-          NSString *target = doc && [ext isEqualToString:@"markdown"]
-              ? [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"md"] : path;
-          path_entry(target, NO, targetEntries, targetFiles, targetDirs);
-          require_zip(unzOpenCurrentFile(archive));
-          NSDictionary *asset;
-          @try {
-            NSString *prior = privateHash.length ? [self original:q hash:privateHash ext:@"zip"] : nil;
-            if (prior) KozoMarkPrivateZip(prior);
-            long long size = (long long)info.uncompressed_size;
-            if (prior && [NSFileManager.defaultManager fileExistsAtPath:prior]) {
-              [self transfer:q pull:^NSData * { return unzip_frame(archive); } length:size hash:privateHash write:^(NSData *frame) {}];
-              NSInputStream *existing = [NSInputStream inputStreamWithFileAtPath:prior];
-              if (!existing) fail(@"missing_original");
-              [existing open];
-              @try {
-                [self transfer:q pull:^NSData * { return stream_frame(existing); } length:size hash:privateHash write:^(NSData *frame) {}];
-              } @finally {
-                [existing close];
-              }
-              asset = @{@"hash" : privateHash, @"ext" : @"zip", @"size" : @(size)};
-            } else {
-              asset = [self asset:q ext:ext size:size expected:privateHash
-                            pull:^NSData * { return unzip_frame(archive); } type:@""][@"asset"];
-            }
-          } @catch (NSException *e) {
-            unzCloseCurrentFile(archive);
-            @throw e;
-          }
-          require_zip(unzCloseCurrentFile(archive));
-          if (privateHash.length) {
-            row = @{@"path" : path, @"kind" : @"original", @"asset" :
-                @{@"hash" : privateHash, @"ext" : @"zip", @"size" : asset[@"size"]}};
-          } else if (doc || backup) {
-            NSString *file = [self original:q hash:asset[@"hash"] ext:ext];
-            NSData *data = [NSData dataWithContentsOfFile:file options:NSDataReadingMappedIfSafe error:NULL];
-            if (!KozoUTF8(data)) fail(@"invalid_utf8");
-            row = @{@"path" : path, @"target_path" : target, @"kind" : backup ? @"backup" : @"doc", @"raw" : asset};
-          } else {
-            row = @{@"path" : path, @"kind" : @"asset", @"asset" : asset};
-          }
+    NSMutableSet *entries = [NSMutableSet new], *files = [NSMutableSet new];
+    NSMutableDictionary *dirs = [NSMutableDictionary new], *targetDirs = [NSMutableDictionary new];
+    NSMutableSet *targetEntries = [NSMutableSet new], *targetFiles = [NSMutableSet new];
+    unzFile archive = unzOpen64(inputPath.fileSystemRepresentation);
+    if (!archive) fail(@"invalid_archive");
+    @try {
+      BOOL identified = unzLocateFile(archive, backup_header.UTF8String, 1) == UNZ_OK;
+      if (restore || identified) KozoMarkPrivateZip(inputPath);
+      if (identified && !restore) fail(@"backup_restore_required");
+      if (identified) {
+        unz_file_info64 header = {0};
+        require_zip(unzGetCurrentFileInfo64(archive, &header, NULL, 0, NULL, 0, NULL, 0));
+        if (header.uncompressed_size > LLONG_MAX) fail(@"invalid_backup");
+        require_zip(unzOpenCurrentFile(archive));
+        NSDictionary *text;
+        @try {
+          text = [self readText:q pull:^NSData * { return unzip_frame(archive); }
+                           size:(long long)header.uncompressed_size hash:@""];
+        } @catch (NSException *e) {
+          unzCloseCurrentFile(archive);
+          @throw e;
         }
-        if (row) write_value(row, part_path(dir, @"row", count++));
-        code = unzGoToNextFile(archive);
+        require_zip(unzCloseCurrentFile(archive));
+        id marker = KozoJsonParse(text[@"text"]);
+        if (![KozoStr(marker, @"format") isEqualToString:@"kozo-local-backup"] ||
+            KozoNum(marker, @"version", -1) != 1) fail(@"invalid_backup");
+      }
+      int code = unzGoToFirstFile(archive);
+      while (code == UNZ_OK) {
+        @autoreleasepool {
+          [self require:q];
+          unz_file_info64 info = {0};
+          require_zip(unzGetCurrentFileInfo64(archive, &info, NULL, 0, NULL, 0, NULL, 0));
+          if (!info.size_filename || info.size_filename > UINT16_MAX || (info.flag & 1) || info.disk_num_start ||
+              info.uncompressed_size > LLONG_MAX) fail(@"unsupported_archive_entry");
+          NSMutableData *nameBytes = [NSMutableData dataWithLength:info.size_filename + 1];
+          require_zip(unzGetCurrentFileInfo64(archive, &info, nameBytes.mutableBytes, (uLong)nameBytes.length, NULL, 0, NULL, 0));
+          NSString *path = [[NSString alloc] initWithBytes:nameBytes.bytes length:info.size_filename encoding:NSUTF8StringEncoding];
+          BOOL directory = [path hasSuffix:@"/"];
+          if (directory) path = [path substringToIndex:path.length - 1];
+          unsigned mode = (unsigned)((info.external_fa >> 16) & S_IFMT);
+          if (!path || (mode && mode != (directory ? S_IFDIR : S_IFREG))) fail(@"unsupported_archive_entry");
+          path_entry(path, directory, entries, files, dirs);
+          NSDictionary *row = nil;
+          if (directory) {
+            path_entry(path, YES, targetEntries, targetFiles, targetDirs);
+          } else {
+            NSString *ext = ext_of(path);
+            BOOL markdown = [ext isEqualToString:@"md"] || [ext isEqualToString:@"markdown"];
+            BOOL trash = trash_path(path);
+            if (trash && !markdown) fail(@"unsupported_archive_entry");
+            NSString *privateHash = original_hash(path);
+            if (privateHash.length && !identified) fail(@"invalid_backup");
+            BOOL backup = !privateHash.length && (backup_path(path) || trash);
+            BOOL doc = !backup && !media_directory(path) && markdown;
+            NSString *target = doc && [ext isEqualToString:@"markdown"]
+                ? [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"md"] : path;
+            path_entry(target, NO, targetEntries, targetFiles, targetDirs);
+            require_zip(unzOpenCurrentFile(archive));
+            NSDictionary *asset;
+            @try {
+              NSString *prior = privateHash.length ? [self original:q hash:privateHash ext:@"zip"] : nil;
+              if (prior) KozoMarkPrivateZip(prior);
+              long long size = (long long)info.uncompressed_size;
+              if (prior && [NSFileManager.defaultManager fileExistsAtPath:prior]) {
+                [self transfer:q pull:^NSData * { return unzip_frame(archive); } length:size hash:privateHash write:^(NSData *frame) {}];
+                NSInputStream *existing = [NSInputStream inputStreamWithFileAtPath:prior];
+                if (!existing) fail(@"missing_original");
+                [existing open];
+                @try {
+                  [self transfer:q pull:^NSData * { return stream_frame(existing); } length:size hash:privateHash write:^(NSData *frame) {}];
+                } @finally {
+                  [existing close];
+                }
+                asset = @{@"hash" : privateHash, @"ext" : @"zip", @"size" : @(size)};
+              } else {
+                asset = [self asset:q ext:ext size:size expected:privateHash
+                              pull:^NSData * { return unzip_frame(archive); } type:@""][@"asset"];
+              }
+            } @catch (NSException *e) {
+              unzCloseCurrentFile(archive);
+              @throw e;
+            }
+            require_zip(unzCloseCurrentFile(archive));
+            if (privateHash.length) {
+              row = @{@"path" : path, @"kind" : @"original", @"asset" :
+                  @{@"hash" : privateHash, @"ext" : @"zip", @"size" : asset[@"size"]}};
+            } else if (doc || backup) {
+              NSString *file = [self original:q hash:asset[@"hash"] ext:ext];
+              if (!validate_utf8_file(file)) fail(@"invalid_utf8");
+              row = @{@"path" : path, @"target_path" : target, @"kind" : backup ? @"backup" : @"doc", @"raw" : asset};
+            } else {
+              row = @{@"path" : path, @"kind" : @"asset", @"asset" : asset};
+            }
+          }
+          if (row) write_archive_value(row, part_path(dir, @"row", count++), NO);
+          code = unzGoToNextFile(archive);
+        }
+      }
+      if (code != UNZ_END_OF_LIST_OF_FILE) fail(@"invalid_archive");
+    } @finally {
+      unzClose(archive);
+    }
+    for (NSString *path in [dirs.allValues sortedArrayUsingSelector:@selector(compare:)]) {
+      if (!protected_path(path) && !media_directory(path) && !trash_path(path)) {
+        [self require:q];
+        write_archive_value(@{@"path" : path, @"kind" : @"folder"}, part_path(dir, @"row", count++), NO);
       }
     }
-    if (code != UNZ_END_OF_LIST_OF_FILE) fail(@"invalid_archive");
-  } @finally {
-    unzClose(archive);
+    [self require:q];
+    write_value(@{@"workspace_version" : @(version), @"restore" : @(restore)}, [dir stringByAppendingPathComponent:@"import"]);
+    write_value(@(count), [dir stringByAppendingPathComponent:@"ready"]);
+    [self consumed:q pick:pick];
+  } @catch (NSException *e) {
+    [NSFileManager.defaultManager removeItemAtPath:dir error:NULL];
+    @throw e;
   }
-  for (NSString *path in [dirs.allValues sortedArrayUsingSelector:@selector(compare:)]) {
-    if (!protected_path(path) && !media_directory(path) && !trash_path(path)) {
-      [self require:q];
-      write_value(@{@"path" : path, @"kind" : @"folder"}, part_path(dir, @"row", count++));
-    }
-  }
-  [self require:q];
-  write_value(@{@"workspace_version" : @(version), @"restore" : @(restore)}, [dir stringByAppendingPathComponent:@"import"]);
-  write_value(@(count), [dir stringByAppendingPathComponent:@"ready"]);
-  [self consumed:q pick:pick];
   return @{@"manifest" : manifest, @"remaining" : @(count), @"workspace_version" : @(version), @"restore" : @(restore),
            @"source" : @{@"sha256" : original[@"hash"], @"size" : original[@"size"], @"ext" : @"zip"}};
 }

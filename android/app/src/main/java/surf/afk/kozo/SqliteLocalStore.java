@@ -33,9 +33,24 @@ final class SqliteLocalStore implements LocalStore, AutoCloseable {
     }
 
     private void openDatabase() throws IOException {
-        if (db != null) return;
+        if (db != null && db.isOpen()) return;
+        db = null;
         if (!root.isDirectory() && !root.mkdirs() && !root.isDirectory()) throw new IOException("store directory");
-        SQLiteDatabase connection = SQLiteDatabase.openOrCreateDatabase(new File(root, "copy.sqlite3"), null);
+        File dbFile = new File(root, "copy.sqlite3");
+        // Quarantine corrupt database files (including journal/WAL sidecars) instead of SQLite's default silent deletion.
+        android.database.DatabaseErrorHandler handler = corruptObj -> {
+            String path = corruptObj.getPath();
+            try { if (corruptObj.isOpen()) corruptObj.close(); } catch (RuntimeException ignored) {}
+            long stamp = System.currentTimeMillis();
+            for (String suffix : new String[]{"", "-journal", "-wal", "-shm"}) {
+                try {
+                    File f = new File(path + suffix);
+                    if (f.exists()) f.renameTo(new File(path + ".corrupt-" + stamp + suffix));
+                } catch (RuntimeException ignored) {}
+            }
+        };
+        SQLiteDatabase connection = SQLiteDatabase.openDatabase(
+                dbFile.getPath(), null, SQLiteDatabase.OPEN_READWRITE | SQLiteDatabase.CREATE_IF_NECESSARY, handler);
         try {
             connection.execSQL("PRAGMA synchronous=FULL");
             connection.execSQL("CREATE TABLE IF NOT EXISTS owners(owner TEXT PRIMARY KEY, seq INTEGER NOT NULL)");
@@ -104,6 +119,9 @@ final class SqliteLocalStore implements LocalStore, AutoCloseable {
             return reply;
         } catch (SQLiteFullException e) {
             return Json.object("store", id, "ok", false, "error", "quota");
+        } catch (android.database.sqlite.SQLiteException e) {
+            close();
+            return Json.object("store", id, "ok", false, "error", "storage", "detail", e.getMessage());
         } catch (IOException | RuntimeException e) {
             return Json.object("store", id, "ok", false, "error", "storage", "detail", e.getMessage());
         }
@@ -188,9 +206,11 @@ final class SqliteLocalStore implements LocalStore, AutoCloseable {
     private String book(long id, String owner, String ws, List<?> omit) {
         List<String> docs = new ArrayList<>();
         Set<?> excluded = new HashSet<>(omit);
-        String prefix = owner + "/" + (ws.isEmpty() ? "" : Paths.encode(ws) + "/");
-        String sql = "SELECT key,seq,deleted,dirty,updated FROM docs WHERE owner=? AND deleted=0 AND substr(key,1,length(?))=? ORDER BY key";
-        try (Cursor rows = db.rawQuery(sql, new String[]{owner, prefix, prefix});
+        String base = owner + (ws.isEmpty() ? "" : "/" + Paths.encode(ws));
+        String prefix = base + "/";
+        String upper = base + "0";
+        String sql = "SELECT key,seq,deleted,dirty,updated FROM docs WHERE owner=? AND deleted=0 AND key>=? AND key<? ORDER BY key";
+        try (Cursor rows = db.rawQuery(sql, new String[]{owner, prefix, upper});
              SQLiteStatement head = field("head");
              SQLiteStatement body = field("body")) {
             while (rows.moveToNext()) {
@@ -202,7 +222,7 @@ final class SqliteLocalStore implements LocalStore, AutoCloseable {
             }
         }
         List<String> folders = new ArrayList<>();
-        try (Cursor rows = db.rawQuery("SELECT key,value FROM folders WHERE owner=? AND substr(key,1,length(?))=? ORDER BY key", new String[]{owner, prefix, prefix})) {
+        try (Cursor rows = db.rawQuery("SELECT key,value FROM folders WHERE owner=? AND key>=? AND key<? ORDER BY key", new String[]{owner, prefix, upper})) {
             while (rows.moveToNext()) {
                 String key = rows.getString(0);
                 if (!excluded.contains(workspace(owner, key))) folders.add(Json.object("key", key, "value", rows.getString(1)));

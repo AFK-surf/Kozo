@@ -38,7 +38,6 @@ public final class LoginActivity extends Activity {
             return;
         }
         origin = u.getScheme() + "://" + u.getAuthority();
-        CookieManager.getInstance().removeAllCookies(null);
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -57,7 +56,9 @@ public final class LoginActivity extends Activity {
             }
         });
         setContentView(web);
-        web.loadUrl(url);
+        CookieManager.getInstance().removeAllCookies(ignored -> {
+            if (!isFinishing() && !isDestroyed() && web != null) web.loadUrl(url);
+        });
     }
 
     /** The app's page on its server after the sign-in: the session taken, and this screen closed (true). */
@@ -80,8 +81,7 @@ public final class LoginActivity extends Activity {
         for (Map.Entry<String, String> c : atRoot.entrySet()) {
             if (!atAuth.containsKey(c.getKey())) cookies.add(new String[] {c.getKey(), c.getValue(), "/"});
         }
-        jar.removeAllCookies(null);
-        jar.flush();
+        jar.removeAllCookies(ignored -> jar.flush());
         if (!cookies.isEmpty()) Bridge.signedIn(cookies);
         finish();
         return true;

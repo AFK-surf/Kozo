@@ -47,14 +47,18 @@ public final class Events {
         t.start();
     }
 
-    public synchronized void stop() {
-        following = "";
-        binding = null;
-        Thread t = thread;
-        thread = null;
+    public void stop() {
+        Thread t;
+        KozoClient.Stream s;
+        synchronized (this) {
+            following = "";
+            binding = null;
+            t = thread;
+            thread = null;
+            s = open;
+            open = null;
+        }
         if (t != null) t.interrupt();
-        KozoClient.Stream s = open;
-        open = null;
         if (s != null) s.close();
     }
 
@@ -70,14 +74,16 @@ public final class Events {
         String path = "/api/v1/workspaces/" + Paths.encode(ws) + "/events";
         while (current(ws)) {
             boolean heard = false;
-            try (KozoClient.Stream s = client.open(path, headers, 0)) {
+            try (KozoClient.Stream s = client.open(path, headers, 45_000)) {
                 synchronized (this) {
                     if (!current(ws)) return;
                     open = s;
                 }
                 // refused even after the client renewed the session (it said so): nothing to follow
                 if (s.status == 401 || s.status == 403 || s.status == 404 || s.status == 409) return;
-                if (s.status == 200 && s.in != null) {
+                String ct = s.header("Content-Type");
+                boolean isStream = ct != null && ct.toLowerCase(java.util.Locale.ROOT).startsWith("text/event-stream");
+                if (s.status == 200 && s.in != null && isStream) {
                     if (before) resumed.run();
                     before = true;
                     BufferedReader r = new BufferedReader(new InputStreamReader(s.in, StandardCharsets.UTF_8));

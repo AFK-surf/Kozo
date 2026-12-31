@@ -72,17 +72,22 @@ static NSString *mime_of(NSString *name) {
     BOOL movie = [p hasItemConformingToTypeIdentifier:UTTypeMovie.identifier];
     NSString *type = movie ? UTTypeMovie.identifier : UTTypeImage.identifier;
     if (!movie && ![p hasItemConformingToTypeIdentifier:type]) continue;
-    NSString *suggested = p.suggestedName.length ? p.suggestedName : (movie ? @"video" : @"image");
+    NSString *rawSuggested = p.suggestedName.length ? p.suggestedName : (movie ? @"video" : @"image");
+    NSString *suggested = [KozoCore fileName:rawSuggested];
     [p loadFileRepresentationForTypeIdentifier:type
                              completionHandler:^(NSURL *url, NSError *error) {
-                               if (!url) return;
+                               if (!url) {
+                                 [self.core reportPickError:self.workspace name:suggested kind:@"asset" error:@"unreadable"];
+                                 return;
+                               }
                                // (the system's copy is gone once this returns: ours is taken now)
                                NSURL *dir = own_folder(@"kozo-pick");
                                NSString *ext = url.pathExtension.length ? url.pathExtension : (movie ? @"mov" : @"jpg");
                                NSString *name = suggested.pathExtension.length ? suggested : [suggested stringByAppendingPathExtension:ext];
-                               NSURL *to = [dir URLByAppendingPathComponent:name];
+                               NSURL *to = [dir URLByAppendingPathComponent:[KozoCore fileName:name]];
                                if (![NSFileManager.defaultManager copyItemAtURL:url toURL:to error:NULL]) {
                                  [NSFileManager.defaultManager removeItemAtURL:dir error:NULL];
+                                 [self.core reportPickError:self.workspace name:name kind:@"asset" error:@"storage"];
                                  return;
                                }
                                [self send:to dir:dir name:name];
@@ -92,17 +97,29 @@ static NSString *mime_of(NSString *name) {
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)picker didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-  for (NSURL *u in urls) {
-    // (picked as a copy: the file is the app's own, in its Inbox; moved to a folder of its own and let go of once sent)
-    NSURL *dir = own_folder(@"kozo-pick");
-    NSURL *to = [dir URLByAppendingPathComponent:u.lastPathComponent];
-    BOOL scoped = [u startAccessingSecurityScopedResource];
-    BOOL ok = [NSFileManager.defaultManager moveItemAtURL:u toURL:to error:NULL] ||
-              [NSFileManager.defaultManager copyItemAtURL:u toURL:to error:NULL];
-    if (scoped) [u stopAccessingSecurityScopedResource];
-    if (ok) [self send:to dir:dir name:u.lastPathComponent];
-    else [NSFileManager.defaultManager removeItemAtURL:dir error:NULL];
-  }
+  NSArray<NSURL *> *picked = [urls copy];
+  NSString *workspace = self.workspace;
+  BOOL importOnly = self.importOnly;
+  KozoCore *core = self.core;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    for (NSURL *u in picked) {
+      // (picked as a copy: the file is the app's own, in its Inbox; moved to a folder of its own and let go of once sent)
+      NSURL *dir = own_folder(@"kozo-pick");
+      NSString *name = [KozoCore fileName:u.lastPathComponent ?: @"file"];
+      NSURL *to = [dir URLByAppendingPathComponent:name];
+      BOOL scoped = [u startAccessingSecurityScopedResource];
+      BOOL ok = [NSFileManager.defaultManager moveItemAtURL:u toURL:to error:NULL] ||
+                [NSFileManager.defaultManager copyItemAtURL:u toURL:to error:NULL];
+      if (scoped) [u stopAccessingSecurityScopedResource];
+      if (ok) {
+        [self send:to dir:dir name:name];
+      } else {
+        [NSFileManager.defaultManager removeItemAtURL:dir error:NULL];
+        NSString *kind = [KozoCore kindOf:name type:mime_of(name) importOnly:importOnly];
+        [core reportPickError:workspace name:name kind:kind.length ? kind : @"asset" error:@"unreadable"];
+      }
+    }
+  });
   if (self.gone) self.gone();
 }
 
@@ -262,7 +279,7 @@ static NSString *mime_of(NSString *name) {
     }
     dispatch_async(dispatch_get_main_queue(), ^{
       UIViewController *front = KozoPlatform.front;
-      if (!front) {
+      if (!front || front.presentedViewController) {
         [NSFileManager.defaultManager removeItemAtURL:dir error:NULL];
         done(NO);
         return;
@@ -287,7 +304,7 @@ static NSString *mime_of(NSString *name) {
     s.done = done;
     NSURL *file = [s.dir URLByAppendingPathComponent:[KozoCore fileName:name]];
     UIViewController *front = KozoPlatform.front;
-    if (!front || ![data writeToURL:file atomically:YES]) {
+    if (!front || front.presentedViewController || ![data writeToURL:file atomically:YES]) {
       [s end:NO];
       return;
     }

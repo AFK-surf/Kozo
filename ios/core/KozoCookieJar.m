@@ -96,7 +96,12 @@ static NSDate *http_date(NSString *v) {
       long long s;
       // (an attribute that is not a number is ignored, RFC 6265 5.2.2)
       if (v.length && [sc scanLongLong:&s] && sc.isAtEnd) {
-        expires = s <= 0 ? 0 : now + s * 1000;
+        if (s <= 0) {
+          expires = 0;
+        } else {
+          int64_t cap = (INT64_MAX - now) / 1000;
+          expires = s >= cap ? INT64_MAX : now + s * 1000;
+        }
         maxAgeSeen = YES;
       }
     } else if ([k isEqualToString:@"expires"] && !maxAgeSeen) {
@@ -136,6 +141,19 @@ static NSDate *http_date(NSString *v) {
   void (^after)(void);
   @synchronized(self) {
     [self set:name value:value path:path expires:INT64_MAX];
+    after = _changed;
+  }
+  [self changedNow:after];
+}
+
+- (void)replaceAll:(NSArray<NSArray<NSString *> *> *)cookies {
+  void (^after)(void);
+  @synchronized(self) {
+    _generation++;
+    [_cookies removeAllObjects];
+    for (NSArray<NSString *> *c in cookies) {
+      if (c.count >= 3) [self set:c[0] value:c[1] path:c[2] expires:INT64_MAX];
+    }
     after = _changed;
   }
   [self changedNow:after];

@@ -9,6 +9,9 @@ NS_ASSUME_NONNULL_BEGIN
 @interface KozoKeychain : NSObject
 /// The secret kept as `account` ("" none).
 + (NSString *)read:(NSString *)account;
+/// The secret kept as `account` ("" none), returning the Keychain OSStatus so callers can distinguish
+/// `errSecInteractionNotAllowed` (device locked / prewarm) from `errSecItemNotFound`.
++ (NSString *)read:(NSString *)account status:(OSStatus *_Nullable)statusOut;
 /// Keeps `value` as `account` ("" forgets it). NO where the Keychain refused.
 + (BOOL)write:(NSString *)value account:(NSString *)account;
 /// The server chosen ("" none).

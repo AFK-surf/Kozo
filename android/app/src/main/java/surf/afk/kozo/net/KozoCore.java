@@ -68,6 +68,9 @@ public final class KozoCore {
         return t;
     });
     private final Object lock = new Object();
+    private final Object cookiePersistLock = new Object();
+    private final Object flushLock = new Object();
+    private long flushSeq, flushDrainedSeq;
     private final List<String> answers = new ArrayList<>();
     private volatile String token = "";
     /** The token the last {@code auth.me} took: kept from then on. */
@@ -89,7 +92,11 @@ public final class KozoCore {
     public KozoCore(Platform platform, String origin, String token, String cookies) {
         this.platform = platform;
         jar.load(cookies, System.currentTimeMillis());
-        jar.onChange(() -> platform.keepCookies(jar.save()));
+        jar.onChange(() -> {
+            synchronized (cookiePersistLock) {
+                platform.keepCookies(jar.save());
+            }
+        });
         this.token = token == null ? "" : token;
         this.keptToken = this.token;
         client = new KozoClient(jar, new KozoClient.Credentials() {
@@ -140,16 +147,63 @@ public final class KozoCore {
         answer(Json.object("host", what, "value", ""));
     }
 
+    /** Waits (bounded) for already-queued serial store operations to finish on disk. */
+    public void drainStore() {
+        try {
+            storing.submit(() -> {}).get(2, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+            // Bounded wait so background lifecycle never hangs.
+        }
+    }
+
+    /** Posts flush, waits up to {@code timeoutMs} for the program thread to drain answers, then drains the store worker. */
+    public void flushAndDrain(long timeoutMs) {
+        long target;
+        synchronized (lock) {
+            answers.add(Json.object("host", "flush", "value", ""));
+            target = ++flushSeq;
+        }
+        platform.wake();
+        long deadline = System.nanoTime() + Math.max(1L, timeoutMs) * 1_000_000L;
+        boolean drained;
+        synchronized (flushLock) {
+            while (flushDrainedSeq < target) {
+                long leftMs = (deadline - System.nanoTime()) / 1_000_000L;
+                if (leftMs <= 0) break;
+                try {
+                    flushLock.wait(leftMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            drained = flushDrainedSeq >= target;
+        }
+        if (drained) {
+            try { Thread.sleep(50); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+        }
+        drainStore();
+    }
+
     /** The program asks for something it reads (on its own thread: answered from memory, at once). */
     public String said(String name) {
         switch (name) {
             case "kozo.answers": {
+                String out;
+                long seq;
                 synchronized (lock) {
                     if (answers.isEmpty()) return "";
-                    String out = "[" + String.join(",", answers) + "]";
+                    out = "[" + String.join(",", answers) + "]";
                     answers.clear();
-                    return out;
+                    seq = flushSeq;
                 }
+                synchronized (flushLock) {
+                    if (flushDrainedSeq < seq) {
+                        flushDrainedSeq = seq;
+                        flushLock.notifyAll();
+                    }
+                }
+                return out;
             }
             case "kozo.origin": return client.origin();
             case "kozo.invite": return invite;
@@ -301,8 +355,8 @@ public final class KozoCore {
                                     if (!access.allowsRecord(Json.str(row, "key"), owner, generation, ws)) throw new IOException("locked");
                                 }
                             }
-                            reply = s.answer(arg);
                         }
+                        reply = s.answer(arg);
                         break;
                     case "zip_save":
                     case "text_save":
@@ -429,12 +483,24 @@ public final class KozoCore {
             return;
         }
         boolean logout = path.equals("/auth/logout");
-        if (logout) access.changed();
+        Map<String, String> logoutHeaders = null;
+        if (logout) {
+            events.stop();
+            String cookie = jar.header(path, System.currentTimeMillis());
+            String tok = token;
+            logoutHeaders = new java.util.HashMap<>();
+            if (!tok.isEmpty()) logoutHeaders.put("Authorization", "Bearer " + tok);
+            else if (!cookie.isEmpty()) logoutHeaders.put("Cookie", cookie);
+            jar.clear();
+            useToken("");
+            access.changed();
+        }
         long epoch = access.epoch();
+        Map<String, String> extraHeaders = logout ? logoutHeaders : (scoped ? ReplicaAccess.expectedUser(scopedOwner) : null);
         pool.execute(() -> {
             if (epoch != access.epoch()) return;
             if (scoped && !access.allows(scopedOwner, scopedWorkspace, generation)) return;
-            KozoClient.Response res = client.request(method, path, body, scoped ? ReplicaAccess.expectedUser(scopedOwner) : null);
+            KozoClient.Response res = client.request(method, path, body, extraHeaders);
             if (scoped && !access.allows(scopedOwner, scopedWorkspace, generation)) return;
             if (epoch != access.epoch()) return;
             if (method.equals("GET") && path.equals("/api/v1/auth/me") && res.status == 200) {
@@ -448,10 +514,6 @@ public final class KozoCore {
                     keptToken = token;
                     platform.keepToken(token);
                 }
-            }
-            if (logout) {
-                jar.clear();
-                useToken("");
             }
             if (save && res.status >= 200 && res.status < 300) {
                 saveExport(id, res);
@@ -490,9 +552,9 @@ public final class KozoCore {
 
     /** The login screen came back from the server's sign-in with its cookies ({@code name=value} pairs, by path). */
     public void signedIn(List<String[]> cookies) {
+        events.stop();
         access.changed();
-        jar.clear();
-        for (String[] c : cookies) jar.put(c[0], c[1], c[2]);
+        jar.replaceAll(cookies);
         useToken("");
         answer(Json.object("host", "signed_in", "value", ""));
     }
@@ -533,7 +595,10 @@ public final class KozoCore {
 
     void useToken(String t) {
         String next = t == null ? "" : t.trim();
-        if (!next.equals(token)) access.changed();
+        if (!next.equals(token)) {
+            events.stop();
+            access.changed();
+        }
         keepTokenValue(next);
     }
 

@@ -155,17 +155,9 @@ public final class KozoClient {
         }
     }
 
-    /** Sends a transfer part once. The shared sync core owns retries and progress. */
+    /** Sends a transfer part with automatic 401 session renewal (matching other authenticated API calls). */
     Response sendOnce(String method, String path, Body body, String contentType, Map<String, String> headers) {
-        String current = origin;
-        if (current.isEmpty() || !path.startsWith("/") || path.startsWith("//")) {
-            return new Response(0, offline("no server"));
-        }
-        try (Stream s = once(current, method, path, body, contentType, headers, READ_TIMEOUT_MS, creds.token())) {
-            return new Response(s.status, s.readAll());
-        } catch (IOException e) {
-            return new Response(0, offline(e.toString()));
-        }
+        return send(method, path, body, contentType, headers);
     }
 
     /** A GET read as it comes ({@code readTimeoutMs} 0: no limit, as an event stream's), headers added. */
@@ -195,7 +187,7 @@ public final class KozoClient {
             }
             if (attempt > 0 || path.startsWith("/auth/")) return s;
             if (generation != jar.generation() || !o.equals(origin)) return s;
-            Renewal how = refresh(seen);
+            Renewal how = refresh(seen, o, generation);
             if (how == Renewal.ENDED) return s;
             s.close();
             if (how == Renewal.OFFLINE) throw new IOException("the session could not be renewed");
@@ -256,15 +248,20 @@ public final class KozoClient {
         return new Stream(status, c, in);
     }
 
+    Renewal refresh(long seen) {
+        return refresh(seen, origin, jar.generation());
+    }
+
     /**
      * One {@code POST /auth/refresh} for every request that failed since {@code seen}: the session goes on (renewed, or
      * renewed by another a moment ago: 409), is over (refused: 401, 403), or is as it was (no answer).
      */
-    Renewal refresh(long seen) {
+    Renewal refresh(long seen, String expectedOrigin, long expectedGeneration) {
         synchronized (refreshing) {
+            if (!expectedOrigin.equals(origin) || expectedGeneration != jar.generation()) return Renewal.OFFLINE;
             if (refreshes != seen) return lastRefresh;
             Renewal how;
-            try (Stream s = once(origin, "POST", "/auth/refresh", null, null, null, READ_TIMEOUT_MS, "")) {
+            try (Stream s = once(expectedOrigin, "POST", "/auth/refresh", null, null, null, READ_TIMEOUT_MS, "")) {
                 how = (s.status >= 200 && s.status < 300) || s.status == 409 ? Renewal.RENEWED
                         : s.status == 401 || s.status == 403 ? Renewal.ENDED : Renewal.OFFLINE;
             } catch (IOException e) {
@@ -272,7 +269,9 @@ public final class KozoClient {
             }
             lastRefresh = how;
             refreshes = seen + 1;
-            if (how == Renewal.ENDED) creds.sessionEnded();
+            if (how == Renewal.ENDED && expectedOrigin.equals(origin) && expectedGeneration == jar.generation()) {
+                creds.sessionEnded();
+            }
             return how;
         }
     }

@@ -73,7 +73,8 @@ public final class CookieJar {
             } else if (k.equals("max-age")) {
                 try {
                     long s = Long.parseLong(v);
-                    expires = s <= 0 ? 0 : now + s * 1000;
+                    long maxSec = (Long.MAX_VALUE - now) / 1000L;
+                    expires = s <= 0 ? 0 : (s >= maxSec ? Long.MAX_VALUE : now + s * 1000L);
                     maxAgeSeen = true;
                 } catch (NumberFormatException ignored) {
                     // an attribute that is not a number is ignored (RFC 6265 5.2.2)
@@ -98,6 +99,24 @@ public final class CookieJar {
         Runnable after;
         synchronized (this) {
             cookies.put(name + "\u0000" + path, new Cookie(name, value, path, Long.MAX_VALUE));
+            after = changed;
+        }
+        after.run();
+    }
+
+    /** Atomically replaces all cookies (e.g. after OAuth login), advancing generation and persisting once. */
+    public void replaceAll(List<String[]> list) {
+        Runnable after;
+        synchronized (this) {
+            generation++;
+            cookies.clear();
+            if (list != null) {
+                for (String[] c : list) {
+                    if (c != null && c.length >= 3) {
+                        cookies.put(c[0] + "\u0000" + c[2], new Cookie(c[0], c[1], c[2], Long.MAX_VALUE));
+                    }
+                }
+            }
             after = changed;
         }
         after.run();

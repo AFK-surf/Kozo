@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -11,10 +12,14 @@
 
 #import "KozoReplica.h"
 
+static BOOL send_text(int fd, NSString *s);
+static NSString *read_line(int fd);
+
 @implementation KozoMediaProxy {
   KozoReplica *_replica;
   NSString *_secret;
   int _fd;        // the listening socket (-1: none: being opened again)
+  int _wake[2];   // self-pipe to interrupt poll() cleanly before closing _fd
   long _gen;      // moves on each time it is opened again
   int _port;
   long _reopens;
@@ -39,6 +44,8 @@ static int listen_on(int port, int *bound) {
     errno = e;
     return -1;
   }
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
   if (bound) *bound = ntohs(a.sin_port);
   return fd;
 }
@@ -46,6 +53,16 @@ static int listen_on(int port, int *bound) {
 - (instancetype)initWithReplica:(KozoReplica *)replica error:(NSError **)error {
   if (!(self = [super init])) return nil;
   _replica = replica;
+  _wake[0] = _wake[1] = -1;
+  if (pipe(_wake) != 0) {
+    if (error) *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+    return nil;
+  }
+  for (int i = 0; i < 2; i++) {
+    fcntl(_wake[i], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(_wake[i], F_GETFL, 0);
+    if (fl >= 0) fcntl(_wake[i], F_SETFL, fl | O_NONBLOCK);
+  }
   uint8_t r[16];
   if (SecRandomCopyBytes(kSecRandomDefault, sizeof r, r) != errSecSuccess) {
     if (error) *error = [NSError errorWithDomain:@"kozo.media" code:1 userInfo:@{NSLocalizedDescriptionKey : @"no random bytes"}];
@@ -68,6 +85,19 @@ static int listen_on(int port, int *bound) {
   return self;
 }
 
+- (void)dealloc {
+  if (_wake[0] >= 0) close(_wake[0]);
+  if (_wake[1] >= 0) close(_wake[1]);
+}
+
+- (void)wakeAccept {
+  if (_wake[1] >= 0) {
+    uint8_t b = 1;
+    ssize_t ignored = write(_wake[1], &b, 1);
+    (void)ignored;
+  }
+}
+
 - (NSString *)root {
   return [NSString stringWithFormat:@"http://127.0.0.1:%d/%@/media", _port, _secret];
 }
@@ -86,24 +116,43 @@ static int listen_on(int port, int *bound) {
     if (_fd >= 0) {
       shutdown(_fd, SHUT_RDWR);
       close(_fd);
+      _fd = -1;
     }
-    _fd = listen_on(_port, NULL);
     _gen++;
+    [self wakeAccept];
+    // Wait briefly if the accept thread is closing its dup()'d copy of the old listening socket.
+    for (int tries = 0; tries < 25; tries++) {
+      _fd = listen_on(_port, NULL);
+      if (_fd >= 0 || errno != EADDRINUSE) break;
+      usleep(5000);
+    }
     if (_fd < 0) return NO;
     _reopens++;
+    [self wakeAccept];
     return YES;
   }
 }
 
 - (BOOL)listening {
+  @synchronized(self) {
+    if (_closed || _fd < 0) return NO;
+  }
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return NO;
   struct timeval tv = {.tv_sec = 1};
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   struct sockaddr_in a = {.sin_len = sizeof a, .sin_family = AF_INET, .sin_port = htons((uint16_t)_port)};
   a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  BOOL ok = connect(fd, (struct sockaddr *)&a, sizeof a) == 0;
-  close(fd);  // (the reader sees a connection closed before its request: nothing served)
+  BOOL ok = NO;
+  if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
+    NSString *probe = [NSString stringWithFormat:@"HEAD /%@/media/_kozo_ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", _secret];
+    if (send_text(fd, probe)) {
+      NSString *status = read_line(fd);
+      ok = status && [status containsString:@" 204 "];
+    }
+  }
+  close(fd);
   return ok;
 }
 
@@ -114,9 +163,12 @@ static int listen_on(int port, int *bound) {
 
 - (void)dropListenerForTesting {
   @synchronized(self) {
-    shutdown(_fd, SHUT_RDWR);
-    close(_fd);
-    _fd = -1;
+    if (_fd >= 0) {
+      shutdown(_fd, SHUT_RDWR);
+      close(_fd);
+      _fd = -1;
+    }
+    [self wakeAccept];
   }
 }
 
@@ -128,6 +180,7 @@ static int listen_on(int port, int *bound) {
       close(_fd);
       _fd = -1;
     }
+    [self wakeAccept];
   }
   [_pool cancelAllOperations];
 }
@@ -135,15 +188,21 @@ static int listen_on(int port, int *bound) {
 - (void)accept {
   useconds_t backoff = 100000;
   while (!_closed) {
-    int fd;
+    int fd = -1;
     long gen;
     @synchronized(self) {
-      fd = _fd;
+      if (_fd >= 0) fd = dup(_fd);
       gen = _gen;
     }
     if (fd < 0) {
       // (none: opened again, a little later each time it cannot be)
-      usleep(backoff);
+      struct pollfd wp = {.fd = _wake[0], .events = POLLIN};
+      if (poll(&wp, 1, (int)(backoff / 1000)) > 0 && (wp.revents & POLLIN)) {
+        uint8_t drain[64];
+        while (read(_wake[0], drain, sizeof drain) > 0) {}
+        if (_closed) return;
+        continue;
+      }
       backoff = MIN(backoff * 2, 2000000);
       BOOL still;
       @synchronized(self) {
@@ -152,10 +211,51 @@ static int listen_on(int port, int *bound) {
       if (still) [self reopen];  // (unless someone opened it again meanwhile)
       continue;
     }
+    struct pollfd pfds[2] = {
+      {.fd = fd, .events = POLLIN},
+      {.fd = _wake[0], .events = POLLIN},
+    };
+    int pr = poll(pfds, 2, -1);
+    if (pr < 0) {
+      int pe = errno;
+      close(fd);
+      if (pe == EINTR) continue;
+      if (_closed) return;
+      continue;
+    }
+    if (pfds[1].revents & POLLIN) {
+      uint8_t drain[64];
+      while (read(_wake[0], drain, sizeof drain) > 0) {}
+      close(fd);
+      if (_closed) return;
+      continue;
+    }
+    if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+      close(fd);
+      if (_closed) return;
+      BOOL moved;
+      @synchronized(self) {
+        moved = _gen != gen;
+      }
+      if (moved) continue;
+      usleep(backoff);
+      backoff = MIN(backoff * 2, 2000000);
+      @synchronized(self) {
+        moved = _gen != gen;
+      }
+      if (!moved) [self reopen];
+      continue;
+    }
     int c = accept(fd, NULL, NULL);
+    int acceptErr = errno;
+    close(fd);
     if (c < 0) {
       if (_closed) return;
-      if (errno == EINTR || errno == ECONNABORTED) continue;
+      if (acceptErr == EINTR || acceptErr == ECONNABORTED) continue;
+      if (acceptErr == EAGAIN || acceptErr == EWOULDBLOCK) {
+        usleep(1000);
+        continue;
+      }
       BOOL moved;
       @synchronized(self) {
         moved = _gen != gen;
@@ -171,10 +271,13 @@ static int listen_on(int port, int *bound) {
       continue;
     }
     backoff = 100000;
+    int fl = fcntl(c, F_GETFL, 0);
+    if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(c, F_SETFL, fl & ~O_NONBLOCK);
     int one = 1;
     setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     struct timeval tv = {.tv_sec = 30};
     setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     [_pool addOperationWithBlock:^{
       [self serve:c];
       close(c);
@@ -278,7 +381,12 @@ static NSString *read_line(int fd) {
     NSString *request = read_line(fd);
     if (!request) return;
     NSMutableDictionary<NSString *, NSString *> *heads = [NSMutableDictionary new];
+    int headerCount = 0;
     for (NSString *h; (h = read_line(fd)) && h.length;) {
+      if (++headerCount > 64) {
+        answer(fd, 431, @"Request Header Fields Too Large");
+        return;
+      }
       NSRange colon = [h rangeOfString:@":"];
       if (colon.location != NSNotFound && colon.location > 0) {
         NSCharacterSet *ws = NSCharacterSet.whitespaceCharacterSet;
@@ -293,6 +401,10 @@ static NSString *read_line(int fd) {
     }
     NSString *prefix = [NSString stringWithFormat:@"/%@/media/", _secret];
     NSString *resource = [parts[1] hasPrefix:prefix] ? [KozoMediaProxy decode:[parts[1] substringFromIndex:prefix.length]] : @"";
+    if ([resource isEqualToString:@"_kozo_ping"]) {
+      answer(fd, 204, @"No Content");
+      return;
+    }
     NSString *local = @"_kozo_local_media/";
     if ([resource hasPrefix:local]) {
       [self serveLocal:fd token:[resource substringFromIndex:local.length] method:parts[0] range:heads[@"range"]];

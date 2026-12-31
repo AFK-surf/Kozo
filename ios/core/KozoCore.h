@@ -62,6 +62,16 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Something of the host's the program should know: the network is there (online) or gone (offline).
 - (void)host:(NSString *)what;
+/// Waits for all queued local store operations to finish (used before iOS background suspension).
+- (void)drainStore;
+/// Posts a flush signal, waits up to `timeoutMs` for the program thread to drain it, then drains the serial store queue.
+- (void)flushAndDrain:(int)timeoutMs;
+/// Restores credentials once iOS protected data becomes available after a locked prewarm launch.
+- (void)reloadCredentialsFromOrigin:(NSString *)origin token:(NSString *)token cookies:(NSString *)cookies;
+/// Prompts the active event stream to reconnect immediately (e.g. returning from background or network recovery).
+- (void)reconnectEvents;
+/// Reports a picker failure to the program instead of dropping it silently.
+- (void)reportPickError:(NSString *)context name:(NSString *)name kind:(NSString *)kind error:(NSString *)error;
 /// The program asks for something it reads (on its own thread: answered from memory, at once).
 - (NSString *)said:(NSString *)name;
 /// The program asks for something done (on its own thread: handed to the bridge's, at once).
