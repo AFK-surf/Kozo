@@ -1179,6 +1179,126 @@ fn change_test_members(
   latest
 }
 
+pub fn pages_of_a_pinned_view_continue_while_members_change_test() {
+  let #(_, storage) = mem_storage.new()
+  let actor = owner()
+  let guest = model.Actor(..actor, user_id: "usr_GUEST")
+  let owner_member = account.Membership(actor.user_id, account.Owner, 7)
+  let guest_member = account.Membership(guest.user_id, account.Member, 7)
+  let ws =
+    account.Workspace(
+      workspace_id,
+      "Notebook",
+      actor.user_id,
+      1,
+      [owner_member],
+      [],
+    )
+  let assert Ok(initial) = engine.initialize(storage, ws)
+  let audience = model.Audience(state.members_rev(initial), 0)
+  let documents =
+    list.map(["a", "b"], fn(id) {
+      op(
+        id,
+        model.CreateDocument(
+          id,
+          model.Target("", 0),
+          id <> ".md",
+          model.Inline(<<id:utf8>>),
+          audience,
+        ),
+      )
+    })
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(
+      storage,
+      workspace_id,
+      actor,
+      batch(model.Idempotent("seed"), initial, documents),
+    )
+  let assert Ok(Some(before)) = state.probe(storage, workspace_id)
+  let next = decode.field("next_page_token", decode.string, decode.success)
+  let ids =
+    decode.field(
+      "entries",
+      decode.list(decode.field("object_id", decode.string, decode.success)),
+      decode.success,
+    )
+  let changed =
+    decode.field(
+      "commits",
+      decode.list(decode.field(
+        "changes",
+        decode.list(decode.field("object_id", decode.string, decode.success)),
+        decode.success,
+      )),
+      decode.success,
+    )
+  let snapshot = fn(actor, token) {
+    wire.snapshot(
+      storage,
+      workspace_id,
+      actor,
+      args(
+        json.object([
+          #("limit", json.int(1)),
+          #("snapshot", head.cursor_json(state.cursor(before))),
+          #("page_token", json.nullable(token, json.string)),
+        ]),
+      ),
+      65_536,
+    )
+  }
+  let pull = fn(actor, token) {
+    wire.pull(
+      storage,
+      workspace_id,
+      actor,
+      args(
+        json.object([
+          #("epoch", json.string(state.cursor(initial).epoch)),
+          #("after", json.int(state.cursor(initial).seq)),
+          #("commit_id", json.string(state.cursor(initial).commit_id)),
+          #("through", head.cursor_json(state.cursor(before))),
+          #("limit", json.int(1)),
+          #("page_token", json.nullable(token, json.string)),
+        ]),
+      ),
+      65_536,
+    )
+  }
+  let assert Ok(first) = snapshot(actor, None)
+  let assert Ok(["a"]) = json.parse(json.to_string(first), ids)
+  let assert Ok(token) = json.parse(json.to_string(first), next)
+  let assert Ok(pulled) = pull(actor, None)
+  assert json.parse(json.to_string(pulled), changed) == Ok([["a"]])
+  let assert Ok(pull_token) = json.parse(json.to_string(pulled), next)
+  let assert Error(problem.Missing(_)) = snapshot(guest, Some(token))
+
+  let joined =
+    change_test_members(storage, actor, before, "join", [
+      owner_member,
+      guest_member,
+    ])
+  let assert Ok(second) = snapshot(actor, Some(token))
+  assert json.parse(json.to_string(second), ids) == Ok(["b"])
+  let assert Ok(rest) = pull(actor, Some(pull_token))
+  assert json.parse(json.to_string(rest), changed) == Ok([["b"]])
+
+  // The token of one member is of no use to another, and a removed member has none.
+  let assert Error(problem.Invalid(_)) = snapshot(guest, Some(token))
+  let assert Error(problem.Invalid(_)) = pull(guest, Some(pull_token))
+  let assert Ok(page) = snapshot(guest, None)
+  let assert Ok(their_token) = json.parse(json.to_string(page), next)
+  let assert Ok(page) = pull(guest, None)
+  let assert Ok(their_pull_token) = json.parse(json.to_string(page), next)
+  let _ = change_test_members(storage, actor, joined, "remove", [owner_member])
+  let assert Error(problem.Missing(_)) = snapshot(guest, Some(their_token))
+  let assert Error(problem.Missing(_)) = pull(guest, Some(their_pull_token))
+  let assert Ok(_) = snapshot(actor, Some(token))
+  let assert Ok(_) = pull(actor, Some(pull_token))
+}
+
 pub fn member_audience_proves_shrink_but_remembers_rejoin_and_role_expansion_test() {
   let #(_, storage) = mem_storage.new()
   let actor = owner()
