@@ -195,16 +195,13 @@ jobs:
           echo "$HOME/.railway/bin" >> "$GITHUB_PATH"
           "$HOME/.railway/bin/railway" --version
 
-      # The one-time engine migration requires the old writers to exit before upload.
       # --ci streams the build and exits with the deployment's verdict (SUCCESS, which
       # includes Railway's /healthz check, or FAILED/CRASHED).
       - name: Deploy to Railway
         working-directory: deploy-ctx
         env:
           RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
-        run: |
-          service_id="$(python3 -I ../deploy/railway/prepare.py)"
-          railway up --ci --service "$service_id" --no-gitignore --message "${GITHUB_SHA::7} $KOZO_VERSION"
+        run: railway up --ci --service kozo --no-gitignore --message "${GITHUB_SHA::7} $KOZO_VERSION"
 
       - name: Check ${{ env.KOZO_URL }}
         run: |
