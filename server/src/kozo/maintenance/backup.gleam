@@ -1,6 +1,7 @@
-//// Offline backup streams the full instance to another storage. A restore
-//// remains fenced until the copied tree and all published roots validate.
+//// The v1 archive format used by offline backup and online snapshot. A
+//// restore remains fenced until its copied tree and published roots validate.
 
+import gleam/bit_array
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json
 import gleam/list
@@ -11,7 +12,7 @@ import kozo/storage/port.{type Storage}
 import kozo/store/control
 import kozo/store/id
 
-const payload_path = "data"
+pub const payload_path = "data"
 
 const backup_path = "backup.json"
 
@@ -171,6 +172,27 @@ pub fn create(source: Storage, archive: Storage) -> Result(Creation, String) {
       })
     }
   }
+}
+
+/// Populate and seal a fresh private archive. The caller publishes the
+/// directory only after this succeeds.
+pub fn seal_snapshot(
+  archive: Storage,
+  populate: fn(Storage) -> Result(a, String),
+) -> Result(#(Backup, a), String) {
+  let target = port.scoped(archive, payload_path)
+  use _ <- result.try(
+    target.mkdir_p("") |> result.map_error(tree.error(payload_path, _)),
+  )
+  use captured <- result.try(populate(target))
+  use manifest <- result.try(tree.snapshot(target, skip_restore))
+  let backup = Backup(id.new("backup_"), manifest, id.now_ms())
+  let bytes = backup |> to_json |> json.to_string |> bit_array.from_string
+  use _ <- result.map(
+    archive.write_atomic(backup_path, bytes)
+    |> result.map_error(tree.error(backup_path, _)),
+  )
+  #(backup, captured)
 }
 
 /// The finalizer validates every restored published root and performs a

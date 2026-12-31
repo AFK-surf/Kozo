@@ -1,5 +1,22 @@
 -module(kozo_storage_test_ffi).
--export([prepare/0, race/1, compete/0, abandon/1, interrupted_writer/0]).
+-export([prepare/0, race/1, compete/0, abandon/1, interrupted_writer/0,
+         private_directory/1, permissions/1, same_inode/2]).
+-include_lib("kernel/include/file.hrl").
+
+private_directory(Path) ->
+    ok = file:change_mode(Path, 8#700),
+    Path.
+
+permissions(Path) ->
+    {ok, #file_info{mode = Mode}} = file:read_link_info(Path),
+    Mode band 8#777.
+
+same_inode(A, B) ->
+    case {file:read_link_info(A), file:read_link_info(B)} of
+        {{ok, #file_info{type = regular, major_device = Device, inode = Inode}},
+         {ok, #file_info{type = regular, major_device = Device, inode = Inode}}} -> true;
+        _ -> false
+    end.
 
 %% Standalone tests use the same stock OTP build as a local gleam run.
 prepare() ->

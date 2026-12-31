@@ -54,7 +54,7 @@ fn each_workspace(
   })
 }
 
-fn verify_shares(root: Storage, view: View) -> Result(Nil, String) {
+pub fn verify_shares(root: Storage, view: View) -> Result(Nil, String) {
   let workspace = state.workspace(view).id
   each_page(engine.shares(view, _, page_size), None, fn(share) {
     case state.public_object(view, share.token) {

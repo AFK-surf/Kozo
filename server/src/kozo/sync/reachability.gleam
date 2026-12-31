@@ -1,6 +1,5 @@
 //// The published commit graph is rooted in one fixed epoch payload.
-//// Verify its immutable dependencies, optionally copying them to the
-//// next epoch. Publication and shared originals are outside that payload.
+//// Verify its immutable dependencies for rotation or archive capture.
 
 import gleam/bit_array
 import gleam/crypto
@@ -16,6 +15,8 @@ import kozo/doc/path
 import kozo/media/stage
 import kozo/storage/port.{type Storage}
 import kozo/storage/verified_read
+import kozo/store/model as account
+import kozo/store/workspace_record.{Head}
 import kozo/sync/content
 import kozo/sync/data
 import kozo/sync/head
@@ -36,11 +37,21 @@ type Published {
   )
 }
 
+type Destination {
+  VerifyOnly
+  CopyPayload(Storage)
+  EmitArchive(
+    workspace: String,
+    payload: String,
+    emit: fn(String, Int, String) -> Result(Nil, String),
+  )
+}
+
 type Scan {
   Scan(
     source: Storage,
     originals: Storage,
-    destination: Option(Storage),
+    destination: Destination,
     commits: Dict(Int, Published),
     copied: Set(String),
     media: Dict(String, #(String, Int)),
@@ -58,11 +69,44 @@ type Rows {
 }
 
 pub fn verify(view: View) -> Result(Nil, Problem) {
-  walk(view, None) |> result.replace(Nil)
+  walk(view, VerifyOnly) |> result.replace(Nil)
 }
 
 pub fn copy(view: View, destination: Storage) -> Result(Nil, Problem) {
-  walk(view, Some(destination)) |> result.replace(Nil)
+  walk(view, CopyPayload(destination)) |> result.replace(Nil)
+}
+
+/// Capture the fixed published head and all of its dependencies in archive
+/// data. The callback writes immutable files at instance-relative paths.
+pub fn snapshot(
+  view: View,
+  target: Storage,
+  emit: fn(String, Int, String) -> Result(Nil, String),
+) -> Result(Nil, String) {
+  case view.location.format {
+    Head -> {
+      let workspace = account.workspace_files(view.commit.workspace.id)
+      let publication =
+        head.content(port.scoped(target, workspace), view.location)
+      let pointer = view.observed.pointer
+      let payload =
+        workspace
+        |> path.join(head.content_path(view.location))
+        |> path.join(head.payload_path(pointer.cursor.epoch))
+      {
+        use _ <- result.try(head.prepare_storage(publication, Head))
+        use _ <- result.try(walk(view, EmitArchive(workspace, payload, emit)))
+        head.publish_initial(publication, Head, pointer)
+      }
+      |> result.map_error(fn(error) {
+        case error {
+          problem.Unavailable(message) -> message
+          _ -> string.inspect(error)
+        }
+      })
+    }
+    _ -> Error("online snapshot requires head publication")
+  }
 }
 
 /// Verify a fixed candidate's records and bytes while the caller compares
@@ -76,7 +120,7 @@ pub fn verify_records(
     tree.visit(
       view.storage,
       view.commit.records,
-      #(new_scan(view, None), initial),
+      #(new_scan(view, VerifyOnly), initial),
       fn(state, _) { Ok(#(state, True)) },
       fn(state, row) {
         use compared <- result.try(compare(state.1, row))
@@ -89,7 +133,7 @@ pub fn verify_records(
   compared
 }
 
-fn new_scan(view: View, destination: Option(Storage)) -> Scan {
+fn new_scan(view: View, destination: Destination) -> Scan {
   Scan(
     view.storage,
     view.space,
@@ -103,7 +147,7 @@ fn new_scan(view: View, destination: Option(Storage)) -> Scan {
   )
 }
 
-fn walk(view: View, destination: Option(Storage)) -> Result(Scan, Problem) {
+fn walk(view: View, destination: Destination) -> Result(Scan, Problem) {
   let scan = new_scan(view, destination)
   let pointer = view.observed.pointer
   use #(scan, roots) <- result.try(
@@ -343,10 +387,16 @@ fn check_asset(scan: Scan, asset: model.Asset) -> Result(Scan, Problem) {
       use hash <- result.try(
         data.io(verified_read.digest(scan.originals, at, asset.size)),
       )
-      use _ <- result.map(match(
+      use _ <- result.try(match(
         hash == asset.sha256,
         "shared asset digest mismatch",
       ))
+      use _ <- result.map(case scan.destination {
+        EmitArchive(workspace, _, emit) ->
+          emit(path.join(workspace, at), asset.size, asset.sha256)
+          |> result.map_error(problem.Unavailable)
+        _ -> Ok(Nil)
+      })
       Scan(..scan, media: dict.insert(scan.media, at, expected))
     }
   }
@@ -453,7 +503,7 @@ fn copy_blob(
   bytes: BitArray,
 ) -> Result(Scan, Problem) {
   case scan.destination, copied(scan, domain, reference) {
-    Some(destination), False -> {
+    CopyPayload(destination), False -> {
       use written <- result.try(data.put(destination, domain, bytes))
       use _ <- result.try(match(
         written == reference,
@@ -464,6 +514,17 @@ fn copy_blob(
         stored == bytes,
         "copied payload differs from its source",
       ))
+      mark(scan, domain, reference)
+    }
+    EmitArchive(_, payload, emit), False -> {
+      use _ <- result.map(
+        emit(
+          path.join(payload, data.key(domain, reference)),
+          bit_array.byte_size(bytes),
+          reference,
+        )
+        |> result.map_error(problem.Unavailable),
+      )
       mark(scan, domain, reference)
     }
     _, _ -> Ok(mark(scan, domain, reference))
@@ -496,7 +557,7 @@ pub fn collect(view: View, retired_epoch: String) -> Result(Int, Problem) {
     True -> Error(problem.Conflict("cannot collect the active epoch"))
     False -> Ok(Nil)
   })
-  use scan <- result.try(walk(view, None))
+  use scan <- result.try(walk(view, VerifyOnly))
   use _ <- result.try(
     case
       list.any(dict.values(scan.commits), fn(commit) {

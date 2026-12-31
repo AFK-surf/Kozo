@@ -16,6 +16,43 @@ pub fn open(root: String) -> Result(Storage, StorageError) {
   }
 }
 
+/// Share the maintenance lock for snapshots. Collect and restore take it
+/// exclusively. Ordinary storage operations use their own locks.
+@external(erlang, "kozo_localfs_ffi", "with_maintenance")
+pub fn with_maintenance(
+  root: String,
+  exclusive: Bool,
+  run: fn() -> Result(a, String),
+) -> Result(a, String)
+
+/// Build in a private sibling directory and publish to a new path.
+@external(erlang, "kozo_localfs_ffi", "with_snapshot")
+pub fn with_snapshot(
+  target: String,
+  run: fn(String) -> Result(a, String),
+) -> Result(a, String)
+
+/// Link an already identified immutable object. False asks the caller to copy
+/// it when the filesystem cannot create a hard link.
+pub fn link_immutable(
+  source: String,
+  target: String,
+  relative: String,
+) -> Result(Bool, String) {
+  use relative <- result.try(
+    path.check_child(relative)
+    |> result.map_error(fn(_) { "invalid snapshot object path: " <> relative }),
+  )
+  link_checked(source, target, relative)
+}
+
+@external(erlang, "kozo_localfs_ffi", "link_immutable")
+fn link_checked(
+  source: String,
+  target: String,
+  relative: String,
+) -> Result(Bool, String)
+
 fn storage(root: String) -> Storage {
   port.Storage(
     list: fn(p) {

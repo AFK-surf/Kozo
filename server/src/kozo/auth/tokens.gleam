@@ -141,11 +141,11 @@ pub fn create_once(
   }
 }
 
-type Reservation {
+pub type Reservation {
   Reservation(digest: String, token: Token)
 }
 
-fn reservation_decoder() -> decode.Decoder(Reservation) {
+pub fn reservation_decoder() -> decode.Decoder(Reservation) {
   use digest <- decode.field("digest", decode.string)
   use token <- decode.field("token", model.token_decoder())
   decode.success(Reservation(digest, token))
