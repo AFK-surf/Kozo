@@ -49,6 +49,8 @@ class Users {
     const said = `${method} ${path} from ${from} at ${ip}: ${r.status ?? r.error}${r.status >= 400 ? ` ${r.body.toString().slice(0, 200)}` : ''}`;
     world.log(`${said}${body && !Buffer.isBuffer(body) ? ` to ${JSON.stringify(body).slice(0, 300)}` : ''}`);
     const calm = from > world.calmAt();
+    // A download stops when its reader leaves the workspace.
+    const left = ws?.leaving?.get(account) >= from, stopped = left && r.error === 'closed after 200';
     // A write gives up after it lost to eight others, and is sent again as it was. Then eight were published meanwhile.
     const others = ws && (body?.sync || path === this.key(ws, '/sync/push')) && r.status === 503 && r.json?.code === 'unavailable'
       && r.json.message === 'workspace publication busy; retry original batch' ? this.truth.commits(ws.id, from, r.to) : undefined;
@@ -57,10 +59,10 @@ class Users {
     if (upgrading) this.problemIf(!this.old(ws).some((old) => !(old.activeAt < from)), `${said} though it was ready`);
     const expectedUnavailable = upgrading || others >= 8 || r.status === 503 && options.unavailable?.includes(r.json?.code)
       || r.status === 504 && options.pending && r.json?.code === 'outcome_unknown';
-    if (r.status === 500 || (calm && !(r.status < 500) && !expectedUnavailable)) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
+    if (r.status === 500 || (calm && !(r.status < 500) && !expectedUnavailable && !stopped)) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
     if (r.status === 401 && token && token === account?.token) this.problem(`${said} to a valid token`);
     else if (options.expect && r.status < 500 && !options.expect.includes(r.status)) this.problem(said);
-    if (r.status === 404 && member && ws.changes === changes && r.json?.message === 'no such workspace') this.problem(`${said} to a member`);
+    if (r.status === 404 && member && !left && ws.changes === changes && r.json?.message === 'no such workspace') this.problem(`${said} to a member`);
     return r;
   }
 
@@ -175,7 +177,7 @@ class Users {
     // One of an earlier Kozo that everybody has, and one that is somebody's own. The end opens the others.
     for (const old of this.old().filter((ws) => !ws.personal || ws.owner.id === 0)) {
       const members = new Map(this.accounts.map((account) => [account, [old.owner, ...old.members].some((user) => user.id === account.id)]));
-      const ws = { n: this.workspaces.length, id: old.id, old, owner: this.accounts[old.owner.id], members, changes: 0, assets: new Map(old.assets) };
+      const ws = { n: this.workspaces.length, id: old.id, old, owner: this.accounts[old.owner.id], members, changes: 0, leaving: new Map(), assets: new Map(old.assets) };
       this.workspaces.push(ws);
       for (const token of old.shares.keys()) this.shares.set(token, { token, ws });
       if (this.below(2)) await Promise.all(this.world.replicas.map(({ ip }) => this.call(ws.owner, 'GET', this.key(ws), undefined, { ws, ip, expect: [200] })));
@@ -189,7 +191,7 @@ class Users {
       const { id, sync_mode } = r.json.workspace;
       this.problemIf(id !== replay.json.workspace.id || sync_mode !== 'sync_v1' || !this.truth.of(id).commit,
         `workspace creation ${body.creation_id} did not publish one synchronized workspace`);
-      const ws = { n, id, owner, members: new Map([[owner, true]]), changes: 0, assets: new Map() };
+      const ws = { n, id, owner, members: new Map([[owner, true]]), changes: 0, leaving: new Map(), assets: new Map() };
       this.workspaces.push(ws);
       const peers = this.accounts.filter((account) => account !== owner);
       if (peers.length >= 2) await this.invite(ws, peers[0], peers[1]);
@@ -275,9 +277,12 @@ class Users {
       const base = await this.snapshot(ws, ws.owner, at);
       if (!base) return;
       ++ws.changes;
+      // Until when a request of theirs can meet this.
+      ws.leaving.set(account, Infinity);
       const r = await this.change(ws, ws.owner, 'DELETE', `/members/${account.userId}`, {}, base,
         { if_revision: base.members_rev }, { ...at, expect: [200] });
       ++ws.changes;
+      if (r.outcome !== undefined) ws.leaving.set(account, r.to);
       if (!r.outcome) return;
       ws.members.set(account, false);
       const seen = await this.sure(account, 'GET', this.key(ws), undefined, { expect: [404] });
@@ -602,7 +607,7 @@ end
     const mine = await this.call(account, 'GET', '/workspaces', undefined, { expect: [200] });
     if (mine.outcome) {
       for (const [other, before] of changes) {
-        if (other.members.get(account) && other.changes === before) this.problemIf(
+        if (other.members.get(account) && other.changes === before && !(other.leaving.get(account) >= mine.from)) this.problemIf(
           !mine.json.workspaces.some((item) => item.id === other.id), `${other.id} is absent from a member's list at ${mine.from}`);
       }
     }
