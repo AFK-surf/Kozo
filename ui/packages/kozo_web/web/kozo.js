@@ -8,6 +8,22 @@
   const ready = () => { if (H.requestFrame) H.requestFrame(); };
   const answer = (a) => { answers.push(a); ready(); };
 
+  const anySignal = (signals) => {
+    const active = signals.filter(Boolean);
+    if (active.length <= 1) return active[0];
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.any === 'function') {
+      return AbortSignal.any(active);
+    }
+    const merged = new AbortController();
+    const forward = (s) => { if (!merged.signal.aborted) merged.abort(s.reason); };
+    for (const s of active) {
+      if (s.aborted) { forward(s); break; }
+      s.addEventListener('abort', () => forward(s), { once: true });
+    }
+    return merged.signal;
+  };
+  const errObj = (error) => (error && typeof error === 'object' ? error : { name: 'Error', message: String(error) });
+
   // --- the session: a 15-minute access cookie, renewed with the refresh cookie (Path=/auth) ---------------
   // Every request that comes back 401 is tried once more after one POST /auth/refresh. Requests (and tabs' worth of
   // requests) that fail together share that one refresh: a second rotation of the same refresh token would be its
@@ -15,16 +31,43 @@
   // refused (401, 403) is the end of the session: the program is told (`{ unauthenticated }`) and shows the sign-in
   // page. One that is not answered says nothing of the session: the request it was for is offline, as any other.
   let refreshing = null;
-  const refresh = () => {
-    if (!refreshing) {
-      refreshing = accountEpoch().then(async (epoch) => {
-        const r = await fetch('/auth/refresh', { method: 'POST', credentials: 'same-origin' });
-        if (r.ok || r.status === 409) return 'renewed';
+  let lastRenewedAt = 0;
+  const refreshOnce = async () => {
+    const doRefresh = async () => {
+      if (Date.now() - lastRenewedAt < 3000) return 'renewed';
+      const epoch = await accountEpoch();
+      if (typeof indexedDB !== 'undefined' && epoch === undefined) return 'offline';
+      const stop = typeof AbortController === 'function' ? new AbortController() : null;
+      const late = stop ? setTimeout(() => stop.abort(), 45000) : null;
+      try {
+        const r = await fetch('/auth/refresh', {
+          method: 'POST', credentials: 'same-origin', ...(stop ? { signal: stop.signal } : {}),
+        });
+        if (r.ok) {
+          lastRenewedAt = Date.now();
+          tellPages({ auth_renewed: true });
+          return 'renewed';
+        }
+        if (r.status === 409) {
+          // Another tab rotated the refresh token moments ago; let Set-Cookie settle before retrying.
+          await new Promise((resolve) => setTimeout(resolve, 150));
+          lastRenewedAt = Date.now();
+          return 'renewed';
+        }
         if (r.status !== 401 && r.status !== 403) return 'offline';
-        const ended = await setAccount('', true, undefined, epoch).catch((error) => error.message !== 'account_changed');
+        const ended = await setAccount('', true, undefined, epoch, undefined, true).catch((error) => errObj(error).message !== 'account_changed');
         if (!ended) return 'offline';
         return 'ended';
-      }).catch(() => 'offline')
+      } finally {
+        if (late) clearTimeout(late);
+      }
+    };
+    const locks = globalThis.navigator?.locks;
+    return locks ? locks.request('kozo:auth-refresh', doRefresh) : doRefresh();
+  };
+  const refresh = () => {
+    if (!refreshing) {
+      refreshing = refreshOnce().catch(() => 'offline')
         .finally(() => { setTimeout(() => { refreshing = null; }, 0); });
     }
     return refreshing;
@@ -35,7 +78,7 @@
   const timed = (path, init) => {
     if (typeof AbortController !== 'function') return fetch(path, { credentials: 'same-origin', ...init });
     const stop = new AbortController();
-    const signal = init.signal ? AbortSignal.any([init.signal, stop.signal]) : stop.signal;
+    const signal = anySignal([init.signal, stop.signal]);
     signal.throwIfAborted();
     const late = setTimeout(() => stop.abort(), patience(init.method || 'GET', path));
     return fetch(path, { credentials: 'same-origin', ...init, signal }).finally(() => clearTimeout(late));
@@ -45,11 +88,12 @@
     const r = await send(path, init);
     if (r.status !== 401 || path.startsWith('/auth/')) return r;
     const expired = scope ? await r.text() : '';
+    init.signal?.throwIfAborted();
     const how = await refresh();
     if (how === 'offline') throw new Error('the session could not be renewed');
     if (how === 'renewed') return send(path, init);
-    if (scope) throw Object.assign(new Error('reauthentication_required'), { status: 401, body: expired });
     answer({ unauthenticated: true });
+    if (scope) throw Object.assign(new Error('reauthentication_required'), { status: 401, body: expired });
     return r;
   };
 
@@ -79,7 +123,7 @@
           method, signal,
           headers: body ? { 'content-type': 'application/json' } : {},
           body: body || undefined,
-          keepalive: !owner && keepalive(method, body),
+          keepalive: keepalive(method, body),
         };
         const r = c ? await guardedFetch(c, path, init, timed) : await authed(path, init);
         const text = await r.text();
@@ -103,9 +147,10 @@
       const result = owner ? await withScope(input, send) : await send();
       answer({ id, ...scope, ...result });
     } catch (error) {
-      const changed = error.message === 'account_changed';
-      const status = error.status || (changed ? 409 : 0);
-      const body = error.body || (changed ? JSON.stringify({ code: 'account_changed' }) : offline(error));
+      const err = errObj(error);
+      const changed = err.message === 'account_changed';
+      const status = err.status || (changed ? 409 : 0);
+      const body = err.body || (changed ? JSON.stringify({ code: 'account_changed' }) : offline(err));
       answer({ id, ...scope, status, body });
     }
   };
@@ -189,18 +234,28 @@
       try {
         await withScope(scope, async (c, signal) => {
           const request = '/api/v1/workspaces/' + D.encode(server_ws) + '/events';
-          const r = await guardedFetch(c, request, { method: 'GET', signal: AbortSignal.any([signal, stop.signal]) });
-          if (!r.ok || !r.body || !r.headers.get('content-type')?.startsWith('text/event-stream')) {
-            retry = r.status >= 500;
-            return;
-          }
-          delay = 1000;
-          if (opened) answer({ host: 'resumed', value: '', ...scope });
-          opened = true;
-          const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-          let text = '', event = '', data = [];
+          const streamStop = new AbortController();
+          let idleTimer;
+          let reader = null;
+          const resetIdle = () => {
+            clearTimeout(idleTimer);
+            // Server sends keepalive comments every 15s; 45s of silence (connect or body) indicates a hung socket.
+            idleTimer = setTimeout(() => { streamStop.abort(); reader?.cancel().catch(() => {}); }, 45000);
+          };
+          resetIdle();
           try {
+            const r = await guardedFetch(c, request, { method: 'GET', signal: anySignal([signal, stop.signal, streamStop.signal]) });
+            if (!r.ok || !r.body || !r.headers.get('content-type')?.startsWith('text/event-stream')) {
+              retry = r.status >= 500 || r.status === 429 || r.status === 408;
+              return;
+            }
+            delay = 1000;
+            if (opened) answer({ host: 'resumed', value: '', ...scope });
+            opened = true;
+            reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+            let text = '', event = '', data = [];
             for (;;) {
+              resetIdle();
               const part = await reader.read();
               if (part.done) break;
               text += part.value;
@@ -224,11 +279,13 @@
               }
             }
           } finally {
-            await reader.cancel().catch(() => {});
+            clearTimeout(idleTimer);
+            await reader?.cancel().catch(() => {});
           }
         });
       } catch (error) {
-        if (error.message === 'locked' || error.name === 'AbortError' || error.status === 401) retry = false;
+        const err = errObj(error);
+        if (err.message === 'locked' || err.status === 401 || stop.signal.aborted) retry = false;
       }
       if (retry && events === source && !stop.signal.aborted) {
         reopen = setTimeout(run, delay);
@@ -280,7 +337,7 @@
     document.body.appendChild(a);
     a.click();
     a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
   };
 
   // --- the device's store (kozo_core/local.pion owns the record encoding) ---
@@ -321,9 +378,11 @@
     channel = new BroadcastChannel('kozo_offline_v1');
     channel.onmessage = ({ data }) => {
       if (!data) return;
+      if (data.auth_renewed) { lastRenewedAt = Date.now(); return; }
       if (data.lock) {
         localLock(data.lock.owner, data.lock.ws);
         if (data.lock.account && pageOwner === data.lock.owner) answer({ host: 'signed_out', value: '' });
+        else if (data.lock.ended && pageOwner === data.lock.owner) answer({ unauthenticated: true });
         return;
       }
       if (data.host === "signed_out") { answer(data); return; }
@@ -340,7 +399,7 @@
   const accountEpoch = () => transact(['access'], 'readonly', async (access) =>
     (await asked(access.get(D.accountKey)))?.epoch || '').catch(() => undefined);
   let pageOwner = '';
-  const setAccount = async (user, ended, save, epoch, expectedOwner) => {
+  const setAccount = async (user, ended, save, epoch, expectedOwner, expired = false) => {
     const owner = user ? ownerOf(user) : '';
     const old = await transact(['access', 'session', 'archives'], 'readwrite', async (access, session, archives) => {
       const current = await asked(access.get(D.accountKey));
@@ -362,7 +421,7 @@
     if (!ended) pageOwner = owner;
     if (old && (ended || old !== owner)) {
       localLock(old);
-      tellPages({ lock: { owner: old, account: !ended } });
+      tellPages({ lock: { owner: old, account: !ended, ...(expired ? { ended: true } : {}) } });
     }
     return true;
   };
@@ -425,7 +484,8 @@
   };
 
   const commit = ({ put = [], del = [], owner, ws, generation, import: staged }) => transact(
-    ['docs', 'heads', 'meta', 'access', 'archives'], 'readwrite', async (docs, heads, meta, access, archives) => {
+    staged ? ['docs', 'heads', 'meta', 'access', 'archives', 'chunks'] : ['docs', 'heads', 'meta', 'access', 'archives'],
+    'readwrite', async (docs, heads, meta, access, archives, chunks) => {
       const check = new Set();
       const keys = new Set();
       if (!owner || !generation) throw new Error('locked');
@@ -518,6 +578,10 @@
         imported = { manifest: staged.manifest, records, workspace_version };
         archives.put({ ...archive, commitDigest, seqs, completed: imported });
         if (archive.page) archives.delete(D.recordStage(archive.key));
+        if (!archive.page && archive.count) {
+          for (let i = 0; i < archive.count; i++) archives.delete(archive.key + ':' + i);
+        }
+        if (archive.textBlob && chunks) chunks.delete(D.below(archive.textBlob + ':'));
       }
       for (const { sync_changed: scope } of changed.values()) {
         meta.put({ key: D.workspaceVersion(scope.owner, scope.ws), value: scope.seq });
@@ -778,20 +842,44 @@
       return send(p, i);
     }, c);
   };
-  const worker = (data) => new Promise((resolve, reject) => {
-    const controller = globalThis.navigator?.serviceWorker?.controller;
-    if (!controller) return reject(new Error('worker_unavailable'));
-    const ports = new MessageChannel();
-    const done = (result) => {
-      clearTimeout(timeout);
-      ports.port1.close();
-      if (result?.error) reject(new Error(result.error));
-      else resolve(result);
-    };
-    const timeout = setTimeout(() => done({ error: 'worker_unavailable' }), 5000);
-    ports.port1.onmessage = ({ data }) => done(data);
-    controller.postMessage(data, [ports.port2]);
-  });
+  let noControllerUntil = 0;
+  globalThis.navigator?.serviceWorker?.addEventListener?.('controllerchange', () => { noControllerUntil = 0; });
+  const awaitController = async () => {
+    const sw = globalThis.navigator?.serviceWorker;
+    if (!sw) return null;
+    if (sw.controller) return sw.controller;
+    if (Date.now() < noControllerUntil) return null;
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        sw.removeEventListener?.('controllerchange', finish);
+        if (!sw.controller) noControllerUntil = Date.now() + 5000;
+        resolve(sw.controller || null);
+      };
+      const timer = setTimeout(finish, 1500);
+      sw.addEventListener?.('controllerchange', finish, { once: true });
+      sw.ready?.then(() => { if (sw.controller) finish(); }).catch(() => {});
+    });
+  };
+  const worker = async (data) => {
+    const controller = await awaitController();
+    if (!controller) throw new Error('worker_unavailable');
+    return new Promise((resolve, reject) => {
+      const ports = new MessageChannel();
+      const done = (result) => {
+        clearTimeout(timeout);
+        ports.port1.close();
+        if (result?.error) reject(new Error(result.error));
+        else resolve(result);
+      };
+      const timeout = setTimeout(() => done({ error: 'worker_unavailable' }), 5000);
+      ports.port1.onmessage = ({ data }) => done(data);
+      controller.postMessage(data, [ports.port2]);
+    });
+  };
   const files = kozoFiles({ grant, verify, withScope, guardedFetch, worker });
   if (globalThis.navigator?.locks) files.cleanInterruptedStages().catch(() => {});
 
@@ -807,9 +895,10 @@
       if (!op || !Object.hasOwn(storeOps, c.op) && !Object.hasOwn(files.ops, c.op)) throw new Error('unknown_operation');
       answer({ store: id, ...scope, ok: true, ...await op(c) });
     } catch (error) {
-      const code = error.name === 'QuotaExceededError' ? 'quota' : error.name === 'Error' ? error.message : error.name;
-      answer({ store: id, ...scope, ok: false, error: code, ...(error.status ? { status: error.status } : {}),
-        ...(error.missing ? { missing: error.missing } : {}) });
+      const err = errObj(error);
+      const code = err.name === 'QuotaExceededError' ? 'quota' : err.name === 'Error' ? err.message : err.name;
+      answer({ store: id, ...scope, ok: false, error: code, ...(err.status ? { status: err.status } : {}),
+        ...(err.missing ? { missing: err.missing } : {}) });
     }
   };
 
@@ -836,16 +925,22 @@
 
   // --- words only in memory: written as the page is hidden or goes; leaving it while there are any is asked --------
   let unsaved = false;
-  const flushNow = () => { leaving = true; if (unsaved) answer({ host: 'flush', value: '' }); };
+  const flushNow = (unloading) => {
+    if (unloading) leaving = true;
+    if (unsaved) {
+      answer({ host: 'flush', value: '' });
+      setTimeout(ready, 0);
+    }
+  };
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') flushNow();
+    if (document.visibilityState === 'hidden') flushNow(false);
     else leaving = false;
   });
-  window.addEventListener('pagehide', flushNow);
+  window.addEventListener('pagehide', () => flushNow(true));
   window.addEventListener('pageshow', () => { leaving = false; });
   window.addEventListener('beforeunload', (e) => {
     if (!unsaved) return;
-    flushNow();
+    flushNow(true);
     e.preventDefault();
     e.returnValue = '';
   });

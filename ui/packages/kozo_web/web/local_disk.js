@@ -47,10 +47,16 @@ globalThis.KozoDisk = (() => {
       const pending = new Promise((resolve, reject) => {
         const request = indexedDB.open('kozo_offline_v1', 3);
         let expired = false;
-        const timeout = setTimeout(() => { expired = true; reject(new Error('storage_open_timeout')); }, 3000);
+        let timeout = setTimeout(() => { expired = true; reject(new Error('storage_open_timeout')); }, 3000);
         request.onupgradeneeded = (event) => {
+          clearTimeout(timeout);
           const db = request.result;
           const tx = request.transaction;
+          timeout = setTimeout(() => {
+            expired = true;
+            try { tx.abort(); } catch (_) {}
+            reject(new Error('storage_open_timeout'));
+          }, 30000);
           for (const name of ['docs', 'folders', 'session', 'meta', 'heads', 'access', 'objects', 'chunks', 'archives', 'shell']) {
             if (!db.objectStoreNames.contains(name)) db.createObjectStore(name, { keyPath: 'key' });
           }
@@ -60,7 +66,8 @@ globalThis.KozoDisk = (() => {
             applyCursor(tx.objectStore('docs').openCursor(), (r) => heads.put(head(r))).catch(() => tx.abort());
           }
         };
-        request.onerror = () => { clearTimeout(timeout); reject(request.error); };
+        request.onblocked = () => { expired = true; clearTimeout(timeout); reject(new Error('storage_blocked')); };
+        request.onerror = () => { expired = true; clearTimeout(timeout); reject(request.error); };
         request.onsuccess = () => {
           clearTimeout(timeout);
           const db = request.result;

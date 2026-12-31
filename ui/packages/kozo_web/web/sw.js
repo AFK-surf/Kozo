@@ -90,8 +90,27 @@ const file = async (event) => {
     }
     return new Response(null, { status: 404 });
   }
-  // An online entry point may have loaded a different build already.
-  return fetch(event.request);
+  // An online entry point may have loaded a different build already, so do not
+  // mix JS/Wasm/CSS across builds; immutable font binaries can still fall back offline.
+  const isImmutableFont = (pathname) => pathname.startsWith('/fonts/') && /\.(woff2|ttf|otf)$/i.test(pathname);
+  const fontFallback = async () => {
+    const current = await transact(['meta'], 'readonly', async (meta) => (await asked(meta.get(pointer)))?.value).catch(() => undefined);
+    return fromSet(current, event.request.url);
+  };
+  const { pathname } = new URL(event.request.url);
+  try {
+    const response = await fetch(event.request);
+    if ([502, 503, 504].includes(response.status) && isImmutableFont(pathname)) {
+      return (await fontFallback()) || response;
+    }
+    return response;
+  } catch (error) {
+    if (isImmutableFont(pathname)) {
+      const fallback = await fontFallback();
+      if (fallback) return fallback;
+    }
+    throw error;
+  }
 };
 
 const digest = async (body) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', body))]
@@ -125,6 +144,20 @@ const removeSet = (name) => transact(['meta', 'shell'], 'readwrite', async (meta
   const routes = await asked(shell.getAll(D.below('page:')));
   if (!routes.some((row) => row.name === name)) shell.delete(D.below(name + ':'));
 });
+const fetchTimed = async (url, init, read, ms = 30000) => {
+  if (typeof AbortController !== 'function') {
+    const response = await fetch(url, init);
+    return read ? read(response) : response;
+  }
+  const stop = new AbortController();
+  const timer = setTimeout(() => stop.abort(), ms);
+  try {
+    const response = await fetch(url, { ...init, signal: stop.signal });
+    return read ? await read(response) : response;
+  } finally {
+    clearTimeout(timer);
+  }
+};
 const prepare = async (build) => {
   if (!/^[a-f0-9]{64}$/.test(build || '')) return false;
   const name = SETS + build;
@@ -134,16 +167,16 @@ const prepare = async (build) => {
   });
   if (ready) return true;
   const init = { cache: 'reload', credentials: 'same-origin', redirect: 'error' };
-  const files = await readManifest(await fetch(manifestURL, init), build);
+  const files = await fetchTimed(manifestURL, init, (response) => readManifest(response, build));
   try {
     // Verify and durably write one file at a time. The pointer is the only
     // publication and is written after every static file has committed.
     for (const { path, sha256 } of files) {
-      const response = await fetch(urlOf(path), init);
-      if (response.status !== 200) throw new Error('shell_unavailable');
-      const bytes = await response.arrayBuffer();
+      const { bytes, type } = await fetchTimed(urlOf(path), init, async (response) => {
+        if (response.status !== 200) throw new Error('shell_unavailable');
+        return { bytes: await response.arrayBuffer(), type: response.headers.get('Content-Type') };
+      });
       if (await digest(bytes) !== sha256) throw new Error('shell_integrity');
-      const type = response.headers.get('Content-Type');
       await transact(['shell'], 'readwrite', (shell) => asked(shell.put({ key: shellKey(name, path), bytes, type })));
     }
     const paths = files.map(({ path }) => path);
@@ -173,7 +206,7 @@ const removeClosedLeases = () => {
   if (!leaseCleanup) leaseCleanup = self.clients.matchAll({ type: 'window' }).then((open) => {
     const clients = new Set(open.map((client) => client.id));
     return transact(['access'], 'readwrite', (access) => D.revokeMedia(access, (lease) => !clients.has(lease.client)));
-  }).catch(() => {});
+  }).catch(() => {}).finally(() => { leaseCleanup = undefined; });
   return leaseCleanup;
 };
 
