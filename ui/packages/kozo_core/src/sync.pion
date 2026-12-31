@@ -786,6 +786,8 @@ fn Sync::lives(self : Sync, e : Entry) -> Bool {
 
 ///| Everything the device has of this person, read once as they sign in (or the app starts offline).
 pub fn Sync::book(self : Sync, works : Bool, docs : Array[StoredDoc], folders : Array[(String, String)]) -> Unit {
+  let listed_before_book = !self.ready && self.replicas.get(account_space_id) is Some(account) &&
+  account.account_summaries.contains("workspace.list")
   self.state_changed = true
   self.keeps = works
   self.ready = true
@@ -832,6 +834,8 @@ pub fn Sync::book(self : Sync, works : Bool, docs : Array[StoredDoc], folders : 
   }
   if self.owner.ends_with("/local") {
     self.out.push(SyncOut::Event(ApiEvent::Workspaces(self.guest_workspaces())))
+  } else if works && self.online && listed_before_book {
+    self.request_workspace_access()
   }
 
 }

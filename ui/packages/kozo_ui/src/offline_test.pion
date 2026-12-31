@@ -591,6 +591,210 @@ test "a legacy unsent document opens on first offline launch and stays private a
   c.t.dispose()
 }
 
+test "a revoked cursorless legacy workspace exposes only the author’s private draft ZIP" {
+  let server = kozo_core::MockServer::new()
+  let (user, scopes) = match server.handle(kozo_core::ApiCmd::Me)[0] {
+    kozo_core::ApiEvent::SignedIn(user, scopes) => (user, scopes)
+    _ => panic("fixture account missing")
+  }
+  let team = kozo_core::Workspace::{ id: "ws_team", name: "Studio Notes", role: "admin", created_at: 0L }
+  let personal = "ws_personal"
+  let path = "old-session.md"
+  let clean_path = "brief.md"
+  let clean = server.body(team.id, clean_path)
+  let base = "# Old session\r\n\r\nPreviously published text.\r\n"
+  let hash = "789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456"
+  let original_path = "assets/78/\{hash}.png"
+  let private_words = "# Old session\r\n\r\n尚未发送的记录。\r\n\r\n![](\{original_path})\r\n"
+  let owner = kozo_core::owner_of("https://kozo.example", user.id)
+  let key = owner + "/" + kozo_core::inner_key(team.id, path)
+  let snap = kozo_core::SessionSnap::{
+    user, scopes, profile_at: 0L, provider_labels: [], providers_at: 0L,
+    workspaces: [team], workspace: team.id, path, ended: false,
+  }
+  let row = kozo_core::StoredDoc::{
+    key, seq: 0, dirty: true, updated: 10L,
+    head: "{\"path\":\{kozo_core::q(path)},\"title\":\"Old session\",\"base_rev\":\"old-head\",\"local_updated_at\":10}",
+    body: "{\"local_body\":\{kozo_core::q(private_words)},\"base_body\":\{kozo_core::q(base)},\"sent\":[\{kozo_core::q(private_words)}]}",
+  }
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::KeepSession(kozo_core::url_encode("https://kozo.example"), snap.encode())))
+  let clean_key = owner + "/" + kozo_core::inner_key(team.id, clean_path)
+  let cached = kozo_core::StoredDoc::{
+    key: clean_key, seq: 0, dirty: false, updated: 10L,
+    head: "{\"path\":\{kozo_core::q(clean_path)},\"title\":\"Studio brief\",\"base_rev\":\"published-head\",\"local_updated_at\":10}",
+    body: "{\"local_body\":\{kozo_core::q(clean)},\"base_body\":\{kozo_core::q(clean)}}",
+  }
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::Commit(1, [row, cached], [])))
+  server.seed(team.id, path, base)
+  server.store.seed_asset(owner, team.id, hash, "png", 24L, "fixture:revoked-original", width=400, height=300)
+  server.net = false
+  let revoked = signals::ref_new(false)
+  let access_checks = signals::ref_new(0)
+  let workspace_lists = signals::ref_new(0)
+  let entries : Array[json::Json] = []
+  let zip_ops : Array[String] = []
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    match cmd {
+      kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::GetWorkspace(ws), _))
+      if ws == team.id && revoked.v => {
+        access_checks.v += 1
+        for event in kozo_core::decode_answer(cmd, 404, "{\"code\":\"not_found\"}") { emit(event) }
+      }
+      kozo_core::ApiCmd::Local(kozo_core::LocalCmd::Host(id, op, args))
+      if op == "zip_begin" || op == "zip_add" || op == "zip_save" => {
+        zip_ops.push(op)
+        let request = match json::parse("{\"fixture\":true\{args}}") {
+          Ok(value) => value
+          Err(_) => panic("invalid archive host request")
+        }
+        debug_assert(request.get_str("owner") == Some(owner) && request.get_str("ws") == Some(team.id) &&
+          request.get_str("generation") == Some("mock-generation"), "the private export remained in the original owner and workspace")
+        let fields = match op {
+          "zip_begin" => {
+            debug_assert(request.get_bool("backup") == Some(true), "the private export used the existing restorable ZIP format")
+            ",\"manifest\":\"export:revoked\""
+          }
+          "zip_add" => {
+            debug_assert(request.get_str("manifest") == Some("export:revoked"), "archive records target the same export")
+            match request.get("entries") {
+              Some(json::Json::Array(part)) => entries.extend(part)
+              _ => panic("the archive part needs an entry list")
+            }
+            let next = request.get_i64("part").unwrap_or(-1L) + 1L
+            ",\"next_part\":\{next}"
+          }
+          _ => {
+            debug_assert(request.get_str("manifest") == Some("export:revoked"), "save targeted the prepared export")
+            ""
+          }
+        }
+        let reply = "{\"ok\":true,\"owner\":\{kozo_core::q(owner)},\"ws\":\{kozo_core::q(team.id)},\"generation\":\"mock-generation\"\{fields}}"
+        match json::parse(reply) {
+          Ok(value) => emit(kozo_core::ApiEvent::Local(kozo_core::LocalEvent::HostReply(id, op, value)))
+          Err(_) => panic("invalid archive fixture reply")
+        }
+      }
+      _ => {
+        for event in server.handle(cmd, page="before-revocation") {
+          if cmd is kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::ListWorkspaces, _)) &&
+          event is kozo_core::ApiEvent::AccountReply(_, 200, _) {
+            workspace_lists.v += 1
+          }
+          emit(event)
+        }
+      }
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.start()
+  let view_test = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  view_test.frames(45)
+  let r = Rig::{ t: view_test, app, server, queue: [], hold: signals::ref_new(false) }
+  debug_assert(r.app.workspace.untracked() == team.id && r.words() == private_words && server.store.doc(key) is None,
+    "the old-device draft migrated before access was revoked")
+  let source = match r.app.left.entry.v {
+    Some(e) => e
+    None => panic("the migrated private draft must have a stable identity")
+  }
+  let source_key = owner + "/" + source.key()
+  let source_record = match server.store.doc(source_key) {
+    Some(record) => record
+    None => panic("the migrated original must be durable")
+  }
+  r.app.open_doc(clean_path)
+  r.t.frames(35)
+  debug_assert(r.app.open_path() == clean_path && r.words() == clean, "the ordinary published cache was available offline")
+  match r.app.left.entry.v {
+    Some(e) => debug_assert(!e.conflict && !e.dirty && server.store.doc(owner + "/" + e.key()) is Some(doc) && !doc.dirty,
+      "the migrated cache is clean in memory and on the device")
+    None => panic("the published cache should still open offline")
+  }
+  debug_assert(server.calls.length() == 0 && r.app.sync.v.storage_status(team.id).total is None, "the old library has never loaded a synchronized cursor")
+  debug_assert(r.app.sync.v.storage_status(team.id).reason != "workspace_access_lost" &&
+    r.app.sync.v.action_items("").length() == 0, "an offline start alone never marks the membership revoked")
+
+  // First contact with the new server happens after a different
+  // administrator has removed this member from the old library.
+  server.net = true
+  debug_assert(server.handle(kozo_core::ApiCmd::RemoveMember(team.id, user.id))[0] is kozo_core::ApiEvent::MemberRemoved(_, _),
+    "the server removed the member")
+  revoked.v = true
+  r.back()
+  let access = r.app.sync.v.storage_status(team.id).reason
+  debug_assert(access_checks.v == 1,
+    "the authorized list omission was verified by the exact workspace request: GET=\{access_checks.v}, list=\{workspace_lists.v}, reason=\{access}, current=\{r.app.workspace.untracked()}")
+  debug_assert(r.app.sync.v.storage_status(team.id).reason == "workspace_access_lost" &&
+    r.app.workspace.untracked() == personal, "the revoked workspace was closed and the personal workspace became current")
+  debug_assert(!fixture_any(r.app.workspaces.untracked(), fn(ws) { ws.id == team.id }), "the original library is no longer selectable")
+
+  r.app.drawer.set(true)
+  r.t.frames(40)
+  r.t.click(view::Role::Button, has="Switch workspace:")
+  r.t.frames(35)
+  r.t.click(view::Role::Button, has="Needs attention")
+  r.t.frames(55)
+  debug_assert(r.t.query(view::Role::Button, label="Export private drafts ZIP") is Some(_), "the account-level ZIP remains available")
+  debug_assert(r.t.find("Previously published text.") is None, "the old published base is absent from the recovery sheet")
+  let archive_id = "private-workspace:" + team.id
+  debug_assert(fixture_any(r.app.sync.v.action_items(""), fn(item) {
+    item.id == archive_id && item.actions.contains(kozo_core::SyncAction::ExportArchive)
+  }), "the action refers to the exact revoked library")
+  lg::assert_apple_ui(r.t, label="kozo_revoked_private_zip", allow_large_overlay=true)
+  r.t.click(view::Role::Button, label="Export private drafts ZIP")
+  r.t.frames(60)
+  debug_assert(zip_ops == ["zip_begin", "zip_add", "zip_save"] && r.app.notice.untracked() == "Exported Kozo.zip.",
+    "the existing exporter reached the local save: operations=\{zip_ops.join(",")}, entries=\{entries.length()}, notice=\{r.app.notice.untracked()}")
+  let records : Array[json::Json] = []
+  for entry in entries {
+    if entry.get_str("path").unwrap_or("").starts_with("kozo-backup/records/") {
+      records.push(entry)
+    }
+  }
+  debug_assert(records.length() == 1, "the clean published cache was excluded")
+  let draft = match json::parse(records[0].get_str("text").unwrap_or("")) {
+    Ok(value) => value
+    Err(_) => panic("the ZIP must contain a valid private draft record")
+  }
+  debug_assert(draft.get_str("path") == Some(path) && draft.get_bool("private") == Some(true) &&
+    draft.get_str("base_body") == Some("") && draft.get_str("local_body") == Some(private_words),
+    "the ZIP preserves only the exact unpublished Markdown bytes")
+  match draft.get("pending") {
+    Some(json::Json::Array(pending)) => debug_assert(pending.length() == 0, "no operation can be replayed from the private ZIP")
+    _ => panic("the private record must explicitly clear pending operations")
+  }
+  debug_assert(fixture_any(entries, fn(entry) {
+    entry.get_str("path") == Some(original_path) &&
+    entry.get("asset").unwrap_or(json::Json::Null).get_str("hash") == Some(hash)
+  }), "the original attachment was requested only inside the original owner’s ZIP")
+  debug_assert(server.store.doc(source_key) is Some(record) && record.body == source_record.body &&
+    server.body(team.id, path) == base && server.body(team.id, clean_path) == clean, "export left the source draft and published cache unchanged")
+
+  r.app.open_doc("ideas.md")
+  r.t.frames(35)
+  let b = r.again("after-private-zip")
+  debug_assert(b.app.open_path() == "ideas.md" && b.app.workspace.untracked() == personal &&
+    !fixture_any(b.app.workspaces.untracked(), fn(ws) { ws.id == team.id }), "restart restored the personal workspace and did not reopen the revoked source")
+  debug_assert(fixture_any(b.app.sync.v.action_items(""), fn(item) { item.id == archive_id }),
+    "the original owner still has the same export action after restart")
+
+  b.app.drawer.set(true)
+  b.t.frames(40)
+  b.t.click(view::Role::Button, label="Sign out")
+  b.t.frames(40)
+  if b.app.sheet.untracked() == SheetKind::LeaveUnsent {
+    b.t.click(view::Role::Button, label="Sign out")
+    b.t.frames(35)
+  }
+  debug_assert(b.app.auth.untracked() == AuthState::SignedOut && b.app.sync.v.owner == "" &&
+    b.app.sync.v.generation() == "" && b.words() == "" && b.app.sync.v.action_items("").length() == 0,
+    "sign-out locked private recovery and removed its actions")
+  let c = b.again("after-sign-out")
+  debug_assert(c.app.auth.untracked() == AuthState::SignedOut && c.app.sync.v.generation() == "" &&
+    c.app.sync.v.action_items(personal).length() == 0 && c.words() == "", "a signed-out restart cannot access private recovery")
+  debug_assert(!fixture_any(server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }), "no step sent a document to the server")
+  c.t.dispose()
+}
+
 test "two windows editing the same workspace retain both drafts and publish both identities" {
   let a = essay_rig()
   a.app.open_doc("ideas.md")

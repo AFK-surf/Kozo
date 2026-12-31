@@ -54,10 +54,21 @@ fn archive_backup_format(selection : ArchiveScope) -> Bool {
 
 fn is_private_archive_draft(entry : Entry) -> Bool {
   if entry.entry_kind != "doc" { return false }
-  if entry.conflict { return true }
-  if entry.published_path == "" &&
-  (entry.pending_create || entry.archive_waiting != "" || (entry.pending.length() > 0 && entry.pending[0].kind == "import.wait")) { return true }
-  if entry.body_present { entry.local_body != entry.base_body } else { entry.dirty }
+  if !entry.body_present { return entry.dirty || entry.conflict || entry.pending_create || entry.archive_waiting != "" }
+  private_archive_versions(entry).length() > 0
+}
+
+fn private_archive_versions(entry : Entry) -> Array[String] {
+  let versions : Array[String] = []
+  let unpublished = entry.published_path == "" &&
+  (entry.pending_create || entry.archive_waiting != "" || (entry.pending.length() > 0 && entry.pending[0].kind == "import.wait"))
+  if unpublished || entry.local_body != entry.base_body || (entry.conflict && entry.base_body == "") {
+    versions.push(entry.local_body)
+  }
+  for sent in entry.sent {
+    if sent != entry.base_body && !versions.contains(sent) { versions.push(sent) }
+  }
+  versions
 }
 
 fn Sync::archive_entry_in_scope(self : Sync, entry : Entry, kind : ArchiveRead) -> Bool {
@@ -421,10 +432,7 @@ fn Sync::consume_archive_entry(self : Sync, read : WorkspaceRead, entry : Entry)
       self.archive_add_original(read, entry.path, entries)
       self.queue_archive_entries(read, manifest, entries)
     }
-    ArchiveRead::Zip(manifest, ArchiveScope::PrivateDrafts) => {
-      if !is_private_archive_draft(entry) { return false }
-      self.export_private_draft(read, manifest, entry)
-    }
+    ArchiveRead::Zip(manifest, ArchiveScope::PrivateDrafts) => self.export_private_draft(read, manifest, entry)
     ArchiveRead::Zip(manifest, selection) => {
       self.export_entry(read, manifest, selection, entry)
     }
@@ -570,20 +578,26 @@ fn archive_backup_record(entry : Entry, trash : Bool) -> String {
 }
 
 fn Sync::export_private_draft(self : Sync, read : WorkspaceRead, manifest : String, entry : Entry) -> Bool {
-  let sources : Array[String] = []
+  let versions = private_archive_versions(entry)
+  if versions.length() == 0 { return false }
   let entries : Array[String] = []
-  let seen : Map[String, Bool] = Map::new()
-  for reference in archive_references(entry.local_body) {
-    let path = archive_link_file(reference)
-    if archive_media(path) is Some(_) && !seen.contains(path) {
-      seen.set(path, true)
-      sources.push(q(path))
-      self.archive_add_original(read, path, entries)
+  for i in 0..<versions.length() {
+    let text = versions[i]
+    let sources : Array[String] = []
+    let seen : Map[String, Bool] = Map::new()
+    for reference in archive_references(text) {
+      let path = archive_link_file(reference)
+      if archive_media(path) is Some(_) && !seen.contains(path) {
+        seen.set(path, true)
+        sources.push(q(path))
+        self.archive_add_original(read, path, entries)
+      }
     }
+    let record = "{\"path\":\{q(entry.path)},\"kind\":\"doc\",\"title\":\{q(entry.title)},\"trashed\":\{entry.trashed}," +
+    "\"private\":true,\"base_body\":\"\",\"local_body\":\{q(text)},\"pending\":[],\"assets\":[\{sources.join(",")}]}"
+    let name = if i == 0 { read.index.to_string() } else { "\{read.index}-attempt-\{i}" }
+    entries.push(archive_text("kozo-backup/records/\{name}.json", record))
   }
-  let record = "{\"path\":\{q(entry.path)},\"kind\":\"doc\",\"title\":\{q(entry.title)},\"trashed\":\{entry.trashed}," +
-  "\"private\":true,\"base_body\":\"\",\"local_body\":\{q(entry.local_body)},\"pending\":[],\"assets\":[\{sources.join(",")}]}"
-  entries.push(archive_text("kozo-backup/records/\{read.index}.json", record))
   self.queue_archive_entries(read, manifest, entries)
 }
 

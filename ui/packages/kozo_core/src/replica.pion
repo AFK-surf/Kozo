@@ -614,7 +614,7 @@ fn Sync::replica_record(self : Sync, r : StoredDoc) -> Bool {
             match self.replicas.get(ws) {
               Some(here) => {
                 remote.asset_repairs_pending = here.asset_repairs_pending
-                if here.reason == "workspace_access_lost" && remote.reason != here.reason {
+                if here.access_ended() && remote.reason != here.reason {
                   remote.reason = here.reason
                   remote.account_summaries.clear()
                   remote.shares = []
@@ -747,6 +747,10 @@ fn Sync::sync_read(self : Sync, key : String, record : Option[StoredDoc]) -> Uni
       self.local_edits.remove(key)
       match reserved_record(self.owner, key) {
         Some((ws, slug)) if slug.starts_with("object/") || slug.starts_with("draft/") => {
+          if self.replicas.get(ws) is Some(r) && r.access_ended() {
+            for n in requests { self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, "", n, "This workspace is no longer available."))) }
+            return
+          }
           let entry = self.docs.get(reserved_key(ws, slug))
           match (self.replicas.get(ws), entry) {
             (Some(replica), Some(e)) => { for change in edits { self.apply_local_edit(replica, e, change) } }
@@ -794,7 +798,7 @@ fn Sync::sync_read_failed(self : Sync, key : String, reason : String) -> Unit {
             r.availability = ReplicaAvailability::{ total: known.total, downloaded: known.downloaded, coherent: false }
             r.changed = true
           }
-          if self.dirty_reads.contains(key) || !kind.starts_with("object/") {
+          if !r.access_ended() && (self.dirty_reads.contains(key) || !kind.starts_with("object/")) {
             r.reason = reason
             r.reading = None
           }
@@ -975,6 +979,22 @@ fn Sync::assign_object(self : Sync, e : Entry) -> Unit {
 fn Sync::drive_replica(self : Sync, ws : String) -> Unit {
   let r = match self.replicas.get(ws) { Some(r) => r; None => return }
   if !self.ready || self.unlocked == "" || !self.keeps || self.replica_marks.keys().length() > 0 || self.local_views.contains(ws) { return }
+  if r.access_ended() {
+    // A legacy-only workspace may need its first durable access marker.
+    if r.token == "" && r.seq == 0 {
+      r.token = self.next_uuid()
+      r.changed = r.token != ""
+    }
+    return
+  }
+  if r.reason == "workspace_missing_from_list" || r.reason == "workspace_access_unconfirmed" {
+    if self.online && self.now >= r.retry_at {
+      r.retry_at = self.now + sync_probe_ms
+      if r.reason == "workspace_missing_from_list" { self.verify_workspace_access(r) }
+      else { self.request_workspace_access() }
+    }
+    return
+  }
   if r.reason == "forked" && r.replacement == "" && r.server_id != "" && r.stored {
     let id = self.next_uuid()
     if id == "" { return }
@@ -1021,18 +1041,6 @@ fn Sync::drive_replica(self : Sync, ws : String) -> Unit {
         if self.adopt_private_genesis(r, e) { return }
         _ => ()
       }
-    }
-  }
-  if self.online && self.now >= r.retry_at {
-    if r.reason == "workspace_access_unconfirmed" {
-      r.retry_at = self.now + sync_probe_ms
-      self.request_workspace_access()
-      return
-    }
-    if r.reason == "workspace_missing_from_list" {
-      r.retry_at = self.now + sync_probe_ms
-      self.verify_workspace_access(r)
-      return
     }
   }
   if r.changed || !r.stored || !self.online || self.now < r.retry_at || r.flight != 0 || r.reading is Some(_) ||
@@ -1378,12 +1386,12 @@ pub fn Sync::remote_said(self : Sync, ev : ApiEvent) -> Bool {
       for w in workspaces {
         let id = self.local_workspace_id(w.id)
         ignore(self.workspace_replica(id))
-        if self.replicas.get(id) is Some(r) && r.reason == "workspace_access_lost" { continue }
+        if self.replicas.get(id) is Some(r) && r.access_ended() { continue }
         visible.push(Workspace::{ id, name: self.account_workspace_title(id, w.name), role: w.role, created_at: w.created_at })
       }
       for id in self.replicas.keys() {
         match self.replicas.get(id) {
-          Some(r) if r.server_id == "" && r.stored && r.name != "" =>
+          Some(r) if r.server_id == "" && r.stored && r.name != "" && !r.access_ended() =>
           visible.push(Workspace::{ id, name: self.account_workspace_title(id, r.name), role: "owner", created_at: 0L })
           _ => ()
         }
@@ -1497,9 +1505,9 @@ fn Sync::confirm_workspace_access(self : Sync, workspaces : Array[Workspace]) ->
       r.reason == "workspace_missing_from_list" {
         self.verify_workspace_access(r)
       }
-    } else if r.reason == "workspace_access_unconfirmed" {
+    } else if r.reason == "workspace_access_unconfirmed" && r.cursor is Some(_) {
       self.deny_workspace_access(r)
-    } else if r.reason == "" && r.cursor is Some(_) {
+    } else if r.reason == "" || r.reason == "workspace_access_unconfirmed" {
       self.suspend_workspace_access(r, "workspace_missing_from_list")
       self.verify_workspace_access(r)
     }
@@ -2259,7 +2267,8 @@ pub fn Sync::next_wake_at(self : Sync) -> Int64 {
   let mut earliest = 0L
   for key in self.replicas.keys() {
     match self.replicas.get(key) {
-      Some(r) if r.selected && !r.paused && (r.reason == "" || r.reason == "workspace_access_unconfirmed" || r.reason == "workspace_missing_from_list") &&
+      Some(r) if ((r.selected && !r.paused && r.reason == "") ||
+        r.reason == "workspace_access_unconfirmed" || r.reason == "workspace_missing_from_list") &&
       r.flight == 0 && r.reading is None =>
       {
         let at = if r.retry_at > self.now { r.retry_at } else { r.next_probe }

@@ -17,7 +17,7 @@ fn command_workspace(cmd : ApiCmd) -> String {
 pub fn Sync::workspace_command(self : Sync, cmd : ApiCmd) -> Bool {
   let ws = command_workspace(cmd)
   let replica = if ws == "" { None } else { Some(self.workspace_replica(ws)) }
-  if replica is Some(r) && r.reason == "workspace_access_lost" {
+  if replica is Some(r) && r.access_ended() {
     let why = "This account no longer has access to this workspace."
     match cmd {
       ApiCmd::OpenDoc(_, path, request) => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, path, request, why)))
@@ -507,6 +507,7 @@ pub fn Sync::storage_status(self : Sync, ws : String) -> SyncStorageStatus {
 }
 
 pub fn Sync::action_items(self : Sync, ws : String) -> Array[SyncActionItem] {
+  if self.replicas.get(ws) is Some(r) && r.access_ended() { return [] }
   let issues = self.account_recovery_items(ws)
   if ws == "" && self.unlocked != "" && !self.owner.ends_with("/local") {
     for id in self.replicas.keys() {
@@ -650,15 +651,19 @@ fn WorkspaceReplica::held_for_confirmation(self : WorkspaceReplica) -> Bool {
 }
 
 fn WorkspaceReplica::private_archive_only(self : WorkspaceReplica) -> Bool {
-  self.reason == "workspace_access_lost" || self.reason == "workspace_removed" ||
-  self.reason == "forked" || self.replacement != ""
+  self.access_ended() || self.reason == "forked" || self.replacement != ""
+}
+
+fn WorkspaceReplica::access_ended(self : WorkspaceReplica) -> Bool {
+  self.reason == "workspace_access_lost" || self.reason == "workspace_removed"
 }
 
 pub fn Sync::action(self : Sync, ws : String, id : String, choice : SyncAction) -> Unit {
+  if self.unlocked == "" || (self.replicas.get(ws) is Some(r) && r.access_ended()) { return }
   let private_prefix = "private-workspace:"
   if ws == "" && id.starts_with(private_prefix) {
     let local = id.slice(private_prefix.length(), id.length())
-    if choice is SyncAction::ExportArchive && self.unlocked != "" && !self.owner.ends_with("/local") &&
+    if choice is SyncAction::ExportArchive && !self.owner.ends_with("/local") &&
     self.replicas.get(local) is Some(r) && r.private_archive_only() && self.has_private_archive(local) {
       self.request_archive_export(local, ArchiveScope::PrivateDrafts)
     }
@@ -712,13 +717,14 @@ fn retryable_workspace(reason : String) -> Bool {
 ///| Open the exact private copy even when a published object has the same path.
 pub fn Sync::open_recovery(self : Sync, ws : String, id : String, request : Int) -> Unit {
   match self.find_object(ws, id) {
-    Some(e) if self.unlocked != "" && e.entry_kind == "doc" && e.conflict => self.open_local_entry(e, request)
+    Some(e) if self.unlocked != "" && e.entry_kind == "doc" && e.conflict &&
+    !(self.replicas.get(ws) is Some(r) && r.access_ended()) => self.open_local_entry(e, request)
     _ => self.out.push(SyncOut::Event(ApiEvent::OpenFailed(ws, "", request, "The selected recovery record is unavailable.")))
   }
 }
 
 fn Sync::use_recovery(self : Sync, entry : Entry, choice : SyncAction) -> Unit {
-  if self.unlocked == "" { return }
+  if self.unlocked == "" || (self.replicas.get(entry.ws) is Some(r) && r.access_ended()) { return }
   if !entry.body_present {
     let key = self.owner + "/" + entry.key()
     if entry.seq <= 0 {
@@ -854,7 +860,7 @@ fn Sync::export_entry_markdown(self : Sync, e : Entry) -> Unit {
 }
 
 pub fn Sync::save_unkept_markdown(self : Sync, ws : String, name : String, text : String) -> Unit {
-  if self.unlocked == "" || ws == "" {
+  if self.unlocked == "" || ws == "" || (self.replicas.get(ws) is Some(r) && r.access_ended()) {
     self.out.push(SyncOut::Say("Unlock this workspace to save the Markdown."))
     return
   }

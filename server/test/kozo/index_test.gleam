@@ -620,6 +620,12 @@ pub fn cutoff_rebuild_and_stale_pinned_read_never_corrupt_search_test() {
   let fresh = index.doc_key(api.ws_id, "fresh.md")
   let cursor = index.sync_cursor_key(api.ws_id)
   let lock = index.lock_key(api.ws_id)
+  let wait_unlocked = fn() {
+    wait_until(
+      fn() { redis.command(idx.client, ["GET", lock]) == Ok(redis.Null) },
+      100,
+    )
+  }
   create(
     api,
     api.ws_id,
@@ -653,11 +659,10 @@ pub fn cutoff_rebuild_and_stale_pinned_read_never_corrupt_search_test() {
   // The disconnected writer could not release its lease. Let Redis expire
   // it without waiting the full production lease interval in this test.
   let assert Ok(_) = redis.command(idx.client, ["PEXPIRE", lock, "1"])
-  wait_until(
-    fn() { redis.command(idx.client, ["GET", lock]) == Ok(redis.Null) },
-    100,
-  )
+  wait_unlocked()
   wait_hits(api, "walrus", ["fresh.md"], 100)
+  // Successful searches can overlap a reconciliation that still owns the lock.
+  wait_unlocked()
   let assert Ok(redis.Bulk(published)) =
     redis.command(idx.client, ["GET", cursor])
   let assert Error(reconcile.Failed(
@@ -665,12 +670,16 @@ pub fn cutoff_rebuild_and_stale_pinned_read_never_corrupt_search_test() {
   )) = reconcile.run_sync(idx, old)
   assert redis.command(idx.client, ["GET", cursor]) == Ok(redis.Bulk(published))
   wait_hits(api, "walrus", ["fresh.md"], 100)
+  wait_unlocked()
   redis_mock.flush(mock)
   wait_hits(api, "walrus", ["fresh.md"], 100)
+  wait_unlocked()
   let mcp = api.mcp("index_rebuild", [])
   assert string.contains(mcp, "reindexed")
-  let assert Ok(_) =
+  let assert Ok(redis.Simple("OK")) =
     redis.command(idx.client, ["SET", lock, "someone", "NX", "EX", "60"])
+  let #(status, answer) = api.rest(Get, "/search?q=walrus", None)
+  assert status == 200 && paths(answer, "hits") == ["fresh.md"]
   let #(status, _) = api.rest(Post, "/index/rebuild", None)
   assert status == 409
   let assert Ok(_) = redis.command(idx.client, ["DEL", lock])

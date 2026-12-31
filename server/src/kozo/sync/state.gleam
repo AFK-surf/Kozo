@@ -501,10 +501,6 @@ pub fn path_of(view: View, id: String) -> Result(String, Problem) {
   }
 }
 
-pub fn parent_path(view: View, id: String) -> Result(String, Problem) {
-  path_to_folder(object(view, _), id)
-}
-
 fn path_to_folder(
   lookup: fn(String) -> Result(Object, Problem),
   id: String,

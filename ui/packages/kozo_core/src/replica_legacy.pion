@@ -52,7 +52,7 @@ fn Sync::legacy_source_at(self : Sync, ws : String, path : String) -> Option[Str
 
 fn Sync::legacy_projection(self : Sync, ws : String) -> Bool {
   match self.replicas.get(ws) {
-    Some(r) => r.cursor is None && r.reason != "workspace_access_lost"
+    Some(r) => r.cursor is None && !r.access_ended()
     None => false
   }
 }
@@ -199,8 +199,12 @@ fn Sync::finish_legacy_commit(self : Sync, dels : Array[LocalDel]) -> Unit {
         if self.docs.get(reserved_key(ws, kind)) is Some(entry) {
           self.index_legacy_copy(entry)
           let waiting = self.legacy_open.get(del.key).unwrap_or([])
-          self.legacy_open.remove(del.key)
           if waiting.length() > 0 {
+            if self.replicas.get(ws) is Some(r) && r.access_ended() {
+              self.fail_legacy_open(ws, path, del.key)
+              continue
+            }
+            self.legacy_open.remove(del.key)
             if entry.body_present {
               entry.open = true
               for n in waiting { self.out.push(SyncOut::Event(ApiEvent::SyncDocOpened(entry, n))) }
