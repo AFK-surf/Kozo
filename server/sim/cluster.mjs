@@ -50,7 +50,7 @@ class Users {
     world.log(`${said}${body && !Buffer.isBuffer(body) ? ` to ${JSON.stringify(body).slice(0, 300)}` : ''}`);
     const calm = from > world.calmAt();
     // A download stops when its reader leaves the workspace.
-    const left = ws?.leaving?.get(account) >= from, stopped = left && r.error === 'closed after 200';
+    const left = ws?.leaving?.get(account) >= from, stopped = left && /^closed after 20[06]$/.test(r.error);
     // A write gives up after it lost to eight others, and is sent again as it was. Then eight were published meanwhile.
     const others = ws && (body?.sync || path === this.key(ws, '/sync/push')) && r.status === 503 && r.json?.code === 'unavailable'
       && r.json.message === 'workspace publication busy; retry original batch' ? this.truth.commits(ws.id, from, r.to) : undefined;
@@ -380,7 +380,9 @@ class Users {
     if (r.status === 409 && r.json?.details?.cursor) this.problemIf(receipt?.decision.status !== 'rejected'
       || receipt.decision.reason !== r.json.code || !sameCursor(receipt.cursor, r.json.details.cursor),
     `${op.what} returned a rejection that is not in its durable receipt`);
-    const outcome = r.attempts > 1 && r.status === 404 && r.json?.message === 'no such workspace'
+    // Someone who left is told no more, though the write may have been published: by an earlier attempt, or by this one
+    // when the store's answer to it was lost and they left before the server looked again.
+    const outcome = (r.attempts > 1 || ws.leaving.get(account) >= from) && r.status === 404 && r.json?.message === 'no such workspace'
       ? undefined : r.outcome;
     return { ...r, from, op, outcome };
   }
