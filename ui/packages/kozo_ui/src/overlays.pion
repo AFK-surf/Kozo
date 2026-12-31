@@ -210,12 +210,7 @@ fn workspace_switcher_actions(app : App) -> Array[lg::LiquidListRow] {
   let cur = app.workspace.get()
   let rows : Array[lg::LiquidListRow] = []
   if cur != "" {
-    let status = app.sync.v.storage_status(cur)
-    let value = if status.ready { "Ready offline" }
-    else if status.paused { "Paused" }
-    else if status.reason == "workspace_upgrading" { "Upgrading" }
-    else if status.preparing { "Preparing" }
-    else { "Partially available" }
+    let (value, _) = workspace_storage_summary(app)
     rows.push(lg::LiquidListRow::new(title="Offline availability", value~, icon=icon("download"), on_press=fn() {
       app.open_sheet(SheetKind::SyncDetails)
     }))
@@ -309,12 +304,16 @@ fn workspace_switcher_list(parent : view::View, host : view::View, app : App, do
   workspace_account_strip(parent, app)
 }
 
+///| Minimum popover height to pin workspace tools/offline/account below an independently scrolling workspace list
+///| (~455 pt fixed sections + dividers + >= 2 workspace rows at `lg::row_h`).
+let workspace_popover_sections_min_h : Double = 560.0
+
 fn workspace_switcher_popover(body : view::View, host : view::View, app : App) -> Unit {
   let available = fn() { body.window_h() - sidebar_top_h - 4.0 * lg::overlay_text_inset }
   body.max_height(fn() { Some(available()) })
   // In a generous window keep the workspace list independently scrollable while pinning tools, offline storage,
   // and account actions below; in a short window scroll the entire popover cleanly.
-  body.pick(fn() { available() >= 560.0 }, fn(menu : view::View, sections : Bool) {
+  body.pick(fn() { available() >= workspace_popover_sections_min_h }, fn(menu : view::View, sections : Bool) {
     menu.max_height(fn() { Some(available()) })
     if !sections {
       ignore(menu.scrolls(view::Scroll::list(), fn(inner : view::View) { workspace_switcher_list(inner, host, app, docked=true) }))
@@ -512,7 +511,9 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                 .allow_ellipsis(true)
                 .ink(fn() { paper_of(app.theme.get()).ink })
               })
-              r.show(has_attention, fn(dot : view::View) -> Unit {
+              // On desktop, the inline `Needs attention` wash banner is visible in the main tree view; only show the
+              // header indicator dot when the banner is hidden behind Trash view (where the popover hosts it instead).
+              r.show(fn() { has_attention() && app.show_trash.get() }, fn(dot : view::View) -> Unit {
                 dot.width(6.0).height(6.0).radius(3.0).shrink(0.0).points(false).ground(fn() { paper_of(app.theme.get()).dot_warn })
               }, at_once=true)
               r.box(fn(ch : view::View) -> Unit {
@@ -1061,6 +1062,8 @@ fn sidebar_footer(parent : view::View, app : App, docked~ : Bool) -> Unit {
           fn(_e) -> Unit { app.open_sheet(SheetKind::SyncDetails) },
           fn(r : view::View, btn : headless::Button) -> Unit {
             r
+            .shrink(1.0)
+            .min_width(0.0)
             .row(true)
             .align_items(view::Along::Middle)
             .gap(6.0)
@@ -1093,8 +1096,11 @@ fn sidebar_footer(parent : view::View, app : App, docked~ : Bool) -> Unit {
             })
             r.box(fn(w : view::View) -> Unit {
               w
+              .shrink(1.0)
+              .min_width(0.0)
               .points(false)
               .words(fn() { workspace_storage_summary(app).0 }, look=lg::words_at(11.5, weight=500, wrap=false))
+              .allow_ellipsis(true)
               .ink(fn() { paper_of(app.theme.get()).soft })
             })
           },
@@ -1280,9 +1286,28 @@ let tree_pad_m3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_i
 let tree_pad_m4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 34.0, 0.0)
 let tree_pad_m5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 34.0, 0.0)
 let tree_pad_m6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 34.0, 0.0)
+let tree_pad_h0 : (Double, Double, Double, Double) = (tree_row_px, 0.0, 58.0, 0.0)
+let tree_pad_h1 : (Double, Double, Double, Double) = (tree_row_px + tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h2 : (Double, Double, Double, Double) = (tree_row_px + 2.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h3 : (Double, Double, Double, Double) = (tree_row_px + 3.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h4 : (Double, Double, Double, Double) = (tree_row_px + 4.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h5 : (Double, Double, Double, Double) = (tree_row_px + 5.0 * tree_indent, 0.0, 58.0, 0.0)
+let tree_pad_h6 : (Double, Double, Double, Double) = (tree_row_px + 6.0 * tree_indent, 0.0, 58.0, 0.0)
 
-fn tree_row_pad(depth : Int, mobile_reserve : Bool) -> (Double, Double, Double, Double) {
-  if mobile_reserve {
+///| Trailing padding mode: `0` = full-width resting desktop (`8 pt`), `1` = single trailing action (`34 pt`, mobile),
+///| `2` = hover/focus desktop 2-action cluster (`58 pt`, title ellipsizes cleanly in place with zero overlay seam).
+fn tree_row_pad(depth : Int, reserve : Int) -> (Double, Double, Double, Double) {
+  if reserve == 2 {
+    match depth {
+      0 => tree_pad_h0
+      1 => tree_pad_h1
+      2 => tree_pad_h2
+      3 => tree_pad_h3
+      4 => tree_pad_h4
+      5 => tree_pad_h5
+      _ => if depth < 0 { tree_pad_h0 } else { tree_pad_h6 }
+    }
+  } else if reserve == 1 {
     match depth {
       0 => tree_pad_m0
       1 => tree_pad_m1
@@ -1423,12 +1448,27 @@ fn TreeSlot::update(
 }
 
 ///| A pooled line of the tree, created once per visible slot and updated in place via `slot` as the tree folds,
-///| unfolds, or scrolls. `main` spans 100% width at rest (zero permanent action-gutter truncation); hover/focus
-///| actions float cleanly over the trailing edge with a surface-matched backing while preserving keyboard Tab order.
+///| unfolds, or scrolls. `main` spans 100% width at rest (zero permanent action-gutter truncation); while hover or
+///| keyboard focus mounts the trailing action buttons, `main` widens its trailing padding in place so the row's
+///| single surface fill, hairline edge, focus ring, and `L`/`R` split badge remain uninterrupted (zero backing patch).
 fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::View, TreeSlot) -> Unit, docked~ : Bool) -> Unit {
   let row_h = if docked { tree_row_h } else { mobile_tree_row_h }
   let in_h = if docked { tree_row_in_h } else { 40.0 }
   line.width_share(1.0).row(true).align_items(view::Along::Middle).height(row_h)
+  // Full-height continuous vertical indent rail on `line` (O(1), zero tree mutation across depth boundaries, zero inter-row gap)
+  line.box(fn(rail : view::View) -> Unit {
+    rail
+    .over(true, edges=(Some(0.0), Some(0.0), None, Some(0.0)))
+    .width(1.0)
+    .points(false)
+    .offset(fn() {
+      let d = slot.depth.get()
+      if d <= 0 { tree_zero_offset } else { (tree_row_px + (d - 1).to_double() * tree_indent + 4.5, 0.0) }
+    })
+    .ground(fn() {
+      if slot.depth.get() <= 0 { 0L } else { lg::alpha(paper_of(app.theme.get()).rule, 0.72) }
+    })
+  })
   let main = headless::button(
     line,
     fn() { slot.label.get() },
@@ -1465,14 +1505,26 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
       .height(in_h)
       .radius(lg::r_block)
       .cursor(Some(view::Cursor::Hand))
-      r.padding(fn() { tree_row_pad(slot.depth.get(), !docked && slot.kind.get() <= 1) })
+      r.padding(fn() {
+        let k = slot.kind.get()
+        let reserve = if k != 0 && k != 1 {
+          0
+        } else if !docked {
+          1
+        } else if line.pointer_within() || line.focus_within() {
+          2
+        } else {
+          0
+        }
+        tree_row_pad(slot.depth.get(), reserve)
+      })
       r.ground(fn() {
         let p = paper_of(app.theme.get())
         if slot.active.get() {
           if docked { p.sheet_active } else { lg::alpha(p.ink, 0.075) }
         } else if btn.pressed() {
           lg::alpha(p.ink, 0.08)
-        } else if btn.hovered() {
+        } else if btn.hovered() || line.pointer_within() {
           lg::alpha(p.ink, 0.045)
         } else {
           0L
@@ -1483,20 +1535,6 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
         if docked && slot.active.get() && !p.dark { (lg::hairline_w, lg::alpha(p.rule, 0.85)) } else { (0.0, 0L) }
       })
       r.ring_inset_is(true).ring(fn() { if r.focused() && btn.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
-      // Persistent subtle vertical indent rail (O(1), zero tree mutation on scroll/fold across depth boundaries)
-      r.box(fn(rail : view::View) -> Unit {
-        rail
-        .over(true, edges=(Some(0.0), Some(4.0), None, Some(4.0)))
-        .width(1.0)
-        .points(false)
-        .offset(fn() {
-          let d = slot.depth.get()
-          if d <= 0 { tree_zero_offset } else { (tree_row_px + (d - 1).to_double() * tree_indent + 4.5, 0.0) }
-        })
-        .ground(fn() {
-          if slot.depth.get() <= 0 { 0L } else { lg::alpha(paper_of(app.theme.get()).rule, 0.72) }
-        })
-      })
       // Persistent static icon nodes driven by precomputed `icon_shapes`: folding/unfolding/scrolling across
       // folder/doc boundaries mutates zero tree structure (avoiding `r.pick` teardown and full-tree kept checks).
       bind_icons(r, slot)
@@ -1547,12 +1585,12 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
       }, at_once=true)
     },
   )
-  // Floating hover/focus overlay action cluster: zero width reserved at rest so long titles read cleanly across
-  // the full sheet width; mounts over the right edge with solid surface-matched backing on hover, focus, or phone.
+  // Trailing hover/focus action cluster: transparent backing over `main`'s widened trailing padding so the row's
+  // hover tint, active slip, hairline border, and focus ring stay 100% seamless while preserving keyboard Tab order.
   let edge_y = (row_h - lg::button_h) / 2.0
   line.box(fn(acts : view::View) -> Unit {
     acts
-    .over(true, edges=(None, Some(edge_y), Some(1.0), Some(edge_y)))
+    .over(true, edges=(None, Some(edge_y), Some(0.0), Some(edge_y)))
     .row(true)
     .align_items(view::Along::Middle)
     .points(false)
@@ -1570,16 +1608,6 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
         .align_items(view::Along::Middle)
         .gap(1.0)
         .height(lg::button_h)
-        .padding((0.0, 0.0, 0.0, 0.0))
-        .radius(lg::r_block)
-        .ground(fn() {
-          if !docked {
-            0L
-          } else {
-            let p = paper_of(app.theme.get())
-            if slot.active.get() { p.sheet_active } else { p.sheet }
-          }
-        })
         inner.pick(
           fn() { slot.kind.get() },
           fn(act_slot : view::View, kind : Int) -> Unit {
