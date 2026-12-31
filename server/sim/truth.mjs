@@ -133,7 +133,13 @@ export class Truth {
       assert(!slot || Number(slot) > seq, `slot ${slot} was written after ${seq}`);
       // An activation shows what its candidate has.
       let tail = seq || 1;
-      while (objects.has(`${publication}/slots/${tail + 1}`)) ++tail;
+      for (let parent = seq ? undefined : ''; ; ++tail) {
+        // What the candidate went through is a chain too.
+        const slot = parent !== undefined && at(`slots/${tail}`);
+        if (slot) assert(slot.cursor.seq === tail && slot.parent === parent, `slot ${tail} does not follow the one before`);
+        if (!objects.has(`${publication}/slots/${tail + 1}`)) break;
+        if (slot) parent = slot.cursor.commit_id;
+      }
       assert(tail <= seq + 1 || !ws.ref, `slot ${tail} was written after ${seq}`);
       pointer = at(`slots/${tail}`);
       assert.equal(pointer.cursor.seq, tail, 'a slot has another number');

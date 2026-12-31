@@ -18,7 +18,7 @@ const parents = (path) => path.split('/').slice(0, -1).map((_, i, all) => all.sl
 export class Legacy {
   /** `world.store` gets the bucket. `big` gives the shared workspace hundreds of documents. */
   constructor(world, { accounts, big, disturbed }) {
-    Object.assign(this, { world, disturbed, next: 0, users: [], workspaces: new Map() });
+    Object.assign(this, { world, disturbed, next: 0, order: 0, users: [], workspaces: new Map() });
     this.enveloped = this.below(2) === 0;
     for (let id = 0; id < accounts; ++id) this.user(id);
     for (const user of this.users) this.workspace({ name: `User ${user.id}`, owner: user, members: [], docs: 1 + this.below(3), personal: true });
@@ -140,7 +140,7 @@ export class Legacy {
   disturb(ws) {
     const [path, versions] = this.pick([...ws.docs]), text = versions.at(-1).text.replace(/end\n$/, `line ${FIRST_LINE + this.next++}\nend\n`);
     const { now } = this.world.network;
-    versions.push({ at: now, text, mtime: this.put(`workspaces/${ws.id}/${path}`, Buffer.from(text), Math.floor((EPOCH + now) / 1000) * 1000) });
+    versions.push({ order: ++this.order, text, mtime: this.put(`workspaces/${ws.id}/${path}`, Buffer.from(text), Math.floor((EPOCH + now) / 1000) * 1000) });
     this.world.log(`${path} of ${ws.id} changes in its old place`);
   }
 
@@ -148,7 +148,7 @@ export class Legacy {
   read(key, by) {
     const [, id, path] = /^kozo\/workspaces\/([^/]+)\/(.+)$/.exec(key) ?? [];
     const versions = this.workspaces.get(id)?.docs.get(path);
-    if (versions) (versions.reads ??= new Map()).set(by, this.world.network.now);
+    if (versions) (versions.reads ??= new Map()).set(by, ++this.order);
   }
 
   /** `by` stored an object: a registration only goes forward, and the old files stay as they are. */
@@ -165,14 +165,16 @@ export class Legacy {
     if (level === ws.level && level !== LEVELS.migrating_v1) throw Error(`the registration was written again as ${kind}`);
     if (level === LEVELS.migrating_v1) {
       if (level === ws.level) ws.replaced++;
-      else if (!ws.personal && this.disturbed) this.world.network.after(this.below(this.below(2) ? 2000 : 30_000), () => { if (ws.level === level) this.disturb(ws); });
+      else if (!ws.personal && this.disturbed) this.world.network.after(this.below(this.below(2) ? 2000 : 30_000), () => { if (ws.level < LEVELS.sync_v1) this.disturb(ws); });
     }
     if (level === LEVELS.verified_v1) {
       ws.location = record.location;
       const { now } = this.world.network;
       // What this replica read since a change shows the change.
       ws.chosen = new Map([...ws.docs].map(([path, versions]) =>
-        [path, versions.filter((version, i) => i === 0 || version.at <= (versions.reads?.get(by) ?? -1)).at(-1)]));
+        [path, versions.filter((version, i) => i === 0 || version.order < (versions.reads?.get(by) ?? 0)).at(-1)]));
+      // What changes from here to the activation is not looked at again: the candidate has what was verified.
+      if (!ws.personal && this.disturbed && this.below(2)) this.world.network.after(this.below(500), () => { if (ws.level === level) this.disturb(ws); });
       this.world.log(`${ws.id} is verified by ${by} at ${now}`);
     }
     ws.level = level;

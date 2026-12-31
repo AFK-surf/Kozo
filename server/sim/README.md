@@ -57,9 +57,10 @@ conditional publication across replicas. The final check drops the S3 response t
 write with a durable receipt, and checks that listeners wake and can pull the same publication. It verifies share
 continuity and revocation across replicas.
 
-The workflow also runs its quickest seed twice, and fails when the two runs differ. To repeat a seed of the workflow, use
-the module in the artifacts of its run: it decides how a seed goes. `LOG=2` prints events as they happen, `SHOW=N` the
-last N characters of the replicas' output, `FAULTS=store,crash` only those faults, `STOP=MS` ends early.
+The workflow also runs the quickest seed that converted a workspace twice, and fails when the two runs differ. To repeat
+a seed of the workflow, use the module in the artifacts of its run: it decides how a seed goes. `LOG=2` prints events as
+they happen, `SHOW=N` the last N characters of the replicas' output, `FAULTS=store,crash` only those faults, `STOP=MS`
+ends early.
 
 ## How it works
 
@@ -69,11 +70,10 @@ last N characters of the replicas' output, `FAULTS=store,crash` only those fault
 - `truth.mjs` observes only the head selected by each workspace's active registration. It traverses the committed pages,
   verifies body chunks and receipt links, and keeps the resulting history of paths, shares and trash. `cluster.mjs` applies
   the seeded workloads and compares HTTP replies with that history.
-
 - `legacy.mjs` writes the bucket of an earlier Kozo, and compares what the conversion made of it.
 - `limits.escript`, with `LIMITS=small`: a page of the index has 8 KiB instead of 60, and a batch of a conversion 6 items
   or 64 KiB instead of 128 or 4 MiB. So the few hundred records of a run make an index of three or four levels, whose
   pages split, shrink and go, and a conversion has many points where a replica can be killed. The code is the same, and a
-  limit that is not in its module any more stops the build. The workflow uses it in two of three runs.
+  limit that Kozo has changed stops the build. The workflow uses it in two of three runs.
 
 The network and Erlang scheduler are virtual.
