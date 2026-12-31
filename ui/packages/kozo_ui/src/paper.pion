@@ -13,6 +13,10 @@ pub struct Paper {
   pub rule : Int64
   ///| Code and raw Markdown sit on this.
   pub well : Int64
+  ///| Floating paper sheet sidebar surface: one quiet step warmer/elevated from `canvas`.
+  pub sheet : Int64
+  ///| Selected item card resting on `sheet`.
+  pub sheet_active : Int64
   pub accent : Int64
   ///| A media block's poster.
   pub poster : Int64
@@ -30,6 +34,8 @@ let paper_light : Paper = Paper::{
   faint: 0xB0A99DFFL,
   rule: 0xE4DED3FFL,
   well: 0xF2EEE6FFL,
+  sheet: 0xF5F1E9FFL,
+  sheet_active: 0xFAF8F4FFL,
   accent: 0x9A5B34FFL,
   poster: 0x2A2723FFL,
   dot_ok: 0x5A8A68FFL,
@@ -45,6 +51,8 @@ let paper_dark : Paper = Paper::{
   faint: 0x625D55FFL,
   rule: 0x2E2B27FFL,
   well: 0x201F1CFFL,
+  sheet: 0x201E1BFFL,
+  sheet_active: 0x2B2824FFL,
   accent: 0xD9A06AFFL,
   poster: 0x0F0E0DFFL,
   dot_ok: 0x78A885FFL,
@@ -60,6 +68,8 @@ let paper_sepia : Paper = Paper::{
   faint: 0xB3A285FFL,
   rule: 0xE2D5B8FFL,
   well: 0xEDE2C7FFL,
+  sheet: 0xEFE5CCFFL,
+  sheet_active: 0xF7EFE0FFL,
   accent: 0x8C5A2EFFL,
   poster: 0x2E261CFFL,
   dot_ok: 0x557E5EFFL,

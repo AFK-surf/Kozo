@@ -878,12 +878,28 @@ test "sidebar: desktop docked sidebar is solid paper (zero extra glass), non-mod
   t.frames(20)
   debug_assert(!app.show_trash.untracked(), "returned to documents")
 
-  // Import button invokes app.pick_import.v instead of showing a dead notice.
-  t.click(view::Role::Button, label="Import")
+  // Import, Members, API tokens, and Account/Sign out live inside the Workspace popover (slim footer stays uncluttered).
+  t.click(view::Role::Button, has="Switch workspace:")
+  t.frames(30)
+  debug_assert(t.query(view::Role::Button, has="Members") is Some(_), "Members inside workspace popover")
+  debug_assert(t.query(view::Role::Button, has="API tokens") is Some(_), "API tokens inside workspace popover")
+  debug_assert(t.query(view::Role::Button, label="Sign out") is Some(_), "Sign out inside workspace popover")
+  t.click(view::Role::Button, has="Import")
   t.frames(6)
   debug_assert(imported == 1, "Import button called pick_import: \{imported}")
 
-  // Coexistence with Split View at 1440x900 (canvas = 1188 >= 900).
+  // Full-width tree rows at rest: no permanent 53 pt right action gutter stealing title width.
+  let ideas_rect = t.get(view::Role::Button, label="Ideas").rect
+  debug_assert(ideas_rect.2 >= 220.0, "tree row spans floating sheet width at rest (got \{ideas_rect.2} pt)")
+
+  // Slim footer offline availability capsule opens SyncDetails.
+  t.click(view::Role::Button, has="Offline availability:")
+  t.frames(30)
+  debug_assert(app.sheet.untracked() == SheetKind::SyncDetails, "footer sync pill opened SyncDetails")
+  app.sheet.set(SheetKind::NoSheet)
+  t.frames(16)
+
+  // Coexistence with Split View at 1440x900 (canvas = 1166 >= 900).
   app.open_split()
   t.frames(20)
   debug_assert(is_split_shown(app, 1440.0), "split view active beside docked sidebar")
@@ -948,9 +964,16 @@ test "sidebar mobile: 390x844 drawer workspace switcher completes workspace swit
   let (t, app) = tester(390.0, 844.0)
   app.drawer.set(true)
   t.frames(40)
+  lg::assert_apple_ui(t, label="kozo_sidebar_mobile_drawer", allow_large_overlay=true)
+  // Mobile footer has 44 pt New document CTA + Trash (no cramped 2x2 utility grid).
+  let new_doc_btn = t.get(view::Role::Button, label="New document")
+  debug_assert(new_doc_btn.rect.3 >= 44.0, "mobile New document CTA is >= 44 pt tall: \{new_doc_btn.rect.3}")
   t.click(view::Role::Button, has="Switch workspace:")
   t.frames(20)
   debug_assert(app.ws_menu.untracked(), "mobile inline workspace switcher opened")
+  lg::assert_apple_ui(t, label="kozo_sidebar_mobile_ws_subview", allow_large_overlay=true)
+  debug_assert(t.query(view::Role::Button, has="Import") is Some(_), "mobile workspace subview includes Import")
+  debug_assert(t.query(view::Role::Button, label="Sign out") is Some(_), "mobile workspace subview includes Sign out")
   t.click(view::Role::Button, has="Studio Notes")
   t.frames(30)
   debug_assert(!app.ws_menu.untracked(), "inline workspace switcher closed")

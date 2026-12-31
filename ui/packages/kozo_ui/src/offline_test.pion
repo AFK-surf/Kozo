@@ -756,8 +756,6 @@ test "a revoked cursorless legacy workspace exposes only the author’s private 
 
   r.app.drawer.set(true)
   r.t.frames(40)
-  r.t.click(view::Role::Button, has="Switch workspace:")
-  r.t.frames(35)
   r.t.click(view::Role::Button, has="Needs attention")
   r.t.frames(55)
   debug_assert(r.t.query(view::Role::Button, label="Export private drafts ZIP") is Some(_), "the account-level ZIP remains available")
@@ -813,6 +811,8 @@ test "a revoked cursorless legacy workspace exposes only the author’s private 
 
   b.app.drawer.set(true)
   b.t.frames(40)
+  b.t.click(view::Role::Button, has="Switch workspace:")
+  b.t.frames(30)
   b.t.click(view::Role::Button, label="Sign out")
   b.t.frames(40)
   if b.app.sheet.untracked() == SheetKind::LeaveUnsent {

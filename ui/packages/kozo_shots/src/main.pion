@@ -510,6 +510,10 @@ fn shots() -> Array[Shot] {
     app.open_sheet(kozo_ui::SheetKind::Move)
   }))
   out.push(shot("pr41-mobile-drawer-light", 390.0, 844.0, light, sans, seed=seed_folders, set=open_tree))
+  out.push(shot("pr41-mobile-ws-light", 390.0, 844.0, light, sans, seed=seed_folders, set=open_tree, later=fn(app) {
+    app.ws_menu.set(true)
+  }))
+  out.push(shot("pr41-sidebar-hover-light", 1440.0, 900.0, light, serif, seed=seed_folders, set=open_tree, script="wait 900\nmove 140 278\nwait 400"))
   out
 }
 

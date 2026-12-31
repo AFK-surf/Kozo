@@ -21,7 +21,7 @@ let header : Double = 44.0
 ///| Minimum window width (pt) at which the desktop sidebar docks side-by-side instead of sliding over as a drawer.
 pub let sidebar_min_w : Double = 900.0
 
-///| Width (pt) of the AFFiNE-style docked desktop sidebar.
+///| Total width (pt) reserved for the desktop floating paper-sheet sidebar (`8 pt` outer margin + `240 pt` sheet + `4 pt` breathing room).
 pub let sidebar_w : Double = 252.0
 
 ///| Minimum canvas width (pt) at which side-by-side split view is shown; narrower canvases collapse to the active pane.
@@ -193,7 +193,7 @@ fn build_writing(root : view::View, host : view::View, app : App) -> Unit {
       .shrink(0.0)
       .width(fn() { Some(side_w.shown(shell_row)) })
       .height(fn() { Some(root.window_h()) })
-      .clips(true)
+      .clips(fn() { side_w.shown(shell_row) < sidebar_w - 0.5 })
       build_docked_sidebar(side_slot, host, app)
     }, at_once=true)
     shell_row.box(fn(canvas : view::View) -> Unit {
