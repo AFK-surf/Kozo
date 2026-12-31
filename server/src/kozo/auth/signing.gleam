@@ -50,7 +50,7 @@ pub fn load_or_create(c: Control) -> Result(Keyring, StorageError) {
   }
 }
 
-fn key_decoder() -> decode.Decoder(Keyring) {
+pub fn key_decoder() -> decode.Decoder(Keyring) {
   use kid <- decode.field("kid", decode.string)
   use key <- decode.field("key", decode.string)
   case bit_array.base64_decode(key) {

@@ -7,7 +7,8 @@
 -export([open_temp_write/2, temp_write/2, temp_commit/3, temp_abort/1,
          open_root/1, list/2, stat/2, read_range/4, read_all/2,
          write_atomic/3, delete/2, mkdir_p/2, test_connection/1, is_internal/1,
-         read_head/2, publish/4]).
+         read_head/2, publish/4, with_maintenance/3, with_snapshot/2,
+         link_immutable/3]).
 
 -include_lib("kernel/include/file.hrl").
 
@@ -15,17 +16,25 @@
 -define(TMP_PREFIX, ".kozo-").
 -define(PENDING, ".kozo-publish-pending").
 -define(NEXT, ".kozo-publish-next").
+-define(MAINTENANCE, <<".kozo-maintenance">>).
 
 %% Create the root if needed and return its real path.
 open_root(Root0) ->
     Root = unicode:characters_to_list(Root0),
-    case ensure_root(filename:absname(Root)) of
-        ok ->
-            case walk("/", split(filename:absname(Root)), [], 0, strict, root) of
-                {ok, Segs} -> {ok, unicode:characters_to_binary(join("/", Segs))};
-                {error, E} -> {error, err(E)}
-            end;
-        {error, E} -> {error, err(E)}
+    Absolute = filename:absname(Root),
+    Result = case ensure_root(Absolute) of
+        ok -> real_path(Absolute);
+        Error -> Error
+    end,
+    case Result of
+        {error, E} -> {error, err(E)};
+        Ok -> Ok
+    end.
+
+real_path(Absolute) ->
+    case resolved("/", split(unicode:characters_to_list(Absolute)), strict, root) of
+        {ok, Path} -> {ok, unicode:characters_to_binary(Path)};
+        Error -> Error
     end.
 
 ensure_root(Root) ->
@@ -430,6 +439,144 @@ with_dir(Dir, Fun) ->
         Error -> Error
     end.
 
+%% --------------------------------------------------------- online backup
+
+with_maintenance(Root, Exclusive, Run) ->
+    Result = case real_path(filename:absname(Root)) of
+        {ok, Real} -> maintenance_dir(Real);
+        Error -> Error
+    end,
+    case Result of
+        {ok, Dir} ->
+            Mode = case Exclusive of true -> exclusive; false -> shared end,
+            case try_lock(Dir, Mode) of
+                {ok, Lock} -> run_locked(Lock, Run);
+                busy -> {error, <<"another Kozo maintenance command is running">>};
+                {error, E} -> snapshot_error(<<"cannot lock maintenance directory">>, Dir, E)
+            end;
+        {error, E} -> snapshot_error(<<"cannot prepare maintenance lock">>, Root, E)
+    end.
+
+maintenance_dir(Root) ->
+    %% The inode stays in place across commands. In particular, removing it
+    %% on unlock would let the next command lock a different directory.
+    Dir = filename:join(Root, ?MAINTENANCE),
+    case file:make_dir(Dir) of
+        ok -> {ok, Dir};
+        {error, eexist} -> {ok, Dir};
+        Error -> Error
+    end.
+
+with_snapshot(Path, Run) ->
+    Absolute = filename:absname(Path),
+    Leaf = filename:basename(Absolute),
+    case real_path(filename:dirname(Absolute)) of
+        {ok, Parent} ->
+            case file:read_link_info(Parent) of
+                {ok, #file_info{type = directory, mode = Mode}}
+                  when (Mode band 8#077) =:= 0 ->
+                    stage_snapshot(Parent, filename:join(Parent, Leaf), Run);
+                {ok, _} ->
+                    {error, <<"snapshot parent must be a private directory: ", Parent/binary>>};
+                {error, E} -> snapshot_error(<<"cannot inspect snapshot parent">>, Parent, E)
+            end;
+        {error, E} -> snapshot_error(<<"cannot resolve snapshot parent">>, Path, E)
+    end.
+
+stage_snapshot(Parent, Target, Run) ->
+    case absent(Target) of
+        ok ->
+            Staging = filename:join(Parent, <<".kozo-snapshot-", (list_to_binary(random_hex()))/binary>>),
+            case file:make_dir(Staging) of
+                ok ->
+                    %% The empty directory is inside a private parent. Set the
+                    %% exact mode before the callback writes archive contents.
+                    case file:change_mode(Staging, 8#700) of
+                        ok -> build_snapshot(Parent, Target, Staging, Run);
+                        {error, E} ->
+                            cleanup_snapshot(Staging, snapshot_error(<<"cannot set staging mode">>, Staging, E))
+                    end;
+                {error, E} -> snapshot_error(<<"cannot create snapshot staging directory">>, Staging, E)
+            end;
+        {error, E} -> snapshot_error(<<"cannot use snapshot destination">>, Target, E)
+    end.
+
+build_snapshot(Parent, Target, Staging, Run) ->
+    Built = try Run(Staging)
+            catch _:_ -> {error, <<"snapshot construction raised an exception">>}
+            end,
+    case Built of
+        {ok, _} ->
+            %% The private parent is the coordination point for Kozo commands
+            %% publishing in it. Keep construction and validation outside the lock.
+            case locked(Parent, exclusive, fun() ->
+                case absent(Target) of
+                    ok -> file:rename(Staging, Target);
+                    Error -> Error
+                end
+            end) of
+                ok ->
+                    case sync_dir(Parent) of
+                        ok -> Built;
+                        {error, E} ->
+                            snapshot_error(<<"snapshot was renamed but parent sync failed">>, Target, E)
+                    end;
+                {error, E} ->
+                    cleanup_snapshot(Staging, snapshot_error(<<"cannot publish snapshot">>, Target, E))
+            end;
+        {error, _} -> cleanup_snapshot(Staging, Built)
+    end.
+
+absent(Path) ->
+    case file:read_link_info(Path) of
+        {error, enoent} -> ok;
+        {ok, _} -> {error, eexist};
+        Error -> Error
+    end.
+
+cleanup_snapshot(Staging, {error, Why} = Error) ->
+    case file:del_dir_r(Staging) of
+        ok -> Error;
+        {error, E} ->
+            {error, <<Why/binary, "; cannot clean staging directory ", Staging/binary,
+                      ": ", (error_text(E))/binary>>}
+    end.
+
+link_immutable(Source, Target, Rel) ->
+    %% Even where LocalFs normally follows in-workspace symlinks, an
+    %% immutable object and its archive path must use real directory entries.
+    Result = case {resolve(filename:absname(Source), Rel, strict, private),
+                   resolve(filename:absname(Target), Rel, leaf, private)} of
+        {{ok, From}, {ok, To}} -> link_regular(From, To);
+        {{error, _} = Error, _} -> Error;
+        {_, {error, _} = Error} -> Error
+    end,
+    case Result of
+        {error, E} -> snapshot_error(<<"cannot archive immutable object">>, Rel, E);
+        Ok -> Ok
+    end.
+
+link_regular(From, To) ->
+    case file:read_link_info(From) of
+        {ok, #file_info{type = regular}} ->
+            case file:make_link(From, To) of
+                ok ->
+                    case sync_dir(filename:dirname(To)) of
+                        ok -> {ok, true};
+                        Error -> Error
+                    end;
+                {error, E} when E =:= exdev; E =:= enotsup; E =:= enosys; E =:= emlink;
+                                E =:= eperm ->
+                    {ok, false};
+                Error -> Error
+            end;
+        {ok, _} -> {error, not_regular};
+        Error -> Error
+    end.
+
+snapshot_error(Message, Path, Reason) ->
+    {error, <<Message/binary, " ", Path/binary, ": ", (error_text(Reason))/binary>>}.
+
 %% The directory inode is the lock. Head records live in stable directories:
 %% neither the directory nor its entries are replaced by out-of-band writers.
 %% Close the resource explicitly; its destructor also releases it on exit.
@@ -473,19 +620,25 @@ with_head(Root, Rel, Fun) ->
     with(Root, Rel, entry, fun(Path) -> Fun(filename:dirname(Path), Path) end).
 
 locked(Dir, Mode, Fun) ->
-    case acquire(unicode:characters_to_binary(Dir), Mode) of
-        {ok, Lock} ->
-            try Fun() after kozo_localfs_nif:unlock(Lock) end;
+    case acquire(Dir, Mode) of
+        {ok, Lock} -> run_locked(Lock, Fun);
         Error -> Error
     end.
 
+run_locked(Lock, Fun) ->
+    try Fun() after kozo_localfs_nif:unlock(Lock) end.
+
 acquire(Dir, Mode) ->
-    try kozo_localfs_nif:try_lock(Dir, Mode) of
+    case try_lock(Dir, Mode) of
         busy ->
             %% A waiter must not exhaust dirty schedulers while a lock
             %% holder needs one to flush its writes.
             receive after 2 -> acquire(Dir, Mode) end;
         Result -> Result
+    end.
+
+try_lock(Dir, Mode) ->
+    try kozo_localfs_nif:try_lock(unicode:characters_to_binary(Dir), Mode)
     catch
         error:undef -> {error, unsupported_publication}
     end.

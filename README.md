@@ -91,11 +91,37 @@ Oversized or non-UTF-8 Markdown files and damaged media stay at their original p
 
 Kozo retains the original Markdown, `assets/` and `.trash/` under `workspaces/<id>/`, where they still take up space alongside the published data. Do not delete any original directory until you have verified the migration and a separate backup of the originals. Keep originals that still need recovery, along with all published data and control records. Use explicit import for external changes after upgrade.
 
-For independent instance backups, `./kozo sync backup <archive> --offline` writes an archive to separate storage. Verify it with `./kozo sync verify-backup <archive>`. To recover to an empty, independent destination, use `./kozo sync restore <archive> <destination> --offline`.
-
 **Offline access.** Selecting a workspace starts its download automatically, including original media. In **Offline availability** you can check progress, pause or resume. **Ready offline** means this device has verified the workspace's documents and original attachments. **Saved locally** means the device has durably stored the change. Sharing changes, permissions and credentials need server confirmation. When you upgrade a device, Kozo automatically makes unsent drafts and drafts with an uncertain result available as private, editable local recovery. It preserves their original text and attachments already present on the device.
 
 Choose **Export offline backup** in **Offline availability** to save a device ZIP. To recover one, select **Restore offline backup…** in the workspace switcher and choose the ZIP. Kozo restores it into a separate workspace on this device. Before clearing a browser's site data, export changes awaiting sync and any private recovery drafts you need to keep.
+
+## Back up a running local instance
+
+Run `kozo sync snapshot` on the host that can read the instance's `local://` storage. Kozo pins one complete commit per synchronized workspace while the server continues accepting writes. Workspaces can reflect different times. The command copies frozen originals for legacy workspaces and reports them as legacy. If a workspace is migrating, retry after it finishes.
+
+Use a new destination for each run under an existing private directory outside the live storage and the restic repository. The snapshot can share immutable file inodes with the source. Treat it as read-only. Never change file permissions or ownership within it. Keep external writers away from the live storage. The snapshot contains credentials and private workspace data. Protect both the directory and its independent backup. Configure restic to use your independent repository before running the example.
+
+```bash
+mkdir -m 700 /srv/kozo-snapshots
+archive=/srv/kozo-snapshots/run-001  # Choose a new path each run.
+KOZO_STORAGE=local:///srv/kozo ./kozo sync snapshot "$archive" &&
+  restic backup "$archive" --tag kozo
+```
+
+Record the exact restic snapshot ID only when `restic backup` exits with status 0. Keep the last successful independent copy if either command fails. A failed restic run can leave an incomplete snapshot. Once restic succeeds, you can remove the local snapshot, including any hard links, by deleting its directory entries.
+
+To recover, set `SNAPSHOT_ID` to a recorded successful restic ID and use a private recovery directory and a separate, empty Kozo destination.
+
+```bash
+mkdir -m 700 /srv/kozo-recovery
+restic restore "$SNAPSHOT_ID" --target /srv/kozo-recovery &&
+  ./kozo sync verify-backup /srv/kozo-recovery/srv/kozo-snapshots/run-001 &&
+  ./kozo sync restore /srv/kozo-recovery/srv/kozo-snapshots/run-001 /srv/kozo-restored --offline
+```
+
+Before serving the restored instance, review access changes made after the backup, including member removals, token revocations and closed shares. Keep environment settings such as `KOZO_PASSWORD` and OAuth credentials separately. Restore into a directory that no server is using.
+
+For a full offline copy or an S3 source, stop all writers and run `./kozo sync backup <archive> --offline`. This uses the same `verify-backup` and `restore` commands.
 
 ## Search, the Redis index and live events between instances (optional)
 

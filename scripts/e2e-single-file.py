@@ -21,6 +21,12 @@ Chrome with the actual Web app and requires Node and playwright-core.
 `sync-s3-head` and `sync-s3-append` run the same flow with a conditional S3
 endpoint. `sync-concurrent`, `sync-migration` and `sync-scale` select concurrency,
 migration/restore and the 10,000-note corpus, respectively.
+`sync-online-backup` and `sync-online-backup-scale` exercise the native snapshot
+CLI, real restic and a fresh restore on Linux. Set KOZO_E2E_ONLINE_FIXTURE to
+the output directory of `baseline-storage-fixture` or `baseline-corpus`,
+KOZO_E2E_RESTIC to a verified restic executable and KOZO_E2E_CROSS_DEVICE_DIR
+to a writable directory on a different filesystem from TMPDIR. Scale runs
+also use KOZO_SYNC_CORPUS_DIR to locate the corpus ZIP and its manifest.
 """
 
 from contextlib import contextmanager, ExitStack
@@ -32,13 +38,16 @@ import hmac
 import http.client
 import http.server
 import json
+import math
 import os
 import random
 import re
+import resource
 import selectors
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -949,7 +958,7 @@ def stage_asset(client, base, image):
     sealed = client.json("POST", f"{media}/{upload}/seal", {})
     if not sealed["sealed"] or sealed["ext"] != "png":
         fail(f"the PNG did not seal with its original type: {sealed}")
-    operations = [["publish-fixture-asset", [], ["asset.publish", upload, digest, "png", None, [members, 0]]]]
+    operations = [[upload, [], ["asset.publish", upload, digest, "png", None, [members, 0]]]]
     published = client.json("POST", f"{base}/sync/push", {
         "replica_id": uuid.uuid4().hex, "batch_id": 1, "digest": batch_digest(operations), "cursor": cursor,
         "consumed": 0, "operations": operations,
@@ -1029,7 +1038,7 @@ def batch_digest(operations):
     return hashlib.sha256(json.dumps(operations, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
 
 
-def legacy_fixture(destination, work, env):
+def legacy_fixture(destination, work, env, record_browser_drafts=True):
     """Capture a real released server's storage and browser profile for the upgrade."""
     destination = Path(destination).resolve()
     destination.mkdir()
@@ -1113,8 +1122,10 @@ def legacy_fixture(destination, work, env):
                 fail(f"the old browser {profile} did not durably keep the exact draft and base bytes")
             return draft["local_body"]
 
-        draft = record_draft("profile", draft_text)
-        member_draft = record_draft("member-profile", "撤权前旧设备的私稿。", github=True)
+        draft = member_draft = ""
+        if record_browser_drafts:
+            draft = record_draft("profile", draft_text)
+            member_draft = record_draft("member-profile", "撤权前旧设备的私稿。", github=True)
         check_public(Client(port), share, original.encode())
 
     (destination / "original.png").write_bytes(image)
@@ -1128,9 +1139,11 @@ def legacy_fixture(destination, work, env):
         "synced_content": synced_content, "draft": draft, "member_draft": member_draft,
     }
     (destination / "fixture.json").write_text(json.dumps(fixture, ensure_ascii=False, indent=2) + "\n")
-    ok(f"released fixture: memberships, personal and shared libraries, public Markdown, {len(image)} B original, "
-       f"trash, pending invitation, previous sync head, {len(draft.encode())} B unpublished Web draft "
-       f"and {len(member_draft.encode())} B member draft")
+    summary = (f"released fixture: memberships, personal and shared libraries, public Markdown, "
+               f"{len(image)} B original, trash, pending invitation, previous sync head")
+    if record_browser_drafts:
+        summary += f", {len(draft.encode())} B unpublished Web draft and {len(member_draft.encode())} B member draft"
+    ok(summary)
     return fixture
 
 
@@ -1590,12 +1603,18 @@ def rejected_storage(top, work):
             ok(f"{label} rejected {uri.partition('://')[0]}: exit {result.returncode}, no empty library or backup")
 
 
+@contextmanager
+def restored_backup(work, env, archive, restored, label):
+    offline_cli(work, env, "restore", str(archive), str(restored), "--offline")
+    with serving(work, dict(env, KOZO_STORAGE=f"local://{restored}"), label) as port:
+        yield port
+
+
 def backup_roundtrip(top, work, env, client, base, path, original, token, identity, cursor):
     archive, restored = (Path(top, name) for name in ("upgrade-backup", "upgrade-restored"))
     offline_cli(work, env, "backup", str(archive), "--offline")
     offline_cli(work, env, "verify-backup", str(archive))
-    offline_cli(work, env, "restore", str(archive), str(restored), "--offline")
-    with serving(work, dict(env, KOZO_STORAGE=f"local://{restored}"), "upgrade-restored") as port:
+    with restored_backup(work, env, archive, restored, "upgrade-restored") as port:
         client.port = port
         item, recovered, _ = sync_entry(client, base, path)
         check_public(Client(port), token, original)
@@ -1603,6 +1622,394 @@ def backup_roundtrip(top, work, env, client, base, path, original, token, identi
             fail("the restored storage lost document identity or bytes")
         if recovered["epoch"] == cursor["epoch"] or recovered["seq"] <= cursor["seq"]:
             fail("restoration did not publish a new epoch with a greater sequence")
+
+
+def pinned_head(data, workspace):
+    record = json.loads((data / ".kozo" / "workspaces" / f"{workspace}.json").read_text())
+    namespace = record.get("entity", record)["namespace"]
+    head = data / "workspaces" / workspace / ".kozo" / "sync" / namespace / "head"
+    return json.loads(head.read_text())["cursor"]
+
+
+def online_writer(client, workspace, identity, images, start, stop, ready, archive):
+    base = f"/api/v1/workspaces/{workspace}"
+    path = "online.md"
+    replica = uuid.uuid4().hex
+    records = []
+    start.wait()
+    if stop.is_set():
+        return records
+    while not stop.is_set():
+        item, cursor, members = sync_entry(client, base, path)
+        asset, media_path = images[len(records) % len(images)]
+        body = f"Publication {cursor['seq'] + 1}.\r\n\r\n![]({media_path})\r\n"
+        operations = [[uuid.uuid4().hex, [], ["doc.write", [identity, item["generation"]],
+                       item["content_rev"], ["inline", body], [members, item["share_rev"]]]]]
+        request = {"replica_id": replica, "batch_id": len(records) + 1, "digest": batch_digest(operations),
+                   "cursor": cursor, "consumed": 0, "operations": operations}
+        before = time.monotonic_ns()
+        result = client.json("POST", f"{base}/sync/push", request)
+        after = time.monotonic_ns()
+        if result["status"] != "committed" or result["receipt"]["cursor"]["seq"] != cursor["seq"] + 1:
+            fail(f"online writer did not publish one successor in {workspace}: {result}")
+        records.append({"before": before, "after": after, "public": archive.exists(),
+                        "body": body, "asset": asset, "request": request, "receipt": result["receipt"]})
+        if len(records) == 50:
+            ready.set()
+    return records
+
+
+def online_archived_blocks(root, archive):
+    seen = set()
+    unique = linked = allocated = 0
+    for path in [archive, *archive.rglob("*")]:
+        info = path.lstat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        if path.is_relative_to(archive / "data"):
+            original = root / path.relative_to(archive / "data")
+            if path.is_file() and original.exists() and os.path.samestat(info, original.stat()):
+                linked += 1
+                continue
+        unique += path.is_file()
+        allocated += info.st_blocks * 512
+    return {"linked_files": linked, "new_files": unique, "retained_extra_bytes": allocated}
+
+
+def online_capture(top, work, env, root, archive, writers, can_link):
+    def p99(records):
+        values = sorted((one["after"] - one["before"]) / 1_000_000 for one in records)
+        return values[math.ceil(len(values) * .99) - 1]
+
+    def free_bytes():
+        disk = os.statvfs(archive.parent)
+        return disk.f_bavail * disk.f_frsize
+
+    def sample_disk():
+        while not finished.wait(.025):
+            samples.append(free_bytes())
+            for stage in archive.parent.glob(".kozo-snapshot-*"):
+                try:
+                    mode = stat.S_IMODE(stage.stat().st_mode)
+                except FileNotFoundError:
+                    continue
+                if not archive.exists():
+                    staging_modes.add(mode)
+            if archive.exists() and not (archive / "backup.json").is_file():
+                fail("online snapshot exposed the final directory before the completion manifest")
+
+    start, stop, finished = (threading.Event() for _ in range(3))
+    ready = [threading.Event() for _ in writers]
+    source_stats = {(ws, digest): path.stat() for ws, _, _, media in writers
+                    for digest, (_, _, path) in media.items()}
+    samples = []
+    staging_modes = set()
+    with ThreadPoolExecutor(max_workers=len(writers) + 1) as pool:
+        runs = [pool.submit(online_writer, client, ws, identity,
+                            [(key, media[key][0]) for key in media], start, stop, event, archive)
+                for (ws, client, identity, media), event in zip(writers, ready, strict=True)]
+        for run, event in zip(runs, ready, strict=True):
+            run.add_done_callback(lambda _, ready=event: ready.set())
+        start.set()
+        try:
+            for run, event in zip(runs, ready, strict=True):
+                if not event.wait(60):
+                    fail("online writer did not complete 50 baseline publications within a minute")
+                if run.done():
+                    run.result()
+            if archive.exists():
+                fail("online snapshot destination was already present before capture")
+            samples.append(free_bytes())
+            initial_io = resource.getrusage(resource.RUSAGE_CHILDREN)
+            capture_begin = time.monotonic_ns()
+            disk_run = pool.submit(sample_disk)
+            capture = offline_cli(work, env, "snapshot", str(archive))
+            capture_end = time.monotonic_ns()
+            ending_io = resource.getrusage(resource.RUSAGE_CHILDREN)
+            samples.append(free_bytes())
+        finally:
+            stop.set()
+            finished.set()
+        disk_run.result()
+        trace = [run.result() for run in runs]
+
+    if capture["status"] != "created" or stat.S_IMODE(archive.stat().st_mode) != 0o700:
+        fail("completed online snapshot did not publish a private 0700 archive")
+    if staging_modes != {0o700} or list(archive.parent.glob(".kozo-snapshot-*")):
+        fail(f"expected one private staging directory before atomic publication, observed modes {staging_modes}")
+    ok(f"{archive.name}: stage was 0700 with final path absent, final directory appeared complete at 0700")
+    (Path(top) / f"{archive.name}-capture.log").write_text(json.dumps(capture, indent=2) + "\n")
+    archive_index = {item["id"]: item for item in capture["workspaces"]}
+    points = {}
+    for (ws, _, _, media), writes in zip(writers, trace, strict=True):
+        pinned = pinned_head(archive / "data", ws)
+        if archive_index[ws]["cursor"] != pinned:
+            fail(f"snapshot report and frozen head differ in {ws}")
+        by_commit = {record["receipt"]["cursor"]["commit_id"]: record for record in writes}
+        points[ws] = by_commit[pinned["commit_id"]]
+        later = [record for record in writes if record["after"] < capture_end and not record["public"]
+                 and record["receipt"]["cursor"]["seq"] > pinned["seq"]]
+        if not later:
+            fail(f"workspace {ws} had no acknowledged successor after its pinned commit and before archive publication")
+        ok(f"{archive.name}: {ws} pinned seq {pinned['seq']}, {len(later)} acknowledged successors before publish")
+        for digest, (_, body, source) in media.items():
+            dest = archive / "data" / source.relative_to(root)
+            earlier, current, copied = source_stats[ws, digest], source.stat(), dest.stat()
+            if (not os.path.samestat(earlier, current) or earlier.st_mode != current.st_mode
+                    or os.path.samestat(earlier, copied) != can_link
+                    or copied.st_dev == earlier.st_dev and not can_link
+                    or can_link and copied.st_mode != earlier.st_mode
+                    or dest.read_bytes() != body):
+                fail(f"{archive.name}: immutable media bytes, inode or mode differ from expected")
+            ok(f"{archive.name}: asset {digest} source {current.st_dev}/{current.st_ino} "
+               f"{stat.S_IMODE(current.st_mode):04o}, archive {copied.st_dev}/{copied.st_ino} "
+               f"{stat.S_IMODE(copied.st_mode):04o}")
+    baseline = [record for writes in trace for record in writes if record["after"] <= capture_begin]
+    concurrent = [record for writes in trace for record in writes
+                  if capture_begin <= record["before"] and record["after"] <= capture_end]
+    if not concurrent:
+        fail(f"{archive.name}: no complete publication requests within snapshot measurement window")
+    samples_by_phase = {"baseline_ms": [(r["after"] - r["before"]) / 1e6 for r in baseline],
+                        "during_ms": [(r["after"] - r["before"]) / 1e6 for r in concurrent]}
+    (Path(top) / f"{archive.name}-latency.log").write_text(json.dumps(samples_by_phase) + "\n")
+    print(json.dumps({
+        "archive": archive.name, "snapshot_ms": (capture_end - capture_begin) / 1e6,
+        "baseline_samples": len(baseline), "baseline_p99_ms": p99(baseline),
+        "during_samples": len(concurrent), "during_p99_ms": p99(concurrent),
+        "p99_change_percent": 100 * (p99(concurrent) / p99(baseline) - 1),
+        "snapshot_fs_input_bytes": (ending_io.ru_inblock - initial_io.ru_inblock) * 512,
+        "snapshot_fs_output_bytes": (ending_io.ru_oublock - initial_io.ru_oublock) * 512,
+        "sampled_filesystem_peak_extra_bytes": samples[0] - min(samples),
+        "filesystem_samples": len(samples),
+        **online_archived_blocks(root, archive),
+    }), flush=True)
+    return capture, points
+
+
+def online_restic(top, env, archive, repo, restic, password):
+    with password.open("x") as file:
+        file.write(uuid.uuid4().hex)
+    password.chmod(0o600)
+    restic = [restic, "--repo", str(repo), "--password-file", str(password), "--no-cache"]
+
+    def run(label, *args, cwd=top):
+        started = time.monotonic()
+        result = subprocess.run([*restic, *args], cwd=cwd, env=env, capture_output=True,
+                                text=True, timeout=120)
+        elapsed = time.monotonic() - started
+        (Path(top) / f"{archive.name}-restic-{label}.log").write_text(result.stdout + result.stderr)
+        if result.returncode != 0:
+            fail(f"restic {label}: exit {result.returncode}: {result.stdout[-1000:]} {result.stderr[-1000:]}")
+        print(f"{archive.name} restic {label} took {elapsed:.3f} s", flush=True)
+        return result.stdout
+
+    run("init", "init")
+    output = run("backup", "backup", "--json", "--tag", "kozo", archive.name, cwd=archive.parent)
+    summaries = [line for line in map(json.loads, output.splitlines()) if line["message_type"] == "summary"]
+    if len(summaries) != 1 or not re.fullmatch(r"[0-9a-f]{64}", summaries[0].get("snapshot_id", "")):
+        fail("restic backup did not return one full snapshot ID")
+    summary = summaries[0]
+    print(f"{archive.name} restic {json.dumps(summary)}", flush=True)
+    run("check", "check", "--read-data")
+    return run, summary["snapshot_id"]
+
+
+def verify_online_writer(client, data, ws, identity, media, share, point):
+    base = f"/api/v1/workspaces/{ws}"
+    item, cursor, _ = sync_entry(client, base, "online.md")
+    pinned = point["receipt"]["cursor"]
+    body = point["body"].encode()
+    asset = point["asset"]
+    if (item["object_id"] != identity or read_sync_body(client, item) != body
+            or cursor["epoch"] == pinned["epoch"] or cursor["seq"] != pinned["seq"] + 1):
+        fail(f"restored {ws} lost its pinned publication or did not rotate its epoch")
+    check_public(Client(client.port), share, body)
+    status, _, attachment = Client(client.port).request("GET", f"/s/{share}/assets/{asset}")
+    if status != 200 or attachment != media[asset][1]:
+        fail(f"restored Markdown and attachment did not match its pinned publication in {ws}: HTTP {status}")
+    request = point["request"]
+    query = {key: request[key] for key in ("replica_id", "batch_id", "digest", "cursor")}
+    receipt = client.json("POST", f"{base}/sync/status", query)
+    replay = client.json("POST", f"{base}/sync/push", request)
+    if receipt["receipt"] != point["receipt"] or replay != receipt:
+        fail(f"original publication receipt did not survive restore in {ws}")
+    history = client.json("POST", f"{base}/sync/pull",
+                          {"epoch": pinned["epoch"], "after": pinned["seq"], "commit_id": pinned["commit_id"]})
+    edges = [(commit["parent_commit_id"], commit["cursor"]) for commit in history.get("commits", [])]
+    if (history.get("status") != "ok" or history["through"] != cursor or history["cursor"] != cursor
+            or history["next_page_token"] is not None or edges != [(pinned["commit_id"], cursor)]):
+        fail(f"restored workspace {ws} does not continue from the pinned commit into its new epoch")
+    if pinned_head(data, ws) != cursor:
+        fail(f"receipt replay altered the restored head in {ws}")
+
+
+def online_backup(top, work, env, scale, can_link):
+    top = Path(top)
+    prefix = "scale" if scale else "small"
+    archive_name = "archive-hardlink" if can_link else "archive-copy"
+    label = f"{prefix}-{archive_name}"
+    scenario = top / label
+    home = scenario / "home"
+    home.mkdir(mode=0o700, parents=True)
+    restic = Path(os.environ["KOZO_E2E_RESTIC"]).resolve(strict=True)
+    fixture_path = Path(os.environ["KOZO_E2E_ONLINE_FIXTURE"]).resolve(strict=True)
+    cross_device = Path(os.environ["KOZO_E2E_CROSS_DEVICE_DIR"]).resolve(strict=True)
+    clean = {"HOME": str(home), "PATH": env["PATH"]}
+    fixture = json.loads((fixture_path / "fixture.json").read_text())
+    root = scenario / "live-source"
+    shutil.copytree(fixture_path / "storage", root)
+    password_file = root / ".kozo" / "password"
+    password = password_file.read_text().strip() if scale else fixture["password"]
+    if not password_file.exists():
+        password_file.write_text(password + "\n")
+        password_file.chmod(0o600)
+    old_ws = fixture["workspace"]
+    old_base = f"/api/v1/workspaces/{old_ws}"
+    old_source = root / "workspaces" / old_ws
+    old_path = fixture["first"] if scale else fixture["path"]
+    if scale:
+        _, corpus = load_corpus(top)
+    else:
+        corpus = {old_path: fixture["original"].encode(), fixture["asset"]: (fixture_path / "original.png").read_bytes()}
+    original = corpus[old_path]
+    live_env = dict({} if scale else env, **clean, KOZO_STORAGE=f"local://{root}",
+                    KOZO_PASSWORD=password)
+    same = scenario / "same-device"
+    same.mkdir(mode=0o700)
+    with tempfile.TemporaryDirectory(prefix="kozo-online-", dir=cross_device) as cross_name:
+        cross = Path(cross_name)
+        if root.stat().st_dev != same.stat().st_dev or cross.stat().st_dev == root.stat().st_dev:
+            fail("online backup requires one same-device and one separate-device archive parent")
+        archive = (same if can_link else cross) / archive_name
+        repository = (cross if can_link else same) / "restic-repo"
+        with serving(work, live_env, f"{label}-online-a") as a, serving(work, live_env, f"{label}-online-b") as b:
+            owner, writer_b = Client(a), Client(b)
+            owner_id = owner.json("POST", "/auth/password", {"password": password})["user"]["id"]
+            writer_b.cookies = owner.cookies.copy()
+            if not scale:
+                member = Client(b)
+                member_id = github_sign_in(member, "online backup legacy member")["user"]["id"]
+                if member_id != fixture["member"]:
+                    fail("legacy fixture member did not sign in with its original identity")
+            old_record = root / ".kozo" / "workspaces" / f"{old_ws}.json"
+            old_registry = old_record.read_bytes()
+            await_upgrade(owner, "POST", f"{old_base}/sync/snapshot", {}, **({"deadline": 210} if scale else {}))
+            if old_record.read_bytes() == old_registry:
+                fail("the old fixture did not convert before its online snapshot")
+            old_cursor, old_inventory = all_sync_entries(owner, old_base)
+            original_ids = {entry["path"]: entry["object_id"] for entry in old_inventory.values()
+                            if entry["kind"] == "doc"}
+            check_public(Client(a), fixture["share"], original)
+            writers, shares = [], {}
+            images = [png(1100, 1100), png(1101, 1100)]
+            for number, client in enumerate((owner, writer_b), start=1):
+                ws = sync_workspace(client, f"Online backup writer {number}")
+                base = f"/api/v1/workspaces/{ws}"
+                media = {}
+                for image in images:
+                    asset, path = stage_asset(client, base, image)
+                    source = root / "workspaces" / ws / ".kozo" / "sync-media" / path
+                    source.chmod(0o640)
+                    media[asset] = (path, image, source)
+                _, cursor, members = sync_entry(client, base, None)
+                identity = uuid.uuid4().hex
+                client.json("PUT", f"{base}/doc", {"path": "online.md", "content": "Initial publication.\r\n",
+                            "sync": sync_guard(cursor, object_id=identity, parent_id=None, members_rev=members)})
+                item, cursor, members = sync_entry(client, base, "online.md")
+                shares[ws] = client.json("POST", f"{base}/shares", {"path": "online.md",
+                                        "sync": sync_guard(cursor, nonce=uuid.uuid4().hex,
+                                                           **content_guard(item, members))})["share"]["token"]
+                writers.append((ws, client, identity, media))
+            capture, points = online_capture(top, work, live_env, root, archive, writers, can_link)
+            if offline_cli(work, clean, "verify-backup", str(archive)) != capture["backup"]:
+                fail("Kozo verify-backup disagrees with the online archive manifest")
+            if (archive / "data" / old_source.relative_to(root) / old_path).read_bytes() != original:
+                fail("online snapshot lost the already-converted workspace's frozen source")
+            if not scale:
+                legacy = next(item for item in capture["workspaces"] if item["id"] == fixture["personal"])
+                current = next(item for item in capture["workspaces"] if item["id"] == fixture["synced"])
+                if legacy["status"] != "legacy" or current["cursor"] != fixture["synced_cursor"]:
+                    fail("capture did not keep the original untouched legacy and already-synchronized registrations")
+            restic_run, snapshot_id = online_restic(
+                top, clean, archive, repository, str(restic), scenario / "restic-password",
+            )
+        detached = root.with_name("detached-source")
+        root.rename(detached)
+        shutil.rmtree(detached)
+        shutil.rmtree(archive)
+        if root.exists() or detached.exists() or archive.exists():
+            fail("the original source or intermediate archive remains accessible")
+        ok(f"{archive.name}: stopped both live instances, moved and removed their source and intermediate archive")
+        download = scenario / "download"
+        restic_run("restore", "restore", snapshot_id, "--target", str(download))
+        recovered_archive = download / archive.name
+        if offline_cli(work, clean, "verify-backup", str(recovered_archive)) != capture["backup"]:
+            fail("restic restore did not return the exact approved Kozo manifest")
+        restored = scenario / "restored"
+        with restored_backup(work, clean, recovered_archive, restored, f"{label}-recovered") as port:
+            client = Client(port)
+            if client.json("POST", "/auth/password", {"password": password})["user"]["id"] != owner_id:
+                fail("restored instance did not preserve the original owner")
+            for ws, _, identity, media in writers:
+                verify_online_writer(client, restored, ws, identity, media, shares[ws], points[ws])
+            verify_online_legacy(client, restored, fixture, corpus, original_ids, old_cursor, scale,
+                                 None if scale else member.cookies)
+        ok(f"{archive.name}: exact restic ID {snapshot_id} restored without the original storage")
+    shutil.rmtree(scenario)
+
+
+def verify_online_legacy(client, restored, fixture, corpus, original_ids, old_cursor, scale, member_cookies):
+    ws = fixture["workspace"]
+    base = f"/api/v1/workspaces/{ws}"
+    path = fixture["first"] if scale else fixture["path"]
+    check_public(Client(client.port), fixture["share"], corpus[path])
+    cursor, inventory = all_sync_entries(client, base)
+    docs = {entry["path"]: entry for entry in inventory.values() if entry["kind"] == "doc"}
+    if (cursor["epoch"] == old_cursor["epoch"] or cursor["seq"] != old_cursor["seq"] + 1
+            or {name: item["object_id"] for name, item in docs.items()} != original_ids):
+        fail("old converted workspace did not preserve the original identity with a new epoch")
+    if scale:
+        expected = {name for name in corpus if name.endswith(".md")}
+        if set(docs) != expected:
+            fail("restored corpus did not contain exactly 10,000 Markdown paths")
+        for name, content in corpus.items():
+            if (restored / "workspaces" / ws / name).read_bytes() != content:
+                fail(f"restored frozen source differs at {name}")
+            if name not in docs:
+                media = inventory[f"asset:{Path(name).name}"]
+                status, _, read = client.request("GET", media["url"])
+                if status != 200 or read != content:
+                    fail(f"restored original asset {name} differed: HTTP {status}")
+        verify_snapshot_export(client, base, corpus, cursor=cursor)
+        ok(f"verified all {len(corpus)} frozen files and published payloads, original IDs and restored epoch")
+        return
+    if read_sync_body(client, docs[path]) != corpus[path]:
+        fail("restored converted workspace lost original Markdown")
+    asset = fixture["asset"]
+    media_status, _, media = Client(client.port).request("GET", f"/s/{fixture['share']}/assets/{asset}")
+    if media_status != 200 or media != corpus[asset]:
+        fail("restored public share lost the old workspace's original image")
+    members = Client(client.port)
+    members.cookies = member_cookies.copy()
+    if members.json("GET", base)["workspace"]["role"] != "member":
+        fail("restored workspace lost its original member")
+    personal = f"/api/v1/workspaces/{fixture['personal']}"
+    members.json("GET", personal, want=404)
+    await_upgrade(client, "POST", f"{personal}/sync/snapshot", {})
+    if read_sync_body(client, sync_entry(client, personal, "private.md")[0]) != fixture["personal_content"].encode():
+        fail("restored unconverted personal workspace lost its original note")
+    old = f"/api/v1/workspaces/{fixture['synced']}"
+    item = sync_entry(client, old, "already.md")[0]
+    if item["object_id"] != fixture["synced_entry"] or read_sync_body(client, item) != fixture["synced_content"].encode():
+        fail("restored synchronized workspace did not preserve the original identity or bytes")
+    trash = [item for item in docs.values() if item["deleted_at"] is not None]
+    invites = client.json("GET", f"{base}/invites")["invites"]
+    if (len(trash) != 1 or read_sync_body(client, trash[0]) != fixture["deleted_content"].encode()
+            or fixture["invite"] not in {item["id"] for item in invites}):
+        fail("restored workspace lost original trash or pending membership invitation")
+    ok("restored mixed legacy and synchronized libraries, membership, pending invitation, trash and original IDs")
 
 
 def assert_redis_does_not_upgrade(top, work, env, root, workspace):
@@ -2360,10 +2767,11 @@ def redis_sync(top, work, env):
         ok("real Redis flushed, stopped and restarted; both replicas served three original commits and their bytes")
 
 
-def verify_snapshot_export(client, base, expected):
+def verify_snapshot_export(client, base, expected, cursor=None):
     import io
 
-    cursor, _ = all_sync_entries(client, base)
+    if cursor is None:
+        cursor, _ = all_sync_entries(client, base)
     prepared = client.json("POST", f"{base}/export/snapshot", {"cursor": cursor})
     status, _, package = client.request("GET", prepared["url"])
     if status != 200 or prepared["cursor"] != cursor or len(package) != prepared["size"]:
@@ -2394,7 +2802,7 @@ def main():
     if sys.argv[1:2] == ["verify-corpus"]:
         verify_corpus(sys.argv[2], sys.argv[3])
         return
-    fixture_only = sys.argv[1] in {"baseline-fixture", "baseline-corpus"}
+    fixture_only = sys.argv[1] in {"baseline-fixture", "baseline-storage-fixture", "baseline-corpus"}
     exe = os.path.abspath(sys.argv[2] if fixture_only else sys.argv[1])
     storages = [] if fixture_only else (sys.argv[2:] or ["local", "s3"])
     top = tempfile.mkdtemp(prefix="kozo-e2e-")
@@ -2417,8 +2825,8 @@ def main():
     }
     try:
         print(f"e2e: {exe} alone in {work}", flush=True)
-        if sys.argv[1] == "baseline-fixture":
-            legacy_fixture(sys.argv[3], work, base_env)
+        if sys.argv[1] in {"baseline-fixture", "baseline-storage-fixture"}:
+            legacy_fixture(sys.argv[3], work, base_env, record_browser_drafts=sys.argv[1] == "baseline-fixture")
         if sys.argv[1] == "baseline-corpus":
             legacy_corpus(sys.argv[3], work, base_env)
         if any(storage in {"local", "s3"} for storage in storages):
@@ -2506,6 +2914,9 @@ def main():
             elif storage in {"sync-migration", "sync-scale"}:
                 migration_sync(top, work, base_env,
                                scale=storage == "sync-scale")
+            elif storage in {"sync-online-backup", "sync-online-backup-scale"}:
+                for can_link in (True, False):
+                    online_backup(top, work, base_env, scale=storage.endswith("-scale"), can_link=can_link)
             elif storage == "sync-concurrent":
                 concurrent_sync(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"})
             elif storage == "sync-access":

@@ -80,7 +80,7 @@ fn registration_regressed() -> Problem {
   problem.Unavailable("workspace registration regressed after migration began")
 }
 
-fn pinned_path(id: String) -> String {
+pub fn pinned_path(id: String) -> String {
   model.workspace_files(id) <> "/.kozo/migration-origin.json"
 }
 

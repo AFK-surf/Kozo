@@ -36,7 +36,11 @@ pub type Publication {
 }
 
 pub fn content(space: Storage, location: Location) -> Storage {
-  port.scoped(space, ".kozo/sync/" <> location.namespace)
+  port.scoped(space, content_path(location))
+}
+
+pub fn content_path(location: Location) -> String {
+  ".kozo/sync/" <> location.namespace
 }
 
 pub fn payload(publication: Storage, epoch: String) -> Storage {

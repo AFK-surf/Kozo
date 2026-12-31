@@ -1,4 +1,4 @@
-//// Offline operator commands use the configured instance Storage. Archive
+//// Operator commands use the configured instance Storage. Archive
 //// locations are explicit and are never opened when they overlap the source.
 
 import gleam/json
@@ -12,7 +12,9 @@ import kozo/maintenance/backup
 import kozo/maintenance/legacy
 import kozo/maintenance/migrate
 import kozo/maintenance/restore
+import kozo/maintenance/snapshot
 import kozo/storage/instance.{type Spec, Local, S3}
+import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
 import kozo/sync/engine
 import kozo/sync/head
@@ -21,15 +23,16 @@ import kozo/sync/state
 pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
   case args {
     ["plan", workspace] ->
-      with_source(cfg, fn(root) {
+      with_source(cfg, False, fn(root) {
         migrate.plan(root, workspace) |> result.map(legacy.to_json)
       })
     ["compare", workspace] ->
-      with_source(cfg, fn(root) {
+      with_source(cfg, False, fn(root) {
         migrate.compare_legacy(root, workspace) |> result.map(legacy.to_json)
       })
+    ["snapshot", destination] -> snapshot_local(cfg, destination)
     ["backup", destination, "--offline"] ->
-      with_archive(cfg, destination, True, fn(root, archive) {
+      with_archive(cfg, destination, True, fn(_, root, archive) {
         use _ <- result.try(backup.ensure_ready(root))
         use _ <- result.try(restore.verify(root))
         backup.create(root, archive) |> result.map(backup.creation_json)
@@ -44,13 +47,15 @@ pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
         config.Config(..cfg, storage: location_url(destination)),
         location,
         False,
-        fn(root, archive) {
-          backup.restore(archive, root, restore.finish)
-          |> result.map(backup.to_json)
+        fn(spec, root, archive) {
+          exclusive_maintenance(spec, fn() {
+            backup.restore(archive, root, restore.finish)
+            |> result.map(backup.to_json)
+          })
         },
       )
     ["rotate", workspace] ->
-      with_source(cfg, fn(root) {
+      with_source(cfg, False, fn(root) {
         use _ <- result.try(
           head.verify_publication(root) |> result.map_error(string.inspect),
         )
@@ -62,7 +67,7 @@ pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
         head.cursor_json(state.cursor(next))
       })
     ["collect", workspace, epoch, "--offline"] ->
-      with_source(cfg, fn(root) {
+      with_source(cfg, True, fn(root) {
         use collected <- result.map(
           engine.collect(root, workspace, epoch)
           |> result.map_error(string.inspect),
@@ -71,13 +76,14 @@ pub fn run(cfg: Config, args: List(String)) -> Result(json.Json, String) {
       })
     _ ->
       Error(
-        "usage: kozo sync plan|compare <workspace>; backup <archive> --offline; verify-backup <archive>; restore <archive> <destination> --offline; rotate <workspace>; collect <workspace> <epoch> --offline",
+        "usage: kozo sync plan|compare <workspace>; snapshot <new-local-directory>; backup <archive> --offline; verify-backup <archive>; restore <archive> <destination> --offline; rotate <workspace>; collect <workspace> <epoch> --offline",
       )
   }
 }
 
 fn with_source(
   cfg: Config,
+  exclusive: Bool,
   run: fn(Storage) -> Result(json.Json, String),
 ) -> Result(json.Json, String) {
   use spec <- result.try(instance.parse(cfg.storage))
@@ -85,17 +91,53 @@ fn with_source(
     Local(path) -> require_local_directory(path)
     _ -> Ok(Nil)
   })
-  service.set_max_doc_bytes(cfg.max_doc_bytes)
-  use root <- result.try(app.open_storage(cfg))
-  use _ <- result.try(backup.ensure_ready(root))
-  run(root)
+  let open_and_run = fn() {
+    service.set_max_doc_bytes(cfg.max_doc_bytes)
+    use root <- result.try(app.open_storage(cfg))
+    use _ <- result.try(backup.ensure_ready(root))
+    run(root)
+  }
+  case exclusive {
+    True -> exclusive_maintenance(spec, open_and_run)
+    False -> open_and_run()
+  }
+}
+
+fn exclusive_maintenance(
+  spec: Spec,
+  run: fn() -> Result(a, String),
+) -> Result(a, String) {
+  case spec {
+    Local(path) -> local_fs.with_maintenance(path, True, run)
+    S3(..) -> run()
+  }
+}
+
+fn snapshot_local(cfg: Config, location: String) -> Result(json.Json, String) {
+  use source <- result.try(instance.parse(cfg.storage))
+  use destination <- result.try(parse_location(location))
+  case source, destination {
+    Local(source_path), Local(destination_path) -> {
+      use _ <- result.try(require_local_directory(source_path))
+      use _ <- result.try(disjoint(source, destination))
+      local_fs.with_maintenance(source_path, False, fn() {
+        use root <- result.try(app.open_storage(cfg))
+        use _ <- result.try(backup.ensure_ready(root))
+        local_fs.with_snapshot(destination_path, fn(staging_path) {
+          snapshot.create(root, source_path, staging_path)
+        })
+      })
+    }
+    _, _ ->
+      Error("snapshot requires a local:// source and a new local directory")
+  }
 }
 
 fn with_archive(
   cfg: Config,
   location: String,
   create: Bool,
-  run: fn(Storage, Storage) -> Result(json.Json, String),
+  run: fn(Spec, Storage, Storage) -> Result(json.Json, String),
 ) -> Result(json.Json, String) {
   use source <- result.try(instance.parse(cfg.storage))
   use archive <- result.try(parse_location(location))
@@ -106,7 +148,7 @@ fn with_archive(
   })
   use archive <- result.try(open_archive(cfg, archive, create))
   use root <- result.try(app.open_storage(cfg))
-  run(root, archive)
+  run(source, root, archive)
 }
 
 fn parse_location(location: String) -> Result(Spec, String) {

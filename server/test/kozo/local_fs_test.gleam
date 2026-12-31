@@ -289,6 +289,116 @@ pub fn scoped_storage_test() {
 @external(erlang, "kozo_storage_test_ffi", "prepare")
 fn prepare_publication() -> Nil
 
+@external(erlang, "kozo_storage_test_ffi", "private_directory")
+fn private_directory(path: String) -> String
+
+@external(erlang, "kozo_storage_test_ffi", "permissions")
+fn permissions(path: String) -> Int
+
+@external(erlang, "kozo_storage_test_ffi", "same_inode")
+fn same_inode(left: String, right: String) -> Bool
+
+pub fn maintenance_locks_share_and_exclude_without_blocking_publication_test() {
+  prepare_publication()
+  let #(base, s) = fresh()
+  let root = base <> "/ws/w1"
+  let busy = Error("another Kozo maintenance command is running")
+  let run = fn() { Ok(Nil) }
+  let assert Ok(Nil) =
+    local_fs.with_maintenance(root, False, fn() {
+      let assert Ok(Nil) = local_fs.with_maintenance(root, False, run)
+      assert local_fs.with_maintenance(root, True, run) == busy
+      Ok(Nil)
+    })
+  let assert Ok(Nil) =
+    local_fs.with_maintenance(root, True, fn() {
+      assert local_fs.with_maintenance(root, False, run) == busy
+      assert local_fs.with_maintenance(root, True, run) == busy
+      assert s.list("") == Ok([])
+      let assert Ok(Nil) = s.publish("head", port.Absent, <<"published">>)
+      Ok(Nil)
+    })
+  let assert Ok(Nil) = local_fs.with_maintenance(root, False, run)
+  let assert Error(_) = local_fs.with_maintenance(base <> "/missing", True, run)
+  let assert Error(_) = simplifile.read_directory(base <> "/missing")
+}
+
+pub fn snapshot_staging_is_private_atomic_and_never_overwrites_test() {
+  prepare_publication()
+  let base = private_directory(support.tmp_dir())
+  let target = base <> "/archive"
+  let existing = base <> "/already-there"
+  let dangling = base <> "/dangling"
+  let assert Ok(Nil) = simplifile.create_directory(existing)
+  support.symlink("missing", dangling)
+  list.each([existing, dangling], fn(path) {
+    let assert Error(why) = local_fs.with_snapshot(path, fn(_) { Ok(Nil) })
+    assert string.contains(why, "eexist")
+  })
+
+  // Both builders can stage for the same name. The one that publishes
+  // first survives, and the other removes only its own staging directory.
+  let assert Error(conflict) =
+    local_fs.with_snapshot(target, fn(first) {
+      assert permissions(first) == 0o700
+      let assert Error(_) = simplifile.read_directory(target)
+      support.write_bytes(first <> "/backup.json", <<"first">>)
+      let assert Ok(Nil) =
+        local_fs.with_snapshot(target, fn(second) {
+          assert first != second
+          let assert Error(_) = simplifile.read_directory(target)
+          support.write_bytes(second <> "/backup.json", <<"second">>)
+          Ok(Nil)
+        })
+      Ok(Nil)
+    })
+  assert string.contains(conflict, "cannot publish snapshot")
+  assert permissions(target) == 0o700
+  assert support.read_bytes(target <> "/backup.json") == <<"second">>
+
+  let failure =
+    local_fs.with_snapshot(base <> "/failed", fn(staging) {
+      support.symlink("../archive", staging <> "/alias")
+      Error("validation failed")
+    })
+  assert failure == Error("validation failed")
+  let exception =
+    local_fs.with_snapshot(base <> "/exception", fn(_) {
+      panic as "private exception payload"
+    })
+  assert exception == Error("snapshot construction raised an exception")
+  assert support.read_bytes(target <> "/backup.json") == <<"second">>
+  let assert Ok(names) = simplifile.read_directory(base)
+  assert list.sort(names, string.compare)
+    == ["already-there", "archive", "dangling"]
+}
+
+pub fn snapshot_hard_links_share_only_verified_regular_inodes_test() {
+  let #(base, s) = fresh()
+  let source = base <> "/ws/w1"
+  let target = base <> "/archive-data"
+  let assert Ok(archive) = local_fs.open(target)
+  let assert Ok(Nil) = s.mkdir_p("objects")
+  let assert Ok(Nil) = archive.mkdir_p("objects")
+  let path = "objects/a"
+  let assert Ok(Nil) = s.write_atomic(path, <<"immutable">>)
+  let source_file = source <> "/" <> path
+  let target_file = target <> "/" <> path
+  let mode = permissions(source_file)
+  assert local_fs.link_immutable(source, target, path) == Ok(True)
+  assert same_inode(source_file, target_file)
+  assert permissions(source_file) == mode
+  let assert Error(_) = local_fs.link_immutable(source, target, path)
+  let assert Error(_) =
+    local_fs.link_immutable(source, target, "objects/missing")
+  let assert Error(_) = local_fs.link_immutable(source, target, "objects")
+  let assert Error(_) = local_fs.link_immutable(source, target, "../outside")
+  support.symlink("a", source <> "/objects/alias")
+  let assert Error(_) = local_fs.link_immutable(source, target, "objects/alias")
+  assert archive.stat("objects/alias") == Error(NotFound)
+  assert archive.read_all(path) == Ok(<<"immutable">>)
+}
+
 @external(erlang, "kozo_storage_test_ffi", "race")
 fn race(root: String) -> #(String, String)
 
