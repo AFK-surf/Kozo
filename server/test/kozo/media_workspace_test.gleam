@@ -104,6 +104,22 @@ pub fn attachment_and_body_appear_on_the_same_durable_head_test() {
       0,
       commands,
     )
+  // A failed read of the sealed original must leave this batch retryable.
+  let payload =
+    account.workspace_files(workspace_id)
+    <> "/"
+    <> stage.payload_path(hash, "png")
+  let unavailable =
+    port.Storage(..root, stat: fn(path) {
+      case path == payload {
+        True -> Error(port.IoError("temporary outage"))
+        False -> root.stat(path)
+      }
+    })
+  assert engine.push(unavailable, workspace_id, actor, batch)
+    == Error(problem.Unavailable("temporary outage"))
+  let query = model.Query(batch.key, batch.digest, batch.base, batch.consumed)
+  assert engine.status(root, workspace_id, actor, query) == Ok(model.Unknown)
   let assert Ok(model.Receipt(decision: model.Accepted(_), ..) as receipt) =
     engine.push(root, workspace_id, actor, batch)
   let assert Ok(reopened) = local_fs.open(directory)
