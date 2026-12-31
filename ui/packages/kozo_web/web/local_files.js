@@ -400,30 +400,41 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     return row;
   });
 
-  const openBlob = (c, row, signal, lastBlock) => {
+  const readBlocks = (c, signal) => {
+    let last;
+    const load = async (blob, index) => {
+      await verify(c);
+      signal.throwIfAborted();
+      const block = await D.block(blob, index);
+      signal.throwIfAborted();
+      if (block.size > blockSize) throw fail('length_mismatch');
+      return new Uint8Array(await block.arrayBuffer());
+    };
+    return async (blob, at, end) => {
+      signal.throwIfAborted();
+      const index = Math.floor(at / blockSize);
+      if (!last || last.blob !== blob || last.index !== index) {
+        last = { blob, index, bytes: load(blob, index) };
+      }
+      const block = await last.bytes;
+      signal.throwIfAborted();
+      const within = at % blockSize;
+      const count = Math.min(end - at, block.length - within);
+      if (count <= 0) throw fail('missing_chunk');
+      return block.subarray(within, within + count);
+    };
+  };
+  const openBlob = (c, row, signal, read = readBlocks(c, signal)) => {
     let at = row.offset || 0;
     const end = at + row.size;
     return new ReadableStream({
       async pull(controller) {
         signal.throwIfAborted();
         if (at === end) { controller.close(); return; }
-        const index = Math.floor(at / blockSize);
-        let block;
-        if (lastBlock && lastBlock.blob === row.blob && lastBlock.index === index) {
-          block = lastBlock.bytes;
-        } else {
-          await verify(c);
-          signal.throwIfAborted();
-          block = await D.block(row.blob, index);
-          if (lastBlock) Object.assign(lastBlock, { blob: row.blob, index, bytes: block });
-        }
-        const within = at % blockSize;
-        const count = Math.min(end - at, block.size - within);
-        if (count <= 0) throw fail('missing_chunk');
-        const bytes = await block.slice(within, within + count).arrayBuffer();
+        const bytes = await read(row.blob, at, end);
         signal.throwIfAborted();
-        controller.enqueue(new Uint8Array(bytes));
-        at += count;
+        controller.enqueue(bytes.slice());
+        at += bytes.length;
         if (at === end) controller.close();
       },
     });
@@ -451,7 +462,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       if (directory) folders.set(key, path);
     };
   };
-  const readArchive = (original, signal) => new class extends zip.Reader {
+  const readArchive = (original, read) => new class extends zip.Reader {
     constructor() {
       super();
       this.size = original.size;
@@ -460,18 +471,9 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       const end = Math.min(offset + length, original.size);
       const output = new Uint8Array(Math.max(0, end - offset));
       for (let at = offset; at < end;) {
-        signal.throwIfAborted();
-        const index = Math.floor(at / blockSize);
-        if (this.index !== index) {
-          this.block = await D.block(original.blob, index);
-          this.index = index;
-        }
-        const block = this.block;
-        const within = at % blockSize;
-        const count = Math.min(block.size - within, end - at);
-        if (count <= 0) throw fail('missing_chunk');
-        output.set(new Uint8Array(await block.slice(within, within + count).arrayBuffer()), at - offset);
-        at += count;
+        const bytes = await read(original.blob, at, end);
+        output.set(bytes, at - offset);
+        at += bytes.length;
       }
       return output;
     }
@@ -499,7 +501,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     try {
       const original = { ...await stageStream(c, signal, file.stream(), file.size), ext: 'zip', mime: 'application/zip' };
       staged.push(original);
-      reader = new zip.ZipReader(readArchive(original, signal), options);
+      reader = new zip.ZipReader(readArchive(original, readBlocks(c, signal)), options);
       // Freeze the central directory before streaming any entry bodies.
       const entries = await reader.getEntries();
       const backup = entries.some((entry) => entry.filename === backupManifest && !entry.directory);
@@ -638,8 +640,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       return Promise.all(Array.from({ length: count }, (_, offset) => asked(archives.get(key + ':' + (index + offset)))));
     });
     const items = [];
-    // Adjacent staged texts share blocks. Keep just the most recent one for this page.
-    const lastBlock = {};
+    const read = readBlocks(c, signal);
     let bytes = 0;
     for (const row of rows) {
       if (!row) throw fail('missing_archive');
@@ -648,7 +649,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       const size = carry ? raw.size : 0;
       if (items.length && bytes + size > budget) break;
       signal.throwIfAborted();
-      const content = carry ? await readBody(c, signal, openBlob(c, raw, signal, lastBlock), size, raw.hash) : undefined;
+      const content = carry ? await readBody(c, signal, openBlob(c, raw, signal, read), size, raw.hash) : undefined;
       const item = { path, kind, content, asset, ...(kind === 'doc' ? { target_path: target } : {}) };
       if (c.op_id && (kind === 'doc' || kind === 'folder')) {
         item.object_id = objectId(c.op_id, kind === 'doc' ? 'document' : 'folder', target);

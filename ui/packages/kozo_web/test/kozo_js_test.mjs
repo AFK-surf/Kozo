@@ -73,8 +73,8 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
   if (onBlock) {
     const { block } = ctx.KozoDisk;
     ctx.KozoDisk.block = (blob, index) => {
-      onBlock(blob, index);
-      return block(blob, index);
+      const inspect = onBlock(blob, index);
+      return block(blob, index).then(inspect);
     };
   }
   const heard = [];
@@ -418,10 +418,22 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
 {
   const idb = new FakeIndexedDB();
   const reads = [];
+  const materialized = [];
   let onRead;
+  let trackBytes = false;
   const page = pageOf({ idb, onBlock(blob, index) {
     reads.push([blob, index]);
     onRead?.();
+    if (!trackBytes) return;
+    const track = (bytes) => ({
+      size: bytes.size,
+      slice: (...args) => track(bytes.slice(...args)),
+      arrayBuffer() {
+        materialized.push(bytes.size);
+        return bytes.arrayBuffer();
+      },
+    });
+    return track;
   } });
   const owner = 'https%3A%2F%2Fkozo.example/local';
   const { generation } = await page.ask('unlock', { owner });
@@ -468,9 +480,14 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
 
   const restore = { ...scope, ws: 'local_restored', restore: true };
   const source = await pickOne('kozo.pick_import', restore, page.downloads[0]);
+  trackBytes = true;
+  reads.length = materialized.length = 0;
   const staged = await page.ask('zip_stage', { ...restore, source });
   assert.equal(staged.ok, true, staged.error);
   assert.deepEqual([staged.restore, staged.workspace_version, staged.remaining], [true, 0, entries.length]);
+  console.log(`ZIP stage Blob reads: ${materialized.length} for ${reads.length} block lookups`);
+  const stageReads = [...materialized];
+  const stageBlocks = reads.map(([, index]) => Math.min(blockSize, page.downloads[0].size - index * blockSize));
   const request = { ...restore, manifest: staged.manifest, limit: 64, max_bytes: blockSize };
   const first = await page.ask('zip_page', request);
   assert.equal(first.ok, true, first.error);
@@ -480,7 +497,7 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
     { path: assetPath, kind: 'asset', asset: media.asset },
     { path: padding.path, target_path: padding.path, kind: 'doc', content: padding.text },
   ]);
-  reads.length = 0;
+  reads.length = materialized.length = 0;
   const read = await page.ask('zip_page', { ...request, after: first.next });
   assert.equal(read.ok, true, read.error);
   assert.equal(read.next, '');
@@ -491,7 +508,10 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   const readIndexes = () => reads.map(([, index]) => index);
   assert.deepEqual(readIndexes(), [0, 1], 'one read per block, including a UTF-8 character split across blocks');
   assert.equal(reads[0][0], reads[1][0], 'all rows on the page were read from the staged text blob');
-  console.log('ok   ZIP Restore body page reads blocks [0, 1] exactly once');
+  console.log(`ZIP body page Blob reads: ${materialized.length} for ${reads.length} block lookups`);
+  assert.deepEqual(stageReads, stageBlocks, 'materialize each ZIP block lookup once');
+  assert.deepEqual(materialized, [blockSize, Buffer.byteLength(split.text + drafts.map(({ text }) => text).join('')) - 1],
+    'materialize each text block once');
   check(`private ZIP Restore reads ${versions.length} numbered records and preserves the original Markdown bytes`,
     read.items.slice(1).map(({ content }) => {
       const { path, local_body } = JSON.parse(content);
