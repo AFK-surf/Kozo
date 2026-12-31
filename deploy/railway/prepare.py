@@ -13,6 +13,11 @@ from urllib.request import Request, urlopen
 # https://github.com/AFK-surf/Kozo/actions/runs/52822301285/job/163510837380
 LEGACY_ID_SHA256 = "baaf78f3cb332000f3740c1c11a63a7ade1de5c879ed3ad0e3e4512a8a76667a"
 STOPPED = {"REMOVED", "STOPPED"}
+STOPPING = {"SUCCESS", "REMOVING", *STOPPED}
+DEPLOYMENT_STATUSES = {
+    "BUILDING", "CRASHED", "DEPLOYING", "FAILED", "INITIALIZING",
+    "NEEDS_APPROVAL", "QUEUED", "SKIPPED", "SLEEPING", "WAITING", *STOPPING,
+}
 DEPLOYMENT_FIELDS = "id projectId environmentId serviceId status deploymentStopped"
 
 TARGET = """
@@ -113,16 +118,20 @@ def state(scope):
             "Multiple Railway deployments are active or pending")
     active = [item["id"] for item in result["serviceInstance"]["activeDeployments"]]
     if not live["edges"]:
-        require(not active, "Railway reports an additional running deployment")
+        # A stale reference to the old deployment still needs a point read.
+        require(not active or (len(active) == 1 and legacy_id(active[0])),
+                "Railway reports an additional running deployment")
         return None
     current = live["edges"][0]["node"]
     check_scope(current, scope)
     require(not active or active == [current["id"]],
             "Railway reports an additional running deployment")
+    if stopped_legacy(current):
+        return current
     if current["status"] == "SUCCESS":
         require(active == [current["id"]] and current["deploymentStopped"] is False,
                 "Railway reports inconsistent state for the running deployment")
-    if stopped(current):
+    if current["status"] in STOPPED and current["deploymentStopped"] is True:
         require(not active, "Railway still reports the stopped deployment as active")
     return current
 
@@ -178,24 +187,35 @@ def verify_legacy_storage(deployment_id):
     require(schemes in ({"local"}, {"s3"}), "Legacy Kozo storage is unsupported or ambiguous")
 
 
-def stopped(deployment):
-    return deployment["status"] in STOPPED and deployment["deploymentStopped"] is True
+def stopped_legacy(deployment):
+    return (
+        deployment["status"] in STOPPING
+        and deployment["deploymentStopped"] is True
+        and legacy_id(deployment["id"])
+    )
 
 
 def wait_for_stop(scope, deployment_id):
-    # The mutation can succeed before the last replica exits. Wait on the
-    # selected deployment's status and Railway's all-instances-stopped signal.
+    # Railway's all-instances-stopped flag can become true while status is SUCCESS.
     deadline = time.monotonic() + 60
+    previous = None
     while True:
         deployment = graphql(DEPLOYMENT, id=deployment_id)["deployment"]
         check_scope(deployment, scope)
         require(deployment["id"] == deployment_id, "Railway returned a different deployment")
-        if stopped(deployment):
+        status, stopped = deployment["status"], deployment["deploymentStopped"]
+        require(type(stopped) is bool, "Railway returned an invalid deploymentStopped flag")
+        observation = (status if status in DEPLOYMENT_STATUSES else "UNKNOWN", stopped)
+        if observation != previous:
+            print(f"Legacy deployment status={observation[0]} deploymentStopped={str(stopped).lower()}",
+                  file=sys.stderr)
+            previous = observation
+        if stopped_legacy(deployment):
             current = state(scope)
-            require(current is None or (current["id"] == deployment_id and stopped(current)),
+            require(current is None or (current["id"] == deployment_id and stopped_legacy(current)),
                     "A Railway deployment is active or pending after stopping legacy Kozo")
             return
-        require(deployment["status"] in {"SUCCESS", "REMOVING", *STOPPED},
+        require(status in STOPPING,
                 "Unexpected Railway status while checking the legacy deployment stop")
         require(time.monotonic() < deadline, "Railway did not confirm all legacy instances stopped")
         time.sleep(2)
@@ -214,14 +234,15 @@ def prepare():
             require(state(scope) == current, "The running Kozo deployment changed during verification")
             print("Kozo already runs the single engine", file=sys.stderr)
             return scope["serviceId"]
-        require(current["status"] in {"SUCCESS", "REMOVING", *STOPPED},
-                "The legacy Kozo deployment is not in a stoppable or stopping state")
-        if current["status"] == "SUCCESS":
-            verify_legacy_storage(deployment_id)
-            require(state(scope) == current, "Legacy Kozo deployment changed during storage verification")
-            print("Stopping the verified legacy Kozo deployment", file=sys.stderr)
-            require(graphql(STOP, id=deployment_id)["deploymentStop"] is True,
-                    "Railway did not accept the legacy deployment stop")
+        if not stopped_legacy(current):
+            require(current["status"] in STOPPING,
+                    "The legacy Kozo deployment is not in a stoppable or stopping state")
+            if current["status"] == "SUCCESS":
+                verify_legacy_storage(deployment_id)
+                require(state(scope) == current, "Legacy Kozo deployment changed during storage verification")
+                print("Stopping the verified legacy Kozo deployment", file=sys.stderr)
+                require(graphql(STOP, id=deployment_id)["deploymentStop"] is True,
+                        "Railway did not accept the legacy deployment stop")
 
     wait_for_stop(scope, deployment_id)
     print("Railway confirmed the legacy deployment is stopped", file=sys.stderr)

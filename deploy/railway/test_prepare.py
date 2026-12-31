@@ -69,7 +69,7 @@ class CutoverTest(unittest.TestCase):
         patches.enter_context(patch.object(prepare, "LEGACY_ID_SHA256", hashlib.sha256(OLD.encode()).hexdigest()))
         patches.enter_context(patch.dict(prepare.os.environ, {"KOZO_URL": "https://kozo.example.com"}, clear=True))
         self.http = patches.enter_context(patch.object(prepare, "urlopen"))
-        patches.enter_context(patch("sys.stderr", new_callable=io.StringIO))
+        self.stderr = patches.enter_context(patch("sys.stderr", new_callable=io.StringIO))
         self.sleep = patches.enter_context(patch.object(prepare.time, "sleep"))
         self.clock = patches.enter_context(patch.object(prepare.time, "monotonic", return_value=0))
         patches.enter_context(patch.object(prepare.subprocess, "run", side_effect=self.request))
@@ -113,15 +113,21 @@ class CutoverTest(unittest.TestCase):
         self.responses.extend([
             *verified_legacy_storage(),
             ("Stop", {"deploymentStop": True}),
-            ("ById", {"deployment": deployment(status="REMOVING")}),
-            ("ById", {"deployment": deployment(status="REMOVED")}),
-            ("ById", {"deployment": deployment(status="REMOVED", stopped=True)}),
-            ("State", state()),
+            ("ById", {"deployment": deployment()}),
+            ("ById", {"deployment": deployment()}),
+            ("ById", {"deployment": deployment(stopped=True)}),
+            ("State", state(deployment(stopped=True), active=[OLD])),
         ])
         self.assert_prepared()
         self.assertEqual(self.mutations, [OLD])
         self.assertEqual(self.sleep.call_count, 2)
         self.http.assert_not_called()
+        self.assertEqual(
+            [line for line in self.stderr.getvalue().splitlines()
+             if line.startswith("Legacy deployment status=")],
+            ["Legacy deployment status=SUCCESS deploymentStopped=false",
+             "Legacy deployment status=SUCCESS deploymentStopped=true"],
+        )
 
     def test_local_storage_from_colored_startup_can_cut_over(self):
         self.responses.extend([
@@ -208,13 +214,56 @@ class CutoverTest(unittest.TestCase):
         self.assert_prepared()
         self.assertEqual(self.mutations, [OLD])
 
+    def test_retry_with_stopped_success_never_stops_again(self):
+        stopped = deployment(stopped=True)
+        for active in ([], [OLD]):
+            with self.subTest(active=active):
+                snapshot = state(stopped, active=active)
+                self.responses = [
+                    ("Target", token("kozo")),
+                    ("State", snapshot),
+                    ("ById", {"deployment": stopped}),
+                    ("State", snapshot),
+                ]
+                self.assert_prepared()
+                self.assertEqual(self.mutations, [])
+                self.sleep.assert_not_called()
+
+    def test_stopped_success_with_another_active_or_pending_deployment_blocks_upload(self):
+        stopped = deployment(stopped=True)
+        conflicts = [
+            state(stopped, active=[OLD, NEW]),
+            state(stopped, deployment(NEW, "QUEUED"), active=[OLD]),
+            state(active=[OLD, NEW]),
+            state(deployment(NEW, "DEPLOYING")),
+            state(deployment(), active=[OLD]),
+        ]
+        for snapshot in conflicts:
+            with self.subTest(snapshot=snapshot):
+                self.responses = [
+                    ("Target", token("kozo")),
+                    ("State", state(stopped, active=[OLD])),
+                    ("ById", {"deployment": stopped}),
+                    ("State", snapshot),
+                ]
+                self.assert_blocked("Multiple|additional|active or pending after")
+
+    def test_stopped_flag_cannot_authorize_a_pending_legacy_or_nonlegacy_deployment(self):
+        for current, active, error in [
+            (deployment(status="QUEUED", stopped=True), [], "not in a stoppable or stopping state"),
+            (deployment(NEW, stopped=True), [NEW], "inconsistent state"),
+        ]:
+            with self.subTest(current=current):
+                self.responses = [("Target", token("kozo")), ("State", state(current, active=active))]
+                self.assert_blocked(error)
+
     def test_retry_after_a_failed_upload_can_find_the_stopped_legacy_id(self):
         self.responses.extend([
             ("State", state()),
             ("History", {"deployments": connection({"id": NEW}, more=True, cursor="next")}),
             ("History", {"deployments": connection({"id": OLD})}),
-            ("ById", {"deployment": deployment(status="STOPPED", stopped=True)}),
-            ("State", state()),
+            ("ById", {"deployment": deployment(status="REMOVED", stopped=True)}),
+            ("State", state(active=[OLD])),
         ])
         self.assert_prepared()
         self.assertEqual(self.mutations, [])
@@ -264,11 +313,15 @@ class CutoverTest(unittest.TestCase):
         ])
         self.assert_blocked("outside the selected service")
 
-    def test_removed_status_without_instance_confirmation_blocks_upload(self):
-        self.clock.side_effect = [0, 61]
-        self.responses.extend([
-            *verified_legacy_storage(),
-            ("Stop", {"deploymentStop": True}),
-            ("ById", {"deployment": deployment(status="REMOVED")}),
-        ])
-        self.assert_blocked("did not confirm all legacy instances stopped", mutations=[OLD])
+    def test_absent_instance_confirmation_blocks_upload(self):
+        for status in ("SUCCESS", "REMOVED"):
+            with self.subTest(status=status):
+                self.clock.side_effect = [0, 61]
+                self.mutations = []
+                self.responses = [
+                    ("Target", token("kozo")),
+                    *verified_legacy_storage(),
+                    ("Stop", {"deploymentStop": True}),
+                    ("ById", {"deployment": deployment(status=status)}),
+                ]
+                self.assert_blocked("did not confirm all legacy instances stopped", mutations=[OLD])
