@@ -6,7 +6,7 @@ delays, the random bytes and the faults. The same seed and the same module repea
 `.github/workflows/simulation.yml` runs new seeds against `main` every night.
 
 ```sh
-export BEAMC_CACHE_DIR=$HOME/.cache/kozo/beamc-simulation; scripts/fetch-beamc.sh --simulation
+export BEAMC_CACHE_DIR=$HOME/.cache/kozo/beamc-simulation; scripts/fetch-beamc.sh
 export BEAMC=$BEAMC_CACHE_DIR/bin/beamc
 cd server
 gleam export erlang-shipment

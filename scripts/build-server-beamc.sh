@@ -22,7 +22,7 @@ set -euo pipefail
 # Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.25}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.26}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 # Keep absolute source paths out of the BEAM files passed to beamc.
 export ERL_COMPILER_OPTIONS='[deterministic]'

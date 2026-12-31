@@ -64,7 +64,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends lld libsctp1
           export BEAMC_CACHE_DIR="$RUNNER_TEMP/beamc"
-          ../scripts/fetch-beamc.sh --simulation
+          ../scripts/fetch-beamc.sh
           gleam export erlang-shipment < /dev/null
           BEAMC="$BEAMC_CACHE_DIR/bin/beamc" sim/link.sh build/sim/kozo.wasm
 

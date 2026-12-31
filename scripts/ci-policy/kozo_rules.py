@@ -14,6 +14,7 @@ LANES = "scripts/ci-lanes.sh"
 LINTER = "scripts/ci-policy/pion-check-ci-policy.sh"
 BEAMC = "scripts/fetch-beamc.sh"
 BUILD = "scripts/build-server-beamc.sh"
+WORKERS_BUILD = "scripts/build-workers.sh"
 PION = "scripts/pion-env.sh"
 UI = "ui/pion.toml"
 WEB = "ui/packages/kozo_web/pion.toml"
@@ -24,7 +25,7 @@ OPS = "server/src/kozo/ops.gleam"
 SERVICE = "server/src/kozo/doc/service.gleam"
 PUBLISHED = "server/src/kozo/doc/published.gleam"
 LEGACY = "server/src/kozo/maintenance/legacy.gleam"
-FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, SIMULATION, LANES, LINTER, BEAMC, BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE, PUBLISHED]
+FILES = [CI, RELEASE, DEPLOY, TESTFLIGHT, ANDROID_CACHES, SIMULATION, LANES, LINTER, BEAMC, BUILD, WORKERS_BUILD, PION, UI, WEB, ANDROID, IOS, AGENTS, OPS, SERVICE, PUBLISHED]
 STORAGE_SCANS = ("scan_all(", "service.list_page(", ".list(", "read_all(",
                  "service.get(", "list_directory(", "collect_children(")
 STORAGE_WRITES = (".write_atomic(", ".open_temp_write(", ".publish(", ".delete(", ".mkdir_p(")
@@ -107,7 +108,7 @@ def check(files):
     need(re.findall(r"timeout-minutes: *(\S+)", deploy) == ["10"], f"{DEPLOY}: timeout-minutes must be 10")
     need("cargo" not in deploy, f"{DEPLOY}: beamc is never built from source")
     # The nightly simulation (server/sim) is no CI either: by schedule and by hand alone, one job on one runner within an
-    # hour, and a report of its failure on main. What it needs of beamc is a release of its own, used for nothing else.
+    # hour, and a report of its failure on main.
     sim = files[SIMULATION]
     sim_on = sim.split("\non:\n", 1)[-1].split("\n\n", 1)[0]
     need(re.findall(r"^  ([\w-]+):", sim_on, re.M) == ["workflow_dispatch", "schedule"],
@@ -121,9 +122,12 @@ def check(files):
          and sim.count(": write") == 1 and "      issues: write\n" in sim,
          f"{SIMULATION}: no secrets, and `issues: write` on the report alone")
     need("cargo" not in sim, f"{SIMULATION}: beamc is never built from source")
+    need("          ../scripts/fetch-beamc.sh\n" in sim,
+         f"{SIMULATION}: fetch the shared pinned beamc release")
+    need("--simulation" not in files[BEAMC], f"{BEAMC}: install only the shared pinned beamc release")
     for name, text in files.items():
-        need(name in (SIMULATION, BEAMC, AGENTS) or "fetch-beamc.sh --simulation" not in text,
-             f"{name}: the simulation's beamc is {SIMULATION}'s alone")
+        need(not re.search(r"fetch-beamc\.sh[ \t]+--simulation\b", text),
+             f"{name}: use the shared pinned beamc release")
     # TestFlight uploads run by hand alone (never a pull request or a branch push), from AFK-surf/Kozo alone, in its
     # `ios-testflight` environment (the signing secrets'), one at a time and never cancelled midway.
     # release.yml android's caches (Gradle, the pinned NDK): a tag saves nothing another tag reads and an unread cache
@@ -295,7 +299,8 @@ def check(files):
         pinned(name, r'OTP_VERSION: "([^"]+)"', "otp")
         pinned(name, r'GLEAM_VERSION: "([^"]+)"', "gleam")
     pinned(BEAMC, r"^VERSION=(\S+)".replace("^", "(?m)^"), "beamc")
-    pinned(BUILD, r"/beamc-(v[\d.]+\d)", "beamc")
+    for name in (BUILD, WORKERS_BUILD):
+        pinned(name, r"/beamc-(v[\d.]+\d)", "beamc")
     pinned(PION, r"PION_REV=(\w+)", "pion")
     pinned(PION, r"INVAR_REV=(\w+)", "invar")
     for manifest in (UI, WEB, ANDROID, IOS):
@@ -461,6 +466,7 @@ def self_test(files):
         ("gleam drift", CI, 'GLEAM_VERSION: "', 'GLEAM_VERSION: "9'),
         ("otp drift", CI, 'OTP_VERSION: "', 'OTP_VERSION: "9'),
         ("beamc drift", BEAMC, "\nVERSION=v", "\nVERSION=v9"),
+        ("Workers beamc drift", WORKERS_BUILD, "/beamc-v", "/beamc-v9"),
         ("pion drift", PION, "PION_REV=", "PION_REV=0"),
         ("invar drift", WEB, 'rev = "', 'rev = "0'),
         ("invar drift on iOS", IOS, 'rev = "', 'rev = "0'),
@@ -479,7 +485,9 @@ def self_test(files):
         ("second simulation job", SIMULATION, None, "\n  extra:\n    runs-on: ubuntu-latest\n"),
         ("simulation may write contents", SIMULATION, "      actions: read\n", "      contents: write\n"),
         ("simulation's OTP drifts", SIMULATION, 'OTP_VERSION: "', 'OTP_VERSION: "9'),
-        ("a release with the simulation's beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          scripts/fetch-beamc.sh --simulation\n"),
+        ("release asks for a separate beamc", RELEASE, "          scripts/fetch-beamc.sh\n", "          scripts/fetch-beamc.sh --simulation\n"),
+        ("simulation asks for a separate beamc", SIMULATION,
+         "          ../scripts/fetch-beamc.sh\n", "          ../scripts/fetch-beamc.sh --simulation\n"),
         ("a workflow beside them", TESTFLIGHT, None, None),
         ("search scans the storage", OPS, search,
          search.replace(search_binding, workspace + "let _ = service.scan_all(ws)\n        " + search_binding, 1)),
