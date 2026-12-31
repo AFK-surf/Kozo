@@ -299,7 +299,7 @@ class Users {
   line() { return `line ${this.next++}`; }
 
   /** An accepted edit must actually publish the exact bytes. */
-  wrote(ws, r, line, path, text, body = text) {
+  wrote(ws, r, line, path, text, body) {
     if (r.outcome === false) this.refused.push({ line, what: `${r.op.what}, ${r.status}` });
     if (!r.outcome) return;
     this.added.push({ line, ws, what: r.op.what });
@@ -307,6 +307,24 @@ class Users {
       `${r.op.what} returned the wrong body`);
     this.problemIf(!path || !this.truth.versions(ws.id, path, r.from, r.to).includes(body),
       `${r.op.what} was confirmed but did not publish the returned bytes at ${path}`);
+  }
+
+  /**
+   * What is new gets the name that was asked for, with a number if something had it meanwhile, in the folder that was
+   * asked for, wherever that was moved meanwhile.
+   */
+  named(ws, r, path, got) {
+    if (!r.outcome || got === path) return;
+    const wrong = `${r.op.what} was put at ${got}, but`;
+    if (!got) return this.problem(`${wrong} it says nowhere`);
+    const dir = parentPath(got), name = path.slice(path.lastIndexOf('/') + 1), end = name.endsWith('.md') ? '.md' : '';
+    this.problemIf(dir !== parentPath(path) && !this.truth.folders(ws.id, parentPath(path), r.from, r.to).includes(null),
+      `${wrong} ${parentPath(path)} was never moved`);
+    const other = got.slice(dir && dir.length + 1);
+    if (other === name) return;
+    const stem = `${name.slice(0, name.length - end.length)}-`, wanted = dir ? `${dir}/${name}` : name;
+    this.problemIf(!other.startsWith(stem) || !/^([2-9]|[1-9]\d+)$/.test(other.slice(stem.length, other.length - end.length)) || !other.endsWith(end)
+      || this.truth[end ? 'versions' : 'folders'](ws.id, wanted, r.from, r.to).every((had) => had === null), `${wrong} ${wanted} was free`);
   }
 
   async read(ws, account, path, options) {
@@ -381,11 +399,12 @@ end
     }
     if (kind < 5) {
       const r = await this.change(ws, account, 'POST', '/import/markdown', { folder: dir, name: `${title}.md`, content: text }, base, guard, options);
-      return this.wrote(ws, r, line, r.json?.docs?.[0], text);
+      return this.wrote(ws, r, line, r.json?.docs?.[0], text, text); // the answer has no text
     }
     const path = `${dir ? `${dir}/` : ''}exact-${this.below(4)}.md`;
     const r = await this.change(ws, account, 'PUT', '/doc', { path, content: text }, base, guard, options);
-    this.wrote(ws, r, line, path, text, r.json?.doc?.content);
+    this.wrote(ws, r, line, r.json?.doc?.path, text, r.json?.doc?.content);
+    this.named(ws, r, path, r.json?.doc?.path);
   }
 
   async write(ws, account, base, doc) {
@@ -473,7 +492,9 @@ end
       if (parent_id === undefined) return;
       const r = await this.change(ws, account, 'POST', '/folders', { path }, base,
         { object_id: this.id('folder'), parent_id }, { expect: [200, 404, 409] });
-      if (r.outcome) this.problemIf(r.json.folder.path !== path, `${r.op.what} created the wrong folder`);
+      const got = r.json?.folder?.path;
+      this.named(ws, r, path, got);
+      if (r.outcome) this.problemIf(!this.truth.folders(ws.id, got, r.from, r.to).includes(true), `${r.op.what} was confirmed but did not publish ${got}`);
     } else if (n < 3) {
       const to = `moved-${this.next++}`;
       const r = await this.change(ws, account, 'POST', '/folders/move', { from: folder.path, to }, base,

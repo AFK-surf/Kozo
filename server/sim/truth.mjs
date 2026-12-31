@@ -84,7 +84,7 @@ export class Truth {
   of(id) {
     if (!this.workspaces.has(id)) this.workspaces.set(id, {
       id, current: new Map(), paths: new Map(), shares: new Map(), liveShares: new Map(), folders: new Set(),
-      assets: new Map(), trash: new Map(), trashHistory: new Map(), published: new Map(), receipts: new Map(), ops: [], places: new Set(),
+      assets: new Map(), trash: new Map(), trashHistory: new Map(), folderHistory: new Map(), published: new Map(), receipts: new Map(), ops: [], places: new Set(),
     });
     return this.workspaces.get(id);
   }
@@ -206,6 +206,9 @@ export class Truth {
       const live = doc && doc.path !== null && doc.generation === share.target.generation;
       return [share.token, { id: share.target.id, path: live ? doc.path : null, text: live ? doc.text : null }];
     }));
+    for (const path of new Set([...ws.folders, ...folders])) {
+      remember(ws.folderHistory, path, folders.has(path) || null, now);
+    }
     for (const token of new Set([...ws.liveShares.keys(), ...shares.keys()])) {
       remember(ws.shares, token, shares.get(token) ?? null, now);
     }
@@ -214,6 +217,7 @@ export class Truth {
   }
 
   versions(id, path, from, to) { return valueAt(this.of(id).paths.get(path), from, to); }
+  folders(id, path, from, to) { return valueAt(this.of(id).folderHistory.get(path), from, to); }
   shared(id, token, from, to) { return valueAt(this.of(id).shares.get(token), from, to); }
 
   trashed(id, objectId, from, to) { return valueAt(this.of(id).trashHistory.get(objectId), from, to); }
