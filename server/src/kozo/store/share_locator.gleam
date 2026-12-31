@@ -1,5 +1,5 @@
-//// Discovery records reserve a token permanently. An ordinary share can
-//// retire its reservation, and a workspace determines the active target.
+//// Discovery records reserve a token permanently. The published workspace
+//// determines the active target. Legacy revocations remain readable.
 
 import gleam/bit_array
 import gleam/crypto
@@ -44,44 +44,34 @@ pub fn read(c: Control, token: String) -> Result(Share, Problem) {
   }
 }
 
-pub fn reserve_ordinary(c: Control, record: Share) -> Result(Nil, Problem) {
-  reserve(c, Locator(record, None, False))
-}
-
-/// Retire the link before removing it from the workspace list. A stale
-/// list from an ordinary backend can no longer make the token work again.
-pub fn retire_ordinary(
+/// The legacy move-aware index, used for authorized upgrade only. Locators
+/// in this index must still be checked for permanent revocation.
+pub fn legacy_list(
   c: Control,
   workspace_id: String,
-  token: String,
-) -> Result(Nil, Problem) {
-  let gone = Missing("no such share")
-  use _ <- result.try(case valid(token) {
+) -> Result(List(Share), Problem) {
+  use _ <- result.try(case model.valid_workspace_id(workspace_id) {
     True -> Ok(Nil)
-    False -> Error(gone)
+    False -> Error(Missing("no such workspace"))
   })
-  control.update(
-    c,
-    model.share_path(token),
-    decoder(),
-    encode,
-    problem.storage_problem,
-    fn(found) {
-      case found {
-        None -> Ok(#(control.Keep, Nil))
-        Some(current)
-          if current.record.token == token
-          && current.record.workspace_id == workspace_id
-          && current.claim == None
-        ->
-          case current.retired {
-            True -> Ok(#(control.Keep, Nil))
-            False -> Ok(#(control.Put(Locator(..current, retired: True)), Nil))
-          }
-        _ -> Error(gone)
-      }
-    },
+  use found <- result.map(
+    control.read(
+      c,
+      model.workspace_shares_path(workspace_id),
+      model.shares_decoder(),
+    )
+    |> result.map_error(problem.storage_problem),
   )
+  option.unwrap(found, [])
+}
+
+/// The legacy index followed moves while the discovery record kept its
+/// original path. Both records must still identify the same issuance.
+pub fn matches_legacy(locator: Share, active: Share) -> Bool {
+  locator.token == active.token
+  && locator.workspace_id == active.workspace_id
+  && locator.created_by == active.created_by
+  && locator.created_at == active.created_at
 }
 
 pub fn sync_token(

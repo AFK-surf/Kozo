@@ -8,7 +8,7 @@
 #
 # The reactor gets the Gleam business core (server/, through workers/'s Gleam package) and
 # only what the Workers host can run: no `kernel` at all, no mist/wisp/glisten/gramps/hpack,
-# ssl, ssh, inets, public_key, asn1 or crypto's .beam (the runtime has a crypto subset).
+# ssl, inets, public_key, asn1 or crypto's .beam (the runtime has a crypto subset).
 # Its inputs are those packages' modules, OTP's stdlib, erts' zlib.beam, beamc's own
 # beamc_wasm_* modules and Kozo's `logger` and `error_logger` (workers/erlang/), tree-shaken from
 # kozo_workers:main/0. Never builds beamc; needs gleam, OTP 29 and a `wasm-ld` (KOZO_WASM_LD, else
@@ -22,7 +22,7 @@
 #                          the Workers isolate's 128 MB with room for the JavaScript heap)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.25}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.26}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 # Keep absolute source paths out of the BEAM files passed to beamc.
 export ERL_COMPILER_OPTIONS='[deterministic]'

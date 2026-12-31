@@ -12,11 +12,14 @@
 //   --quick: about five minutes (the values in QUICK below).
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads';
 import { spawn, execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, cpus, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client, freePort, mp4, startWorker } from './harness.mjs';
+import {
+  Client, createWorkspace, freePort, mp4, newDocument, snapshot, startWorker, syncGuard, uploadAsset,
+} from './harness.mjs';
 
 const MiB = 1024 * 1024;
 
@@ -36,10 +39,21 @@ if (!isMainThread) {
     const t = performance.now();
     let code;
     try {
-      const r = write
-        ? await fetch(`${base}/api/v1/workspaces/${ws}/doc`, { method: 'PUT', headers,
-            body: JSON.stringify({ path: `w/${tag}-${i}-${Math.floor(j / 50)}/${j}.md`, content: `# Bench ${i} ${j}\n\nSome words to store.\n${filler}` }) })
-        : await fetch(`${base}/api/v1/workspaces/${ws}/doc?path=bench%2Fread.md`, { headers });
+      let r;
+      if (write) {
+        const current = await fetch(`${base}${ws}/sync/snapshot`, {
+          method: 'POST', headers, body: JSON.stringify({ limit: 1 }),
+        });
+        if (current.ok) {
+          const view = await current.json();
+          const body = newDocument(view, `${tag}-${i}-${j}.md`, `# Bench ${i} ${j}\n\nSome words to store.\n${filler}`);
+          r = await fetch(`${base}${ws}/doc`, { method: 'PUT', headers, body: JSON.stringify(body) });
+        } else {
+          r = current;
+        }
+      } else {
+        r = await fetch(`${base}${ws}/doc?path=bench%2Fread.md`, { headers });
+      }
       const body = await r.text();
       code = r.status;
       if (code >= 500 && !samples[code]) samples[code] = body.slice(0, 160);
@@ -125,11 +139,16 @@ function filler() {
 async function signIn(base) {
   const c = new Client(base);
   await c.json('POST', '/auth/password', { password: 'bench password' });
-  const ws = (await c.json('POST', '/api/v1/workspaces', { name: 'Bench' })).workspace.id;
-  await c.json('PUT', `/api/v1/workspaces/${ws}/doc`, { path: 'bench/read.md', content: '# Read me\n\n' + 'A paragraph of text. '.repeat(100) + '\n' + filler() });
+  const ws = await createWorkspace(c, 'Bench');
+  const folder = randomUUID();
+  await c.json('POST', `${ws}/folders`, {
+    path: 'bench', sync: syncGuard(await snapshot(c, ws), { object_id: folder, parent_id: null }),
+  });
+  await c.json('PUT', `${ws}/doc`, newDocument(await snapshot(c, ws), 'bench/read.md',
+    '# Read me\n\n' + 'A paragraph of text. '.repeat(100) + '\n' + filler(), folder));
   // A personal access token, not the web session: its access cookie lasts 15 minutes, the
   // benchmark longer. (`cookie` carries the Authorization header's value.)
-  const secret = (await c.json('POST', '/api/v1/tokens', { name: 'bench', scopes: ['read', 'write'] })).secret;
+  const secret = (await c.json('POST', '/api/v1/sync/tokens', { name: 'bench', scopes: ['read', 'write'], operation_id: randomUUID() })).secret;
   return { client: c, ws, cookie: `Bearer ${secret}` };
 }
 
@@ -143,7 +162,15 @@ async function startNative(kozo) {
     try { if ((await fetch(`${base}/healthz`)).ok) break; } catch {}
     await new Promise(r => setTimeout(r, 50));
   }
-  return { base, pids: () => [child.pid], stop: () => { try { process.kill(-child.pid, 'SIGTERM'); } catch {} rmSync(dir, { recursive: true, force: true }); } };
+  return {
+    base,
+    pids: () => [child.pid],
+    async stop() {
+      const closed = new Promise(resolve => child.once('close', resolve));
+      if (child.exitCode === null && child.signalCode === null && child.kill('SIGTERM')) await closed;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
 }
 
 /** Event streams held open while a mixed load writes: how many events reach them. */
@@ -154,7 +181,7 @@ async function sseUnderLoad(target, streams, ms) {
     const ac = new AbortController();
     controllers.push(ac);
     try {
-      const r = await fetch(`${target.base}/api/v1/workspaces/${target.ws}/events`, { headers: { authorization: target.cookie }, signal: ac.signal });
+      const r = await fetch(`${target.base}${target.ws}/events`, { headers: { authorization: target.cookie }, signal: ac.signal });
       if (r.status !== 200) { failed++; return; }
       opened++;
       (async () => {
@@ -261,13 +288,12 @@ async function main() {
       for (const size of arg('uploads').split(',').map(Number)) {
         const bytes = mp4(size * MiB, size);
         let started = performance.now();
-        const up = await fetch(`${t.base}/api/v1/workspaces/${t.ws}/assets`, { method: 'PUT', headers: { authorization: t.cookie, 'content-type': 'video/mp4' }, body: bytes });
-        const asset = await up.json().catch(() => ({}));
+        const asset = await uploadAsset(new Client(t.base), t.ws, bytes, { bearer: t.cookie.slice('Bearer '.length) });
         const upMs = Math.round(performance.now() - started);
         started = performance.now();
-        const r = await fetch(`${t.base}/api/v1/workspaces/${t.ws}/assets/${asset.hash}`, { headers: { authorization: t.cookie, range: `bytes=0-${8 * MiB - 1}` } });
+        const r = await fetch(`${t.base}${t.ws}/assets/${asset.hash}`, { headers: { authorization: t.cookie, range: `bytes=0-${8 * MiB - 1}` } });
         const got = (await r.arrayBuffer()).byteLength;
-        const row = { target: t.name, mib: size, status: up.status, up_ms: upMs, range_status: r.status, range_ms: Math.round(performance.now() - started),
+        const row = { target: t.name, mib: size, status: 'committed', up_ms: upMs, range_status: r.status, range_ms: Math.round(performance.now() - started),
           range_ok: got === 8 * MiB, memory_mib: +((await t.memory()) / MiB).toFixed(1) };
         report.uploads.push(row);
         console.log(JSON.stringify(row));

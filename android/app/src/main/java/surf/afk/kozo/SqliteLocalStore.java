@@ -132,10 +132,6 @@ final class SqliteLocalStore implements LocalStore, AutoCloseable {
             case "keep_session":
                 db.execSQL("INSERT OR REPLACE INTO sessions VALUES(?,?)", new Object[]{key, Json.str(c, "value")});
                 break;
-            case "keep_folder":
-                migrate(recordOwner(key));
-                putFolder(recordOwner(key), key, Json.str(c, "value"));
-                break;
             case "open":
                 migrate(owner);
                 Object omit = c instanceof Map ? ((Map<?, ?>) c).get("omit") : null;
@@ -166,22 +162,6 @@ final class SqliteLocalStore implements LocalStore, AutoCloseable {
                 List<?> puts = list(c, "put"), deletes = list(c, "del");
                 return archive == null ? commit(id, puts, deletes) : importArchive(id, owner, Json.str(c, "ws"), Json.str(c, "generation"), archive, puts, deletes);
             }
-            case "forget":
-                migrate(owner);
-                // The explicit legacy cache operation loses no synchronization records.
-                try (Cursor keys = db.rawQuery("SELECT key FROM docs WHERE owner=? AND dirty=0 AND deleted=0",
-                        new String[]{owner})) {
-                    List<String> forgotten = new ArrayList<>();
-                    while (keys.moveToNext()) {
-                        String forgottenKey = keys.getString(0);
-                        if (!syncKey(forgottenKey)) forgotten.add(forgottenKey);
-                    }
-                    for (String forgottenKey : forgotten) {
-                        put(owner, forgottenKey, new Row(next(owner), true, false, 0, "", ""));
-                    }
-                }
-                db.execSQL("DELETE FROM folders WHERE owner=?", new Object[]{owner});
-                break;
             default:
                 throw new IOException("unknown store operation");
         }

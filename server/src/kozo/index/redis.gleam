@@ -156,15 +156,6 @@ pub fn pipeline(
   commands: List(List(String)),
 ) -> Result(List(Reply), String)
 
-/// Send commands without waiting.  When they cannot be delivered, or one is
-/// refused, the index of `workspace` is rebuilt on its next use.
-@external(erlang, "kozo_redis_ffi", "send")
-pub fn send(
-  client: Client,
-  workspace: String,
-  commands: List(List(String)),
-) -> Nil
-
 /// Send commands without waiting, for something that may be lost (the
 /// relay of live events): nothing is marked or redone when they are.
 @external(erlang, "kozo_redis_ffi", "fire")

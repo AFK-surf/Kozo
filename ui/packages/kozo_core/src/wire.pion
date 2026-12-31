@@ -201,7 +201,6 @@ pub fn asset_of(v : json::Json) -> Asset {
 }
 
 ///| The sign-in a server without `auth.providers` offers.
-pub let github_only : Array[Provider] = [Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" }]
 
 fn with_obj(cmd : ApiCmd, v : json::Json, key : String, make : (json::Json) -> ApiEvent) -> Array[ApiEvent] {
   match obj(v, key) {
@@ -248,11 +247,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
   if cmd is ApiCmd::CreateSyncWorkspace(_, _) && (status < 200 || status >= 300) {
     return [ApiEvent::Offline(cmd)]
   }
-  // A server from before `auth.providers` signs in with GitHub only.
-  match cmd {
-    ApiCmd::Providers => if status == 404 { return [ApiEvent::Providers(github_only.copy())] }
-    _ => ()
-  }
   let v = match json::parse(body) {
     Ok(v) => v
     Err(_) => return if status >= 200 && status < 300 && body == "" && !carries_words(cmd) { decode_empty(cmd) } else { [ApiEvent::Offline(cmd)] }
@@ -268,21 +262,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     return [ApiEvent::Offline(cmd)]
   }
   if status < 200 || status >= 300 {
-    let details = match obj(v, "details") {
-      Some(d) => d
-      None => json::Json::Null
-    }
-    match cmd {
-      ApiCmd::WriteDoc(_, p, _, _, _, _) =>
-      if status == 409 && code == "conflict" {
-        // Only with the file itself: words missing from an answer are never taken for words deleted.
-        return match (details.get_str("current_rev"), details.get_str("current_content")) {
-          (Some(rev), Some(content)) => if rev != "" { [ApiEvent::DocConflict(p, rev, content, number_of(cmd))] } else { [ApiEvent::Offline(cmd)] }
-          _ => [ApiEvent::Offline(cmd)]
-        }
-      }
-      _ => ()
-    }
     match cmd {
       // Any other failure of `auth.me` is the server's, not the session's end.
       ApiCmd::Me => return [ApiEvent::Offline(cmd)]
@@ -291,12 +270,7 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
     let said = s(v, "message")
     let why = if said == "" { "HTTP \{status}" } else { said }
     return match cmd {
-      // A 404 that is not Kozo's own says nothing of the document.
-      ApiCmd::WriteDoc(_, p, _, _, k, _) =>
-      if status == 404 && code != "not_found" { [ApiEvent::Offline(cmd)] } else { [ApiEvent::WriteRefused(p, status, why, k)] }
       ApiCmd::OpenDoc(ws, p, k) => [ApiEvent::OpenFailed(ws, p, k, why)]
-      ApiCmd::CreateShare(ws, p) => [ApiEvent::ShareFailed(ws, p, true, why)]
-      ApiCmd::RevokeShare(ws, tok) => [ApiEvent::ShareFailed(ws, tok, false, why)]
       _ => [ApiEvent::Failed(cmd.name(), why)]
     }
   }
@@ -345,15 +319,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       events.push(ApiEvent::Workspaces(out))
       events
-    }
-    ApiCmd::CreateWorkspace(_) =>
-    match obj(v, "workspace") {
-      Some(w) =>
-      match w.get_str("sync_mode") {
-        Some(mode) if mode != "" => [ApiEvent::WorkspaceMode(s(w, "id"), mode), ApiEvent::WorkspaceCreated(workspace_of(w))]
-        _ => [ApiEvent::WorkspaceCreated(workspace_of(w))]
-      }
-      None => [ApiEvent::Offline(cmd)]
     }
     ApiCmd::CreateSyncWorkspace(_, id) =>
     match obj(v, "workspace") {
@@ -415,13 +380,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       [ApiEvent::FolderPage(ws, folder, cursor, folders, metas(v), s(v, "next_cursor"), b(v, "has_more"))]
     }
-    ApiCmd::CreateFolder(ws, _, n) =>
-    with_obj(cmd, v, "folder", fn(f) { ApiEvent::FolderCreated(ws, FolderMeta::{ path: s(f, "path"), name: s(f, "name") }, n) })
-    ApiCmd::MoveFolder(ws, from, to, n) => {
-      let at = s(v, "to")
-      [ApiEvent::FolderMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at }, n)]
-    }
-    ApiCmd::DeleteFolder(ws, p, _) => [ApiEvent::FolderDeleted(ws, p)]
     ApiCmd::ListTrash(ws) => {
       let out : Array[Trashed] = []
       for t in items(v, "trash") {
@@ -443,25 +401,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       None => [ApiEvent::OpenFailed(ws, p, k, "unexpected response")]
     }
-    ApiCmd::WriteDoc(_, p, _, _, k, _) =>
-    match obj(v, "doc") {
-      Some(d) =>
-      if s(d, "rev") != "" {
-        let m = doc_meta_of(d)
-        let path = if m.path != "" { m.path } else { p }
-        [ApiEvent::DocSaved(m.at(path), k)]
-      } else {
-        [ApiEvent::Offline(cmd)]
-      }
-      None => [ApiEvent::Offline(cmd)]
-    }
-    ApiCmd::CreateDoc(ws, _, _, k) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocCreated(ws, doc_meta_of(d), k) })
-    ApiCmd::MoveDoc(ws, from, to, n) => {
-      let at = s(v, "to")
-      [ApiEvent::DocMoved(ws, if s(v, "from") == "" { from } else { s(v, "from") }, if at == "" { to } else { at }, n)]
-    }
-    ApiCmd::TrashDoc(ws, p) => [ApiEvent::DocTrashed(ws, p)]
-    ApiCmd::RestoreDoc(_, _) => with_obj(cmd, v, "doc", fn(d) { ApiEvent::DocRestored(doc_meta_of(d)) })
     ApiCmd::Search(_, query) => {
       let hits : Array[SearchHit] = []
       for h in items(v, "hits") {
@@ -471,8 +410,6 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       [ApiEvent::Found(query, hits)]
     }
     ApiCmd::AssetInfo(_, _) => [ApiEvent::AssetSized(asset_of(v))]
-    ApiCmd::UploadAsset(ws, uid, target_path, name, _) => [ApiEvent::AssetUploaded(ws, uid, target_path, name, asset_of(v))]
-    ApiCmd::Import(_, _, _) => [ApiEvent::Imported(strs(v, "docs"), strs(v, "warnings"))]
     ApiCmd::Export(_, _, _) => [ApiEvent::Exported(s(v, "name"))]
     ApiCmd::ListShares(ws) => {
       let out : Array[Share] = []
@@ -483,24 +420,17 @@ pub fn decode_answer(cmd : ApiCmd, status : Int, body : String) -> Array[ApiEven
       }
       if bound.length() > 0 { [ApiEvent::SyncShares(ws, bound)] } else { [ApiEvent::Shares(ws, out)] }
     }
-    ApiCmd::CreateShare(ws, _) => with_obj(cmd, v, "share", fn(sh) { ApiEvent::ShareCreated(ws, share_of(sh)) })
-    ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
+    ApiCmd::CreateFolder(_, _, _) | ApiCmd::MoveFolder(_, _, _, _) | ApiCmd::DeleteFolder(_, _, _) |
+    ApiCmd::CreateDoc(_, _, _, _) | ApiCmd::MoveDoc(_, _, _, _) | ApiCmd::TrashDoc(_, _) |
+    ApiCmd::RestoreDoc(_, _) | ApiCmd::Import(_, _, _) | ApiCmd::CreateShare(_, _) | ApiCmd::RevokeShare(_, _) => []
     ApiCmd::Subscribe(_) | ApiCmd::Local(_) | ApiCmd::WorkspaceSync(_, _, _, _) | ApiCmd::Scoped(_, _) | ApiCmd::MediaStage(_, _, _, _) | ApiCmd::PrepareImport(_, _, _) | ApiCmd::AccountCall(_, _, _) => []
-  }
-}
-
-///| The number a write carries (0: any other command).
-fn number_of(cmd : ApiCmd) -> Int {
-  match cmd {
-    ApiCmd::WriteDoc(_, _, _, _, k, _) => k
-    _ => 0
   }
 }
 
 ///| Whether an answer without a body would be mistaken for an empty document or list.
 fn carries_words(cmd : ApiCmd) -> Bool {
   match cmd {
-    ApiCmd::WriteDoc(_, _, _, _, _, _) | ApiCmd::OpenDoc(_, _, _) | ApiCmd::ListFolder(_, _, _, _) | ApiCmd::Me | ApiCmd::CreateSyncWorkspace(_, _) => true
+    ApiCmd::OpenDoc(_, _, _) | ApiCmd::ListFolder(_, _, _, _) | ApiCmd::Me | ApiCmd::CreateSyncWorkspace(_, _) => true
     _ => false
   }
 }
@@ -508,10 +438,6 @@ fn carries_words(cmd : ApiCmd) -> Bool {
 fn decode_empty(cmd : ApiCmd) -> Array[ApiEvent] {
   match cmd {
     ApiCmd::SignOut => [ApiEvent::SignedOut]
-    ApiCmd::TrashDoc(ws, p) => [ApiEvent::DocTrashed(ws, p)]
-    // A link asked for is answered, made or not (its switch waits for it); one taken away is gone (a proxy's 204).
-    ApiCmd::CreateShare(ws, p) => [ApiEvent::ShareFailed(ws, p, true, "empty response")]
-    ApiCmd::RevokeShare(ws, token) => [ApiEvent::ShareRevoked(ws, token)]
     _ => []
   }
 }

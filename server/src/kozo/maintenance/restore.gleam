@@ -6,9 +6,9 @@ import gleam/result
 import gleam/string
 import kozo/auth/problem
 import kozo/maintenance/tree
-import kozo/share/store as share_store
 import kozo/storage/port.{type Storage}
 import kozo/store/control
+import kozo/store/share_locator
 import kozo/sync/engine
 import kozo/sync/model
 import kozo/sync/reachability
@@ -61,7 +61,7 @@ fn verify_shares(root: Storage, view: View) -> Result(Nil, String) {
       Error(problem.Missing(_)) -> Ok(Nil)
       Error(reason) -> Error(string.inspect(reason))
       Ok(_) ->
-        case share_store.locator(control.new(root), share.token) {
+        case share_locator.read(control.new(root), share.token) {
           Ok(locator) if locator.workspace_id == workspace -> Ok(Nil)
           _ -> Error("restored public share locator differs from its workspace")
         }

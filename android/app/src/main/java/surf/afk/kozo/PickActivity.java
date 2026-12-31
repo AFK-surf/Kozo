@@ -10,8 +10,8 @@ import android.os.Bundle;
 import android.provider.OpenableColumns;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.ArrayList;
@@ -88,11 +88,9 @@ public final class PickActivity extends Activity {
         if (core == null || uri == null) return;
         ContentResolver cr = getApplicationContext().getContentResolver();
         String name = "file";
-        long size = -1;
-        try (Cursor c = cr.query(uri, new String[] {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
+        try (Cursor c = cr.query(uri, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst()) {
                 if (!c.isNull(0)) name = c.getString(0);
-                if (!c.isNull(1)) size = c.getLong(1);
             }
         } catch (RuntimeException ignored) {
             // a provider that says nothing of its documents
@@ -104,24 +102,9 @@ public final class PickActivity extends Activity {
             core.pickerUnreadable(pickWorkspace, name);
             return;
         }
-        if (pickWorkspace.startsWith("{")) {
-            sendScoped(core, cr, uri, name, type);
-            return;
-        }
-        final long length = size;
-        KozoCore.Source src = new KozoCore.Source() {
-            @Override public InputStream open() throws FileNotFoundException {
-                InputStream in = cr.openInputStream(uri);
-                if (in == null) throw new FileNotFoundException(uri.toString());
-                return in;
-            }
-
-            @Override public long length() {
-                return length;
-            }
-        };
-        core.handlePicked(pickWorkspace, name, type, src, importOnly);
+        sendScoped(core, cr, uri, name, type);
     }
+
     private void sendScoped(KozoCore core, ContentResolver resolver, Uri uri, String name, String type) {
         File copied = null;
         try {

@@ -1,22 +1,25 @@
 // kozo.js and sw.js, run in node against the files themselves:
 //   node ui/packages/kozo_web/test/kozo_js_test.mjs
+import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { resolveObjectURL } from 'node:buffer';
 import vm from 'node:vm';
 import { createHash, webcrypto } from 'node:crypto';
 import { FakeCaches, FakeIndexedDB, IDBKeyRange, channels } from './fake_browser.mjs';
 
 const sourceOf = (name) => readFileSync(new URL('../web/' + name, import.meta.url), 'utf8');
-const src = ['local_disk.js', 'local_files.js', 'kozo.js'].map(sourceOf).join('\n');
+const src = ['vendor/sha256.js', 'vendor/zip-core.min.js', 'local_disk.js', 'local_files.js', 'kozo.js'].map(sourceOf).join('\n');
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
-const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSource, pathname = '/', search = '', hash = '', sessionStore } = {}) => {
+const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore, onBlock } = {}) => {
   const H = {};
   const listeners = {};
   const on = (n, f) => { (listeners[n] = listeners[n] || []).push(f); };
   const replaced = [];
   const assigned = [];
   const inputs = [];
+  const downloads = [];
   const location = {
     origin: 'https://kozo.example',
     search,
@@ -38,6 +41,10 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSour
       createElement: (tag) => {
         const node = el();
         if (tag === 'input') inputs.push(node);
+        if (tag === 'a') node.click = () => {
+          const blob = resolveObjectURL(node.href);
+          downloads.push(new File([blob], node.download, { type: blob.type }));
+        };
         return node;
       },
       head: el(), body: el(), fonts: { addEventListener() {} }, visibilityState: 'visible',
@@ -54,13 +61,22 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSour
         location.href = u.href;
       },
     },
-    URL, URLSearchParams, TextEncoder, AbortController, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, EventSource, crypto: webcrypto,
+    URL, URLSearchParams, Blob, TextEncoder, TextDecoder, TextDecoderStream, Uint8Array,
+    ReadableStream, WritableStream, TransformStream, Response,
+    AbortController, AbortSignal, setTimeout, clearTimeout, console, fetch: fetched, IDBKeyRange, crypto: webcrypto,
   };
   if (idb) ctx.indexedDB = idb;
   if (Channel) ctx.BroadcastChannel = Channel;
   ctx.window.document = ctx.document;
   vm.createContext(ctx);
   vm.runInContext(src, ctx);
+  if (onBlock) {
+    const { block } = ctx.KozoDisk;
+    ctx.KozoDisk.block = (blob, index) => {
+      const inspect = onBlock(blob, index);
+      return block(blob, index).then(inspect);
+    };
+  }
   const heard = [];
   const read = () => { const a = H.appCalls.said('kozo.answers'); if (a) heard.push(...JSON.parse(a)); return heard; };
   const until = async (want) => {
@@ -78,6 +94,7 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), EventSour
     replaced,
     assigned,
     inputs,
+    downloads,
     sessionStore: ss,
     heard: read,
     until,
@@ -164,95 +181,94 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   check('keepalive: never on an ordinary write; as the page goes on a small one only, never on a GET', sent, [false, true, false, false]);
 }
 
-// --- the store ---
-{
-  const idb = new FakeIndexedDB();
-  const a = pageOf({ idb });
-  const key = `${lin}/ws_1/notes%2F%E7%BA%B8.md`;
-  const r = await a.ask('commit', { put: [doc(key, '纸 "与" 字\r\n'), doc(`${lin}/ws_1/clean.md`, 'x', { dirty: false })], del: [] });
-  check('a commit is kept, each record numbered', [r.ok, r.seqs], [true, [1, 2]]);
-  await a.ask('keep_folder', { key: `${lin}/ws_1/`, value: '{"docs":[]}' });
-  await a.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{}}' });
-  // Another page, later: the same device.
-  const b = pageOf({ idb });
-  const open = await b.ask('open', { owner: lin });
-  check('read again whole where it is unsent, its head only where it is not', open.docs.map((d) => [d.key, d.dirty, d.body]), [[`${lin}/ws_1/clean.md`, false, ''], [key, true, '纸 "与" 字\r\n']]);
-  check('folders too', open.folders.length, 1);
-  check('one document', (await b.ask('get', { key: `${lin}/ws_1/clean.md` })).doc.body, 'x');
-  check('none', (await b.ask('get', { key: 'nothing' })).doc, null);
-  check('who was signed in', (await b.ask('session', { key: 'https%3A%2F%2Fkozo.example' })).value, '{"user":{}}');
-  // Another person on the same device, whose id starts as hers does.
-  const m = await b.ask('open', { owner: mira });
-  check('nothing of it is another person\'s', [m.docs, m.folders], [[], []]);
-  await b.ask('commit', { put: [doc(`${mira}/ws_1/a.md`, 'mira', { dirty: false })], del: [] });
-  await b.ask('forget', { owner: lin });
-  const left = await b.ask('open', { owner: lin });
-  check('signing out forgets what the server has, keeps what it does not', [left.docs.map((d) => d.key), left.folders], [[key], []]);
-  check('and nothing of anyone else\'s', (await b.ask('open', { owner: mira })).docs.length, 1);
-  check('signed out: no session', [(await b.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '' })).ok, (await b.ask('session', { key: 'https%3A%2F%2Fkozo.example' })).value], [true, '']);
-}
-
-// --- two pages ---
+// A retained older book is scoped to its account and keeps every row on sign-out.
 {
   const idb = new FakeIndexedDB();
   const Channel = channels();
-  const [a, b] = [pageOf({ idb, Channel }), pageOf({ idb, Channel })];
-  const key = `${lin}/ws_1/a.md`;
-  await a.ask('commit', { put: [doc(key, 'from a')], del: [] });
-  const told = await b.until((x) => x.stored);
-  check('the other page is told what was written', [told.stored.key, told.stored.body, told.stored.seq], [key, 'from a', 1]);
-  const other = `${lin}/ws_1/b.md`;
-  const refused = await b.ask('commit', { put: [doc(other, 'b too'), doc(key, 'from b')], del: [] });
-  check('unsent words of one page are not written over by the other', [refused.ok, refused.clash.map((d) => d.body)], [false, ['from a']]);
-  check('and nothing of that commit is there', (await b.ask('get', { key: other })).doc, null);
-  const merged = await b.ask('commit', { put: [doc(key, 'from a and b', { seq: 1 })], del: [] });
-  check('made on what is there it is kept', merged.ok);
-  const again = await a.ask('commit', { put: [doc(key, 'a on', { seq: 1 })], del: [] });
-  check('and the first page is refused in its turn', again.clash && again.clash[0].seq, 2);
-  await a.ask('keep_session', { key: 'k', value: '{"user":{"id":"usr_1"}}' });
-  await a.ask('keep_session', { key: 'k', value: '{"leaving":true}' });
-  await a.ask('keep_session', { key: 'k', value: '' });
-  const outs = [await b.until((x) => x.host === 'signed_out'), await b.until((x) => x.host === 'signed_out')];
-  check('signed out in one page: said to the other, a sign-in is not', [outs.map((x) => x.value), b.heard().some((x) => x.host)], [['leaving', ''], false]);
-  // Both at once: one of them, whole.
-  const k2 = `${lin}/ws_1/race.md`;
-  const both = await Promise.all([a.ask('commit', { put: [doc(k2, 'A')], del: [] }), b.ask('commit', { put: [doc(k2, 'B')], del: [] })]);
-  check('two commits at the same moment: one is kept, the other refused', both.map((x) => !!x.ok).sort(), [false, true]);
-  // Let go of: told, with where it went; not where the other page has written since.
-  await b.ask('commit', { put: [doc(`${lin}/ws_1/c.md`, 'from a and b')], del: [{ key, to: `${lin}/ws_1/c.md`, seq: 2 }] });
-  const gone = await a.until((x) => x.unstored);
-  check('a renamed one is told', [gone.unstored, gone.to], [key, `${lin}/ws_1/c.md`]);
-  await a.ask('commit', { put: [], del: [{ key: `${lin}/ws_1/c.md`, to: '', seq: 0 }] });
-  check('unsent words another page has there are not deleted', (await a.ask('get', { key: `${lin}/ws_1/c.md` })).doc.body, 'from a and b');
+  const a = pageOf({ idb, Channel });
+  const b = pageOf({ idb, Channel });
+  const origin = 'https%3A%2F%2Fkozo.example';
+  const saved = '{"user":{"id":"usr_1"}}';
+  await a.ask('keep_session', { key: origin, value: saved });
+  const ca = { owner: lin, ws: 'ws_1', generation: (await a.ask('unlock', { owner: lin })).generation };
+  const cb = { ...ca, generation: (await b.ask('unlock', { owner: lin })).generation };
+  const oldKey = lin + '/ws_1/notes%2F%E7%BA%B8.md';
+  const opened = doc(oldKey, '纸 "与" 字\r\n', { dirty: true, seq: 1 });
+  const clean = doc(lin + '/ws_1/clean.md', 'published copy', { dirty: false, seq: 2 });
+  for (const row of [opened, clean]) {
+    idb.data.get('docs').set(row.key, row);
+    idb.data.get('heads').set(row.key, { ...row, body: undefined });
+  }
+  for (const row of [opened, clean]) {
+    check('owner reads their original byte for byte', (await b.ask('get', { ...cb, key: row.key })).doc.body, row.body);
+  }
+  check('no other account may open the book', (await b.ask('open', { ...cb, owner: mira })).error, 'locked');
+  check('who was signed in', (await b.ask('session', { key: origin })).value, saved);
+  await a.ask('keep_session', { key: origin, value: '' });
+  const notice = await b.until((x) => x.host === 'signed_out');
+  check('signing out locks other windows', [notice.value, (await b.ask('open', cb)).error], ['', 'locked']);
+  check('signing out keeps old source rows intact', [...idb.data.get('docs').values()], [opened, clean]);
+  check('signed out: no session', (await b.ask('session', { key: origin })).value, '');
 }
 
-// --- best effort ---
+// Workspace events use the signed-in account and stop on a workspace change.
 {
-  const a = pageOf();
-  const r = await a.ask('commit', { put: [doc('k', 'x')], del: [] });
-  check('no IndexedDB: answered, not thrown', [r.ok, typeof r.error], [false, 'string']);
-  check('opened all the same', (await a.ask('open', { owner: lin })).ok, false);
   const idb = new FakeIndexedDB();
-  idb.broken = 'a private window';
-  check('one that does not open', (await pageOf({ idb }).ask('commit', { put: [doc('k', 'x')], del: [] })).ok, false);
-  const full = new FakeIndexedDB();
-  const p = pageOf({ idb: full });
-  await p.ask('commit', { put: [doc(`${lin}/w/old.md`, 'o'.repeat(500), { dirty: false }), doc(`${lin}/w/mine.md`, 'unsent')], del: [] });
-  const measured = new FakeIndexedDB();
-  await pageOf({ idb: measured }).ask('commit', {
-    put: [doc(`${lin}/w/mine.md`, 'unsent'), doc(`${lin}/w/new.md`, 'n'.repeat(300))],
+  const opened = [];
+  const p = pageOf({
+    idb,
+    fetched: async (path, init) => {
+      const stream = new ReadableStream({
+        start(controller) {
+          init.signal.addEventListener('abort', () => controller.close(), { once: true });
+          controller.enqueue(new TextEncoder().encode('event: changed\r\ndata: {"wake":true}\r\n\r\n'));
+        },
+      });
+      opened.push({ path, init });
+      return new Response(stream, { headers: { 'Content-Type': 'text/event-stream' } });
+    },
   });
-  full.room = measured.size(measured.data);
-  const made = await p.ask('commit', { put: [doc(`${lin}/w/new.md`, 'n'.repeat(300))], del: [] });
-  check('full: room is made of what the server has', [made.ok, (await p.ask('get', { key: `${lin}/w/old.md` })).doc, (await p.ask('get', { key: `${lin}/w/mine.md` })).doc.body], [true, null, 'unsent']);
-  const no = await p.ask('commit', { put: [doc(`${lin}/w/mine.md`, 'changed'), doc(`${lin}/w/huge.md`, 'h'.repeat(5000))], del: [] });
-  check('no room at all: no write becomes visible, old data stays', [
-    no.ok, no.error, (await p.ask('get', { key: `${lin}/w/new.md` })).doc.body.length,
-    (await p.ask('get', { key: `${lin}/w/mine.md` })).doc.body,
-    (await p.ask('get', { key: `${lin}/w/huge.md` })).doc,
-  ], [false, 'quota', 300, 'unsent', null]);
-  full.room = Infinity;
-  check('room again: kept again', (await p.ask('commit', { put: [doc(`${lin}/w/huge.md`, 'h')], del: [] })).ok);
+  await p.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{"id":"usr_1"}}' });
+  const auth = { owner: lin, generation: (await p.ask('unlock', { owner: lin })).generation };
+  const first = { owner: auth.owner, ws: 'workspace_local', generation: auth.generation, server_ws: 'ws_1' };
+  const next = { ...first, ws: 'workspace_next', server_ws: 'ws_2' };
+  try {
+    p.tell('kozo.subscribe', JSON.stringify(first));
+    check('workspace event carries the originating scope', await p.until((x) => x.event === 'changed'),
+      { sse: '{"wake":true}', event: 'changed', ...first });
+    p.tell('kozo.subscribe', JSON.stringify(next));
+    check('next stream publishes its own scope', await p.until((x) => x.event === 'changed'),
+      { sse: '{"wake":true}', event: 'changed', ...next });
+    check('scoped SSE uses the server workspace and expected user', opened.map(({ path, init }) =>
+      [path, init.headers['X-Kozo-Expected-User']]), [
+      ['/api/v1/workspaces/ws_1/events', 'usr_1'],
+      ['/api/v1/workspaces/ws_2/events', 'usr_1'],
+    ]);
+    check('switching workspaces aborts the previous stream', opened[0].init.signal.aborted);
+  } finally {
+    p.tell('kozo.subscribe', '');
+  }
+  check('empty subscribe closes the current stream', opened[1].init.signal.aborted);
+}
+
+// A full store aborts all writes and reports quota without changing the old sources.
+{
+  const idb = new FakeIndexedDB();
+  const owner = 'https%3A%2F%2Fkozo.example/local';
+  const p = pageOf({ idb });
+  const scope = { owner, ws: 'w', generation: (await p.ask('unlock', { owner })).generation };
+  const prefix = owner + '/w/%00sync%2Fobject%2F';
+  const old = prefix + 'old';
+  const next = prefix + 'new';
+  const { seqs } = await p.ask('commit', { ...scope, put: [doc(old, 'kept')] });
+  idb.room = idb.size(idb.data) + 1024;
+  const no = await p.ask('commit', { ...scope, put: [doc(old, 'changed', { seq: seqs[0] }), doc(next, 'h'.repeat(5000))] });
+  check('no room: all changes roll back', [
+    no.ok, no.error, (await p.ask('get', { ...scope, key: old })).doc.body, (await p.ask('get', { ...scope, key: next })).doc,
+  ], [false, 'quota', 'kept', null]);
+  idb.room = Infinity;
+  check('write recovers after quota is available', (await p.ask('commit', { ...scope, put: [doc(next, 'h')] })).ok);
+  check('current writes require an unlocked scope', (await p.ask('commit', { put: [doc(next, 'stale')] })).error, 'locked');
 }
 
 // --- the network ---
@@ -275,50 +291,37 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   const over = pageOf({ fetched: async () => reply(401) });
   const last = await ask(over);
   check('one that is refused ends the session', [last.status, over.heard().some((x) => x.unauthenticated)], [401, true]);
-  let source;
-  const p = pageOf({ EventSource: class { constructor() { source = this; this.on = {}; } addEventListener(n, f) { this.on[n] = f; } close() {} } });
-  p.tell('kozo.subscribe', 'ws_1');
-  check('every event the program reads is followed', Object.keys(source.on), ['doc.changed', 'doc.moved', 'doc.deleted', 'folder.moved', 'folder.deleted', 'workspace.changed']);
-  source.onopen();
-  const before = p.heard().length;
-  source.onopen();
-  check('followed again after a gap: said', [before, p.heard().map((x) => x.host)], [0, ['resumed']]);
-  // SSE carries the EventSource's originating workspace even if another subscribe happens later.
-  const firstSource = source;
-  p.tell('kozo.subscribe', 'ws_2');
-  firstSource.on['doc.deleted']({ data: '{"path":"a.md"}' });
-  const sseMsg = await p.until((x) => x.sse);
-  check('SSE carries its connection originating workspace', [sseMsg.ws, sseMsg.event], ['ws_1', 'doc.deleted']);
+  let sentToServer = 0;
+  const picker = pageOf({ idb: new FakeIndexedDB(), fetched: async () => { sentToServer++; return reply(500); } });
+  const owner = 'https%3A%2F%2Fkozo.example/local';
+  const { generation } = await picker.ask('unlock', { owner });
+  const target = (ws, uid, target_path = '') => JSON.stringify({ owner, generation, ws, local: true, uid, target_path });
+  picker.tell('kozo.pick', target('ws_1', 11));
+  picker.tell('kozo.pick', target('ws_2', 12));
+  const [first, second] = picker.inputs;
+  first.files = [{ name: 'a.png', type: 'image/png', size: 20 }];
+  second.files = [{ name: 'b.png', type: 'image/png', size: 21 }];
+  second.onchange();
+  first.onchange();
+  const pickedFile = async (name) => {
+    const event = await picker.until((x) => x.host === 'picked' && JSON.parse(x.value).name === name);
+    return JSON.parse(event.value);
+  };
+  const [ansB, ansA] = [await pickedFile('b.png'), await pickedFile('a.png')];
+  check('concurrent local picks retain their target and source', [ansA, ansB].map((x) => [x.ws, x.uid, x.kind, x.size]),
+    [['ws_1', 11, 'asset', 20], ['ws_2', 12, 'asset', 21]]);
+  picker.tell('kozo.pick_context', target('ws_2', 13, 'notes/right.md'));
+  picker.fire('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'c.png', type: 'image/png', size: 22 }] } });
+  const dropped = await pickedFile('c.png');
+  check('drop uses frozen local target', [dropped.ws, dropped.uid, dropped.target_path], ['ws_2', 13, 'notes/right.md']);
+  picker.tell('kozo.pick_import', target('ws_personal', 14));
+  const input = picker.inputs[2];
+  check('pick_import creates multiple .md/.markdown/.zip input', [input.multiple, input.accept], [true, '.md,.markdown,.zip']);
+  input.files = [{ name: 'note.md', type: 'text/markdown', size: 8 }];
+  input.onchange();
+  const md = await pickedFile('note.md');
+  check('chosen Markdown is a scoped local source', [md.ws, md.kind, md.size, sentToServer], ['ws_personal', 'markdown', 8, 0]);
 
-  // Concurrent pick uploads preserve (ws, uid) independently; drop upload freezes currentRoute (ws, docPath).
-  const up = pageOf({
-    pathname: '/w/ws_1/notes/left.md',
-    fetched: async (path) => reply(201, JSON.stringify({ path })),
-  });
-  up.tell('kozo.pick', 'ws_1\n11');
-  up.tell('kozo.pick', 'ws_2\n12');
-  up.inputs[0].files = [{ name: 'a.png', type: 'image/png' }];
-  up.inputs[1].files = [{ name: 'b.png', type: 'image/png' }];
-  up.inputs[1].onchange();
-  up.inputs[0].onchange();
-  const ansB = await up.until((x) => x.upload === 'b.png');
-  const ansA = await up.until((x) => x.upload === 'a.png');
-  check('concurrent pick uploads keep distinct (ws, uid)', [[ansA.ws, ansA.uid, ansA.target_path], [ansB.ws, ansB.uid, ansB.target_path]], [['ws_1', 11, ''], ['ws_2', 12, '']]);
-  up.tell('kozo.route', '/w/ws_2/notes/right.md');
-  up.fire('drop', { preventDefault() {}, dataTransfer: { files: [{ name: 'c.png', type: 'image/png' }] } });
-  const ansC = await up.until((x) => x.upload === 'c.png');
-  check('drop upload freezes current route (ws, target_path)', [ansC.ws, ansC.uid, ansC.target_path], ['ws_2', 0, 'notes/right.md']);
-
-  // kozo.pick_import opens a native file input filtered to Markdown & ZIP and imports selected files.
-  const imp = pageOf({
-    fetched: async (path, init) => reply(201, JSON.stringify({ path, body: init.body })),
-  });
-  imp.tell('kozo.pick_import', 'ws_personal');
-  check('pick_import creates multiple .md/.markdown/.zip input', [imp.inputs.length, imp.inputs[0].multiple, imp.inputs[0].accept], [1, true, '.md,.markdown,.zip']);
-  imp.inputs[0].files = [{ name: 'note.md', type: 'text/markdown', async text() { return '# Hello\n'; } }];
-  imp.inputs[0].onchange();
-  const ansImp = await imp.until((x) => x.import === 'note.md');
-  check('pick_import sends import.markdown for chosen file', [ansImp.ws, ansImp.status], ['ws_personal', 201]);
 }
 
 // A reserved sync key compares every sequence, including clean writes and tombstones.
@@ -334,16 +337,207 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   const gb = await b.ask('unlock', { owner });
   const ca = { owner, ws, generation: ga.generation };
   const cb = { owner, ws, generation: gb.generation };
+  const oldKey = owner + '/' + ws + '/legacy.md';
+  const oldSeq = 1, newSeq = 2;
+  const legacy = doc(oldKey, 'new original', { seq: newSeq, dirty: false });
+  idb.data.get('docs').set(oldKey, legacy);
+  idb.data.get('heads').set(oldKey, legacy);
+  idb.data.get('meta').set('seq', { key: 'seq', value: newSeq });
+  const migrate = (scope, seq) => a.ask('commit', {
+    ...scope, put: [doc(key, 'copied')], del: [{ key: oldKey, seq }],
+  });
+  const lost = await migrate(ca, oldSeq);
+  check('stale legacy delete rejects all changes even in the same window', [
+    lost.ok, lost.clash?.map(({ key, seq, body }) => [key, seq, body]), (await a.ask('get', { ...ca, key })).doc,
+  ], [false, [[oldKey, newSeq, 'new original']], null]);
+  const missingKey = owner + '/' + ws + '/missing.md';
+  const missing = await b.ask('commit', { ...cb, put: [doc(key, 'copy')], del: [{ key: missingKey, seq: 19 }] });
+  check('a vanished source aborts the transaction with a clash', [missing.ok, missing.clash?.[0]?.key], [false, missingKey]);
+
   const result = await a.ask('commit', { ...ca, put: [doc(key, 'base', { dirty: false })] });
   check('sync clean commit is durable', [result.ok, result.seqs?.length], [true, 1]);
   check('stale sync write conflicts with clean head', (await b.ask('commit', { ...cb, put: [doc(key, 'stale')] })).clash?.[0]?.body, 'base');
   check('compare delete before publishing tombstone', (await b.ask('commit', { ...cb, del: [{ key, seq: 0 }] })).ok, false);
   await a.ask('commit', { ...ca, del: [{ key, seq: result.seqs[0] }] });
   check('deleted sync key still rejects a blind recreate', (await b.ask('commit', { ...cb, put: [doc(key, 'stale')] })).ok, false);
+  const recoveryKey = owner + '/' + ws + '/%00sync%2Fobject%2Frecovery';
+  const recovery = await b.ask('commit', { ...cb, put: [doc(recoveryKey, 'new original')], del: [{ key: oldKey, seq: newSeq }] });
+  check('current legacy sequence can move both records atomically', [
+    recovery.ok, (await b.ask('get', { ...cb, key: recoveryKey })).doc?.body, (await a.ask('get', { ...ca, key: oldKey })).doc,
+  ], [true, 'new original', null]);
   check('shared workspace lock persists across pages', [
     (await a.ask('lock', { ...ca })).ok,
     (await b.ask('get', { ...cb, key })).error,
   ], [true, 'locked']);
+}
+
+// Existing browsers can hold the only copy of a dirty draft in the old archive table.
+{
+  const idb = new FakeIndexedDB();
+  const page = pageOf({ idb });
+  const owner = 'https%3A%2F%2Fkozo.example/local';
+  const { generation } = await page.ask('unlock', { owner });
+  const scope = { owner, ws: 'ws_legacy', generation };
+  const prefix = owner + '/' + scope.ws + '/';
+  const oldKey = prefix + 'edited.md';
+  const copyOf = (path, seq) => prefix + '%00legacy%2F' + path + '%2F' + seq;
+  const source = doc(oldKey, 'original\r\n', { seq: 3, head: '{"path":"edited.md"}' });
+  const orphan = doc(prefix + 'orphan.md', 'only copy', { seq: 4 });
+  const clean = doc(prefix + 'old-clean.md', 'former published bytes', { seq: 5, dirty: false });
+  const discarded = doc(prefix + 'discarded.md', 'older discarded words', { seq: 6 });
+  const duplicate = doc(prefix + 'still.md', 'same copy', { seq: 7 });
+  const foreign = doc(lin + '/ws_legacy/foreign.md', 'other account', { seq: 8 });
+  for (const original of [source, orphan, clean, discarded, duplicate, foreign]) {
+    const key = 'legacy:' + original.key;
+    idb.data.get('archives').set(key, { key, original });
+  }
+  for (const row of [
+    doc(oldKey, 'new draft', { seq: 9 }),
+    { ...discarded, head: '', body: '', seq: 10, tombstone: true }, duplicate,
+  ]) {
+    idb.data.get('docs').set(row.key, row);
+    idb.data.get('heads').set(row.key, row);
+  }
+  const first = await page.ask('open', scope);
+  const baseRows = [oldKey, duplicate.key, copyOf('edited.md', 3), copyOf('orphan.md', 4)].sort();
+  check('archive source feeds shared migration once and leaves live draft', first.docs?.map((r) => r.key).sort(), baseRows);
+  check('original survives byte for byte as a guarded record',
+    (await page.ask('get', { ...scope, key: copyOf('edited.md', 3), seq: 3 })).doc,
+    { ...source, key: copyOf('edited.md', 3) });
+  check('other account archive remains private', [...idb.data.get('archives').keys()], ['legacy:' + foreign.key]);
+  const replay = 'legacy:' + source.key;
+  idb.data.get('archives').set(replay, { key: replay, original: source });
+  const reopened = pageOf({ idb });
+  const auth = await reopened.ask('unlock', { owner });
+  check('reopening after a replayed archive write does not duplicate restored rows',
+    (await reopened.ask('open', { ...scope, generation: auth.generation })).docs?.map((r) => r.key).sort(), baseRows);
+  check('the repeated archive was consumed', idb.data.get('archives').has(replay), false);
+}
+
+// The same numbered backup records from a private draft export must remain readable by Restore.
+{
+  const idb = new FakeIndexedDB();
+  const reads = [];
+  const materialized = [];
+  let onRead;
+  let trackBytes = false;
+  const page = pageOf({ idb, onBlock(blob, index) {
+    reads.push([blob, index]);
+    onRead?.();
+    if (!trackBytes) return;
+    const track = (bytes) => ({
+      size: bytes.size,
+      slice: (...args) => track(bytes.slice(...args)),
+      arrayBuffer() {
+        materialized.push(bytes.size);
+        return bytes.arrayBuffer();
+      },
+    });
+    return track;
+  } });
+  const owner = 'https%3A%2F%2Fkozo.example/local';
+  const { generation } = await page.ask('unlock', { owner });
+  const scope = { owner, generation, ws: 'ws_private' };
+  const marker = { path: 'kozo-backup/manifest.json', text: '{"format":"kozo-local-backup","version":1}' };
+  const pickOne = async (command, target, file) => {
+    page.tell(command, JSON.stringify({ ...target, local: true, uid: 1 }));
+    const input = page.inputs.at(-1);
+    input.files = [file];
+    input.onchange();
+    const picked = JSON.parse((await page.until((event) => event.host === 'picked')).value);
+    assert.ok(picked.source, picked.error);
+    return picked.source;
+  };
+  const assetSource = await pickOne('kozo.pick', scope, new File(['abc'], 'fixture.png', { type: 'image/png' }));
+  const media = await page.ask('asset_stage', { ...scope, source: assetSource });
+  assert.equal(media.ok, true, media.error);
+  const { hash, ext } = media.asset;
+  const assetPath = `assets/${hash.slice(0, 2)}/${hash}.${ext}`;
+  const versions = [
+    ['Private.md', `\uFEFF# T2\r\n![](${assetPath})\r\n`],
+    ['Private.md', '\uFEFF# T1\r\n已提交\r\n'],
+    ['Second.md', '# Another draft\r\n原稿\r\n'],
+  ];
+  const drafts = versions.map(([path, local_body], index) => ({
+    path: `kozo-backup/records/${index + 1}.json`,
+    text: JSON.stringify({ path, kind: 'doc', title: '', trashed: false, private: true, base_body: '', local_body,
+      pending: [], assets: index === 0 ? [assetPath] : [] }),
+  }));
+  const blockSize = 1024 * 1024;
+  const padding = { path: 'Padding.md', text: 'p'.repeat(blockSize - Buffer.byteLength(marker.text) - 1) };
+  const split = { path: 'Split.md', text: '\uFEFF# A split BOM\r\n汉字\r\n' };
+  const entries = [marker, { path: assetPath, asset: { hash, ext } }, padding, split, ...drafts];
+
+  const started = await page.ask('zip_begin', { ...scope, backup: true, name: 'private.zip' });
+  assert.equal(started.ok, true, started.error);
+  const { manifest } = started;
+  const added = await page.ask('zip_add', { ...scope, manifest, part: 0, entries });
+  assert.equal(added.next_part, 1, added.error);
+  const saved = await page.ask('zip_save', { ...scope, manifest, parts: 1 });
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(page.downloads.length, 1);
+  assert.equal(page.downloads[0].name, 'private.zip');
+
+  const restore = { ...scope, ws: 'local_restored', restore: true };
+  const source = await pickOne('kozo.pick_import', restore, page.downloads[0]);
+  trackBytes = true;
+  reads.length = materialized.length = 0;
+  const staged = await page.ask('zip_stage', { ...restore, source });
+  assert.equal(staged.ok, true, staged.error);
+  assert.deepEqual([staged.restore, staged.workspace_version, staged.remaining], [true, 0, entries.length]);
+  console.log(`ZIP stage Blob reads: ${materialized.length} for ${reads.length} block lookups`);
+  const stageReads = [...materialized];
+  const stageBlocks = reads.map(([, index]) => Math.min(blockSize, page.downloads[0].size - index * blockSize));
+  const request = { ...restore, manifest: staged.manifest, limit: 64, max_bytes: blockSize };
+  const first = await page.ask('zip_page', request);
+  assert.equal(first.ok, true, first.error);
+  assert.equal(first.next, '3');
+  assert.deepEqual(first.items, [
+    { path: marker.path, kind: 'backup', content: marker.text },
+    { path: assetPath, kind: 'asset', asset: media.asset },
+    { path: padding.path, target_path: padding.path, kind: 'doc', content: padding.text },
+  ]);
+  reads.length = materialized.length = 0;
+  const read = await page.ask('zip_page', { ...request, after: first.next });
+  assert.equal(read.ok, true, read.error);
+  assert.equal(read.next, '');
+  assert.deepEqual(read.items, [
+    { path: split.path, target_path: split.path, kind: 'doc', content: split.text },
+    ...drafts.map(({ path, text }) => ({ path, kind: 'backup', content: text })),
+  ]);
+  const readIndexes = () => reads.map(([, index]) => index);
+  assert.deepEqual(readIndexes(), [0, 1], 'one read per block, including a UTF-8 character split across blocks');
+  assert.equal(reads[0][0], reads[1][0], 'all rows on the page were read from the staged text blob');
+  console.log(`ZIP body page Blob reads: ${materialized.length} for ${reads.length} block lookups`);
+  assert.deepEqual(stageReads, stageBlocks, 'materialize each ZIP block lookup once');
+  assert.deepEqual(materialized, [blockSize, Buffer.byteLength(split.text + drafts.map(({ text }) => text).join('')) - 1],
+    'materialize each text block once');
+  check(`private ZIP Restore reads ${versions.length} numbered records and preserves the original Markdown bytes`,
+    read.items.slice(1).map(({ content }) => {
+      const { path, local_body } = JSON.parse(content);
+      return [path, Buffer.from(local_body)];
+    }), versions.map(([path, body]) => [path, Buffer.from(body)]));
+
+  const chunks = idb.data.get('chunks');
+  const blockKey = reads[1][0] + ':000000000001';
+  const original = chunks.get(blockKey);
+  chunks.set(blockKey, { ...original, bytes: new Blob([original.bytes.slice(0, 2), '!', original.bytes.slice(3)]) });
+  const corrupt = await page.ask('zip_page', { ...request, after: first.next });
+  assert.deepEqual([corrupt.ok, corrupt.error, corrupt.items], [false, 'checksum_mismatch', undefined]);
+  idb.data.get('chunks').set(blockKey, original);
+  console.log('ok   ZIP Restore rejects changed staged bytes');
+
+  const locked = 'blocked:' + JSON.stringify([owner, restore.ws]);
+  for (const [after, index] of [[first.next, 0], ['4', 1]]) {
+    reads.length = 0;
+    // A persisted revocation can reach the store before this page receives any broadcast.
+    onRead = () => idb.data.get('access').set(locked, { key: locked });
+    const denied = await page.ask('zip_page', { ...request, after });
+    assert.deepEqual([denied.ok, denied.error, denied.items], [false, 'locked', undefined]);
+    assert.deepEqual(readIndexes(), [index]);
+    idb.data.get('access').delete(locked);
+  }
+  console.log('ok   ZIP Restore checks persisted revocation before the next block and before returning cached text');
 }
 
 const browserCache = new FakeCaches();

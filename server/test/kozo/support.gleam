@@ -1,9 +1,9 @@
 //// Helpers shared by the tests.
 
+import gleam/bit_array
 import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
-import gleam/result
 import kozo/app
 import kozo/auth/context
 import kozo/auth/login
@@ -11,12 +11,19 @@ import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/users
 import kozo/config
-import kozo/doc/service
-import kozo/index/reconcile
+import kozo/http/transport
+import kozo/media/stage
 import kozo/media/zip
 import kozo/redis_mock
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
+import kozo/store/id
+import kozo/sync/data
+import kozo/sync/digest
+import kozo/sync/engine
+import kozo/sync/model as sync
+import kozo/sync/state
+import kozo/transfer_test
 
 @external(erlang, "kozo_test_ffi", "tmp_dir")
 pub fn tmp_dir() -> String
@@ -125,23 +132,6 @@ pub fn with_index(
   #(context.Services(..services, index: Some(r.index)), mock)
 }
 
-/// Build a workspace's index now (as its first use would, in the
-/// background).
-pub fn index_now(services: context.Services, ws_id: String) -> Nil {
-  let assert Some(idx) = services.index
-  let assert Ok(_) =
-    reconcile.run(
-      idx,
-      service.workspace(
-        ws_id,
-        context.workspace_storage(services.storage, ws_id),
-        fn(_) { Nil },
-        fn(_) { Ok(Nil) },
-      ),
-    )
-  Nil
-}
-
 pub fn services() -> context.Services {
   services_with("http://127.0.0.1:9")
 }
@@ -187,8 +177,52 @@ pub fn unzip(
   archive: BitArray,
   limits: zip.Limits,
 ) -> Result(List(#(String, BitArray)), zip.ZipError) {
-  use checked <- result.map(zip.open(archive, limits))
-  list.map(zip.files(checked), fn(file) {
-    #(zip.name(file), zip.contents(file))
-  })
+  transfer_test.unpack(archive, limits)
+}
+
+/// Publish a small fixture through the production stage and commit engine.
+pub fn publish_asset(
+  ctx: context.AuthContext,
+  ws_id: String,
+  ext: String,
+  bytes: BitArray,
+) -> String {
+  let assert Ok(actor) = context.sync_actor(ctx)
+  let root = ctx.services.storage
+  let assert Ok(view) = state.require_view(root, ws_id)
+  let revision = state.members_rev(view)
+  let upload_id = id.random_hex(16)
+  let hash = data.hash(bytes)
+  let size = bit_array.byte_size(bytes)
+  let assert Ok(scope) = stage.make(root, ws_id, actor.user_id)
+  let authorize = fn(audience: stage.Audience) {
+    state.check_audience(view, audience.members_rev, audience.target)
+  }
+  let plan = stage.Plan(stage.Asset, hash, size, stage.Audience(revision, None))
+  let assert Ok(_) = stage.start(scope, upload_id, plan, size, authorize)
+  let read = fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) }
+  let assert Ok(_) = stage.put_part(scope, upload_id, 0, read, authorize)
+  let assert Ok(_) = stage.seal(scope, upload_id, authorize)
+  let operations = [
+    sync.Operation(
+      upload_id,
+      [],
+      sync.PublishAsset(upload_id, hash, ext, None, sync.Audience(revision, 0)),
+    ),
+  ]
+  let assert Ok(receipt) =
+    engine.push(
+      root,
+      ws_id,
+      actor,
+      sync.Batch(
+        sync.Idempotent(upload_id),
+        digest.digest(operations),
+        state.cursor(view),
+        0,
+        operations,
+      ),
+    )
+  let assert sync.Accepted(_) = receipt.decision
+  hash
 }

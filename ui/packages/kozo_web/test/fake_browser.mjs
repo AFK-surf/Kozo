@@ -87,6 +87,10 @@ export class FakeIndexedDB {
           getAllKeys: (range) => ask(() => [...work.get(n).keys()].filter((key) => within(range)(key))),
           getAll: (range) => ask(() => [...work.get(n).values()].filter((v) => within(range)(v.key)).sort((a, b) => (a.key < b.key ? -1 : 1)).map((v) => structuredClone(v))),
           put: (v) => { const c = structuredClone(v); return ask(() => { work.get(n).set(c.key, c); }); },
+          add: (v) => {
+            const c = structuredClone(v);
+            return ask(() => { work.get(n).set(c.key, c); });
+          },
           delete: (key) => ask(() => {
             if (typeof key === 'string') work.get(n).delete(key);
             else for (const k of [...work.get(n).keys()]) if (within(key)(k)) work.get(n).delete(k);

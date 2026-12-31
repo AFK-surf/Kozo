@@ -1,6 +1,7 @@
 //// A read view captures one complete, already published commit.
 
 import gleam/bit_array
+import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
 import gleam/int
 import gleam/list
@@ -8,6 +9,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/problem.{type Problem}
+import kozo/doc/path
 import kozo/storage/port.{type Storage}
 import kozo/store/control
 import kozo/store/model as account
@@ -349,13 +351,49 @@ pub fn asset_reference_prefix(hash: String, ext: String) -> String {
   "asset-ref/" <> segment(hash) <> "/" <> segment(ext) <> "/"
 }
 
+pub fn asset_reference_key(
+  object_id: String,
+  hash: String,
+  ext: String,
+) -> String {
+  asset_reference_prefix(hash, ext) <> segment(object_id)
+}
+
+pub fn missing_asset_reference_key(
+  object_id: String,
+  hash: String,
+  ext: String,
+) -> String {
+  "missing-asset-ref/"
+  <> segment(object_id)
+  <> "/"
+  <> segment(hash)
+  <> "/"
+  <> segment(ext)
+}
+
+/// A legacy reference kept verbatim without granting access to a later
+/// asset with the same key.
+pub fn document_missing_asset(
+  view: View,
+  object_id: String,
+  hash: String,
+  ext: String,
+) -> Result(Bool, Problem) {
+  use value <- result.map(raw(
+    view,
+    missing_asset_reference_key(object_id, hash, ext),
+  ))
+  value == Some(object_id)
+}
+
 pub fn document_references_asset(
   view: View,
   object_id: String,
   hash: String,
   ext: String,
 ) -> Result(Bool, Problem) {
-  let key = asset_reference_prefix(hash, ext) <> segment(object_id)
+  let key = asset_reference_key(object_id, hash, ext)
   use value <- result.map(raw(view, key))
   value == Some(object_id)
 }
@@ -455,7 +493,7 @@ fn descend(
 pub fn path_of(view: View, id: String) -> Result(String, Problem) {
   use item <- result.try(object(view, id))
   case item.deleted_at {
-    None -> walk(view, item, [], [])
+    None -> walk(object(view, _), item, [], [])
     Some(_) -> {
       use origin <- result.try(trash_origin(view, id))
       option.to_result(origin, problem.Missing("original location is unknown"))
@@ -463,13 +501,16 @@ pub fn path_of(view: View, id: String) -> Result(String, Problem) {
   }
 }
 
-pub fn parent_path(view: View, id: String) -> Result(String, Problem) {
+fn path_to_folder(
+  lookup: fn(String) -> Result(Object, Problem),
+  id: String,
+) -> Result(String, Problem) {
   case id {
     "" -> Ok("")
     _ -> {
-      use folder <- result.try(object(view, id))
+      use folder <- result.try(lookup(id))
       case folder.kind {
-        model.Folder -> walk(view, folder, [], [])
+        model.Folder -> walk(lookup, folder, [], [])
         model.Document -> Error(data.corrupt("parent is not a folder"))
       }
     }
@@ -477,7 +518,7 @@ pub fn parent_path(view: View, id: String) -> Result(String, Problem) {
 }
 
 fn walk(
-  view: View,
+  lookup: fn(String) -> Result(Object, Problem),
   item: Object,
   names: List(String),
   visited: List(String),
@@ -487,14 +528,14 @@ fn walk(
     _, _, True -> Error(data.corrupt("directory cycle"))
     _, "", False -> Ok(string.join([item.name, ..names], "/"))
     _, parent, False -> {
-      use parent <- result.try(object(view, parent))
-      walk(view, parent, [item.name, ..names], [item.id, ..visited])
+      use parent <- result.try(lookup(parent))
+      walk(lookup, parent, [item.name, ..names], [item.id, ..visited])
     }
   }
 }
 
 pub fn live_object(view: View, item: Object) -> Result(Nil, Problem) {
-  walk(view, item, [], []) |> result.map(fn(_) { Nil })
+  walk(object(view, _), item, [], []) |> result.map(fn(_) { Nil })
 }
 
 pub fn children(
@@ -532,6 +573,130 @@ pub fn objects(
   page(view.storage, view.commit.records, "object/", after, limit, fn(row) {
     value(row.1, records.object_decoder())
   })
+}
+
+pub type ObjectEntry {
+  ObjectEntry(object: Object, path: Option(String), body_index: Option(String))
+}
+
+/// Resolve page entries from one published root. Batch index rows and load
+/// each ancestor once, reusing objects that the caller already read.
+pub fn object_entries(
+  view: View,
+  items: List(Object),
+  include_body: fn(Object) -> Bool,
+) -> Result(List(ObjectEntry), Problem) {
+  let requested =
+    list.map(items, fn(item) {
+      let body = case item.kind == model.Document && include_body(item) {
+        True -> Some(body_key(item.body_hash))
+        False -> None
+      }
+      #(item, body)
+    })
+  let keys =
+    list.flat_map(requested, fn(request) {
+      let #(item, body) = request
+      let origin = case item.deleted_at {
+        Some(_) -> [trash_origin_key(item.id)]
+        None -> []
+      }
+      case body {
+        Some(key) -> [key, ..origin]
+        None -> origin
+      }
+    })
+  let known = dict.from_list(list.map(items, fn(item) { #(item.id, item) }))
+  use #(rows, known) <- result.try(load_ancestors(view, items, keys, known))
+  let lookup = fn(id) {
+    dict.get(known, id)
+    |> result.replace_error(data.corrupt("missing published parent"))
+  }
+  use #(entries, _) <- result.map(
+    list.try_fold(requested, #([], dict.new()), fn(acc, request) {
+      let #(entries, parent_paths) = acc
+      let #(item, body) = request
+      use body_index <- result.try(case body {
+        None -> Ok(None)
+        Some(key) ->
+          dict.get(rows, key)
+          |> result.replace_error(data.corrupt("missing published body index"))
+          |> result.map(Some)
+      })
+      use #(position, parent_paths) <- result.map(
+        case item.deleted_at, item.parent {
+          Some(_), _ ->
+            Ok(#(
+              option.from_result(dict.get(rows, trash_origin_key(item.id))),
+              parent_paths,
+            ))
+          None, "" -> Ok(#(Some(item.name), parent_paths))
+          None, parent -> {
+            let parent_path = case dict.get(parent_paths, parent) {
+              Ok(found) -> Ok(found)
+              Error(_) -> path_to_folder(lookup, parent)
+            }
+            use parent_path <- result.map(parent_path)
+            #(
+              Some(path.join(parent_path, item.name)),
+              dict.insert(parent_paths, parent, parent_path),
+            )
+          }
+        },
+      )
+      #([ObjectEntry(item, position, body_index), ..entries], parent_paths)
+    }),
+  )
+  list.reverse(entries)
+}
+
+fn load_ancestors(
+  view: View,
+  items: List(Object),
+  keys: List(String),
+  known: Dict(String, Object),
+) -> Result(#(Dict(String, String), Dict(String, Object)), Problem) {
+  let parents =
+    list.filter_map(items, fn(item) {
+      case
+        item.deleted_at == None
+        && item.parent != ""
+        && !dict.has_key(known, item.parent)
+      {
+        True -> Ok(item.parent)
+        False -> Error(Nil)
+      }
+    })
+    |> list.unique
+  use rows <- result.try(tree.get_many(
+    view.storage,
+    view.commit.records,
+    list.append(keys, list.map(parents, object_key)),
+  ))
+  case parents {
+    [] -> Ok(#(rows, known))
+    _ -> {
+      use loaded <- result.try(
+        list.try_map(parents, fn(parent) {
+          use encoded <- result.try(
+            dict.get(rows, object_key(parent))
+            |> result.replace_error(data.corrupt("missing published parent")),
+          )
+          use item <- result.try(value(encoded, records.object_decoder()))
+          case item.id == parent {
+            True -> Ok(item)
+            False -> Error(data.corrupt("published parent identity differs"))
+          }
+        }),
+      )
+      let known =
+        list.fold(loaded, known, fn(known, item) {
+          dict.insert(known, item.id, item)
+        })
+      use #(_, known) <- result.map(load_ancestors(view, loaded, [], known))
+      #(rows, known)
+    }
+  }
 }
 
 pub fn trash(

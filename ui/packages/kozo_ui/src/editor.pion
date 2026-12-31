@@ -1269,21 +1269,14 @@ fn media_src(block : kozo_core::Block) -> String {
   }
 }
 
-///| Where a document's media file is fetched from: workspace assets are served by the server.
+///| Attachment bytes come from the device's verified copy.
 pub fn media_url(app : App, src : String) -> String {
   let ws = app.workspace.get()
-  if app.sync.v.is_sync(ws) {
-    ignore(app.sized.get())
-    let url = app.sync.v.local_asset_url(ws, src)
-    if url == "" && app.sync.v.generation() != "" && !app.media_requests.v {
-      app.media_requests.v = true
-      ui::wake_frame()
-    }
-    return url
+  ignore(app.sized.get())
+  let url = app.sync.v.local_asset_url(ws, src)
+  if url == "" && app.sync.v.generation() != "" && !app.media_requests.v {
+    app.media_requests.v = true
+    ui::wake_frame()
   }
-  if app.media_root != "" && !src.starts_with("http://") && !src.starts_with("https://") && !src.starts_with("/") {
-    "\{app.media_root}/\{src}"
-  } else {
-    kozo_core::asset_url(app.origin, app.workspace.untracked(), src)
-  }
+  url
 }

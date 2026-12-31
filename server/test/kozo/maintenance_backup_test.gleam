@@ -1,7 +1,10 @@
 import gleam/bit_array
+import gleam/erlang/process
+import gleam/list
 import gleam/string
 import gleeunit/should
 import kozo/maintenance/backup
+import kozo/maintenance/tree
 import kozo/mem_storage
 import kozo/storage/local_fs
 import kozo/storage/port
@@ -108,6 +111,86 @@ pub fn completed_backup_rejects_a_changed_source_test() {
   mem_storage.plant(source_tree, "workspaces/ws_test/a.md", "new")
   backup.create(source, archive) |> should.be_error
   backup.verify(archive) |> should.equal(Ok(before))
+}
+
+pub fn small_files_are_hashed_and_copied_with_one_bounded_read_test() {
+  let #(source_tree, source) = mem_storage.new()
+  let #(_, target) = mem_storage.new()
+  mem_storage.plant(source_tree, "notes/body.md", "raw\r\n")
+  mem_storage.plant(source_tree, "notes/empty.md", "")
+  let reads = process.new_subject()
+  let counted =
+    port.Storage(
+      ..source,
+      read_all: fn(_) { panic as "small file read without a bound" },
+      stat: fn(_) { panic as "small file already had listing metadata" },
+      read_range: fn(at, offset, length) {
+        process.send(reads, #(at, offset, length))
+        source.read_range(at, offset, length)
+      },
+    )
+  let atomic =
+    port.Storage(..target, open_temp_write: fn(_) {
+      panic as "small file opened a stream"
+    })
+  let check_reads = fn() {
+    assert process.receive(reads, 0) == Ok(#("notes/body.md", 0, 6))
+    assert process.receive(reads, 0) == Ok(#("notes/empty.md", 0, 1))
+    let assert Error(_) = process.receive(reads, 0)
+    Nil
+  }
+  let assert Ok(manifest) = tree.snapshot(counted, fn(_) { False })
+  check_reads()
+  assert manifest.files == 2
+  assert manifest.bytes == 5
+  assert tree.copy(counted, atomic, fn(_) { False }) == Ok(manifest)
+  check_reads()
+  assert target.read_all("notes/body.md") == Ok(<<"raw\r\n">>)
+  assert target.read_all("notes/empty.md") == Ok(<<>>)
+}
+
+pub fn small_file_length_drift_fails_before_copying_test() {
+  let #(source_tree, source) = mem_storage.new()
+  let #(target_tree, target) = mem_storage.new()
+  mem_storage.plant(source_tree, "note.md", "old")
+  let assert Ok(entries) = source.list("")
+  list.each(["ol", "old!"], fn(body) {
+    mem_storage.plant(source_tree, "note.md", body)
+    let stale = port.Storage(..source, list: fn(_) { Ok(entries) })
+    let expected =
+      Error(tree.error("note.md", port.IoError("unexpected file size: note.md")))
+    assert tree.snapshot(stale, fn(_) { False }) == expected
+    assert tree.copy(stale, target, fn(_) { False }) == expected
+  })
+  assert mem_storage.writes(target_tree) == 0
+}
+
+pub fn source_same_length_change_during_copy_prevents_completion_test() {
+  let #(source_tree, source) = mem_storage.new()
+  let #(_, archive) = mem_storage.new()
+  mem_storage.plant(source_tree, "note.md", "old")
+  let changed =
+    port.Storage(..archive, write_atomic: fn(at, bytes) {
+      case at {
+        "data/note.md" -> mem_storage.plant(source_tree, "note.md", "new")
+        _ -> Nil
+      }
+      archive.write_atomic(at, bytes)
+    })
+  assert backup.create(source, changed)
+    == Error("tree differs from the approved backup manifest")
+  assert archive.read_all("data/note.md") == Ok(<<"old">>)
+  backup.verify(archive) |> should.be_error
+}
+
+pub fn small_file_copy_preserves_a_foreign_destination_test() {
+  let #(source_tree, source) = mem_storage.new()
+  let #(target_tree, target) = mem_storage.new()
+  mem_storage.plant(source_tree, "note.md", "old")
+  mem_storage.plant(target_tree, "note.md", "new")
+  assert tree.copy(source, target, fn(_) { False })
+    == Error("SHA-256 mismatch: note.md")
+  assert target.read_all("note.md") == Ok(<<"new">>)
 }
 
 pub fn local_backup_rejects_aliases_and_nested_storage_test() {

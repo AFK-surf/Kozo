@@ -20,9 +20,10 @@ test "a folder's pages are complete and disjoint, and the top lists only its own
       Some(c) => c
       None => break
     }
-    for ev in m.handle(ApiCmd::ListFolder("ws_big", "t03", cursor, 7)) {
+    assert(m.workspace_command(ApiCmd::ListFolder("ws_big", "t03", cursor, 7)))
+    for ev in m.take_out() {
       match ev {
-        ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more) => {
+        SyncOut::Event(ApiEvent::FolderPage(_, f, c, folders, docs, next, has_more)) => {
           debug_assert(folders.length() + docs.length() <= 7, "a page")
           small.page(f, c, folders, docs, next, has_more)
           pages += 1
@@ -43,6 +44,92 @@ test "a folder's pages are complete and disjoint, and the top lists only its own
     }
     None => debug_assert(false, "loaded")
   }
+}
+
+fn offline_root_page(device : Sync, ws : String, cursor : String) -> (Array[String], Array[DocMeta], String) {
+  assert(device.workspace_command(ApiCmd::ListFolder(ws, "", cursor, 2)))
+  for output in device.take_out() {
+    if output is SyncOut::Event(ApiEvent::FolderPage(space, folder, from, folders, docs, next, more)) {
+      assert(space == ws && folder == "" && from == cursor)
+      assert(folders.length() + docs.length() <= 2 && more == (next != ""))
+      let paths : Array[String] = []
+      for child in folders { paths.push(child.path) }
+      return (paths, docs, next)
+    }
+  }
+  panic("the local folder request did not return a page")
+}
+
+test "offline folder pages put directories first and resume after removed cursor rows" {
+  let ws = "ws_pages"
+  let device = Sync::new(replica_owner)
+  device.online = false
+  device.unlocked = "fixture-generation"
+  let replica = device.workspace_replica(ws)
+  replica.cursor = Some(SyncCursor::{ epoch: "epoch", seq: 1L, commit_id: "commit" })
+  for path in ["z-two", "z-zero", "z-one"] {
+    let folder = device.internal_entry(ws, path, path, "folder")
+    device.index_local(folder, path)
+  }
+  for path in ["a3.md", "z-zero/nested.md", "a0.md", "a5.md", "a4.md", "a1.md", "a2.md"] {
+    let doc = device.internal_entry(ws, path, path, "doc")
+    device.index_local(doc, path)
+  }
+  let (first, no_docs, folder_cursor) = offline_root_page(device, ws, "")
+  assert(first == ["z-one", "z-two"] && no_docs.length() == 0 && folder_cursor != "")
+  device.stable_paths.remove(inner_key(ws, "z-two"))
+  device.docs.remove(reserved_key(ws, "object/z-two"))
+  let (last_folder, first_doc, doc_cursor) = offline_root_page(device, ws, folder_cursor)
+  assert(last_folder == ["z-zero"] && first_doc.length() == 1 && first_doc[0].path == "a0.md" && doc_cursor != "")
+  device.stable_paths.remove(inner_key(ws, "a0.md"))
+  device.docs.remove(reserved_key(ws, "object/a0.md"))
+  let remaining : Array[String] = []
+  let mut cursor = doc_cursor
+  for _ in 0..<3 {
+    assert(cursor != "")
+    let (folders, docs, next) = offline_root_page(device, ws, cursor)
+    assert(folders.length() == 0)
+    for doc in docs { remaining.push(doc.path) }
+    cursor = next
+  }
+  assert(remaining == ["a1.md", "a2.md", "a3.md", "a4.md", "a5.md"] && cursor == "")
+}
+
+test "offline folder pages deduplicate old folders and documents in the same order" {
+  let ws = "ws_legacy_pages"
+  let device = Sync::new(replica_owner)
+  device.online = false
+  device.unlocked = "fixture-generation"
+  ignore(device.workspace_replica(ws))
+  let folder = device.internal_entry(ws, "current_folder", "z-current", "folder")
+  device.index_local(folder, folder.path)
+  let doc = device.internal_entry(ws, "current_doc", "a0.md", "doc")
+  doc.title = "Replica wins"
+  device.index_local(doc, doc.path)
+  device.legacy_folders.set(inner_key(ws, "z-current"), true)
+  device.legacy_folders.set(inner_key(ws, "z-old"), true)
+  let migrated = device.internal_entry(ws, legacy_copy_prefix + "captured", "a1.md", "doc")
+  migrated.title = "Migrated copy"
+  device.index_legacy_copy(migrated)
+  for row in [
+    migration_row(ws, "a0.md", "Old duplicate", "", "", 1),
+    migration_row(ws, "a1.md", "Another old duplicate", "", "", 2),
+    migration_row(ws, "z-current/old-child.md", "Inside a replica folder", "", "", 3),
+    migration_row(ws, "z-nested/old-child.md", "Inside an inferred folder", "", "", 4),
+    migration_row(ws, "a2.md", "Old raw row", "", "", 5),
+  ] {
+    device.remember_legacy(StoredDoc::{ ..row, body: "" })
+  }
+  let latest = migration_row(ws, "a2.md", "Newest raw row", "", "", 6)
+  device.remember_legacy(StoredDoc::{ ..latest, key: replica_owner + "/" + inner_key(ws, "\u{0000}legacy/a2.md/6"), body: "" })
+  let (first, first_docs, next) = offline_root_page(device, ws, "")
+  assert(first == ["z-current", "z-nested"] && first_docs.length() == 0 && next != "")
+  let (second, second_docs, last) = offline_root_page(device, ws, next)
+  assert(second == ["z-old"] && second_docs.length() == 1 && second_docs[0].path == "a0.md" && second_docs[0].title == "Replica wins")
+  let (last_folders, docs, end) = offline_root_page(device, ws, last)
+  assert(last_folders.length() == 0 && end == "" && docs.length() == 2)
+  assert(docs[0].path == "a1.md" && docs[0].title == "Migrated copy")
+  assert(docs[1].path == "a2.md" && docs[1].title == "Newest raw row")
 }
 
 test "10,000 documents: opening every folder, folding, filtering and moving keep the rows right" {

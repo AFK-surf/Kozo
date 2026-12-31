@@ -10,7 +10,7 @@ Kozo 把文档存成普通的 `.md` 文件，any editor can open it。
 标点「」、emoji 👩‍💻 与 full-width ＡＢＣ 都原样保留。
 
 - 本地 Local FS
-- 远程 SSH / SFTP
+- 远程 S3 / R2
 
 1. 打开 open
 2. 写作 write

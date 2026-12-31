@@ -2,6 +2,7 @@
 //// access token, over a local-filesystem instance storage.
 
 import gleam/bit_array
+import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/atom
 import gleam/erlang/process
@@ -18,12 +19,18 @@ import kozo/doc/service
 import kozo/http/mist_adapter
 import kozo/http/router
 import kozo/http/transport
-import kozo/media/zip
+import kozo/maintenance/upgrade
+import kozo/media/asset
 import kozo/media_fixtures as fx
 import kozo/sim
+import kozo/store/id
 import kozo/store/model
+import kozo/store/workspace_record
 import kozo/support
+import kozo/sync/digest
 import kozo/sync/head
+import kozo/sync/model as sync_model
+import kozo/transfer_test
 import kozo/workspace/workspace
 import mist
 
@@ -35,6 +42,8 @@ type Api {
     token: String,
     reader: String,
     outsider: String,
+    owner_id: String,
+    outsider_id: String,
   )
 }
 
@@ -46,14 +55,15 @@ fn start() -> Api {
 fn start_with(services: context.Services) -> Api {
   let owner = support.ctx(services, support.sign_in(services, 1, "lin"))
   let other = support.ctx(services, support.sign_in(services, 2, "mei"))
-  let assert Ok(ws) = workspace.create(owner, "Paper")
-  case services.index {
-    Some(_) -> support.index_now(services, ws.id)
-    None -> Nil
-  }
-  let assert Ok(full) = tokens.create(owner, "agent", model.all_scopes, None)
-  let assert Ok(read) = tokens.create(owner, "reader", [model.ScopeRead], None)
-  let assert Ok(theirs) = tokens.create(other, "other", model.all_scopes, None)
+  let assert Some(owner_user) = owner.user
+  let assert Some(other_user) = other.user
+  let assert Ok(ws) = workspace.create_sync(owner, "Paper", "api-fixture")
+  let assert Ok(full) =
+    tokens.create_once(owner, "agent", model.all_scopes, None, "api-agent")
+  let assert Ok(read) =
+    tokens.create_once(owner, "reader", [model.ScopeRead], None, "api-reader")
+  let assert Ok(theirs) =
+    tokens.create_once(other, "other", model.all_scopes, None, "api-other")
   let port_inbox = process.new_subject()
   let assert Ok(_) =
     mist.new(mist_adapter.serve(_, services))
@@ -69,18 +79,21 @@ fn start_with(services: context.Services) -> Api {
     token: full.secret,
     reader: read.secret,
     outsider: theirs.secret,
+    owner_id: owner_user.id,
+    outsider_id: other_user.id,
   )
 }
 
-pub fn sync_creation_and_legacy_write_preconditions_over_http_test_() {
-  #(
-    atom.create("timeout"),
-    20,
-    sync_creation_and_legacy_write_preconditions_over_http,
-  )
+// Each scenario makes several actual loopback requests and storage commits.
+fn socket_test(run: fn() -> Nil) {
+  #(atom.create("timeout"), 20, run)
 }
 
-fn sync_creation_and_legacy_write_preconditions_over_http() {
+pub fn single_creation_and_required_write_preconditions_over_http_test_() {
+  socket_test(single_creation_and_required_write_preconditions_over_http)
+}
+
+fn single_creation_and_required_write_preconditions_over_http() {
   let services = support.services()
   let api = start_with(services)
   let request = fn(method, path, token, headers, body) {
@@ -107,11 +120,13 @@ fn sync_creation_and_legacy_write_preconditions_over_http() {
     #("creation_id", json.string("test-create-once")),
   ]
   let #(old_status, _) =
-    request(http.Post, "/api/v1/workspaces", api.token, [], [
-      #("sync_mode", json.string("sync_v1")),
-      ..body
+    request(http.Post, "/api/v1/workspaces", api.token, [], body)
+  assert old_status == 405
+  let #(missing_id, _) =
+    request(http.Post, "/api/v1/sync/workspaces", api.token, [], [
+      #("name", json.string("Missing identity")),
     ])
-  assert old_status == 400
+  assert missing_id == 400
   let #(mismatch, refused) =
     request(
       http.Post,
@@ -132,7 +147,7 @@ fn sync_creation_and_legacy_write_preconditions_over_http() {
   ]
   let #(status, _) =
     request(http.Post, "/api/v1/tokens", api.token, [], issuance)
-  assert status == 400
+  assert status == 405
   let status_path = "/api/v1/tokens/status?operation_id=issue-once"
   let #(status, _) = request(http.Get, status_path, api.token, [], [])
   assert status == 404
@@ -169,10 +184,6 @@ fn sync_creation_and_legacy_write_preconditions_over_http() {
     request(http.Put, base <> "/doc", api.outsider, [], document)
   assert private == 404
   assert field(refused, ["code"]) == "not_found"
-  let #(ordinary, answer) = call(api, api.token, http.Put, "/doc", document)
-  assert ordinary == 200
-  assert field(answer, ["doc", "content"]) == "周五出发\r\n"
-
   let #(code, initial) =
     request(http.Post, base <> "/sync/snapshot", api.token, [], [])
   assert code == 200
@@ -185,13 +196,6 @@ fn sync_creation_and_legacy_write_preconditions_over_http() {
   assert status == 200
   assert json.parse(synced_roster, decode.at(["members_rev"], decode.int))
     == Ok(members)
-  let #(status, ordinary_roster) =
-    call(api, api.token, http.Get, "/members", [])
-  assert status == 200
-  assert result.is_error(json.parse(
-    ordinary_roster,
-    decode.at(["members_rev"], decode.int),
-  ))
   let guard =
     json.object([
       #("idempotency_key", json.string("create-doc-once")),
@@ -338,9 +342,9 @@ fn call(
   path: String,
   body: List(#(String, json.Json)),
 ) -> #(Int, String) {
-  let bytes = case method {
-    http.Get | http.Delete -> <<>>
-    _ -> <<json.to_string(json.object(body)):utf8>>
+  let bytes = case method, body {
+    http.Get, _ | http.Delete, [] -> <<>>
+    _, _ -> <<json.to_string(json.object(body)):utf8>>
   }
   let #(status, _, answer) =
     http_call(
@@ -361,6 +365,158 @@ fn field(body: String, at: List(String)) -> String {
   value
 }
 
+type Snapshot {
+  Snapshot(
+    cursor: sync_model.Cursor,
+    members: Int,
+    revision: Int,
+    entries: List(Dynamic),
+  )
+}
+
+fn snapshot(api: Api) -> Snapshot {
+  let #(status, body) = call(api, api.reader, http.Post, "/sync/snapshot", [])
+  assert status == 200 as body
+  let decoder = {
+    use cursor <- decode.field("snapshot", head.cursor_decoder())
+    use members <- decode.field("members_rev", decode.int)
+    use revision <- decode.field("workspace_revision", decode.int)
+    use entries <- decode.field("entries", decode.list(decode.dynamic))
+    decode.success(Snapshot(cursor, members, revision, entries))
+  }
+  let assert Ok(view) = json.parse(body, decoder)
+  view
+}
+
+fn guard(view: Snapshot, key: String) -> List(#(String, json.Json)) {
+  [
+    #("idempotency_key", json.string(key)),
+    #("cursor", head.cursor_json(view.cursor)),
+    #("members_rev", json.int(view.members)),
+  ]
+}
+
+fn destination(parent: option.Option(String)) -> #(String, json.Json) {
+  #("parent_id", json.nullable(parent, json.string))
+}
+
+fn new_object(
+  view: Snapshot,
+  id: String,
+  parent: option.Option(String),
+) -> json.Json {
+  json.object([
+    #("object_id", json.string(id)),
+    destination(parent),
+    ..guard(view, id)
+  ])
+}
+
+fn existing_object(
+  view: Snapshot,
+  key: String,
+  id: String,
+) -> List(#(String, json.Json)) {
+  let assert Ok(entry) =
+    list.find(view.entries, fn(entry) {
+      decode.run(entry, decode.at(["object_id"], decode.string)) == Ok(id)
+    })
+  let versions =
+    list.map(
+      ["generation", "location_rev", "content_rev", "tree_rev", "share_rev"],
+      fn(name) {
+        let assert Ok(value) = decode.run(entry, decode.at([name], decode.int))
+        #(name, json.int(value))
+      },
+    )
+  [#("object_id", json.string(id)), ..list.append(versions, guard(view, key))]
+}
+
+fn make_folder(api: Api, id: String, path: String) -> Nil {
+  let #(status, body) =
+    call(api, api.token, http.Post, "/folders", [
+      #("path", json.string(path)),
+      #("sync", new_object(snapshot(api), id, None)),
+    ])
+  assert status == 200 as body
+}
+
+fn stage_bytes(api: Api, id: String, kind: String, bytes: BitArray) -> Nil {
+  let view = snapshot(api)
+  let #(status, body) =
+    call(api, api.token, http.Post, "/stages", [
+      #("upload_id", json.string(id)),
+      #("kind", json.string(kind)),
+      #("sha256", json.string(service.rev_of(bytes))),
+      #("size", json.int(bit_array.byte_size(bytes))),
+      #("members_rev", json.int(view.members)),
+    ])
+  assert status == 200 as body
+  let part = "/stages/" <> id <> "/parts/0"
+  let #(status, _, _) =
+    http_call(
+      http.Put,
+      api.base <> "/api/v1/workspaces/" <> api.ws <> part,
+      [
+        #("authorization", "Bearer " <> api.token),
+        #("content-type", "application/octet-stream"),
+      ],
+      bytes,
+    )
+  assert status == 200
+  let #(status, body) =
+    call(api, api.token, http.Post, "/stages/" <> id <> "/seal", [])
+  assert status == 200 as body
+}
+
+fn upload_asset(api: Api, id: String, ext: String, bytes: BitArray) -> String {
+  let id = string.slice(service.rev_of(<<id:utf8>>), 0, 32)
+  stage_bytes(api, id, "asset", bytes)
+  let hash = service.rev_of(bytes)
+  let view = snapshot(api)
+  let operations = [
+    sync_model.Operation(
+      id,
+      [],
+      sync_model.PublishAsset(
+        id,
+        hash,
+        ext,
+        None,
+        sync_model.Audience(view.members, 0),
+      ),
+    ),
+  ]
+  let assert Ok(operations_json) =
+    bit_array.to_string(digest.encode(operations))
+  let payload =
+    json.to_string(
+      json.object([
+        #("replica_id", json.string(id)),
+        #("batch_id", json.int(1)),
+        #("cursor", head.cursor_json(view.cursor)),
+        #("consumed", json.int(0)),
+        #("digest", json.string(digest.digest(operations))),
+      ]),
+    )
+  let body =
+    string.drop_end(payload, 1) <> ",\"operations\":" <> operations_json <> "}"
+  let #(status, _, answer) =
+    http_call(
+      http.Post,
+      api.base <> "/api/v1/workspaces/" <> api.ws <> "/sync/push",
+      [
+        #("authorization", "Bearer " <> api.token),
+        #("content-type", "application/json"),
+      ],
+      <<body:utf8>>,
+    )
+  let assert Ok(answer) = bit_array.to_string(answer)
+  assert status == 200 as answer
+  assert field(answer, ["status"]) == "committed" as answer
+  hash
+}
+
 type Socket
 
 @external(erlang, "kozo_events_test_ffi", "open")
@@ -376,14 +532,19 @@ fn raw_read_until(
 @external(erlang, "kozo_events_test_ffi", "close")
 fn raw_close(socket: Socket) -> Nil
 
-pub fn documents_over_rest_test() {
+pub fn documents_over_rest_test_() {
+  socket_test(documents_over_rest)
+}
+
+fn documents_over_rest() {
   let api = start()
   let s = json.string
 
   // Create, read, list.
+  make_folder(api, "folder_notes", "notes")
   let #(status, body) =
     call(api, api.token, http.Post, "/docs", [
-      #("folder", s("Notes")),
+      #("sync", new_object(snapshot(api), "doc_ink", Some("folder_notes"))),
       #("title", s("纸与墨")),
       #("content", s("# 纸与墨\n\nalpha beta\nalpha gamma\n")),
     ])
@@ -403,7 +564,8 @@ pub fn documents_over_rest_test() {
   )
 
   // An ambiguous edit says so and writes nothing; a unique one lands.
-  let edit = fn(old, new, extra) {
+  let before = snapshot(api)
+  let edit = fn(old, new) {
     call(api, api.token, http.Post, "/doc/edit", [
       #("path", s("notes/纸与墨.md")),
       #(
@@ -412,48 +574,76 @@ pub fn documents_over_rest_test() {
           json.object([#("old_text", s(old)), #("new_text", s(new))]),
         ]),
       ),
-      ..extra
+      #(
+        "sync",
+        json.object(existing_object(
+          before,
+          "edit-" <> support.unique(),
+          "doc_ink",
+        )),
+      ),
     ])
   }
-  let #(status, body) = edit("alpha", "x", [])
+  let #(status, body) = edit("alpha", "x")
   assert status == 422 && field(body, ["code"]) == "edit_ambiguous"
   assert json.parse(body, decode.at(["details", "matches"], decode.int))
     == Ok(2)
-  let #(status, body) = edit("nowhere", "x", [])
+  let #(status, body) = edit("nowhere", "x")
   assert status == 422 && field(body, ["code"]) == "edit_no_match"
-  let #(status, body) = edit("alpha beta", "first", [#("base_rev", s(rev))])
+  let #(status, body) = edit("alpha beta", "first")
   assert status == 200
-  let rev2 = field(body, ["doc", "rev"])
   assert field(body, ["doc", "content"]) == "# 纸与墨\n\nfirst\nalpha gamma\n"
 
-  // A stale whole write is a 409 that carries the current file.
+  // A stale content revision cannot overwrite the newer document.
   let write = fn(base) {
     call(api, api.token, http.Put, "/doc", [
       #("path", s("notes/纸与墨.md")),
       #("content", s("overwritten\n")),
-      #("base_rev", s(base)),
+      #(
+        "sync",
+        json.object(existing_object(
+          base,
+          "write-" <> support.unique(),
+          "doc_ink",
+        )),
+      ),
     ])
   }
-  let #(status, body) = write(rev)
-  assert status == 409 && field(body, ["code"]) == "conflict"
-  assert field(body, ["details", "current_rev"]) == rev2
-  assert field(body, ["details", "current_content"])
-    == "# 纸与墨\n\nfirst\nalpha gamma\n"
-  let #(status, _) = write(rev2)
+  let #(status, body) = write(before)
+  assert status == 409 && field(body, ["code"]) == "document content changed"
+  let #(status, live) = call(api, api.reader, http.Get, "/doc" <> query, [])
+  assert status == 200
+  assert field(live, ["doc", "content"]) == "# 纸与墨\n\nfirst\nalpha gamma\n"
+  let #(status, _) = write(snapshot(api))
   assert status == 200
 
-  // Search, move, delete, restore.
+  // Search the refreshed published index, then move, delete and restore.
+  let #(status, body) = call(api, api.token, http.Post, "/index/rebuild", [])
+  assert status == 200 as body
   let #(_, body) = call(api, api.reader, http.Get, "/search?q=OVERWRITTEN", [])
   assert string.contains(body, "\"path\":\"notes/纸与墨.md\"")
   assert string.contains(body, "\"count\":1")
+  make_folder(api, "folder_archive", "archive")
   let #(status, body) =
     call(api, api.token, http.Post, "/doc/move", [
       #("from", s("notes/纸与墨.md")),
-      #("to", s("Archive/Ink")),
+      #("to", s("archive/ink.md")),
+      #(
+        "sync",
+        json.object([
+          destination(Some("folder_archive")),
+          ..existing_object(snapshot(api), "move-ink", "doc_ink")
+        ]),
+      ),
     ])
   assert status == 200 && field(body, ["to"]) == "archive/ink.md"
   let #(status, body) =
-    call(api, api.token, http.Delete, "/doc?path=archive/ink.md", [])
+    call(api, api.token, http.Delete, "/doc?path=archive/ink.md", [
+      #(
+        "sync",
+        json.object(existing_object(snapshot(api), "trash-ink", "doc_ink")),
+      ),
+    ])
   assert status == 200
   let name = field(body, ["trashed", "name"])
   let #(status, _) =
@@ -462,7 +652,16 @@ pub fn documents_over_rest_test() {
   let #(_, body) = call(api, api.reader, http.Get, "/trash", [])
   assert string.contains(body, "\"original_path\":\"archive/ink.md\"")
   let #(status, body) =
-    call(api, api.token, http.Post, "/trash/restore", [#("name", s(name))])
+    call(api, api.token, http.Post, "/trash/restore", [
+      #("name", s(name)),
+      #(
+        "sync",
+        json.object([
+          destination(Some("folder_archive")),
+          ..existing_object(snapshot(api), "restore-ink", "doc_ink")
+        ]),
+      ),
+    ])
   assert status == 200 && field(body, ["doc", "path"]) == "archive/ink.md"
 
   // Who may: a read token cannot write, another user sees no workspace,
@@ -487,8 +686,12 @@ pub fn documents_over_rest_test() {
   assert status == 400
 }
 
-pub fn media_shares_and_events_over_http_test() {
-  let api = start()
+pub fn media_shares_and_events_over_http_test_() {
+  socket_test(media_shares_and_events_over_http)
+}
+
+fn media_shares_and_events_over_http() {
+  let api = start_with(support.services())
   let s = json.string
   let auth = [#("authorization", "Bearer " <> api.token)]
   let assets = api.base <> "/api/v1/workspaces/" <> api.ws <> "/assets"
@@ -506,15 +709,21 @@ pub fn media_shares_and_events_over_http_test() {
   let assert Ok(head) = raw_read_until(listener, ": keepalive\n\n", 3000)
   assert string.starts_with(head, "HTTP/1.1 200")
 
-  // Upload: streamed to its content address; the same bytes come back.
+  let #(status, body) =
+    call(api, api.token, http.Post, "/stages", [
+      #("upload_id", s("00000000000000000000000000000000")),
+      #("kind", s("asset")),
+      #("sha256", s(string.repeat("0", 64))),
+      #("size", json.int(99_999_999_999)),
+      #("members_rev", json.int(snapshot(api).members)),
+    ])
+  assert status == 413 as body
+
+  // Stage and publish; the original comes back through the Range route.
   let png = fx.decode(fx.png_37x21)
-  let #(status, _, body) = http_call(http.Put, assets, auth, png)
-  assert status == 201
-  let assert Ok(text) = bit_array.to_string(body)
-  let hash = field(text, ["hash"])
+  let hash = upload_asset(api, "upload_png", "png", png)
+  let path = asset.path_of(hash, "png")
   assert hash == service.rev_of(png)
-  assert field(text, ["path"])
-    == "assets/" <> string.slice(hash, 0, 2) <> "/" <> hash <> ".png"
   let #(status, headers, body) =
     http_call(
       http.Get,
@@ -534,14 +743,13 @@ pub fn media_shares_and_events_over_http_test() {
       <<>>,
     )
   assert status == 404
-  let #(status, _, _) =
-    http_call(
-      http.Put,
-      assets,
-      [#("authorization", "Bearer " <> api.reader)],
-      png,
-    )
+  let #(status, _) =
+    call(api, api.reader, http.Post, "/stages", [
+      #("upload_id", s("forbidden-upload")),
+    ])
   assert status == 403
+  let #(status, _, _) = http_call(http.Put, assets, auth, png)
+  assert status == 405
   let #(_, body) = call(api, api.reader, http.Get, "/assets", [])
   assert string.contains(body, "\"hash\":\"" <> hash <> "\",\"ext\":\"png\"")
   let #(_, body) =
@@ -552,25 +760,37 @@ pub fn media_shares_and_events_over_http_test() {
   let #(status, _) =
     call(api, api.token, http.Put, "/doc", [
       #("path", s("shared.md")),
-      #("content", s("# Shared\n\n![pic](" <> field(text, ["path"]) <> ")\n")),
+      #("sync", new_object(snapshot(api), "doc_shared", None)),
+      #("content", s("# Shared\n\n![pic](" <> path <> ")\n")),
     ])
   assert status == 200
   let assert Ok(heard) =
     raw_read_until(listener, "event: workspace.changed", 3000)
-  assert string.contains(
-    heard,
-    "event: doc.changed\ndata: {\"path\":\"shared.md\"",
-  )
+  assert string.contains(heard, "event: workspace.changed")
   raw_close(listener)
 
   // In use: not deleted without force.
   let #(status, body) =
-    call(api, api.token, http.Delete, "/assets/" <> hash, [])
+    call(api, api.token, http.Delete, "/assets/" <> hash, [
+      #("sync", json.object(guard(snapshot(api), "remove-png"))),
+    ])
   assert status == 409 && field(body, ["code"]) == "asset_in_use"
 
   // Share it: page, Markdown and the image, without credentials.
-  let #(status, body) =
-    call(api, api.token, http.Post, "/shares", [#("path", s("shared.md"))])
+  let share = fn(path, nonce) {
+    call(api, api.token, http.Post, "/shares", [
+      #("path", s(path)),
+      #(
+        "sync",
+        json.object([
+          #("nonce", s(nonce)),
+          ..existing_object(snapshot(api), nonce, "doc_shared")
+        ]),
+      ),
+    ])
+  }
+  let #(status, body) = share("shared.md", "first-share-nonce-01")
+
   assert status == 200
   let token = field(body, ["share", "token"])
   assert field(body, ["share", "url"]) == "https://kozo.test/s/" <> token
@@ -617,11 +837,10 @@ pub fn media_shares_and_events_over_http_test() {
       <<>>,
     )
   assert status == 200 && bytes == png
-  assert list.key_find(headers, "cache-control")
-    == Ok("public, max-age=31536000, immutable")
+  assert list.key_find(headers, "cache-control") == Ok("no-store")
   // Another asset of the workspace is not reachable through the share.
   let gif = fx.decode(fx.gif_5x9)
-  let #(_, _, _) = http_call(http.Put, assets, auth, gif)
+  let _ = upload_asset(api, "upload_gif", "gif", gif)
   let #(status, _, _) =
     http_call(
       http.Get,
@@ -632,10 +851,18 @@ pub fn media_shares_and_events_over_http_test() {
   assert status == 404
 
   // The share follows a move and ends with its revocation.
+  make_folder(api, "folder_public", "public")
   let #(status, _) =
     call(api, api.token, http.Post, "/doc/move", [
       #("from", s("shared.md")),
       #("to", s("public/")),
+      #(
+        "sync",
+        json.object([
+          destination(Some("folder_public")),
+          ..existing_object(snapshot(api), "move-shared", "doc_shared")
+        ]),
+      ),
     ])
   assert status == 200
   let #(_, body) = call(api, api.reader, http.Get, "/shares", [])
@@ -645,7 +872,13 @@ pub fn media_shares_and_events_over_http_test() {
   assert status == 200
   let #(status, _) = call(api, api.reader, http.Delete, "/shares/" <> token, [])
   assert status == 403
-  let #(status, _) = call(api, api.token, http.Delete, "/shares/" <> token, [])
+  let #(status, _) =
+    call(api, api.token, http.Delete, "/shares/" <> token, [
+      #(
+        "sync",
+        json.object(existing_object(snapshot(api), "revoke-share", "doc_shared")),
+      ),
+    ])
   assert status == 200
   let #(status, _, _) =
     http_call(http.Get, api.base <> "/s/" <> token, [], <<>>)
@@ -655,71 +888,132 @@ pub fn media_shares_and_events_over_http_test() {
   assert status == 404
 
   // A share of a workspace that is then deleted stops with it.
-  let #(_, body) =
-    call(api, api.token, http.Post, "/shares", [
-      #("path", s("public/shared.md")),
-    ])
+  let #(status, body) = share("public/shared.md", "second-share-nonce-01")
+  assert status == 200
   let token = field(body, ["share", "token"])
   let #(status, _, _) =
     http_call(http.Get, api.base <> "/s/" <> token, [], <<>>)
   assert status == 200
-  let #(status, _) = call(api, api.token, http.Delete, "", [])
+  let view = snapshot(api)
+  let #(status, _) =
+    call(api, api.token, http.Delete, "", [
+      #(
+        "sync",
+        json.object([
+          #("if_revision", json.int(view.revision)),
+          ..guard(view, "delete-workspace")
+        ]),
+      ),
+    ])
   assert status == 200
   let #(status, _, _) =
     http_call(http.Get, api.base <> "/s/" <> token, [], <<>>)
   assert status == 404
 }
 
-pub fn import_export_and_mcp_test() {
-  let api = start()
+pub fn import_export_and_mcp_test_() {
+  socket_test(import_export_and_mcp)
+}
+
+fn import_export_and_mcp() {
+  let api = start_with(support.services())
   let s = json.string
   let png = fx.decode(fx.png_37x21)
   let assert Ok(archive) =
-    zip.create([
+    transfer_test.fixture_zip([
       #("Trip/Report.md", <<"# Report\n\n![c](img/c.png)\n":utf8>>),
       #("Trip/img/c.png", png),
     ])
+  make_folder(api, "folder_in", "in")
+  stage_bytes(api, "00000000000000000000000000000001", "zip", archive)
+  let #(status, prepared) =
+    call(api, api.token, http.Post, "/import/prepare", [
+      #("upload_id", s("00000000000000000000000000000001")),
+      #("name", s("trip.zip")),
+    ])
+  assert status == 200 as prepared
+  let manifest =
+    json.object(
+      list.map(["upload_id", "key", "sha256"], fn(name) {
+        #(name, s(field(prepared, ["manifest", name])))
+      }),
+    )
   let #(status, body) =
     call(api, api.token, http.Post, "/import/zip", [
-      #("folder", s("in")),
-      #("data_base64", s(bit_array.base64_encode(archive, True))),
+      #(
+        "sync",
+        json.object([
+          #("manifest", manifest),
+          destination(Some("folder_in")),
+          ..guard(snapshot(api), "publish-trip")
+        ]),
+      ),
     ])
-  assert status == 200
-  // The whole answer, byte for byte: the paths, the asset count, the warnings.
-  assert body == "{\"docs\":[\"in/report.md\"],\"assets\":1,\"warnings\":[]}"
+  assert status == 200 as body
+  assert body
+    == "{\"docs\":[\"in/Trip/Report.md\"],\"assets\":1,\"warnings\":[]}"
+  stage_bytes(api, "00000000000000000000000000000002", "zip", <<"junk":utf8>>)
   let #(status, body) =
-    call(api, api.token, http.Post, "/import/zip", [
-      #("data_base64", s(bit_array.base64_encode(<<"junk":utf8>>, True))),
+    call(api, api.token, http.Post, "/import/prepare", [
+      #("upload_id", s("00000000000000000000000000000002")),
+      #("name", s("bad.zip")),
     ])
-  assert status == 400 && string.contains(body, "cannot read the archive")
+  assert status == 400 && string.contains(body, "Invalid ZIP")
   let #(status, body) =
     call(api, api.token, http.Post, "/import/markdown", [
       #("name", s("Loose Note.md")),
       #("content", s("loose\n")),
+      #("sync", new_object(snapshot(api), "doc_loose", None)),
     ])
   assert status == 200
   assert body == "{\"docs\":[\"loose-note.md\"],\"assets\":0,\"warnings\":[]}"
 
   let #(status, body) = call(api, api.reader, http.Get, "/export/workspace", [])
-  assert status == 200 && field(body, ["name"]) == "workspace.zip"
-  let assert Ok(bytes) = bit_array.base64_decode(field(body, ["data_base64"]))
-  let assert Ok(files) = support.unzip(bytes, zip.default_limits)
+  assert status == 200 && field(body, ["scope"]) == "workspace"
+  let fetch_export = fn(response) {
+    let url = field(response, ["url"])
+    let #(status, _, bytes) =
+      http_call(
+        http.Get,
+        api.base <> url,
+        [#("authorization", "Bearer " <> api.reader)],
+        <<>>,
+      )
+    assert status == 200
+    let assert Ok(files) = support.unzip(bytes, transfer_test.fixture_limits)
+    files
+  }
   let hash = service.rev_of(png)
-  assert list.map(files, fn(f) { f.0 })
-    == [
-      "in/report.md",
-      "loose-note.md",
-      "assets/" <> string.slice(hash, 0, 2) <> "/" <> hash <> ".png",
-    ]
-  let #(_, body) =
+  let asset_path = asset.path_of(hash, "png")
+  let rewritten = "# Report\n\n![c](" <> asset_path <> ")\n"
+  let files = fetch_export(body)
+  assert list.key_find(files, "in/Trip/Report.md") == Ok(<<rewritten:utf8>>)
+  assert list.key_find(files, "loose-note.md") == Ok(<<"loose\n":utf8>>)
+  assert list.key_find(files, asset_path) == Ok(png)
+  let #(status, body) =
     call(
       api,
       api.reader,
       http.Get,
-      "/export/doc?path=in/report.md&format=zip",
+      "/export/doc?path=in/Trip/Report.md&format=zip",
       [],
     )
-  assert field(body, ["name"]) == "report.zip"
+  assert status == 200 && field(body, ["scope"]) == "document"
+  let selected = fetch_export(body)
+  assert list.key_find(selected, "in/Trip/Report.md") == Ok(<<rewritten:utf8>>)
+  assert list.key_find(selected, asset_path) == Ok(png)
+  let names =
+    selected |> list.map(fn(member) { member.0 }) |> list.sort(string.compare)
+  assert names == [".kozo-export.jsonl", asset_path, "in/Trip/Report.md"]
+  let assert Ok(manifest) = list.key_find(selected, ".kozo-export.jsonl")
+  let assert Ok(manifest) = bit_array.to_string(manifest)
+  assert string.contains(manifest, "\"format\":\"kozo-export-v1\"")
+  assert string.contains(manifest, "\"sha256\":\"" <> hash <> "\"")
+  let #(status, body) =
+    call(api, api.reader, http.Get, "/export/doc?path=loose-note.md", [])
+  assert status == 200 && field(body, ["name"]) == "loose-note.md"
+  assert bit_array.base64_decode(field(body, ["data_base64"]))
+    == Ok(<<"loose\n":utf8>>)
 
   // The same operations as MCP tools.
   let mcp = fn(payload: String) {
@@ -751,31 +1045,173 @@ pub fn import_export_and_mcp_test() {
     },
   )
   assert string.contains(tools, "\"old_text\":{\"type\":\"string\"}")
-  let #(status, answer) =
+  let tool_call = fn(name, arguments) {
     mcp(
-      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"doc_edit\",\"arguments\":{\"workspace_id\":\""
-      <> api.ws
-      <> "\",\"path\":\"loose-note.md\",\"edits\":[{\"old_text\":\"loose\",\"new_text\":\"tight\"}]}}}",
+      json.to_string(
+        json.object([
+          #("jsonrpc", s("2.0")),
+          #("id", json.int(2)),
+          #("method", s("tools/call")),
+          #(
+            "params",
+            json.object([
+              #("name", s(name)),
+              #(
+                "arguments",
+                json.object([#("workspace_id", s(api.ws)), ..arguments]),
+              ),
+            ]),
+          ),
+        ]),
+      ),
     )
+  }
+  let before = snapshot(api)
+  let #(status, answer) =
+    tool_call("doc_edit", [
+      #("path", s("loose-note.md")),
+      #(
+        "edits",
+        json.preprocessed_array([
+          json.object([#("old_text", s("loose")), #("new_text", s("tight"))]),
+        ]),
+      ),
+      #("sync", json.object(existing_object(before, "mcp-edit", "doc_loose"))),
+    ])
   assert status == 200
   assert field(answer, ["result", "structuredContent", "doc", "content"])
     == "tight\n"
   let #(_, body) =
     call(api, api.reader, http.Get, "/doc?path=loose-note.md", [])
   assert field(body, ["doc", "content"]) == "tight\n"
-  // A refusal through MCP carries the same details.
+
   let #(_, answer) =
-    mcp(
-      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"doc_write\",\"arguments\":{\"workspace_id\":\""
-      <> api.ws
-      <> "\",\"path\":\"loose-note.md\",\"content\":\"x\",\"base_rev\":\"stale\"}}}",
-    )
-  assert string.contains(answer, "\"isError\":true")
-  assert field(answer, [
-      "result",
-      "structuredContent",
-      "details",
-      "current_content",
+    tool_call("doc_write", [
+      #("path", s("loose-note.md")),
+      #("content", s("x")),
+      #("sync", json.object(existing_object(before, "mcp-stale", "doc_loose"))),
     ])
-    == "tight\n"
+  assert string.contains(answer, "\"isError\":true")
+  assert field(answer, ["result", "structuredContent", "code"])
+    == "document content changed"
+  let #(_, answer) =
+    tool_call("doc_write", [
+      #("path", s("loose-note.md")),
+      #("content", s("x")),
+    ])
+  assert field(answer, ["result", "structuredContent", "code"])
+    == "sync_precondition_required"
+}
+
+pub fn first_sync_access_authorizes_upgrade_and_owner_alone_reads_issues_test_() {
+  socket_test(first_sync_access_authorizes_upgrade_and_owner_alone_reads_issues)
+}
+
+fn first_sync_access_authorizes_upgrade_and_owner_alone_reads_issues() {
+  let services = support.services()
+  let api = start_with(services)
+  let old = legacy_workspace(services, api.owner_id, [])
+  let source = context.workspace_storage(services.storage, old.id)
+  let assert Ok(_) = source.mkdir_p("")
+  let assert Ok(_) = source.write_atomic("original.md", <<"First open\r\n">>)
+  let base = api.base <> "/api/v1/workspaces/" <> old.id
+  let request_snapshot = fn(token) {
+    http_call(
+      http.Post,
+      base <> "/sync/snapshot",
+      [
+        #("authorization", "Bearer " <> token),
+        #("content-type", "application/json"),
+      ],
+      <<"{}">>,
+    )
+  }
+  let #(status, _, _) = request_snapshot(api.outsider)
+  assert status == 404
+  assert workspace_record.read(services.control, old.id)
+    == Ok(Some(workspace_record.Ordinary(old)))
+
+  // httpc follows Retry-After, so read the original response on the socket.
+  let socket =
+    raw_open(
+      api.port,
+      "POST /api/v1/workspaces/"
+        <> old.id
+        <> "/sync/snapshot HTTP/1.1\r\nhost: localhost\r\nauthorization: Bearer "
+        <> api.token
+        <> "\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+    )
+  let assert Ok(first) =
+    raw_read_until(socket, "\"code\":\"workspace_upgrading\"", 3000)
+  raw_close(socket)
+  assert string.starts_with(first, "HTTP/1.1 503")
+  assert string.contains(string.lowercase(first), "\r\nretry-after: 1\r\n")
+
+  // A separate source fixture is advanced explicitly to avoid racing the
+  // background worker when verifying the post-activation permission boundary.
+  let issue_space =
+    legacy_workspace(services, api.owner_id, [
+      model.Membership(api.outsider_id, model.Admin, 1),
+    ])
+  let source = context.workspace_storage(services.storage, issue_space.id)
+  let assert Ok(_) = source.mkdir_p("")
+  let assert Ok(_) = source.write_atomic("nontext.md", <<255, 0, 193>>)
+  finish_upgrade(services, issue_space.id, 8)
+  let issue_api = Api(..api, ws: issue_space.id)
+  let #(status, body) = call(issue_api, api.token, http.Get, "", [])
+  assert status == 200 as body
+  let issue_decoder = {
+    use path <- decode.field("path", decode.string)
+    use reason <- decode.field("reason", decode.string)
+    decode.success(#(path, reason))
+  }
+  let assert Ok([#("nontext.md", reason)]) =
+    json.parse(body, decode.at(["upgrade_issues"], decode.list(issue_decoder)))
+  assert reason != ""
+  let #(status, body) = call(issue_api, api.outsider, http.Get, "", [])
+  assert status == 200
+  assert field(body, ["workspace", "role"]) == "admin"
+  assert !string.contains(body, "upgrade_issues")
+  let #(status, body) = call(issue_api, "", http.Get, "", [])
+  assert status == 401
+  assert !string.contains(body, "nontext.md")
+}
+
+fn legacy_workspace(
+  services: context.Services,
+  owner: String,
+  members: List(model.Membership),
+) -> model.Workspace {
+  let ws_id = id.new("ws")
+  let ws =
+    model.Workspace(
+      ws_id,
+      "Legacy",
+      owner,
+      1,
+      [model.Membership(owner, model.Owner, 1), ..members],
+      [],
+    )
+  let assert Ok(_) = services.storage.mkdir_p(".kozo/workspaces")
+  let bytes = json.to_string(model.workspace_to_json(ws))
+  let assert Ok(_) =
+    services.storage.write_atomic(model.workspace_path(ws_id), <<bytes:utf8>>)
+  ws
+}
+
+fn finish_upgrade(
+  services: context.Services,
+  ws_id: String,
+  remaining: Int,
+) -> Nil {
+  case remaining {
+    0 -> panic as "upgrade did not finish for the one-file fixture"
+    _ -> {
+      let assert Ok(progress) = upgrade.advance(services.control, ws_id)
+      case progress {
+        upgrade.Ready(_) -> Nil
+        upgrade.Pending -> finish_upgrade(services, ws_id, remaining - 1)
+      }
+    }
+  }
 }

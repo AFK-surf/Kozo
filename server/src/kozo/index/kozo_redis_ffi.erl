@@ -22,10 +22,8 @@
 %% a helper process (3 s timeout) while callers are answered `disconnected`
 %% at once; sends time out after 5 s (`send_timeout_close`), a command waiting
 %% more than 5 s for its answer closes the connection, which is then made
-%% again with backoff.  Index updates sent without waiting (`send/3`) that
-%% cannot be delivered mark their workspace dirty; once connected again, its
-%% `gen` is incremented and its `state` key deleted, so the workspace is
-%% rebuilt from the storage (the only source of truth) on its next use.
+%% again with backoff. The index refreshes from immutable commits. Lost
+%% fire-and-forget event notifications do not alter its published cursor.
 %%
 %% The handle is the connection process, linked to the process that started
 %% it: a crash of the client (a bug: an unreachable, dropped or garbled
@@ -34,7 +32,7 @@
 %% password), commands or replies (document text).
 -behaviour(gen_server).
 
--export([start/1, start/2, pipeline/2, send/3, fire/2, recall/2, remember/3, stop/1]).
+-export([start/1, start/2, pipeline/2, fire/2, recall/2, remember/3, stop/1]).
 -export([encode/1, parse/1, handshake/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          format_status/1]).
@@ -68,13 +66,9 @@ pipeline(Client, Cmds) ->
         exit:_ -> {error, <<"the Redis client is down">>}
     end.
 
-%% Send commands without waiting for them; a failure marks Ws dirty.
-send(_Client, _Ws, []) -> nil;
-send(Client, Ws, Cmds) -> gen_server:cast(Client, {send, Ws, Cmds}), nil.
-
-%% Send commands without waiting; nothing is marked when they are lost.
+%% Send a live event without waiting for its reply.
 fire(_Client, []) -> nil;
-fire(Client, Cmds) -> gen_server:cast(Client, {send, none, Cmds}), nil.
+fire(Client, Cmds) -> gen_server:cast(Client, {fire, Cmds}), nil.
 
 %% A value the client keeps for its owner (the detected search dialect).
 recall(Client, Key) ->
@@ -89,7 +83,7 @@ remember(Client, Key, Value) -> gen_server:cast(Client, {remember, Key, Value}),
 %% --- the connection process ----------------------------------------------------
 
 -record(st, {settings, sock = undefined, transport, buf = <<>>, need = 0,
-             pending = queue:new(), dirty = #{}, backoff = 100,
+             pending = queue:new(), backoff = 100,
              connecting = false, memo = #{}, warned = 0, down = false,
              %% Closed for having nothing to do; `used`: the last send or data.
              idle = false, used = 0, retry_at = 0,
@@ -109,8 +103,8 @@ format_status(Status) ->
                 (_, V) -> V
              end, Status).
 
-redact(#st{sock = Sock, dirty = D}) ->
-    #{connected => Sock =/= undefined, dirty => map_size(D)};
+redact(#st{sock = Sock}) ->
+    #{connected => Sock =/= undefined};
 redact(_) -> redacted.
 
 handle_call(Call = {cmds, _}, From, St = #st{sock = undefined, idle = true}) ->
@@ -125,19 +119,15 @@ handle_call({cmds, Cmds}, From, St) ->
 handle_call({recall, Key}, _From, St = #st{memo = M}) ->
     {reply, maps:find(Key, M), St}.
 
-handle_cast(Cast = {send, Ws, _}, St = #st{sock = undefined, idle = true}) ->
+handle_cast(Cast = {fire, _}, St = #st{sock = undefined, idle = true}) ->
     case wake(St) of
-        St1 = #st{sock = undefined, dirty = D} when Ws =/= none ->
-            {noreply, St1#st{dirty = D#{Ws => true}}};
         St1 = #st{sock = undefined} -> {noreply, St1};
         St1 -> handle_cast(Cast, St1)
     end;
-handle_cast({send, none, _}, St = #st{sock = undefined}) ->
+handle_cast({fire, _}, St = #st{sock = undefined}) ->
     {noreply, St};
-handle_cast({send, Ws, _}, St = #st{sock = undefined, dirty = D}) ->
-    {noreply, St#st{dirty = D#{Ws => true}}};
-handle_cast({send, Ws, Cmds}, St) ->
-    {noreply, enqueue({cast, Ws}, Cmds, St)};
+handle_cast({fire, Cmds}, St) ->
+    {noreply, enqueue(fire, Cmds, St)};
 handle_cast({remember, Key, Value}, St = #st{memo = M}) ->
     {noreply, St#st{memo = M#{Key => Value}}}.
 
@@ -159,25 +149,22 @@ handle_info(connect, St = #st{sock = undefined, connecting = false, settings = S
     end;
 handle_info(connect, St) ->
     {noreply, St};
-handle_info({connect_result, {ok, Sock}}, St = #st{dirty = D}) ->
+handle_info({connect_result, {ok, Sock}}, St) ->
     case St#st.down of
         true -> io:format(standard_error, "kozo: the Redis index is reachable again~n", []);
         false -> ok
     end,
     St1 = St#st{sock = Sock, buf = <<>>, need = 0,
-                connecting = false, backoff = 100, dirty = #{}, down = false,
+                connecting = false, backoff = 100, down = false,
                 used = erlang:monotonic_time(millisecond)},
-    %% Whatever could not be sent while we were away is rebuilt.
-    {noreply, ticking(invalidate(maps:keys(D), St1))};
+    {noreply, ticking(St1)};
 handle_info({connect_result, Why}, St) ->
     {noreply, retry(Why, St)};
-handle_info(tick, St0 = #st{pending = P, sock = Sock}) ->
+handle_info(tick, St0 = #st{pending = P}) ->
     St = St0#st{ticking = false},
     Now = erlang:monotonic_time(millisecond),
     St1 = case queue:peek(P) of
               {value, {_, _, _, At}} when Now - At > ?COMMAND_TIMEOUT -> lost(St);
-              _ when Sock =/= undefined, map_size(St#st.dirty) > 0 ->
-                  invalidate(maps:keys(St#st.dirty), St#st{dirty = #{}});
               empty -> idle(Now, St);
               _ -> St
           end,
@@ -213,9 +200,7 @@ close(T, Sock) ->
     ok.
 
 %% The next `tick`, while there is a connection: it watches replies that do
-%% not come, updates lost while away and idleness, none of which exists
-%% without one (pending commands and dirty marks wait for the next
-%% connection).  No timer is left otherwise: on Workers a timer that waits in
+%% not come and idleness. No timer is left otherwise: on Workers a timer that waits in
 %% the VM keeps the Durable Object from being evicted, as an open socket does.
 ticking(St = #st{sock = undefined}) -> St;
 ticking(St = #st{ticking = true}) -> St;
@@ -284,22 +269,6 @@ reason({error, {C, _}}) when is_atom(C) -> atom_to_list(C);
 reason({error, {R, M}}) when is_binary(R), is_binary(M) -> [R, ": ", M];
 reason(_) -> "connection failed".
 
-%% Delete the `state` of workspaces whose updates were lost, after counting
-%% it in their `gen`: a build that began before does not mark them `ready`
-%% (`kozo:finish`).  One script, so both happen or neither (a Redis out of
-%% memory refuses the `INCR` and may still take the `DEL`); refused, the
-%% workspace stays dirty and is tried again a tick later.
--define(INVALIDATE, <<"-- kozo:invalidate v1\nredis.call('INCR', KEYS[1])\nredis.call('DEL', KEYS[2])\nreturn 1">>).
-invalidate([], St) -> St;
-invalidate([W | Rest], St = #st{sock = undefined, dirty = D}) ->
-    invalidate(Rest, St#st{dirty = D#{W => true}});
-invalidate([W | Rest], St) when is_binary(W) ->
-    %% Marked dirty again if even this fails.
-    invalidate(Rest, enqueue({cast, W}, [[<<"EVAL">>, ?INVALIDATE, <<"2">>,
-                                          <<"kozo:idx:v1:", W/binary, ":gen">>,
-                                          <<"kozo:idx:v1:", W/binary, ":state">>]], St));
-invalidate([_ | Rest], St) -> invalidate(Rest, St).
-
 %% The connection is gone: everyone waiting hears so, and we connect again.
 lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     case Sock of
@@ -316,8 +285,7 @@ lost(St = #st{sock = Sock, transport = T, pending = P}) ->
     end.
 
 fail({call, From}, Why, St) -> gen_server:reply(From, {error, Why}), St;
-fail({cast, none}, _Why, St) -> St;
-fail({cast, Ws}, _Why, St = #st{dirty = D}) -> St#st{dirty = D#{Ws => true}}.
+fail(fire, _Why, St) -> St.
 
 %% Hand every complete reply to the caller at the head of the queue.
 drain(St = #st{buf = Buf, pending = P}) ->
@@ -337,12 +305,7 @@ drain(St = #st{buf = Buf, pending = P}) ->
     end.
 
 finish({call, From}, Replies, St) -> gen_server:reply(From, {ok, Replies}), St;
-finish({cast, none}, _Replies, St) -> St;
-finish({cast, Ws}, Replies, St = #st{dirty = D}) ->
-    case lists:any(fun({redis_error, _}) -> true; (_) -> false end, Replies) of
-        true -> St#st{dirty = D#{Ws => true}};
-        false -> St
-    end.
+finish(fire, _Replies, St) -> St.
 
 %% --- connecting (in the transport's helper process) ------------------------------
 

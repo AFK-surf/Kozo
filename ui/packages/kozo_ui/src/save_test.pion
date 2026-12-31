@@ -1,14 +1,10 @@
-// What is typed is never lost: saves follow the document they were written for, words typed with no document open
-// make one, a save in flight never swallows what is typed meanwhile, leaving waits for the save, a failed save keeps
-// the words and says so.
-
 import "kozo_core"
 import "lg"
 import "signals"
 import "ui"
 import "view"
 
-///| An app over the mock server whose answers can be held back (`hold`), and whose network can go (`server.net`).
+///| The view and device transaction run normally. Tests can delay a push at the transport boundary.
 struct Rig {
   t : ui::Tester
   app : App
@@ -17,44 +13,50 @@ struct Rig {
   hold : signals::Ref[Bool]
 }
 
+fn is_push(cmd : kozo_core::ApiCmd) -> Bool {
+  match cmd {
+    kozo_core::ApiCmd::Scoped(_, inner) => is_push(inner)
+    kozo_core::ApiCmd::WorkspaceSync(_, kozo_core::SyncRpc::Push, _, _) => true
+    _ => false
+  }
+}
+
+fn is_invite_accept(cmd : kozo_core::ApiCmd) -> Bool {
+  match cmd {
+    kozo_core::ApiCmd::Scoped(_, inner) => is_invite_accept(inner)
+    kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::AcceptInvite(_), _) => true
+    _ => false
+  }
+}
+
 fn rig(server~ : kozo_core::MockServer = kozo_core::MockServer::new(), page~ : String = "page", first~ : String = "notes/paper-and-ink.md") -> Rig {
   let queue : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
   let hold = signals::ref_new(false)
-  let answer = fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    for ev in server.handle(cmd, page~) {
-      emit(ev)
-    }
-  }
-  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
-    // (the device answers whatever the network does)
-    if hold.v && !(cmd is kozo_core::ApiCmd::Local(_)) {
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    if hold.v && (is_push(cmd) || is_invite_accept(cmd)) {
       queue.push((cmd, emit))
     } else {
-      answer(cmd, emit)
+      for ev in server.handle(cmd, page~) { emit(ev) }
     }
   })
   let app = App::new(worker, origin="https://kozo.example")
   app.open_first.v = first
   app.start()
-  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
-  t.frames(20)
+  let t = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(35)
   Rig::{ t, app, server, queue, hold }
 }
 
-///| Answers what is held now, in order (what those answers send meanwhile is held again while `hold` is on).
 fn Rig::release(self : Rig) -> Unit {
-  let n = self.queue.length()
-  for _ in 0..<n {
+  let count = self.queue.length()
+  for _ in 0..<count {
     let (cmd, emit) = self.queue[0]
     kozo_core::arr_remove(self.queue, 0)
-    for ev in self.server.handle(cmd) {
-      emit(ev)
-    }
-    self.t.frames(2)
+    for ev in self.server.handle(cmd) { emit(ev) }
+    self.t.frames(8)
   }
 }
 
-///| Types `words` at the end of block `i`, with the keyboard.
 fn Rig::type_in(self : Rig, i : Int, words : String) -> Unit {
   focus_block(self.t, self.app, i)
   self.t.key(ui::key_code_end)
@@ -62,38 +64,108 @@ fn Rig::type_in(self : Rig, i : Int, words : String) -> Unit {
   self.t.frames(2)
 }
 
-fn Rig::docs_on_server(self : Rig, ws : String) -> Array[kozo_core::DocMeta] {
-  for ev in self.server.handle(kozo_core::ApiCmd::ListDocs(ws)) {
-    match ev {
-      kozo_core::ApiEvent::Docs(_, list) => return list
-      _ => ()
-    }
-  }
-  []
+fn Rig::docs_on_server(self : Rig, ws : String) -> Array[kozo_core::MockSyncRow] {
+  self.server.published(ws)
 }
 
 fn Rig::body_on_server(self : Rig, ws : String, path : String) -> String {
-  for ev in self.server.handle(kozo_core::ApiCmd::OpenDoc(ws, path, 0)) {
-    match ev {
-      kozo_core::ApiEvent::DocOpened(_, body, _, _) => return body
-      _ => ()
-    }
-  }
-  ""
+  self.server.body(ws, path)
 }
 
-///| A new, empty workspace, open.
 fn Rig::empty_workspace(self : Rig) -> String {
-  self.app.send(kozo_core::ApiCmd::CreateWorkspace("Empty"))
-  self.t.frames(20)
+  self.app.new_workspace("Empty")
+  self.t.frames(40)
   let ws = self.app.workspace.untracked()
-  debug_assert(ws != "ws_personal" && self.app.meta.untracked() is None, "an empty workspace is open: \{ws}")
-  debug_assert(self.app.doc.to_markdown() == "", "its page is empty, not the last workspace's document")
-  ws
+  let remote = self.app.sync.v.server_workspace_id(ws)
+  debug_assert(ws.starts_with("local_") && remote != "" && remote != "ws_personal", "created and bound once: \{ws} -> \{remote}")
+  debug_assert(self.app.meta.untracked() is None && self.app.doc.to_markdown() == "", "the new workspace starts empty")
+  remote
 }
 
 fn Rig::autosave(self : Rig) -> Unit {
   self.t.frames(110, ms=16.0)
+}
+
+fn fixture_first[T](rows : Array[T], matches : (T) -> Bool) -> Option[T] {
+  for row in rows { if matches(row) { return Some(row) } }
+  None
+}
+
+fn fixture_any[T](rows : Array[T], matches : (T) -> Bool) -> Bool {
+  fixture_first(rows, matches) is Some(_)
+}
+
+fn fixture_row(server : kozo_core::MockServer, ws : String, path : String) -> kozo_core::MockSyncRow {
+  match server.row(ws, path) {
+    Some(row) => row
+    None => panic("missing fixture row at " + path)
+  }
+}
+
+fn expect_create(server : kozo_core::MockServer, ws : String, folder : String, expected : String) -> Unit {
+  server.expect_push(ws, fn(push) {
+    if push.kind != "doc.create" || push.target == "" || push.text != expected { return None }
+    let parent = if folder == "" { "" } else { fixture_row(server, ws, folder).id }
+    if push.parent != parent || !push.name.ends_with(".md") { return None }
+    let path = if folder == "" { push.name } else { folder + "/" + push.name }
+    let row = kozo_core::mock_row(push.target, "doc", path, parent, expected)
+    let seq = server.next_revision(ws)
+    Some(kozo_core::mock_committed([kozo_core::MockSyncRow::{ ..row, content: seq, location: seq, tree: seq }]))
+  })
+}
+
+///| A fixture authors the bytes and resulting path independently of the proposed operation.
+fn expect_write(
+  server : kozo_core::MockServer, ws : String, path : String, expected : String,
+  containing~ : Bool = false, rename~ : String = "",
+) -> Unit {
+  server.expect_push(ws, fn(push) {
+    if push.kind != "doc.write" { return None }
+    let base = match server.row(ws, path) { Some(row) => row; None => return None }
+    if push.target != base.id || push.generation != base.generation || push.content != base.content {
+      return None
+    }
+    if (if containing { !push.text.contains(expected) } else { push.text != expected }) { return None }
+    let seq = server.next_revision(ws)
+    let next = if rename != "" {
+      debug_assert(push.location == base.location && push.name.starts_with(rename) && push.name.ends_with(".md"), "guarded rename: " + push.name)
+      let folder = kozo_core::folder_of(path)
+      if folder == "" { push.name } else { folder + "/" + push.name }
+    } else { path }
+    let location = if rename == "" { base.location } else { seq }
+    Some(kozo_core::mock_committed([kozo_core::MockSyncRow::{ ..base, path: next, body: push.text, content: seq, location }]))
+  })
+}
+
+fn expect_move(server : kozo_core::MockServer, ws : String, id : String, from : String, to : String) -> Unit {
+  server.expect_push(ws, fn(push) {
+    if push.kind != "move" || push.target != id { return None }
+    let row = fixture_row(server, ws, from)
+    let folder = kozo_core::folder_of(to)
+    let parent = if folder == "" { "" } else { fixture_row(server, ws, folder).id }
+    if push.location != row.location || push.parent != parent ||
+    push.name != kozo_core::base_of(to) { return None }
+    Some(kozo_core::mock_committed([kozo_core::MockSyncRow::{ ..row, parent, path: to, location: server.next_revision(ws) }]))
+  })
+}
+
+fn expect_delete(server : kozo_core::MockServer, ws : String, id : String, previous_path : String) -> Unit {
+  server.expect_push(ws, fn(push) {
+    if push.kind != "delete" || push.target != id { return None }
+    let row = fixture_row(server, ws, previous_path)
+    if push.generation != row.generation || push.location != row.location { return None }
+    Some(kozo_core::mock_committed([kozo_core::MockSyncRow::{ ..row, deleted: true }]))
+  })
+}
+
+fn require_one_push(r : Rig) -> Unit {
+  r.t.frames(8)
+  debug_assert(r.queue.length() == 1 && is_push(r.queue[0].0), "one synchronized push is in flight")
+}
+
+fn Rig::toggle_network(self : Rig, online : Bool) -> Unit {
+  self.server.net = online
+  self.app.host_said(if online { "online" } else { "offline" })
 }
 
 test "words typed in an empty workspace make exactly one document and are saved" {
@@ -101,18 +173,20 @@ test "words typed in an empty workspace make exactly one document and are saved"
   let ws = r.empty_workspace()
   r.autosave()
   debug_assert(r.docs_on_server(ws).length() == 0, "nothing typed: no document")
+  expect_create(r.server, ws, "", "Hello from an empty page\n")
   r.type_in(0, "Hello from an empty page")
   r.autosave()
   let docs = r.docs_on_server(ws)
   debug_assert(docs.length() == 1, "one document: \{docs.length()}")
   debug_assert(r.app.meta.untracked() is Some(_), "it is the open one")
-  debug_assert(r.body_on_server(ws, docs[0].path).contains("Hello from an empty page"), r.body_on_server(ws, docs[0].path))
+  debug_assert(r.body_on_server(ws, docs[0].path) == "Hello from an empty page\n", "the original bytes were published")
   debug_assert(r.app.save.untracked() == SaveState::Saved, "saved")
+  expect_write(r.server, ws, docs[0].path, "Hello from an empty page, and more\n")
   r.type_in(0, ", and more")
   r.autosave()
   let docs2 = r.docs_on_server(ws)
-  debug_assert(docs2.length() == 1, "still one document")
-  debug_assert(r.body_on_server(ws, docs2[0].path).contains("Hello from an empty page, and more"), "the second burst too")
+  debug_assert(docs2.length() == 1 && docs2[0].id == docs[0].id, "still the same document")
+  debug_assert(docs2[0].body == "Hello from an empty page, and more\n", "the second burst too")
   lg::assert_apple_ui(r.t, label="kozo_saved_draft")
   r.t.dispose()
 }
@@ -121,27 +195,34 @@ test "words typed while the document is being made, or written, are kept and wri
   let r = rig()
   let ws = r.empty_workspace()
   r.hold.v = true
+  expect_create(r.server, ws, "", "First\n")
   r.type_in(0, "First")
   r.app.flush()
   r.app.flush()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "one write that makes it in flight, never two")
-  debug_assert(r.app.save.untracked() == SaveState::Saving, "saving")
+  require_one_push(r)
   r.type_in(0, " second")
   r.release()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "then the words written to it")
-  r.release()
   let docs = r.docs_on_server(ws)
-  debug_assert(docs.length() == 1, "one document: \{docs.length()}")
-  debug_assert(r.body_on_server(ws, docs[0].path) == "First second\n", r.body_on_server(ws, docs[0].path))
-  debug_assert(r.app.doc.to_markdown() == "First second\n", "the page kept them: \{r.app.doc.to_markdown()}")
-  // A write in flight: what is typed meanwhile is not marked saved, and is written after it.
+  debug_assert(docs.length() == 1 && docs[0].body == "First\n", "the original in-flight bytes")
+  debug_assert(r.app.doc.to_markdown() == "First second\n", "the page kept the later words")
+  expect_write(r.server, ws, docs[0].path, "First second\n")
+  r.app.flush()
+  require_one_push(r)
+  r.release()
+  debug_assert(r.body_on_server(ws, docs[0].path) == "First second\n", "the second write has the complete text")
+  expect_write(r.server, ws, docs[0].path, "First second third\n")
+  expect_write(r.server, ws, docs[0].path, "First second third fourth\n")
   r.type_in(0, " third")
   r.app.flush()
+  require_one_push(r)
   r.type_in(0, " fourth")
   r.release()
+  r.app.flush()
+  require_one_push(r)
   r.release()
-  debug_assert(r.body_on_server(ws, r.app.open_path()) == "First second third fourth\n", r.body_on_server(ws, r.app.open_path()))
+  debug_assert(r.body_on_server(ws, docs[0].path) == "First second third fourth\n", "both later writes settled")
   debug_assert(r.app.save.untracked() == SaveState::Saved && !r.app.doc.dirty(), "saved, truly")
+  lg::assert_apple_ui(r.t, label="kozo_sync_writes_in_flight")
   r.t.dispose()
 }
 
@@ -149,43 +230,48 @@ test "opening, making or switching away from a document with unsaved words saves
   let r = rig()
   let open = "notes/paper-and-ink.md"
   debug_assert(r.app.open_path() == open, r.app.open_path())
+  expect_write(r.server, "ws_personal", open, "NEW-ONE", containing=true)
+  expect_create(r.server, "ws_personal", "", "")
   r.type_in(1, " NEW-ONE")
   r.app.new_doc()
-  r.t.frames(20)
+  r.t.frames(30)
   debug_assert(r.body_on_server("ws_personal", open).contains("NEW-ONE"), "saved before the new one")
   debug_assert(r.app.open_path() != open, "the new document is open")
   r.app.open_doc(open)
   r.t.frames(20)
+  expect_write(r.server, "ws_personal", open, "NEW-ONE OPEN-TWO", containing=true)
   r.type_in(1, " OPEN-TWO")
   r.app.open_doc("ideas.md")
-  r.t.frames(20)
+  r.t.frames(30)
   debug_assert(r.body_on_server("ws_personal", open).contains("OPEN-TWO"), "saved before opening another")
   debug_assert(r.app.open_path() == "ideas.md", r.app.open_path())
-  let ideas_rev = match r.app.meta.untracked() {
-    Some(m) => m.rev
-    None => ""
-  }
-  let ideas_renamed = "ideas-switch-three-\{kozo_core::content_rev("ideas.md:" + ideas_rev).slice(0, 8)}.md"
+  expect_write(r.server, "ws_personal", "ideas.md", "SWITCH-THREE", containing=true, rename="ideas-switch-three")
   r.type_in(0, " SWITCH-THREE")
   r.app.switch_workspace("ws_team")
-  r.t.frames(20)
-  debug_assert(r.body_on_server("ws_personal", ideas_renamed).contains("SWITCH-THREE"), "saved before switching")
+  r.t.frames(45)
+  debug_assert(fixture_any(r.docs_on_server("ws_personal"), fn(row) { row.body.contains("SWITCH-THREE") }), "saved before switching")
   debug_assert(r.app.workspace.untracked() == "ws_team" && r.app.open_path() == "brief.md", r.app.open_path())
   debug_assert(r.body_on_server("ws_team", "brief.md") == "# Studio brief\n\nShared notes for the team.\n", "the other untouched")
+  lg::assert_apple_ui(r.t, label="kozo_sync_workspace_switch_save")
   r.t.dispose()
 }
 
 test "a save answered for another document never touches the open one; old answers to opens are dropped" {
   let r = rig()
-  let before = r.app.meta.untracked()
-  r.app.on_event(kozo_core::ApiEvent::DocSaved(kozo_core::DocMeta::{ path: "ideas.md", title: "Ideas", rev: "x", updated_at: 0L }, 0))
-  debug_assert(r.app.meta.untracked() == before, "the open document's meta is its own")
+  let path = "notes/paper-and-ink.md"
   r.hold.v = true
+  expect_write(r.server, "ws_personal", path, "IN FLIGHT", containing=true)
+  r.type_in(1, " IN FLIGHT")
+  r.app.flush()
+  require_one_push(r)
   r.app.open_doc("ideas.md")
   r.app.open_doc("journal/kyoto.md")
+  r.t.frames(20)
+  let before = r.app.doc.to_markdown()
   r.release()
-  debug_assert(r.app.open_path() == "journal/kyoto.md", "the last asked for: \{r.app.open_path()}")
-  debug_assert(r.app.doc.title() == "京都的雨", r.app.doc.title())
+  debug_assert(r.app.open_path() == "journal/kyoto.md" && r.app.doc.to_markdown() == before, "a different document stayed open")
+  debug_assert(r.app.doc.title() == "京都的雨" && r.body_on_server("ws_personal", path).contains("IN FLIGHT"), "the old pane's receipt settled")
+  lg::assert_apple_ui(r.t, label="kozo_sync_receipt_for_other_pane")
   r.t.dispose()
 }
 
@@ -193,20 +279,21 @@ test "a document list arriving never replaces words typed on an empty page" {
   let r = rig()
   let ws = r.empty_workspace()
   r.type_in(0, "Draft words")
-  r.app.on_event(kozo_core::ApiEvent::FolderPage(ws, "", "", [], [kozo_core::DocMeta::{ path: "other.md", title: "Other", rev: "r", updated_at: 0L }], "", false))
-  r.t.frames(5)
+  let peer = kozo_core::mock_row("peer_document", "doc", "other.md", "", "# Other\n")
+  r.server.publish(ws, [peer])
+  r.app.on_event(kozo_core::ApiEvent::WorkspaceChanged(ws))
+  r.t.frames(12)
   debug_assert(r.app.doc.to_markdown() == "Draft words\n", r.app.doc.to_markdown())
+  debug_assert(r.app.sync.v.target_at(r.app.workspace.untracked(), "other.md") is Some(_), "the peer row arrived")
+  lg::assert_apple_ui(r.t, label="kozo_sync_peer_list_pending_draft")
   r.t.dispose()
 }
 
 test "no server in reach: the words are on the device, other documents open, signing out asks, and they go by themselves" {
   let r = rig()
-  let open = "notes/paper-and-ink.md"
-  r.app.open_doc("ideas.md")
-  r.t.frames(20)
-  r.app.open_doc(open)
-  r.t.frames(20)
-  r.server.net = false
+  let path = "notes/paper-and-ink.md"
+  r.toggle_network(false)
+  expect_write(r.server, "ws_personal", path, " OFFLINE", containing=true)
   r.type_in(1, " OFFLINE")
   r.autosave()
   debug_assert(r.app.save.untracked() == SaveState::OfflineLocal && !r.app.at_risk(), "on the device")
@@ -214,66 +301,77 @@ test "no server in reach: the words are on the device, other documents open, sig
   r.t.frames(20)
   debug_assert(r.app.auth.untracked() == AuthState::SignedIn && r.app.sheet.untracked() == SheetKind::LeaveUnsent, "asked first")
   r.app.sheet.set(SheetKind::NoSheet)
-  r.t.frames(40)
   r.app.open_doc("ideas.md")
   r.t.frames(20)
-  debug_assert(r.app.open_path() == "ideas.md", "another one opens all the same")
-  r.server.net = true
-  r.t.frames(700, ms=16.0)
-  debug_assert(!r.app.offline.untracked() && r.app.save.untracked() == SaveState::Saved, "found again by itself")
-  debug_assert(r.body_on_server("ws_personal", open).contains("OFFLINE"), "sent, though another is open")
+  debug_assert(r.app.open_path() == "ideas.md", "another one opens offline")
+  r.toggle_network(true)
+  r.t.frames(45)
+  debug_assert(!r.app.offline.untracked() && r.app.save.untracked() == SaveState::Saved, "connected and saved")
+  debug_assert(r.body_on_server("ws_personal", path).contains(" OFFLINE"), "sent, though another is open")
+  lg::assert_apple_ui(r.t, label="kozo_sync_background_save")
   r.t.dispose()
 }
 
 test "a session that ends with words unsaved keeps them and writes them after signing in again" {
   let r = rig()
-  let open = "notes/paper-and-ink.md"
+  let path = "notes/paper-and-ink.md"
+  expect_write(r.server, "ws_personal", path, " KEPT", containing=true)
   r.type_in(1, " KEPT")
   r.app.on_event(kozo_core::ApiEvent::Unauthenticated)
-  r.t.frames(5)
+  r.t.frames(12)
   debug_assert(r.app.auth.untracked() == AuthState::SignedOut, "the sign-in page")
-  debug_assert(r.app.doc.to_markdown().contains("KEPT"), "the words kept")
-  r.app.send(kozo_core::ApiCmd::Me)
-  r.t.frames(30)
+  r.app.start()
+  r.t.frames(50)
   debug_assert(r.app.auth.untracked() == AuthState::SignedIn, "signed in again")
-  debug_assert(r.body_on_server("ws_personal", open).contains("KEPT"), "and written")
+  debug_assert(r.body_on_server("ws_personal", path).contains(" KEPT"), "the exact pending draft was still sent")
+  lg::assert_apple_ui(r.t, label="kozo_sync_after_reauthentication")
   r.t.dispose()
 }
 
-test "a document trashed elsewhere with words unsaved here keeps them as a new document" {
+test "a document trashed elsewhere with words unsaved here keeps a private recovery draft" {
   let r = rig()
+  let path = "notes/paper-and-ink.md"
+  r.toggle_network(false)
   r.type_in(1, " RESCUED")
-  ignore(r.server.handle(kozo_core::ApiCmd::TrashDoc("ws_personal", "notes/paper-and-ink.md")))
-  r.app.on_event(kozo_core::ApiEvent::DocTrashed("ws_personal", "notes/paper-and-ink.md"))
-  r.t.frames(20)
-  let p = r.app.open_path()
-  debug_assert(p != "" && p != "notes/paper-and-ink.md", "a new document: \{p}")
-  debug_assert(r.body_on_server("ws_personal", p).contains("RESCUED"), r.body_on_server("ws_personal", p))
+  r.autosave()
+  let original = fixture_row(r.server, "ws_personal", path)
+  r.server.publish("ws_personal", [kozo_core::MockSyncRow::{ ..original, deleted: true }])
+  r.toggle_network(true)
+  r.t.frames(40)
+  let items = r.app.sync.v.action_items("ws_personal")
+  debug_assert(fixture_any(items, fn(item) { item.local_body.contains(" RESCUED") && item.base_body == original.body }), "original words are recoverable")
+  debug_assert(r.server.row("ws_personal", path) is None, "the original stays in trash")
+  debug_assert(!fixture_any(r.docs_on_server("ws_personal"), fn(row) { row.body.contains(" RESCUED") }), "recovery remains private")
+  lg::assert_apple_ui(r.t, label="kozo_sync_trashed_draft_recovery")
   r.t.dispose()
 }
 
-///| Moves `notes` to `essays` on the server and tells the app, as SSE `folder.moved` does.
 fn Rig::move_notes_elsewhere(self : Rig) -> Unit {
-  ignore(self.server.handle(kozo_core::ApiCmd::MoveFolder("ws_personal", "notes", "essays", 0)))
-  self.app.on_event(kozo_core::ApiEvent::FolderMoved("ws_personal", "notes", "essays", 0))
-  self.t.frames(2)
+  let folder = fixture_row(self.server, "ws_personal", "notes")
+  let active = fixture_row(self.server, "ws_personal", "notes/paper-and-ink.md")
+  let other = fixture_row(self.server, "ws_personal", "notes/reading-list.md")
+  self.server.publish("ws_personal", [
+    kozo_core::MockSyncRow::{ ..folder, path: "essays", location: self.server.next_revision("ws_personal") },
+    kozo_core::MockSyncRow::{ ..active, path: "essays/paper-and-ink.md" },
+    kozo_core::MockSyncRow::{ ..other, path: "essays/reading-list.md" },
+  ])
+  self.app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+  self.t.frames(20)
 }
 
 test "a folder moved elsewhere after a save of its document was answered: saving goes on at the new path" {
   let r = rig()
-  r.hold.v = true
+  expect_write(r.server, "ws_personal", "notes/paper-and-ink.md", " FIRST", containing=true)
   r.type_in(1, " FIRST")
   r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saving, "a write in flight")
-  r.release()
-  r.hold.v = false
   r.move_notes_elsewhere()
-  debug_assert(r.app.open_path() == "essays/paper-and-ink.md", r.app.open_path())
+  let target = "essays/paper-and-ink.md"
+  debug_assert(r.app.open_path() == target, r.app.open_path())
+  expect_write(r.server, "ws_personal", target, " FIRST SECOND", containing=true)
   r.type_in(1, " SECOND")
   r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saved, "saved again, never stuck")
-  let body = r.body_on_server("ws_personal", "essays/paper-and-ink.md")
-  debug_assert(body.contains("FIRST") && body.contains("SECOND"), body)
+  debug_assert(r.app.save.untracked() == SaveState::Saved && r.body_on_server("ws_personal", target).contains(" FIRST SECOND"), "the original document still saves")
+  lg::assert_apple_ui(r.t, label="kozo_sync_save_after_folder_move")
   r.t.dispose()
 }
 
@@ -281,148 +379,142 @@ test "a folder moved elsewhere while a save of its document is in flight: never 
   let r = rig()
   r.hold.v = true
   r.type_in(1, " FIRST")
-  r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saving, "a write in flight")
+  r.app.flush()
+  require_one_push(r)
   r.move_notes_elsewhere()
-  // The write went to the old path: refused there, and made again at the new one.
-  r.release()
+  let target = "essays/paper-and-ink.md"
+  expect_write(r.server, "ws_personal", target, " FIRST", containing=true)
   r.hold.v = false
   r.release()
-  r.t.frames(5)
-  debug_assert(r.app.save.untracked() != SaveState::Saving, "not stuck saving")
+  debug_assert(r.app.open_path() == target, "the acknowledged write followed the stable identity")
+  expect_write(r.server, "ws_personal", target, " FIRST SECOND", containing=true)
   r.type_in(1, " SECOND")
   r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saved, "saved at the new path")
-  let body = r.body_on_server("ws_personal", "essays/paper-and-ink.md")
-  debug_assert(body.contains("FIRST") && body.contains("SECOND"), body)
+  debug_assert(r.app.save.untracked() == SaveState::Saved && r.body_on_server("ws_personal", target).contains(" FIRST SECOND"), "the next write also settled")
+  lg::assert_apple_ui(r.t, label="kozo_sync_save_during_folder_move")
   r.t.dispose()
 }
 
 test "auto-rename: editing heading updates filename, FolderTree, active meta.path and route_path silently" {
   let server = kozo_core::MockServer::new()
-  server.seed("ws_personal", "notes/old-note.md", "# Old Note\n\nBody paragraph.\n")
-  let r = rig(server~, first="notes/old-note.md")
-  debug_assert(r.app.open_path() == "notes/old-note.md", r.app.open_path())
-  debug_assert(r.app.route_path() == "/w/ws_personal/notes/old-note.md", r.app.route_path())
+  let before = "notes/old-note.md"
+  server.seed("ws_personal", before, "# Old Note\n\nBody paragraph.\n")
+  let r = rig(server~, first=before)
+  let original = fixture_row(server, "ws_personal", before)
+  debug_assert(r.app.route_path() == "/w/ws_personal/" + before, r.app.route_path())
+  expect_write(server, "ws_personal", before, "# Old Note Revised\n\nBody paragraph.\n", rename="old-note-revised")
   r.type_in(0, " Revised")
   r.autosave()
-  let expected = r.app.open_path()
-  debug_assert(
-    expected.starts_with("notes/old-note-revised-") && expected.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(expected)) != "",
-    "active meta.path updated: \{expected}",
-  )
-  debug_assert(r.app.route_path() == "/w/ws_personal/\{expected}", "URL route updated: \{r.app.route_path()}")
-  debug_assert(r.app.notice.untracked() == "", "silent auto-rename shows no toast: \{r.app.notice.untracked()}")
-  let mut in_tree_new = false
-  let mut in_tree_old = false
-  for d in r.app.tree.docs() {
-    if d.path == expected {
-      in_tree_new = true
-    }
-    if d.path == "notes/old-note.md" {
-      in_tree_old = true
-    }
-  }
-  debug_assert(in_tree_new && !in_tree_old, "FolderTree updated to new path")
-  debug_assert(r.body_on_server("ws_personal", expected).contains("# Old Note Revised"), "server has renamed doc")
-  debug_assert(r.body_on_server("ws_personal", "notes/old-note.md") == "", "old path removed on server")
+  let path = r.app.open_path()
+  debug_assert(path.starts_with("notes/old-note-revised") && path.ends_with(".md"), "active meta.path updated: " + path)
+  debug_assert(r.app.route_path() == "/w/ws_personal/" + path, "URL route updated")
+  debug_assert(r.app.notice.untracked() == "", "silent auto-rename")
+  r.app.toggle_folder("notes")
+  r.app.load_folder("notes")
+  r.t.frames(15)
+  debug_assert(fixture_any(r.app.tree.docs(), fn(row) { row.path == path }), "FolderTree shows the new path")
+  debug_assert(!fixture_any(r.app.tree.docs(), fn(row) { row.path == before }), "the old path is removed")
+  let next = fixture_row(server, "ws_personal", path)
+  debug_assert(next.id == original.id && next.generation == original.generation && next.body.contains("# Old Note Revised"), "one stable document was renamed")
   lg::assert_apple_ui(r.t, label="kozo_auto_rename_single")
   r.t.dispose()
 }
 
-test "auto-rename P1-2: clicking Move or Move to trash while WriteDoc(auto_rename=true) is already in flight completes on the renamed path" {
+test "auto-rename: Move and Trash while title edits are in flight keep their stable targets" {
   let server = kozo_core::MockServer::new()
   server.seed("ws_personal", "notes/alpha.md", "# Alpha\n\nBody A.\n")
   server.seed("ws_personal", "notes/beta.md", "# Beta\n\nBody B.\n")
+  server.seed("ws_personal", "archive/keep.md", "# Keep\n")
   let r = rig(server~, first="notes/alpha.md")
-  r.hold.v = true
-  // 1. Edit title and flush so WriteDoc(auto_rename=true) is ALREADY in flight; THEN click manual Move.
-  r.type_in(0, " Renamed")
-  r.app.flush()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc already in flight")
-  r.app.move_doc("archive/custom-alpha.md")
-  while r.queue.length() > 0 {
+  for scenario in [("notes/alpha.md", "Alpha", true), ("notes/beta.md", "Beta", false)] {
+    let (path, title, moving) = scenario
+    r.app.open_doc(path)
+    r.t.frames(15)
+    let original = fixture_row(server, "ws_personal", path)
+    let prefix = if moving { "alpha-next" } else { "beta-next" }
+    expect_write(server, "ws_personal", path, "# " + title + " Next", containing=true, rename=prefix)
+    r.hold.v = true
+    r.type_in(0, " Next")
+    r.app.flush()
+    require_one_push(r)
+    if moving { r.app.move_doc("archive/custom-alpha.md") } else { r.app.trash_doc() }
     r.release()
-  }
-  r.t.frames(10)
-  debug_assert(r.app.open_path() == "archive/custom-alpha.md", "manual Move followed renamed path: \{r.app.open_path()}")
-  debug_assert(r.app.notice.untracked() == "Moved to archive/custom-alpha.md.", "manual Move keeps toast: \{r.app.notice.untracked()}")
-  debug_assert(r.body_on_server("ws_personal", "archive/custom-alpha.md").contains("# Alpha Renamed"), "moved with edited title")
-  for d in r.docs_on_server("ws_personal") {
-    debug_assert(!d.path.starts_with("notes/alpha-renamed-"), "intermediate auto-renamed path moved cleanly: \{d.path}")
-  }
-
-  // 2. Open beta.md, edit title, flush so WriteDoc(auto_rename=true) is ALREADY in flight; THEN click Move to trash.
-  r.hold.v = false
-  r.app.open_doc("notes/beta.md")
-  r.t.frames(20)
-  debug_assert(r.app.open_path() == "notes/beta.md", r.app.open_path())
-  r.hold.v = true
-  r.type_in(0, " Trashed")
-  r.app.flush()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc for beta already in flight")
-  r.app.trash_doc()
-  while r.queue.length() > 0 {
+    let published_path = match fixture_first(r.docs_on_server("ws_personal"), fn(row) { row.id == original.id }) {
+      Some(row) => row.path
+      None => panic("the title edit must land before the next action")
+    }
+    if moving {
+      expect_move(server, "ws_personal", original.id, published_path, "archive/custom-alpha.md")
+    } else {
+      expect_delete(server, "ws_personal", original.id, published_path)
+    }
+    require_one_push(r)
     r.release()
-  }
-  r.t.frames(10)
-  debug_assert(r.body_on_server("ws_personal", "notes/beta.md") == "", "old beta.md gone")
-  for d in r.docs_on_server("ws_personal") {
-    debug_assert(!d.path.starts_with("notes/beta-trashed-"), "auto-renamed beta-trashed-<8hex>.md trashed cleanly: \{d.path}")
+    r.hold.v = false
+    if moving {
+      debug_assert(r.body_on_server("ws_personal", "archive/custom-alpha.md").contains("# Alpha Next"), "the edited document moved")
+    } else {
+      debug_assert(!fixture_any(r.docs_on_server("ws_personal"), fn(row) { row.id == original.id }), "the edited document was trashed")
+    }
+    debug_assert(r.body_on_server("ws_personal", published_path) == "", "no intermediate copy remains")
   }
   lg::assert_apple_ui(r.t, label="kozo_auto_rename_inflight_after_save")
   r.t.dispose()
 }
 
-test "auto-rename P1-3: concurrent manual MoveDoc failure does not interfere with another doc's WriteDoc(auto_rename=true) and shows error notice" {
+test "auto-rename: a refused move for another document is isolated from the title edit" {
   let server = kozo_core::MockServer::new()
   server.seed("ws_personal", "notes/alpha.md", "# Alpha\n\nBody A.\n")
+  server.seed("ws_personal", "notes/beta.md", "# Beta\n\nBody B.\n")
   let r = rig(server~, first="notes/alpha.md")
   r.hold.v = true
+  expect_write(server, "ws_personal", "notes/alpha.md", "# Alpha Next", containing=true, rename="alpha-next")
   r.type_in(0, " Next")
   r.app.flush()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc in flight")
-  // Simulate a failed manual MoveDoc for another document arriving while doc A's WriteDoc is in flight.
-  r.app.on_event(kozo_core::ApiEvent::Failed("doc.move", "no such document"))
-  r.t.frames(4)
-  debug_assert(r.app.notice.untracked() == "no such document", "manual MoveDoc error notice shown: \{r.app.notice.untracked()}")
-  while r.queue.length() > 0 {
-    r.release()
-  }
+  require_one_push(r)
+  r.app.open_doc("notes/beta.md")
   r.t.frames(10)
-  let renamed_a = r.app.open_path()
-  debug_assert(
-    renamed_a.starts_with("notes/alpha-next-") && renamed_a.ends_with(".md") && kozo_core::extract_hex8_suffix(kozo_core::stem_of(renamed_a)) != "",
-    "doc A still renamed cleanly: \{renamed_a}",
-  )
-  debug_assert(r.body_on_server("ws_personal", renamed_a).contains("# Alpha Next"), "doc A saved at new path")
+  let beta = fixture_row(server, "ws_personal", "notes/beta.md")
+  server.expect_push("ws_personal", fn(push) {
+    if push.kind == "move" && push.target == beta.id { Some(kozo_core::mock_rejected("destination_exists")) } else { None }
+  })
+  r.app.move_doc("notes/refused.md")
+  r.hold.v = false
+  r.release()
+  r.t.frames(25)
+  debug_assert(r.body_on_server("ws_personal", beta.path) == beta.body, "B's refused move changed nothing")
+  debug_assert(fixture_any(r.docs_on_server("ws_personal"), fn(row) { row.path.starts_with("notes/alpha-next") && row.body.contains("# Alpha Next") }), "A's title and path still settle")
+  lg::assert_apple_ui(r.t, label="kozo_auto_rename_independent_move")
   r.t.dispose()
 }
 
-test "auto-rename R6: Move dialog opened while WriteDoc(auto_rename=true) is in flight submits on renamed path and closes sheet" {
+test "auto-rename: a Move sheet opened during the title edit moves the original document and closes" {
   let server = kozo_core::MockServer::new()
   server.seed("ws_personal", "notes/alpha.md", "# Alpha\n\nBody A.\n")
-  server.seed("ws_personal", "archive/keep.md", "# Keep\n\nExisting.\n")
+  server.seed("ws_personal", "archive/keep.md", "# Keep\n")
   let r = rig(server~, first="notes/alpha.md")
+  let original = fixture_row(server, "ws_personal", "notes/alpha.md")
   r.hold.v = true
+  expect_write(server, "ws_personal", original.path, "# Alpha Renamed", containing=true, rename="alpha-renamed")
   r.type_in(0, " Renamed")
   r.app.flush()
-  debug_assert(r.queue.length() == 1 && r.queue[0].0.name() == "doc.write", "WriteDoc in flight")
-  r.app.open_move_doc("notes/alpha.md")
-  r.t.frames(4)
+  require_one_push(r)
+  r.app.open_move_doc(original.path)
+  r.t.frames(6)
   debug_assert(r.app.sheet.untracked() == SheetKind::Move, "Move sheet is open")
-  r.app.move_folder_selected.set("archive")
+  r.app.select_move_folder("archive")
   r.app.submit_move()
-  while r.queue.length() > 0 {
-    r.release()
+  r.release()
+  let path = match fixture_first(r.docs_on_server("ws_personal"), fn(row) { row.id == original.id }) {
+    Some(row) => row.path
+    None => panic("the title edit must land before the move")
   }
-  r.t.frames(10)
-  debug_assert(r.app.open_path() == "archive/alpha.md", "moved to target path: \{r.app.open_path()}")
-  debug_assert(r.app.sheet.untracked() == SheetKind::NoSheet, "Move sheet closed after auto-rename + move")
-  debug_assert(r.body_on_server("ws_personal", "archive/alpha.md").contains("# Alpha Renamed"), "moved with edited title")
-  for d in r.docs_on_server("ws_personal") {
-    debug_assert(!d.path.starts_with("notes/alpha-renamed-"), "intermediate auto-renamed path removed: \{d.path}")
-  }
+  expect_move(server, "ws_personal", original.id, path, "archive/alpha.md")
+  require_one_push(r)
+  r.release()
+  debug_assert(r.app.open_path() == "archive/alpha.md" && r.app.sheet.untracked() == SheetKind::NoSheet, "moved and closed")
+  debug_assert(r.body_on_server("ws_personal", "archive/alpha.md").contains("# Alpha Renamed"), "the same document carries both changes")
+  debug_assert(r.body_on_server("ws_personal", path) == "", "no temporary name remains")
   lg::assert_apple_ui(r.t, label="kozo_auto_rename_move_sheet_closes")
   r.t.dispose()
 }

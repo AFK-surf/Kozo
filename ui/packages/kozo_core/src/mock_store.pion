@@ -1,19 +1,23 @@
 import "json"
 
-///| The device's store in memory, as kozo.js (IndexedDB) and the Android app (files) keep it: what tests and shots run
-///| over. Its records outlive the app over it, so a test starts the app again on them; `page` tells the pages of one
-///| browser apart.
+///| In-memory device records for tests and shots. The same store can outlive
+///| an app or serve multiple windows distinguished by `page`.
 
-struct MockRecord {
-  doc : StoredDoc
-  ///| The page that wrote it.
-  by : String
+struct MockFixtureAsset {
+  hash : String
+  ext : String
+  size : Int64
+  url : String
+  width : Int
+  height : Int
 }
 
 pub struct MockStore {
-  docs : Map[String, MockRecord]
-  folders : Map[String, String]
+  docs : Map[String, StoredDoc]
+  tombstones : Map[String, StoredDoc]
   sessions : Map[String, String]
+  asset_sources : Map[String, MockFixtureAsset]
+  kept_assets : Map[String, Bool]
   ///| The last `seq` given: one count for the whole store, so a key let go of and made again never counts back.
   mut seq : Int
   mut uuid : Int
@@ -25,15 +29,13 @@ pub struct MockStore {
 }
 
 pub fn MockStore::new() -> MockStore {
-  MockStore::{ docs: Map::new(), folders: Map::new(), sessions: Map::new(), seq: 0, uuid: 0, broken: false, told: [] }
+  MockStore::{ docs: Map::new(), tombstones: Map::new(), sessions: Map::new(),
+    asset_sources: Map::new(), kept_assets: Map::new(), seq: 0, uuid: 0, broken: false, told: [] }
 }
 
 ///| A record as kept, by key.
 pub fn MockStore::doc(self : MockStore, key : String) -> Option[StoredDoc] {
-  match self.docs.get(key) {
-    Some(r) => Some(r.doc)
-    None => None
-  }
+  self.docs.get(key)
 }
 
 pub fn MockStore::keys(self : MockStore) -> Array[String] {
@@ -64,6 +66,10 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
     LocalCmd::Guarded(_, inner) => return self.handle(page, inner)
     LocalCmd::Host(k, op, args) => {
       let response = match op {
+        "sha256" => mock_hash_reply(args)
+        "guest_list" => "{\"ok\":true" + args + ",\"guests\":[]}"
+        "asset_stage" | "asset_open" => self.asset_reply(op, args)
+        "storage" => "{\"ok\":true" + args + "}"
         "unlock" => "{\"ok\":true,\"generation\":\"mock-generation\"}"
         "lock" => "{\"ok\":true}"
         "uuid" => self.uuid_reply(args)
@@ -91,30 +97,16 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
       self.sessions.set(k, v)
       []
     }
-    LocalCmd::KeepFolder(k, v) => {
-      self.folders.set(k, v)
-      []
-    }
     LocalCmd::OpenBook(owner) => {
       let docs : Array[StoredDoc] = []
       for k in self.keys() {
         match self.docs.get(k) {
-          Some(r) =>
-          if k.starts_with(owner + "/") {
-            let d = r.doc
-            let space = reserved_record(owner, d.key) is Some((_, "space"))
-            docs.push(if space || d.dirty { d } else { StoredDoc::{ key: d.key, seq: d.seq, dirty: false, updated: d.updated, head: d.head, body: "" } })
-          }
+          Some(doc) if k.starts_with(owner + "/") => docs.push(mock_book_record(owner, doc))
+          Some(_) => ()
           None => ()
         }
       }
-      let folders : Array[(String, String)] = []
-      for k in self.folders.keys() {
-        if k.starts_with(owner + "/") {
-          folders.push((k, self.folders.get(k).unwrap_or("")))
-        }
-      }
-      [LocalEvent::Book(owner, true, docs, folders)]
+      [LocalEvent::Book(owner, true, docs, [])]
     }
     LocalCmd::GetDoc(k) => [LocalEvent::Doc(k, self.doc(k))]
     LocalCmd::GetAt(key, seq) =>
@@ -123,60 +115,162 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
       let rows : Array[StoredDoc] = []
       for key in self.keys() {
         match (reserved_record(owner, key), self.doc(key)) {
-          (Some((work, _)), Some(record)) if work == ws => rows.push(record)
+          (Some((work, _)), Some(record)) if work == ws => rows.push(mock_book_record(owner, record))
           _ => ()
         }
       }
       [LocalEvent::WorkspaceBook(owner, ws, true, rows)]
     }
-    LocalCmd::ForgetClean(owner) => {
-      for k in self.keys() {
-        match self.docs.get(k) {
-          Some(r) => if k.starts_with(owner + "/") && !r.doc.dirty { self.docs.remove(k) }
-          None => ()
-        }
-      }
-      for k in self.folders.keys() {
-        if k.starts_with(owner + "/") {
-          self.folders.remove(k)
-        }
-      }
-      []
-    }
     LocalCmd::CommitArchive(k, _, _, _, _, _) => [LocalEvent::NotKept(k, "Archive manifest is not staged")]
     LocalCmd::Commit(n, puts, dels) => {
-      // Unsent words another page wrote since are never written over.
       let clash : Array[StoredDoc] = []
-      for p in puts {
-        match self.docs.get(p.key) {
-          Some(r) => if r.doc.dirty && r.by != page && r.doc.seq != p.seq { clash.push(r.doc) }
-          None => ()
-        }
+      for row in puts {
+        let prior = self.version(row.key)
+        if prior.seq != row.seq { clash.push(prior) }
       }
-      if clash.length() > 0 {
-        return [LocalEvent::Clash(n, clash)]
+      for row in dels {
+        let prior = self.version(row.key)
+        if prior.seq != row.seq { clash.push(prior) }
       }
+      if clash.length() > 0 { return [LocalEvent::Clash(n, clash)] }
       let seqs : Array[Int] = []
+      let changed : Map[String, (String, String, Int)] = Map::new()
       for p in puts {
         self.seq += 1
         let seq = self.seq
-        let d = StoredDoc::{ key: p.key, seq, dirty: p.dirty, updated: p.updated, head: p.head, body: p.body }
+        let d = StoredDoc::{ ..p, seq }
         seqs.push(seq)
-        self.docs.set(p.key, MockRecord::{ doc: d, by: page })
-        self.told.push((page, LocalEvent::Changed(d)))
+        self.docs.set(p.key, d)
+        self.tombstones.remove(p.key)
+        self.told_of(page, d, changed)
       }
       for x in dels {
-        match self.docs.get(x.key) {
-          Some(r) =>
-          if !r.doc.dirty || r.by == page || r.doc.seq == x.seq {
-            self.docs.remove(x.key)
-            self.seq += 1
-            self.told.push((page, LocalEvent::Gone(x.key, x.to, self.seq)))
-          }
+        self.seq += 1
+        self.docs.remove(x.key)
+        let tombstone = StoredDoc::{ key: x.key, seq: self.seq, dirty: false, updated: 0L, head: "", body: "" }
+        self.tombstones.set(x.key, tombstone)
+        self.told_of(page, tombstone, changed)
+      }
+      for key in changed.keys() {
+        match changed.get(key) {
+          Some((owner, ws, seq)) => self.told.push((page, LocalEvent::WorkspaceChanged(owner, ws, seq)))
           None => ()
         }
       }
       [LocalEvent::Kept(n, seqs)]
+    }
+  }
+}
+
+fn mock_book_record(owner : String, doc : StoredDoc) -> StoredDoc {
+  match reserved_record(owner, doc.key) {
+    Some((_, "space")) => doc
+    None if doc.dirty => doc
+    _ => StoredDoc::{ ..doc, body: "" }
+  }
+}
+
+fn MockStore::version(self : MockStore, key : String) -> StoredDoc {
+  match self.doc(key) {
+    Some(record) => record
+    None => self.tombstones.get(key).unwrap_or(StoredDoc::{ key, seq: 0, dirty: false, updated: 0L, head: "", body: "" })
+  }
+}
+
+fn MockStore::told_of(self : MockStore, page : String, row : StoredDoc, changed : Map[String, (String, String, Int)]) -> Unit {
+  let slash = row.key.index_of("/")
+  if slash < 0 { return }
+  let next = row.key.slice(slash + 1, row.key.length()).index_of("/")
+  if next < 0 { return }
+  let user_end = slash + 1 + next
+  let owner = row.key.slice(0, user_end)
+  match reserved_record(owner, row.key) {
+    Some((ws, _)) => changed.set(owner + "/" + url_encode(ws), (owner, ws, row.seq))
+    None =>
+    if row.head != "" {
+      self.told.push((page, LocalEvent::Changed(row)))
+    } else {
+      self.told.push((page, LocalEvent::Gone(row.key, "", row.seq)))
+    }
+  }
+}
+
+///| Registers an original available to this fixture's media host.
+pub fn MockStore::seed_asset(
+  self : MockStore, owner : String, ws : String, hash : String, ext : String, size : Int64, url : String,
+  width~ : Int = 0, height~ : Int = 0,
+) -> Unit {
+  let key = "\{owner}/\{ws}/\{hash}.\{ext}"
+  self.asset_sources.set(key, MockFixtureAsset::{ hash, ext, size, url, width, height })
+}
+
+fn mock_host_scope(request : json::Json) -> String {
+  ",\"owner\":\{q(s(request, "owner"))},\"ws\":\{q(s(request, "ws"))},\"generation\":\{q(s(request, "generation"))}"
+}
+
+fn MockStore::asset_reply(self : MockStore, op : String, args : String) -> String {
+  let request = match json::parse("{" + args.slice(1, args.length()) + "}") {
+    Ok(request) => request
+    Err(_) => return "{\"ok\":false}"
+  }
+  let reply_scope = mock_host_scope(request)
+  let owner = s(request, "owner")
+  let ws = s(request, "ws")
+  let failed = "{\"ok\":false" + reply_scope + ",\"error\":\"missing\"}"
+  if owner == "" || ws == "" || s(request, "generation") != "mock-generation" || self.broken { return failed }
+  let prefix = "\{owner}/\{ws}/"
+  if op == "asset_open" {
+    let key = prefix + s(request, "hash") + "." + s(request, "ext")
+    if !self.kept_assets.contains(key) { return failed }
+    return match self.asset_sources.get(key) {
+      Some(asset) => "{\"ok\":true" + reply_scope + ",\"url\":\{q(asset.url)}}"
+      None => failed
+    }
+  }
+  let located = match obj(request, "remote") {
+    Some(remote) => {
+      let key = prefix + s(remote, "sha256") + "." + s(remote, "ext")
+      match self.asset_sources.get(key) {
+        Some(asset) if n64(remote, "size") == asset.size => Some((key, asset))
+        _ => None
+      }
+    }
+    None => self.picked_asset(prefix, s(request, "source"))
+  }
+  let (key, asset) = match located { Some(pair) => pair; None => return failed }
+  self.kept_assets.set(key, true)
+  "{\"ok\":true" + reply_scope + ",\"asset\":{\"hash\":\{q(asset.hash)},\"ext\":\{q(asset.ext)},\"size\":\{asset.size}," +
+  "\"width\":\{asset.width},\"height\":\{asset.height}}}"
+}
+
+fn MockStore::picked_asset(self : MockStore, prefix : String, source : String) -> Option[(String, MockFixtureAsset)] {
+  if source == "" { return None }
+  for key in self.asset_sources.keys() {
+    if key.starts_with(prefix) {
+      match self.asset_sources.get(key) {
+        Some(asset) if asset.url == source => return Some((key, asset))
+        _ => ()
+      }
+    }
+  }
+  None
+}
+
+fn mock_hash_reply(args : String) -> String {
+  let request = match json::parse("{" + args.slice(1, args.length()) + "}") {
+    Ok(request) => request
+    Err(_) => return "{\"ok\":false}"
+  }
+  let reply_scope = mock_host_scope(request)
+  match request.get_str("text") {
+    Some(text) => "{\"ok\":true" + reply_scope + ",\"sha256\":\{q(mock_digest(text))}}"
+    None => {
+      let mut valid = true
+      for row in items(request, "items") {
+        let text = s(row, "text")
+        valid = valid && mock_digest(text) == s(row, "sha256") && text.length().to_int64() == n64(row, "size")
+      }
+      "{\"ok\":\{valid}" + reply_scope + "}"
     }
   }
 }

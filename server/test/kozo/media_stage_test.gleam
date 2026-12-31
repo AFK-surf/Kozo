@@ -4,6 +4,7 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/problem
+import kozo/doc/path
 import kozo/http/transport
 import kozo/media/archive
 import kozo/media/asset
@@ -14,6 +15,7 @@ import kozo/media/zip
 import kozo/media_fixtures as fx
 import kozo/mem_storage
 import kozo/storage/port
+import kozo/transfer_test
 
 const upload = "0123456789abcdef0123456789abcdef"
 
@@ -114,14 +116,14 @@ pub fn permission_change_and_same_length_corruption_preserve_parts_test() {
 
 pub fn streams_zip_members_and_checks_the_exact_byte_count_test() {
   let text = <<"# 光\r\n":utf8, 0:size(800_000)>>
-  let assert Ok(bytes) = zip.create([#("笔记/a.md", text)])
+  let assert Ok(bytes) = transfer_test.fixture_zip([#("笔记/a.md", text)])
   let source =
     stage.Source(bit_array.byte_size(bytes), fn(offset, length) {
       assert length <= 65_557
       bit_array.slice(bytes, offset, length)
       |> result.replace_error(port.NotFound)
     })
-  let assert Ok(archive) = zip.open_source(source, zip.default_limits)
+  let assert Ok(archive) = zip.open_source(source, transfer_test.fixture_limits)
   let assert Ok([entry]) =
     zip.fold_entries(archive, [], fn(acc, _, entry) { Ok([entry, ..acc]) })
   assert entry.name == "笔记/a.md"
@@ -160,7 +162,7 @@ pub fn one_verified_zip_import_manifest_retains_its_original_test() {
     "![图](../image.png#t=1)\r\n":utf8,
   >>
   let assert Ok(zip_bytes) =
-    zip.create([
+    transfer_test.fixture_zip([
       #("project/note/a.md", source),
       #("project/image.png", png),
     ])
@@ -209,7 +211,7 @@ pub fn late_invalid_markdown_keeps_zip_recoverable_test() {
   let #(_, storage) = mem_storage.new()
   let assert Ok(scope) = stage.make(storage, "workspace", "author")
   let assert Ok(zip_bytes) =
-    zip.create([#("a.md", <<"# Keep":utf8>>), #("b.md", <<255>>)])
+    transfer_test.fixture_zip([#("a.md", <<"# Keep":utf8>>), #("b.md", <<255>>)])
   let size = bit_array.byte_size(zip_bytes)
   let plan =
     stage.Plan(
@@ -240,7 +242,7 @@ pub fn export_verifies_sources_before_exposing_archive_test() {
     archive.prepare(storage, "workspace.zip", fn(writer) {
       archive.add(writer, "笔记/a.md", stage.digest(text), source)
     })
-  let assert Ok(zip) = zip.open_source(finished, zip.default_limits)
+  let assert Ok(zip) = zip.open_source(finished, transfer_test.fixture_limits)
   let assert Ok([manifest, document]) =
     zip.fold_entries(zip, [], fn(acc, _, entry) { Ok([entry, ..acc]) })
   assert document.name == "笔记/a.md"
@@ -300,7 +302,7 @@ pub fn authentic_mp3_and_m4a_support_private_range_reads_test() {
 }
 
 pub fn mp3_sniff_handles_a_large_id3_and_a_split_frame_header_test() {
-  let #(_, storage) = mem_storage.new()
+  let #(tree, storage) = mem_storage.new()
   let mp3 = fx.decode(fx.mp3_silence)
   let assert Ok(old_start) = sniff.mp3_offset(mp3)
   let assert Ok(audio) =
@@ -310,13 +312,18 @@ pub fn mp3_sniff_handles_a_large_id3_and_a_split_frame_header_test() {
   let assert Ok(first) = bit_array.slice(tagged, 0, 4108)
   let assert Ok(rest) =
     bit_array.slice(tagged, 4108, bit_array.byte_size(tagged) - 4108)
-  let assert Ok(upload) = asset.begin(storage, bit_array.byte_size(tagged))
+  let assert Ok(upload) =
+    asset.begin_at(storage, "", bit_array.byte_size(tagged))
   let assert Ok(upload) = asset.feed(upload, first)
   let assert Ok(upload) = asset.feed(upload, rest)
-  let assert Ok(found) = asset.finish(upload)
+  let assert Ok(found) =
+    asset.finish_as(upload, Some(stage.digest(tagged)), stage.payload_path)
   assert found.mime == "audio/mpeg" && found.hash == stage.digest(tagged)
   let id3_only = <<"ID3":utf8, 4, 0, 0, 0, 0, 0, 0, "text":utf8>>
-  assert asset.put(storage, id3_only) == Error(asset.Unsupported)
+  let assert Ok(upload) =
+    asset.begin_at(storage, "", bit_array.byte_size(id3_only))
+  let assert Error(asset.Unsupported) = asset.feed(upload, id3_only)
+  assert mem_storage.temps(tree) == 0
 }
 
 pub fn retries_after_unacknowledged_stage_records_keep_original_id_test() {
@@ -412,7 +419,10 @@ fn bytes_source(bytes: BitArray) -> stage.Source {
 pub fn revoking_authorization_cuts_off_the_fixed_media_stream_test() {
   let #(_, storage) = mem_storage.new()
   let bytes = fx.decode(fx.png_37x21)
-  let assert Ok(found) = asset.put(storage, bytes)
+  let hash = stage.digest(bytes)
+  let at = stage.payload_path(hash, "png")
+  let assert Ok(_) = storage.mkdir_p(path.split(at).0)
+  let assert Ok(_) = storage.write_atomic(at, bytes)
   let marker = "authorized"
   let assert Ok(_) = storage.write_atomic(marker, <<>>)
   let original =
@@ -420,15 +430,7 @@ pub fn revoking_authorization_cuts_off_the_fixed_media_stream_test() {
       assert offset == 0
       storage.read_range(path, offset, size)
     })
-  let reply =
-    asset.serve_published(
-      original,
-      asset.path_of(found.hash, found.ext),
-      found.hash,
-      found.ext,
-      None,
-      None,
-    )
+  let reply = asset.serve_published(original, at, hash, "png", None, None)
   let approved =
     asset.with_authorized_read(reply, fn() {
       case storage.stat(marker) {
@@ -501,7 +503,7 @@ pub fn a_device_backup_cannot_be_prepared_for_server_publication_test() {
   let #(_, storage) = mem_storage.new()
   let assert Ok(scope) = stage.make(storage, "workspace", "author")
   let assert Ok(bytes) =
-    zip.create([
+    transfer_test.fixture_zip([
       #("source.md", <<"# Private copy":utf8>>),
       #("kozo-backup/records/private.json", <<"{}":utf8>>),
     ])
@@ -523,7 +525,8 @@ pub fn markdown_extension_mapping_keeps_bytes_and_reports_both_colliding_names_t
   let #(_, storage) = mem_storage.new()
   let assert Ok(scope) = stage.make(storage, "workspace", "author")
   let raw = <<"# 原稿\r\n":utf8>>
-  let assert Ok(bytes) = zip.create([#("notes/原稿.markdown", raw)])
+  let assert Ok(bytes) =
+    transfer_test.fixture_zip([#("notes/原稿.markdown", raw)])
   stage_zip(scope, upload, bytes)
   let assert Ok(manifest) =
     importer.prepare(scope, upload, "archive.zip", 8192, 65_536, allow)
@@ -534,7 +537,7 @@ pub fn markdown_extension_mapping_keeps_bytes_and_reports_both_colliding_names_t
 
   let collision = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
   let assert Ok(bytes) =
-    zip.create([
+    transfer_test.fixture_zip([
       #("notes/Test.markdown", raw),
       #("notes/test.md", raw),
     ])
@@ -551,7 +554,7 @@ pub fn an_unrecognized_file_under_assets_prevents_preparing_the_batch_test() {
   let #(_, storage) = mem_storage.new()
   let assert Ok(scope) = stage.make(storage, "workspace", "author")
   let assert Ok(bytes) =
-    zip.create([
+    transfer_test.fixture_zip([
       #("note.md", <<"# Note":utf8>>),
       #("assets/wrong.png", <<"Not an image":utf8>>),
     ])

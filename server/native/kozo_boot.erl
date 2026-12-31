@@ -32,8 +32,7 @@ load() ->
             ok
     end.
 
-%% Log to stderr, so stdout carries only what a command prints (`kozo version`,
-%% `kozo ssh-fingerprint`) and the audit lines. This handler is up only once kernel has
+%% Log to stderr so stdout carries command output and audit lines. This handler is up only once kernel has
 %% started: a report before that goes to stdout, so nothing may crash while it starts.
 %% That is why standard_error is replaced (scripts/build-static-nifs.sh): OTP's own lets
 %% the user driver start before its name is registered, and crash.

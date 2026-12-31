@@ -2,6 +2,7 @@
 // (real workerd, local R2 and Durable Objects) on the test environment of wrangler.toml, and
 // an HTTP client that keeps cookies the way a browser does.
 import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -48,15 +49,15 @@ export async function fakeGitHub() {
   return { url: `http://localhost:${port}`, close: () => new Promise(r => server.close(r)) };
 }
 
-/** `wrangler dev --env test` on a fresh local state. `lines` collects its output. */
-/** `dir`: another build's workers/ directory (scripts/bench-workers.sh compares two). */
-export async function startWorker({ vars = {}, quiet = true, dir = WORKERS } = {}) {
+/** Start local workerd, optionally on an existing R2 directory for a version upgrade. */
+export async function startWorker({ vars = {}, quiet = true, dir = WORKERS, persistTo } = {}) {
   const port = await freePort();
-  const state = mkdtempSync(join(tmpdir(), 'kozo-workers-'));
-  const args = ['wrangler', 'dev', '--env', 'test', '--local', '--port', String(port), '--ip', '127.0.0.1',
-    '--persist-to', join(state, 'state'), '--show-interactive-dev-session=false', '--log-level', 'log'];
+  const state = persistTo ? null : mkdtempSync(join(tmpdir(), 'kozo-workers-'));
+  const args = [join(dir, 'node_modules/wrangler/wrangler-dist/cli.js'),
+    'dev', '--env', 'test', '--local', '--port', String(port), '--ip', '127.0.0.1',
+    '--persist-to', persistTo ?? join(state, 'state'), '--show-interactive-dev-session=false', '--log-level', 'log'];
   for (const [k, v] of Object.entries(vars)) args.push('--var', `${k}:${v}`);
-  const child = spawn('npx', args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
+  const child = spawn(process.execPath, args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
     env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: '1' } });
   const lines = [];
   const waiters = [];
@@ -68,8 +69,16 @@ export async function startWorker({ vars = {}, quiet = true, dir = WORKERS } = {
       for (const w of [...waiters]) if (w.re.test(line)) { waiters.splice(waiters.indexOf(w), 1); w.resolve(line); }
     }
   };
-  // Never leave wrangler and workerd behind, whatever ends this process.
-  process.on('exit', () => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  // Wrangler owns workerd and closes it on SIGTERM.
+  const terminate = () => child.kill('SIGTERM');
+  process.once('exit', terminate);
+  async function stop() {
+    terminate();
+    await closed;
+    process.removeListener('exit', terminate);
+    if (state) rmSync(state, { recursive: true, force: true });
+  }
   child.stdout.on('data', feed);
   child.stderr.on('data', feed);
   const base = `http://127.0.0.1:${port}`;
@@ -79,7 +88,8 @@ export async function startWorker({ vars = {}, quiet = true, dir = WORKERS } = {
       const r = await fetch(`${base}/healthz`);
       if (r.status === 200) break;
     } catch {}
-    if (Date.now() > deadline || child.exitCode !== null) {
+    if (Date.now() > deadline || child.exitCode !== null || child.signalCode !== null) {
+      await stop();
       throw new Error(`wrangler dev did not come up:\n${lines.slice(-40).join('\n')}`);
     }
     await new Promise(r => setTimeout(r, 250));
@@ -99,13 +109,7 @@ export async function startWorker({ vars = {}, quiet = true, dir = WORKERS } = {
         waiters.push(w);
       });
     },
-    async stop() {
-      // The whole process group we started (npx, wrangler, workerd), and nothing else.
-      try { process.kill(-child.pid, 'SIGTERM'); } catch {}
-      await new Promise(r => setTimeout(r, 300));
-      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-      rmSync(state, { recursive: true, force: true });
-    },
+    stop,
   };
 }
 
@@ -173,4 +177,69 @@ export async function signInWithGitHub(base) {
   const cb = await c.request('GET', `/auth/github/callback?code=good&state=${encodeURIComponent(state)}`);
   if (cb.status !== 303 || !c.cookies.has('kozo_access')) throw new Error(`callback: ${cb.status} ${await cb.text()}`);
   return { client: c, callbackCookies: c.lastSetCookies };
+}
+
+export async function createWorkspace(client, name, options) {
+  const { workspace } = await client.json('POST', '/api/v1/sync/workspaces',
+    { name, creation_id: randomUUID() }, 200, options);
+  return `/api/v1/workspaces/${workspace.id}`;
+}
+
+export function snapshot(client, workspace, options) {
+  return client.json('POST', `${workspace}/sync/snapshot`, {}, 200, options);
+}
+
+export function syncGuard(view, fields) {
+  return { idempotency_key: randomUUID(), cursor: view.snapshot, members_rev: view.members_rev, ...fields };
+}
+
+export function newDocument(view, path, content, parentId = null) {
+  return { path, content, sync: syncGuard(view, { object_id: randomUUID(), parent_id: parentId }) };
+}
+
+export function targetOf(view, path) {
+  const { object_id, generation, content_rev, location_rev, share_rev, tree_rev } =
+    view.entries.find(item => item.path === path) ?? {};
+  if (!object_id) throw new Error(`document absent from snapshot: ${path}`);
+  return { object_id, generation, content_rev, location_rev, share_rev, tree_rev };
+}
+
+export async function startStage(client, workspace, view, kind, bytes, options) {
+  const upload_id = randomUUID().replaceAll('-', '');
+  const hash = await sha256(bytes);
+  const start = await client.json('POST', `${workspace}/stages`, {
+    upload_id, kind, sha256: hash, size: bytes.length, members_rev: view.members_rev,
+  }, 200, options);
+  if (!Number.isInteger(start.part_bytes) || start.part_bytes <= 0 || start.next_offset !== 0) {
+    throw new Error(`unexpected stage plan: ${JSON.stringify(start)}`);
+  }
+  return { id: upload_id, hash, url: `${workspace}/stages/${upload_id}`, partBytes: start.part_bytes };
+}
+
+export async function stageOriginal(client, workspace, view, kind, bytes, options) {
+  const original = await startStage(client, workspace, view, kind, bytes, options);
+  for (let offset = 0; offset < bytes.length; offset += original.partBytes) {
+    const part = bytes.subarray(offset, offset + original.partBytes);
+    const staged = await client.json('PUT', `${original.url}/parts/${offset}`, part, 200, options);
+    if (staged.next_offset !== offset + part.length) throw new Error(`stage did not durably accept part at ${offset}`);
+  }
+  return original;
+}
+
+export async function uploadAsset(client, workspace, bytes, options, view) {
+  view ??= await snapshot(client, workspace, options);
+  const original = await stageOriginal(client, workspace, view, 'asset', bytes, options);
+  const sealed = await client.json('POST', `${original.url}/seal`, {}, 200, options);
+  if (!sealed.sealed || sealed.sha256 !== original.hash || sealed.size !== bytes.length || sealed.ext !== 'mp4') {
+    throw new Error(`unexpected seal: ${JSON.stringify(sealed)}`);
+  }
+  const operations = [[randomUUID(), [], ['asset.publish', original.id, sealed.sha256, sealed.ext, null, [view.members_rev, 0]]]];
+  const result = await client.json('POST', `${workspace}/sync/push`, {
+    replica_id: randomUUID(), batch_id: 1, cursor: view.snapshot, consumed: 0, operations,
+    digest: createHash('sha256').update(JSON.stringify(operations)).digest('hex'),
+  }, 200, options);
+  if (result.status !== 'committed' || result.receipt?.results?.length !== 1) {
+    throw new Error(`asset publish did not commit: ${JSON.stringify(result)}`);
+  }
+  return { hash: sealed.sha256, size: sealed.size };
 }

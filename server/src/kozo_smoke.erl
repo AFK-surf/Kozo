@@ -1,14 +1,7 @@
 %% The checks behind `kozo smoke`.  Each one asserts by matching, so any
 %% deviation crashes the check's process and is reported with its stack.
 -module(kozo_smoke).
--export([engine/0, timed/1, crypto/0, ssh_sftp/0, ssl/0, zlib/0, local_publication/0]).
-
-%% ssh key callbacks: keys stay in memory, as the instance SSH key does.
--behaviour(ssh_server_key_api).
--behaviour(ssh_client_key_api).
--export([host_key/2, is_auth_key/3, user_key/2, is_host_key/5, add_host_key/4]).
-
--include_lib("public_key/include/public_key.hrl").
+-export([engine/0, timed/1, crypto/0, ssl/0, zlib/0, local_publication/0]).
 
 -define(TIMEOUT, 10000).
 -define(LOOPBACK, {127, 0, 0, 1}).
@@ -58,57 +51,6 @@ crypto() ->
     true = crypto:strong_rand_bytes(32) =/= crypto:strong_rand_bytes(32),
     [{_, _, OpenSsl}] = crypto:info_lib(),
     {ok, text("sha256 (one-shot, streamed), sha1, hmac-sha256 vectors, random bytes (~ts)", [OpenSsl])}.
-
-ssh_sftp() ->
-    %% The refused connections below are reported at info level.
-    ok = logger:set_primary_config(level, warning),
-    {ok, _} = application:ensure_all_started(ssh),
-    Root = scratch_dir(),
-    try ssh_sftp(Root) after file:del_dir_r(Root) end.
-
-ssh_sftp(Root) ->
-    [HostKey, UserKey, Stranger] =
-        [public_key:generate_key({namedCurve, ed25519}) || _ <- [1, 2, 3]],
-    {ok, Daemon} = ssh:daemon(?LOOPBACK, 0, [
-        {key_cb, {?MODULE, [{host, HostKey}, {authorized, public(UserKey)}]}},
-        {auth_methods, "publickey"},
-        {subsystems, [ssh_sftpd:subsystem_spec([{root, Root}])]}
-    ]),
-    {ok, DaemonInfo} = ssh:daemon_info(Daemon),
-    Port = proplists:get_value(port, DaemonInfo),
-    Connect = fun(Key, PinnedHost) ->
-        ssh:connect(?LOOPBACK, Port, [
-            {key_cb, {?MODULE, [{user, Key}, {pinned, public(PinnedHost)}]}},
-            {user, "kozo"},
-            {auth_methods, "publickey"},
-            {user_interaction, false},
-            {silently_accept_hosts, false},
-            {save_accepted_host, false}
-        ], ?TIMEOUT)
-    end,
-    {error, _} = Connect(Stranger, HostKey),
-    {error, _} = Connect(UserKey, Stranger),
-    {ok, Conn} = Connect(UserKey, HostKey),
-    {ok, Ch} = ssh_sftp:start_channel(Conn, [{timeout, ?TIMEOUT}]),
-    %% Larger than one SFTP packet, so reads and writes are split.
-    Body = crypto:strong_rand_bytes(300000),
-    ok = ssh_sftp:make_dir(Ch, "/notes"),
-    ok = ssh_sftp:write_file(Ch, "/notes/a.md.tmp", Body),
-    {ok, Handle} = ssh_sftp:open(Ch, "/notes/a.md.tmp", [read, binary]),
-    Slice = binary:part(Body, 123456, 1000),
-    {ok, Slice} = ssh_sftp:pread(Ch, Handle, 123456, 1000),
-    ok = ssh_sftp:close(Ch, Handle),
-    ok = ssh_sftp:rename(Ch, "/notes/a.md.tmp", "/notes/a.md"),
-    {ok, Body} = ssh_sftp:read_file(Ch, "/notes/a.md"),
-    {ok, Body} = file:read_file(filename:join(Root, "notes/a.md")),
-    {ok, Names} = ssh_sftp:list_dir(Ch, "/notes"),
-    ["a.md"] = Names -- [".", ".."],
-    ok = ssh_sftp:delete(Ch, "/notes/a.md"),
-    {error, no_such_file} = ssh_sftp:read_file(Ch, "/notes/a.md"),
-    ok = ssh_sftp:stop_channel(Ch),
-    ok = ssh:close(Conn),
-    ok = ssh:stop_daemon(Daemon),
-    {ok, <<"ed25519 auth, host pinning, write/pread/rename/list/delete over ssh:daemon">>}.
 
 local_publication() ->
     Root = scratch_dir(),
@@ -184,32 +126,6 @@ echo_server(Listen) ->
         {error, _} ->
             echo_server(Listen)
     end.
-
-%% ssh_server_key_api
-
-host_key('ssh-ed25519', Options) -> {ok, private(host, Options)};
-host_key(_, _) -> {error, no_key}.
-
-is_auth_key(Key, _User, Options) -> same_key(Key, private(authorized, Options)).
-
-%% ssh_client_key_api
-
-user_key('ssh-ed25519', Options) -> {ok, private(user, Options)};
-user_key(_, _) -> {error, no_key}.
-
-is_host_key(Key, _Host, _Port, _Algorithm, Options) ->
-    same_key(Key, private(pinned, Options)).
-
-add_host_key(_Host, _Port, _Key, _Options) -> {error, not_pinned}.
-
-private(Name, Options) ->
-    proplists:get_value(Name, proplists:get_value(key_cb_private, Options)).
-
-public(#'ECPrivateKey'{publicKey = Point, parameters = Curve}) ->
-    {#'ECPoint'{point = Point}, Curve}.
-
-same_key({#'ECPoint'{point = P}, _}, {#'ECPoint'{point = P}, _}) -> true;
-same_key(_, _) -> false.
 
 scratch_dir() ->
     Name = "kozo-smoke-" ++ binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8))),

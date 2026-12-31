@@ -10,9 +10,7 @@ import gleam/result
 import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/storage/port.{type Storage, type Version}
-import kozo/store/control
 import kozo/store/id
-import kozo/store/model as account
 import kozo/store/workspace_record.{
   type Format, type Location, Append, Head, Location,
 }
@@ -56,44 +54,66 @@ pub fn compatible(storage: Storage, format: Format) -> Result(Nil, Problem) {
   }
 }
 
-pub fn prepare(
-  root: Storage,
-  space: Storage,
-  migration: Option(String),
-) -> Result(Location, Problem) {
-  let format = case root.publication {
+/// Validate the instance's declared capability before serving writes.
+pub fn verify_publication(root: Storage) -> Result(Nil, Problem) {
+  let probe = ".kozo/.publication-probes/" <> id.random_hex(16)
+  use _ <- result.try(data.io(port.verify_publication(root, probe)))
+  data.io(root.mkdir_p(".kozo/workspaces"))
+}
+
+pub fn prepare(space: Storage) -> Result(Location, Problem) {
+  let format = case space.publication {
     port.ConditionalHead -> Ok(Head)
     port.AppendOnly -> Ok(Append)
     port.PublicationUnsupported ->
       Error(problem.Unavailable("storage does not support sync publication"))
   }
   use format <- result.try(format)
-  let namespace = id.random_hex(16)
-  use _ <- result.try(data.io(
-    root |> port.verify_publication(".kozo/.publication-probes/" <> namespace),
-  ))
-  use _ <- result.try(data.io(root.mkdir_p(".kozo/workspaces")))
-  let location = Location(namespace, format, migration)
-  let storage = content(space, location)
-  use _ <- result.try(data.io(storage.mkdir_p("")))
-  use _ <- result.try(data.io(storage.mkdir_p("slots")))
-  Ok(location)
+  let location = Location(id.random_hex(16), format, None)
+  use _ <- result.map(prepare_storage(content(space, location), format))
+  location
 }
 
-pub fn activate(
-  root: Storage,
-  workspace_id: String,
-  from: Option(account.Workspace),
+pub fn prepare_storage(
   publication: Storage,
-  location: Location,
-  pointer: Pointer,
-) -> Result(Location, Problem) {
-  let path = case location.format {
-    Head -> "head"
-    Append -> slot(pointer.cursor.seq)
+  format: Format,
+) -> Result(Nil, Problem) {
+  use _ <- result.try(compatible(publication, format))
+  use _ <- result.try(data.io(publication.mkdir_p("")))
+  case format {
+    Append -> data.io(publication.mkdir_p("slots"))
+    Head -> Ok(Nil)
   }
-  use _ <- result.try(put_initial(publication, path, pointer))
-  workspace_record.activate(control.new(root), workspace_id, from, location)
+}
+
+pub fn publish_initial(
+  storage: Storage,
+  format: Format,
+  pointer: Pointer,
+) -> Result(Nil, Problem) {
+  let path = case format {
+    Head -> "head"
+    Append -> slot(1)
+  }
+  put_initial(storage, path, pointer)
+}
+
+/// An empty private publication has no first pointer. Once one exists,
+/// resolve it with the same rules as an active workspace.
+pub fn observe_candidate(
+  storage: Storage,
+  format: Format,
+) -> Result(Option(Observed), Problem) {
+  case format {
+    Head -> read(storage, "head")
+    Append -> {
+      use first <- result.try(read_slot(storage, 1))
+      case first {
+        Some(first) -> find_tail(storage, Some(first)) |> result.map(Some)
+        None -> Ok(None)
+      }
+    }
+  }
 }
 
 fn put_initial(
@@ -117,7 +137,7 @@ fn put_initial(
 pub fn observe(storage: Storage, format: Format) -> Result(Observed, Problem) {
   case format {
     Head -> need(storage, "head")
-    Append -> find_tail(storage)
+    Append -> find_tail(storage, None)
   }
 }
 
@@ -164,10 +184,17 @@ fn update_hint(storage: Storage, pointer: Pointer) -> Nil {
   }
 }
 
-fn find_tail(storage: Storage) -> Result(Observed, Problem) {
+fn find_tail(
+  storage: Storage,
+  first: Option(Observed),
+) -> Result(Observed, Problem) {
   use hint <- result.try(read(storage, "hint"))
   let start = case hint {
-    None -> at(storage, 1)
+    None ->
+      case first {
+        Some(first) -> Ok(first)
+        None -> at(storage, 1)
+      }
     Some(hint) -> {
       use slot <- result.try(at(storage, hint.pointer.cursor.seq))
       case slot.pointer == hint.pointer {

@@ -1,6 +1,6 @@
 //// `kozo smoke`: exercise, inside the running executable, the OTP
 //// subsystems that an ahead-of-time compiled build is most likely to break:
-//// crypto, ssh + sftp, ssl, zlib and the directory lock.  What the product does with them is the
+//// crypto, ssl, zlib and the directory lock.  What the product does with them is the
 //// end-to-end walk's (`scripts/e2e-single-file.py`) and the tests'.
 
 import gleam/int
@@ -16,7 +16,6 @@ pub fn run() -> Bool {
   io.println("smoke: engine " <> engine())
   [
     Check("crypto", crypto),
-    Check("ssh_sftp", ssh_sftp),
     Check("ssl", ssl),
     Check("zlib", zlib),
     Check("local_publication", local_publication),
@@ -47,9 +46,6 @@ fn timed(run: fn() -> Result(String, String)) -> #(Int, Result(String, String))
 
 @external(erlang, "kozo_smoke", "crypto")
 fn crypto() -> Result(String, String)
-
-@external(erlang, "kozo_smoke", "ssh_sftp")
-fn ssh_sftp() -> Result(String, String)
 
 @external(erlang, "kozo_smoke", "ssl")
 fn ssl() -> Result(String, String)

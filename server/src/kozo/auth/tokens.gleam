@@ -45,19 +45,8 @@ pub fn authenticate(
   }
 }
 
-/// `token.create`: a new PAT.  Only from a web session, or from a PAT with
-/// the `admin` scope, and never with scopes the caller lacks.
-pub fn create(
-  ctx: AuthContext,
-  name: String,
-  scopes: List(Scope),
-  expires_in_days: Option(Int),
-) -> Result(Issued, Problem) {
-  issue(ctx, name, scopes, expires_in_days, None)
-}
-
-/// Issuance with an operation ID is resumable. Only the request holding
-/// the original secret can return it.
+/// Issuance is resumable and only the request holding the original secret
+/// can return it. A PAT must carry admin and cannot grant scopes it lacks.
 pub fn create_once(
   ctx: AuthContext,
   name: String,
@@ -65,19 +54,10 @@ pub fn create_once(
   expires_in_days: Option(Int),
   op_id: String,
 ) -> Result(Issued, Problem) {
-  case op_id {
+  use _ <- result.try(case op_id {
     "" -> Error(Invalid("operation_id must not be empty"))
-    _ -> issue(ctx, name, scopes, expires_in_days, Some(op_id))
-  }
-}
-
-fn issue(
-  ctx: AuthContext,
-  name: String,
-  scopes: List(Scope),
-  expires_in_days: Option(Int),
-  op_id: Option(String),
-) -> Result(Issued, Problem) {
+    _ -> Ok(Nil)
+  })
   use user <- result.try(context.require_user(ctx))
   use _ <- result.try(context.revalidate(ctx))
   use _ <- result.try(case ctx.via {
@@ -137,10 +117,7 @@ fn issue(
     )
     |> json.to_string
     |> id.sha256_hex
-  use reserved <- result.try(case op_id {
-    None -> Ok(token)
-    Some(op_id) -> reserve(ctx, user.id, op_id, digest, token)
-  })
+  use reserved <- result.try(reserve(ctx, user.id, op_id, digest, token))
   use issued <- result.try(publish(ctx, user.id, reserved))
   case issued.hash == hash && !issued.revoked {
     True -> {

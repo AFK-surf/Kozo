@@ -2,7 +2,7 @@
 # Compile the Gleam server, the OTP applications it uses, the static crypto/asn1 NIFs and
 # the web app into ONE native executable with the pinned beamc release.
 #
-#   scripts/build-server-beamc.sh          # -> server/build/native/kozo [serve|smoke|ssh-fingerprint|version]
+#   scripts/build-server-beamc.sh          # -> server/build/native/kozo [serve|smoke|version]
 #
 # The executable is the whole release: no .boot, .app, .beam, NIF library, ERTS helper or
 # web file sits beside it (the web app is kozo's priv directory, carried inside with
@@ -22,7 +22,7 @@ set -euo pipefail
 # Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.25}"
+BEAMC_HOME="${BEAMC_CACHE_DIR:-$HOME/.cache/kozo/beamc-v2026.12.26}"
 export BEAMC_CACHE_DIR="$BEAMC_HOME"
 # Keep absolute source paths out of the BEAM files passed to beamc.
 export ERL_COMPILER_OPTIONS='[deterministic]'

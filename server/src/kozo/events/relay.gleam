@@ -18,6 +18,7 @@ import gleam/result
 import gleam/string
 import kozo/events/event.{type Event}
 import kozo/index/redis
+import kozo/store/id
 
 /// The one stream: newest entries only (`MAXLEN ~`), read from the end.
 pub const stream = "kozo:ev:v1"
@@ -88,7 +89,7 @@ pub fn read(
     Ok(client) -> {
       case start(relay, client, keep_going) {
         Some(from) -> {
-          follow(relay, client, from, deliver, keep_going, now_ms())
+          follow(relay, client, from, deliver, keep_going, id.now_ms())
         }
         None -> Nil
       }
@@ -127,9 +128,6 @@ fn start(
   }
 }
 
-@external(erlang, "kozo_doc_ffi", "now_ms")
-fn now_ms() -> Int
-
 /// `asked`: when `keep_going` was last asked.  It is asked when nothing came
 /// for a while, and at most every `block_ms` while entries keep coming (a
 /// stream busy with other instances' workspaces keeps no reader alive).
@@ -156,7 +154,7 @@ fn follow(
     Ok(redis.Array([redis.Array([_, redis.Array(entries)]), ..])) -> {
       let last =
         list.fold(entries, from, fn(prev, e) { entry(relay, e, deliver, prev) })
-      let now = now_ms()
+      let now = id.now_ms()
       case now - asked < block_ms {
         True -> follow(relay, client, last, deliver, keep_going, asked)
         False ->
@@ -174,7 +172,7 @@ fn follow(
             Error(_) -> process.sleep(250)
             _ -> Nil
           }
-          follow(relay, client, from, deliver, keep_going, now_ms())
+          follow(relay, client, from, deliver, keep_going, id.now_ms())
         }
         False -> Nil
       }

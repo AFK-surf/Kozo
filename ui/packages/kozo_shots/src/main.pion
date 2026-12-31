@@ -1,6 +1,6 @@
 // Offscreen PNGs of the app over the in-memory server (Metal on macOS, EGL/GLES3 on Linux):
 //   KOZO_SHOTS_OUT=<dir> pionc run ui/packages/kozo_shots [-- <name filter>]
-// Media in the showcase document is read from ui/packages/kozo_shots/fixtures (KOZO_SHOTS_MEDIA overrides).
+// KOZO_SHOTS_MEDIA can point to a directory of original attachment fixtures.
 
 import "film"
 import "host"
@@ -86,7 +86,7 @@ fn essay_text(end : String) -> String {
 fn seed_stories(server : kozo_core::MockServer) -> Unit {
   seed_folders(server)
   server.seed("ws_personal", "notes/essays/a-margin-of-ones-own.md", "# A margin of one's own\n")
-  ignore(server.write_elsewhere("ws_personal", essay, essay_text("")))
+  server.seed("ws_personal", essay, essay_text(""))
 }
 
 fn no_seed(_server : kozo_core::MockServer) -> Unit {
@@ -145,7 +145,7 @@ fn seed_first_doc(server : kozo_core::MockServer) -> Unit {
   let ws = "ws_personal"
   ignore(server.handle(kozo_core::ApiCmd::RenameWorkspace(ws, "3720")))
   for p in ["notes/paper-and-ink.md", "notes/reading-list.md", "journal/kyoto.md", "ideas.md"] {
-    ignore(server.handle(kozo_core::ApiCmd::TrashDoc(ws, p)))
+    server.seed(ws, p, server.body(ws, p), deleted=true)
   }
   server.seed(ws, "啊.md", "# 啊\n")
 }
@@ -286,6 +286,7 @@ fn open_members(app : kozo_ui::App) -> Unit {
 }
 
 fn show_members(app : kozo_ui::App) -> Unit {
+  app.open_doc("brief.md")
   app.open_sheet(kozo_ui::SheetKind::Members)
 }
 
@@ -405,6 +406,15 @@ fn shots() -> Array[Shot] {
   out.push(shot("share-3x", 1440.0, 900.0, light, serif, set=open_share, scale=3.0))
   out.push(shot("typography", 1440.0, 900.0, sepia, serif, set=fn(app) { app.typography.set(true) }))
   out.push(shot("new-workspace", 1440.0, 900.0, dark, sans, set=new_workspace))
+  out.push(shot(
+    "offline-create-flow", 1440.0, 900.0, light, sans, story=[network_goes],
+    script="wait 360\nkey cmd+k\nwait 300\ntype New workspace\nwait 200\nkey enter\nwait 450\ntype Field Notes\nwait 200\ntapxy 615 860\nwait 900",
+  ))
+  out.push(shot(
+    "existing-workspace-flow", 1440.0, 900.0, light, sans,
+    seed=fn(server) { server.seed("ws_team", "brief.md", "---\nfont: sans\n---\n\n# Studio brief\n\nShared notes for the team.\n") },
+    script="wait 360\nkey cmd+k\nwait 300\ntype Switch to Studio Notes\nwait 200\nkey enter\nwait 600\ntapxy 31 32\nwait 450\ntapxy 120 33\nwait 650",
+  ))
   // Signed out: the sign-in page.
   out.push(shot("sign-in-Light", 1440.0, 900.0, light, serif, signed_out=true))
   out.push(shot("sign-in-Dark", 1440.0, 900.0, dark, serif, signed_out=true))
@@ -505,13 +515,22 @@ fn shots() -> Array[Shot] {
 
 fn shot_view(media : String, s : Shot) -> (view::View) -> Unit {
   fn(root : view::View) -> Unit {
-    let (app, server) = if s.password {
-      kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, providers=password_ways)
-    } else {
-      kozo_ui::mock_app(media_root=media, signed_in=!s.signed_out, choose_server=s.native, origin=s.origin)
+    let seed = fn(server : kozo_core::MockServer) {
+      let original = "assets/7a/7a3f9c.jpg"
+      let hash = "2c5ddedf710b100b2d0fb7b08a1910a0e7aadc30d0e5e0065b3e8852abad7ebe"
+      let source = "assets/2c/" + hash + ".jpg"
+      let path = "notes/paper-and-ink.md"
+      let body = server.body("ws_personal", path)
+      server.seed("ws_personal", path, body.replace(original, source))
+      server.seed_asset("ws_personal", hash, "jpg", 56429L, media + "/" + original, width=1600, height=1000, origin=s.origin)
+      (s.seed)(server)
     }
-    (s.seed)(server)
-    app.on_event(kozo_core::ApiEvent::WorkspaceChanged("ws_personal"))
+    let (app, server) = if s.password {
+      kozo_ui::mock_app(signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, providers=password_ways, seed~)
+    } else {
+      kozo_ui::mock_app(signed_in=!s.signed_out, choose_server=s.native, origin=s.origin, seed~)
+    }
+    app.host_said("shell_ready", value="1")
     kozo_ui::build_app(root, app)
     // After the document has opened (its frontmatter names a font of its own).
     ignore(ui::after(root, 60.0, fn() {
@@ -572,7 +591,8 @@ fn main() -> Int {
     film::say("KOZO_SHOTS_OUT is not set")
     return 2
   }
-  let media = if ui::env("KOZO_SHOTS_MEDIA") != "" { ui::env("KOZO_SHOTS_MEDIA") } else { ui::env("PWD") + "/ui/packages/kozo_shots/fixtures" }
+  let configured = ui::env("KOZO_SHOTS_MEDIA")
+  let media = if configured == "" { ui::env("PWD") + "/ui/packages/kozo_shots/fixtures" } else { configured }
   let only = ui::env("KOZO_SHOTS_ONLY")
   let video = ui::env("KOZO_SHOTS_VIDEO") == "1"
   let mut failed = 0

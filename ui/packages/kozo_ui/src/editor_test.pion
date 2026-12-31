@@ -250,7 +250,7 @@ test "⌘K in a block with nothing selected opens the palette" {
 
 test "the open document's menu renames, moves and trashes it where it is seen" {
   for size in [(1440.0, 900.0), (390.0, 844.0)] {
-    let (app, _) = mock_app()
+    let (app, server) = mock_app()
     let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w=size.0, h=size.1, theme=lg::ui_theme)
     t.frames(20)
     let path = match app.meta.untracked() {
@@ -273,6 +273,8 @@ test "the open document's menu renames, moves and trashes it where it is seen" {
     t.frames(20)
     t.click(view::Role::Button, label="Document")
     t.frames(30)
+    let row = fixture_row(server, "ws_personal", path)
+    expect_delete(server, "ws_personal", row.id, path)
     t.click(view::Role::Button, has="Move to trash")
     t.frames(30)
     let gone = match app.meta.untracked() {
@@ -280,19 +282,22 @@ test "the open document's menu renames, moves and trashes it where it is seen" {
       None => true
     }
     debug_assert(gone, "trashed: another one is open")
-    debug_assert(app.trash.untracked().length() >= 0, "trash")
+    debug_assert(server.row("ws_personal", path) is None, "the synchronized delete reached the fixture")
     t.dispose()
   }
 }
 
 test "a new document's first words name it in the list once saved" {
-  let (t, app) = writing("")
+  let r = rig()
+  let (t, app) = (r.t, r.app)
+  expect_create(r.server, "ws_personal", "", "")
   app.new_doc()
   t.frames(20)
   let path = match app.meta.untracked() {
     Some(m) => m.path
     None => ""
   }
+  expect_write(r.server, "ws_personal", path, "Morning notes on paper", containing=true, rename="morning-notes-on-paper")
   app.doc.set_caret(0, 0)
   app.settle()
   t.frames(3)

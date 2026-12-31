@@ -1,7 +1,6 @@
 //// The stateless control plane: entities live only in the instance
 //// storage, so a fresh server (nothing but the storage) sees everything,
-//// on `LocalFs` and on `OtpSsh`; read-modify-write cycles of this node are
-//// serialized.
+//// and concurrent read-modify-write cycles use storage conditions.
 
 import gleam/dynamic/decode
 import gleam/erlang/process
@@ -14,15 +13,16 @@ import kozo/auth/context
 import kozo/auth/problem
 import kozo/auth/signing
 import kozo/auth/tokens
-import kozo/sshd
 import kozo/storage/local_fs
 import kozo/storage/port.{type Storage}
 import kozo/store/control.{Keep, Put, Remove}
+import kozo/store/id
 import kozo/store/model
 import kozo/store/workspace_record
 import kozo/support
 import kozo/sync/engine
 import kozo/sync/state
+import kozo/workspace/access
 import kozo/workspace/workspace
 
 fn counter_decoder() {
@@ -36,8 +36,10 @@ fn counter_json(n: Int) {
 fn exercise(storage: Storage) -> Nil {
   let c = control.new(storage)
   assert control.read(c, ".kozo/things/a.json", counter_decoder()) == Ok(None)
-  let assert Ok(Nil) = control.write(c, ".kozo/things/a.json", counter_json(1))
-  let assert Ok(Nil) = control.write(c, ".kozo/things/b.json", counter_json(2))
+  let assert Ok(Nil) =
+    control.create(c, ".kozo/things/a.json", counter_decoder(), counter_json, 1)
+  let assert Ok(Nil) =
+    control.create(c, ".kozo/things/b.json", counter_decoder(), counter_json, 2)
   assert control.read(c, ".kozo/things/a.json", counter_decoder())
     == Ok(Some(1))
   let assert Ok(names) = control.names(c, ".kozo/things")
@@ -50,18 +52,22 @@ fn exercise(storage: Storage) -> Nil {
   assert control.read(other, ".kozo/things/b.json", counter_decoder())
     == Ok(Some(2))
   let assert Ok(Nil) =
-    control.write(other, ".kozo/things/b.json", counter_json(3))
+    control.update(
+      other,
+      ".kozo/things/b.json",
+      counter_decoder(),
+      counter_json,
+      fn(e) { e },
+      fn(_) { Ok(#(Put(3), Nil)) },
+    )
   assert control.read(c, ".kozo/things/b.json", counter_decoder())
     == Ok(Some(3))
 
-  // Concurrent updates of one entity in this node are serialized: 20
-  // writers at once, each reporting back when its update has returned, and
-  // no increment is lost. The count is read only once all of them answered
-  // (no polling of the storage beside the writers: the lock's retries can
-  // take seconds on a slow runner).
+  // Every competing writer retries against the winner's storage version.
+  // Checking the count after all 20 replies catches lost increments.
   let done = process.new_subject()
   list.each(support.seq(1, 20), fn(_) {
-    sshd.spawn_holder(fn() { process.send(done, bump(c)) })
+    process.spawn(fn() { process.send(done, bump(c)) })
   })
   list.each(support.seq(1, 20), fn(_) {
     assert process.receive(done, 30_000) == Ok(Ok(Nil))
@@ -74,12 +80,13 @@ fn exercise(storage: Storage) -> Nil {
   assert update(c, fn(_) { Error("no") }) == Error("no")
   assert update(c, fn(_) { Ok(#(Remove, "gone")) }) == Ok("gone")
   assert control.read(c, ".kozo/things/a.json", counter_decoder()) == Ok(None)
-  let assert Ok(Nil) = control.remove(c, ".kozo/things/a.json")
+  assert update(c, fn(_) { Ok(#(Remove, Nil)) }) == Ok(Nil)
 
   // Corrupt files are errors, not silently empty.
-  let assert Ok(Nil) = storage.write_atomic(".kozo/things/b.json", <<"{">>)
+  let assert Ok(Nil) =
+    storage.write_atomic(".kozo/things/corrupt.json", <<"{">>)
   let assert Error(port.IoError(_)) =
-    control.read(c, ".kozo/things/b.json", counter_decoder())
+    control.read(c, ".kozo/things/corrupt.json", counter_decoder())
   Nil
 }
 
@@ -119,33 +126,33 @@ pub fn entities_on_local_fs_test() {
   exercise(storage)
 }
 
-pub fn entities_on_otp_ssh_test() {
-  let s = sshd.start()
-  exercise(sshd.storage(s))
-  sshd.stop(s)
-}
-
-/// The whole control plane over SFTP: sign in, workspaces, invites, then a
-/// fresh server on the same storage serves all of it.
-pub fn control_plane_restarts_from_ssh_storage_test() {
-  let s = sshd.start()
-  let storage = sshd.storage(s)
+/// Sign in, invite a member, then reopen the same control and publication
+/// records from a separate LocalFs handle.
+pub fn control_plane_restarts_from_durable_storage_test() {
+  let dir = support.tmp_dir()
+  let assert Ok(storage) = local_fs.open(dir)
   let services = support.services_on(storage, "http://127.0.0.1:9")
   let pair = support.sign_in(services, 1, "lin")
   let lin = support.ctx(services, pair)
-  let assert Ok(ws) = workspace.create(lin, "Remote")
+  let assert Ok(ws) = workspace.create_sync(lin, "Remote", "remote-workspace")
   let kai_pair = support.sign_in(services, 2, "kai")
   let assert Ok(#(_, secret)) =
-    workspace.create_invite(lin, ws.id, model.Member, 600)
+    workspace.create_invite_guarded(
+      lin,
+      ws.id,
+      model.Member,
+      600,
+      guard(lin, ws.id),
+    )
   let assert Ok(_) =
     workspace.accept_invite(support.ctx(services, kai_pair), secret)
 
-  let restarted = support.services_on(storage, "http://127.0.0.1:9")
+  let assert Ok(reopened) = local_fs.open(dir)
+  let restarted = support.services_on(reopened, "http://127.0.0.1:9")
   let kai = support.ctx(restarted, kai_pair)
   let assert Ok(#(again, _)) = workspace.get(kai, ws.id)
   assert again.name == "Remote"
   assert list.length(again.members) == 2
-  sshd.stop(s)
 }
 
 pub fn writers_recompute_after_losing_the_same_storage_version_test() {
@@ -155,7 +162,7 @@ pub fn writers_recompute_after_losing_the_same_storage_version_test() {
   let ready = process.new_subject()
   let done = process.new_subject()
   list.each([first, second], fn(storage) {
-    sshd.spawn_holder(fn() {
+    process.spawn(fn() {
       let receive_go = process.new_subject()
       let c = control.new(storage)
       let result =
@@ -207,7 +214,7 @@ pub fn first_signing_key_is_shared_by_concurrent_starts_test() {
   let assert Ok(second) = local_fs.open(dir)
   let done = process.new_subject()
   list.each([first, second], fn(storage) {
-    sshd.spawn_holder(fn() {
+    process.spawn(fn() {
       process.send(done, signing.load_or_create(control.new(storage)))
     })
   })
@@ -220,7 +227,8 @@ pub fn discovery_propagates_a_failed_workspace_read_test() {
   let services = support.services()
   let pair = support.sign_in(services, 1, "lin")
   let ctx = support.ctx(services, pair)
-  let assert Ok(ws) = workspace.create(ctx, "Read through")
+  let assert Ok(ws) =
+    workspace.create_sync(ctx, "Read through", "lookup-workspace")
   let storage = services.storage
   let failed =
     port.Storage(..storage, read_head: fn(path) {
@@ -230,7 +238,7 @@ pub fn discovery_propagates_a_failed_workspace_read_test() {
       }
     })
   let broken = context.AuthContext(..ctx, store: control.new(failed))
-  assert workspace.list_mine_with_mode(broken)
+  assert workspace.list_mine(broken)
     == Error(problem.Unavailable("injected workspace lookup failure"))
 }
 
@@ -259,11 +267,11 @@ pub fn creation_retry_cannot_replace_a_terminated_space_test() {
       ctx,
       created.id,
       "Renamed research",
-      Some(workspace.WriteGuard(
+      workspace.WriteGuard(
         "rename-before-delete",
         state.revision(view),
         ancestor,
-      )),
+      ),
     )
   let assert Ok(view) =
     state.current(second_process, created.id, actor, model.Owner)
@@ -288,7 +296,13 @@ pub fn admin_only_token_can_replay_the_original_workspace_mutation_test() {
   let assert Ok(ws) =
     workspace.create_sync(web, "Original", "create-renamed-space")
   let assert Ok(issued) =
-    tokens.create(web, "Administration", [model.ScopeAdmin], None)
+    tokens.create_once(
+      web,
+      "Administration",
+      [model.ScopeAdmin],
+      None,
+      "admin-test-token",
+    )
   let assert Ok(#(user, token)) = tokens.authenticate(web, issued.secret)
   let admin =
     context.AuthContext(
@@ -307,7 +321,7 @@ pub fn admin_only_token_can_replay_the_original_workspace_mutation_test() {
       state.cursor(view),
     )
   let assert Ok(#(renamed, _)) =
-    workspace.rename_guarded(admin, ws.id, "Renamed", Some(guard))
+    workspace.rename_guarded(admin, ws.id, "Renamed", guard)
   assert renamed.name == "Renamed"
   let assert Ok(view) =
     state.current(services.storage, ws.id, actor, model.Owner)
@@ -317,13 +331,12 @@ pub fn admin_only_token_can_replay_the_original_workspace_mutation_test() {
       state.revision(view),
       state.cursor(view),
     )
-  let assert Ok(_) =
-    workspace.rename_guarded(admin, ws.id, "Latest", Some(newer))
+  let assert Ok(_) = workspace.rename_guarded(admin, ws.id, "Latest", newer)
   let assert Ok(#(replayed, _)) =
-    workspace.rename_guarded(admin, ws.id, "Renamed", Some(guard))
+    workspace.rename_guarded(admin, ws.id, "Renamed", guard)
   assert replayed.name == "Renamed"
   let assert Error(problem.Conflict(_)) =
-    workspace.rename_guarded(admin, ws.id, "Different request", Some(guard))
+    workspace.rename_guarded(admin, ws.id, "Different request", guard)
   let assert Ok(#(current, _)) = workspace.get(admin, ws.id)
   assert current.name == "Latest"
 }
@@ -343,20 +356,18 @@ pub fn invite_acceptance_replays_across_epochs_only_for_a_current_member_test() 
       ws.id,
       model.Member,
       3600,
-      Some(workspace.WriteGuard(
+      workspace.WriteGuard(
         "invite-member",
         state.revision(initial),
         state.cursor(initial),
-      )),
+      ),
     )
 
-  let assert Ok(#(_, model.Member, "sync_v1")) =
-    workspace.accept_invite_with_mode(recipient, secret)
+  let assert Ok(#(_, model.Member)) = workspace.accept_invite(recipient, secret)
   let assert Ok(joined) = state.current(root, ws.id, owner_actor, model.Owner)
   let assert Ok(rotated) = engine.rotate(root, ws.id, state.cursor(joined))
   assert state.cursor(rotated).epoch != state.cursor(joined).epoch
-  let assert Ok(#(_, model.Member, "sync_v1")) =
-    workspace.accept_invite_with_mode(recipient, secret)
+  let assert Ok(#(_, model.Member)) = workspace.accept_invite(recipient, secret)
   let assert Ok(replayed) = state.current(root, ws.id, owner_actor, model.Owner)
   assert state.cursor(replayed) == state.cursor(rotated)
 
@@ -365,18 +376,27 @@ pub fn invite_acceptance_replays_across_epochs_only_for_a_current_member_test() 
       owner,
       ws.id,
       recipient_actor.user_id,
-      Some(workspace.WriteGuard(
+      workspace.WriteGuard(
         "remove-member",
-        state.revision(replayed),
+        state.members_rev(replayed),
         state.cursor(replayed),
-      )),
+      ),
     )
   let assert Error(problem.Missing(_)) =
-    workspace.accept_invite_with_mode(recipient, secret)
+    workspace.accept_invite(recipient, secret)
   let assert Error(problem.Missing(_)) = workspace.get(recipient, ws.id)
 }
 
-pub fn workspace_registration_can_only_activate_the_approved_ordinary_record_test() {
+fn guard(ctx: context.AuthContext, ws_id: String) -> workspace.WriteGuard {
+  let assert Ok(view) = access.resolve(ctx, ws_id, model.Owner)
+  workspace.WriteGuard(
+    id.new("test_op"),
+    state.revision(view),
+    state.cursor(view),
+  )
+}
+
+pub fn registration_locks_a_verified_candidate_before_pinning_it_test() {
   let assert Ok(storage) = local_fs.open(support.tmp_dir())
   let c = control.new(storage)
   let ws =
@@ -385,35 +405,68 @@ pub fn workspace_registration_can_only_activate_the_approved_ordinary_record_tes
       "Original",
       "usr_1",
       0,
-      [
-        model.Membership("usr_1", model.Owner, 0),
-      ],
+      [model.Membership("usr_1", model.Owner, 0)],
       [],
     )
-  let assert Ok(Nil) = workspace_record.create_files(c, ws)
+  let path = model.workspace_path(ws.id)
+  let assert Ok(Nil) = storage.mkdir_p(".kozo/workspaces")
+  let stale = <<json.to_string(model.workspace_to_json(ws)):utf8>>
   let approved = model.Workspace(..ws, name: "Approved")
   let assert Ok(Nil) =
-    workspace_record.update_files(c, ws.id, fn(_) { Ok(#(Put(approved), Nil)) })
-  let first =
-    workspace_record.Location(
-      "0123456789abcdef0123456789abcdef",
-      workspace_record.Head,
-      Some("migration"),
-    )
-  let assert Error(problem.Conflict(_)) =
-    workspace_record.activate(c, ws.id, Some(ws), first)
+    storage.write_atomic(path, <<
+      json.to_string(model.workspace_to_json(approved)):utf8,
+    >>)
+
   assert workspace_record.read(c, ws.id)
     == Ok(Some(workspace_record.Ordinary(approved)))
-  assert workspace_record.activate(c, ws.id, Some(approved), first) == Ok(first)
-  let replay =
-    workspace_record.Location(
-      ..first,
-      namespace: "11111111111111111111111111111111",
-    )
-  assert workspace_record.activate(c, ws.id, Some(approved), replay)
-    == Ok(first)
-  let assert Error(problem.PreconditionRequired(_)) =
-    workspace_record.update_files(c, ws.id, fn(_) { Ok(#(Put(ws), Nil)) })
+  let assert Error(problem.Conflict(_)) = workspace_record.fence(c, ws)
+  let assert Ok(workspace_record.Migrating(first)) =
+    workspace_record.fence(c, approved)
+  let assert Ok(workspace_record.Migrating(second)) =
+    workspace_record.replace_candidate(c, first)
+  assert first.namespace != second.namespace
+  assert workspace_record.pinned(c, ws.id) == Ok(None)
+  // The frozen ACL is nested. Even an old reader that unwraps the control
+  // envelope cannot read it as an ordinary writable workspace.
+  let assert Ok(fenced) = storage.read_all(path)
+  let assert Error(_) =
+    json.parse_bits(fenced, decode.at(["entity"], model.workspace_decoder()))
+  let digest = Some(id.sha256_hex("approved source"))
+  let loser = workspace_record.Location(first.namespace, first.format, digest)
+  let winner =
+    workspace_record.Location(second.namespace, second.format, digest)
+  let assert Error(problem.Conflict(_)) =
+    workspace_record.verify_candidate(c, first, loser)
+  let assert Error(problem.Conflict(_)) =
+    workspace_record.activate(c, ws.id, Some(approved), winner)
+  // Lose the first pin after locking the candidate and resume on the
+  // original namespace. The verified registration now refuses replacement.
+  let lost_pin =
+    port.Storage(..storage, publish: fn(at, expected, bytes) {
+      case string.ends_with(at, "/migration-origin.json") {
+        True -> Error(port.OutcomeUnknown("injected interrupted pin"))
+        False -> storage.publish(at, expected, bytes)
+      }
+    })
+  let assert Error(problem.OutcomeUnknown(_)) =
+    workspace_record.verify_candidate(control.new(lost_pin), second, winner)
   assert workspace_record.read(c, ws.id)
-    == Ok(Some(workspace_record.Synced(first)))
+    == Ok(Some(workspace_record.Verified(second, winner)))
+  assert workspace_record.replace_candidate(c, second)
+    == Ok(workspace_record.Verified(second, winner))
+  assert workspace_record.verify_candidate(c, second, winner) == Ok(winner)
+  assert workspace_record.activate(c, ws.id, Some(approved), winner)
+    == Ok(winner)
+  assert workspace_record.activate(c, ws.id, Some(approved), winner)
+    == Ok(winner)
+  let assert Error(problem.Conflict(_)) =
+    workspace_record.activate(c, ws.id, Some(approved), loser)
+  assert workspace_record.read(c, ws.id)
+    == Ok(Some(workspace_record.Synced(winner)))
+
+  // Simulate an old registration replacing the JSON after activation.
+  let assert Ok(Nil) = storage.write_atomic(path, stale)
+  let assert Error(problem.Unavailable(_)) = workspace_record.read(c, ws.id)
+  let assert Error(problem.Unavailable(_)) = workspace_record.fence(c, ws)
+  assert workspace_record.pinned(c, ws.id) == Ok(Some(winner))
 }

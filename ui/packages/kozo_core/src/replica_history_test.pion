@@ -24,7 +24,6 @@ fn history_fixture_entry() -> Entry {
   e.title = "Moved"
   e.local_body = "latest\r\n"
   e.base_body = e.local_body
-  e.seq = 5
   e
 }
 
@@ -113,7 +112,7 @@ fn history_fixture_store(engine : Sync, store : MockStore) -> Unit {
 test "published history persists pinned pages, compares empty versions offline, and refuses a stale restore" {
   let store = MockStore::new()
   let source = history_fixture_entry()
-  ignore(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], [])))
+  assert(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], []))[0] is LocalEvent::Kept(1, _))
   let current_key = history_owner + "/" + source.key()
   let engine = history_fixture_engine(must(store.doc(current_key)))
   engine.request_history(history_ws, history_document, 2)
@@ -187,7 +186,7 @@ test "the previous offline save becomes history in the same commit and survives 
   let original = "\u{feff}# local before\r\n\r\n"
   source.local_body = original
   source.base_body = original
-  ignore(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], [])))
+  assert(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], []))[0] is LocalEvent::Kept(1, _))
   let key = history_owner + "/" + source.key()
   let engine = history_fixture_engine(must(store.doc(key)))
   engine.online = false
@@ -240,7 +239,7 @@ test "small saves in a large document store an exact history delta and reopen it
   let current = prefix + "🦉\r\n结尾"
   source.local_body = original
   source.base_body = original
-  ignore(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], [])))
+  assert(store.handle("history-seed", LocalCmd::Commit(1, [source.stored(history_owner)], []))[0] is LocalEvent::Kept(1, _))
   let key = history_owner + "/" + source.key()
   let engine = history_fixture_engine(must(store.doc(key)))
   engine.online = false
@@ -276,6 +275,8 @@ test "small saves in a large document store an exact history delta and reopen it
     history_fixture_store(cold, store)
     assert(cold.history_comparison(history_ws, history_document, 2) is None)
     assert(!cold.restore_history(history_ws, history_document, 2, list[0].id, false))
+    cold.request_entry_body(must(cold.find_object(history_ws, history_document)))
+    history_fixture_store(cold, store)
     assert(must(cold.find_object(history_ws, history_document)).local_body == current)
   }
 }

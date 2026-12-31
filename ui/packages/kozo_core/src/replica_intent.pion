@@ -48,6 +48,16 @@ fn intent_of(v : json::Json, local~ : Option[String] = None) -> Option[SyncInten
 }
 
 fn Sync::queue_intent(self : Sync, r : WorkspaceReplica, e : Entry, kind : String, args : String, confirm~ : Bool = false) -> Unit {
+  if kind == "move" {
+    for i in 0..<e.pending.length() {
+      let previous = e.pending[i]
+      if previous.kind == "doc.write" && previous.args != "" && !previous.issued &&
+      !(r.frozen is Some(batch) && batch.object_id == e.object_id && batch.intent == previous.number) &&
+      !(i == 0 && r.flight == -1) {
+        e.pending[i] = SyncIntent::{ ..previous, args: "" }
+      }
+    }
+  }
   let parent_generation = match self.find_object(e.ws, e.parent_id) {
     Some(parent) => parent.generation
     None => if e.parent_id == "" { 0 } else { -1 }
@@ -63,7 +73,25 @@ fn Sync::queue_intent(self : Sync, r : WorkspaceReplica, e : Entry, kind : Strin
   e.dirty = true
 }
 
+fn automatic_document_name(e : Entry) -> String {
+  if e.pending_create || e.base_rev == "" || trim(e.title) == "" { return "" }
+  let stem = stem_of(e.published_path)
+  let next = slugify(e.title)
+  if next == strip_hex8_suffix(stem) || next == slugify(e.base_title) { return "" }
+  if EditDoc::open(e.local_body).explicit_title() is None &&
+  (EditDoc::open(e.base_body).explicit_title() is Some(_) || strip_hex8_suffix(stem) != slugify(e.base_title)) {
+    return ""
+  }
+  let suffix = extract_hex8_suffix(stem)
+  if suffix != "" { return next + "-" + suffix + ".md" }
+  // A stable ID supplies the tag for documents whose old names had none.
+  let tag = if e.object_id.length() >= 8 { extract_hex8_suffix("x-" + e.object_id.slice(0, 8)) } else { "" }
+  next + (if tag == "" { "" } else { "-" + tag }) + ".md"
+}
+
 fn Sync::queue_text(self : Sync, r : WorkspaceReplica, e : Entry) -> Unit {
+  let repositioning = self.has_intent(e, "move") || self.has_intent(e, "restore")
+  let args = if repositioning { "" } else { automatic_document_name(e) }
   let len = e.pending.length()
   if len > 0 {
     let prev = e.pending[len - 1]
@@ -73,12 +101,30 @@ fn Sync::queue_text(self : Sync, r : WorkspaceReplica, e : Entry) -> Unit {
     }
     if !issued && (prev.kind == "doc.write" || prev.kind == "doc.create") &&
     prev.members_rev == r.members_rev && prev.share_rev == e.share_rev {
+      if prev.kind == "doc.create" && !repositioning && (e.object_id != "" || e.seq == 0) && trim(e.title) != "" {
+        let from = e.path
+        let wanted = in_folder(folder_of(from), slugify(e.title) + ".md")
+        let mut to = wanted
+        let mut suffix = 1
+        while to != from && (self.find(e.ws, to) is Some(_) || self.legacy_source_at(e.ws, to) is Some(_)) {
+          suffix += 1
+          to = numbered(wanted, suffix)
+        }
+        if to != from {
+          let key = e.key()
+          e.path = to
+          if key != e.key() { self.docs.remove(key) }
+          self.docs.set(e.key(), e)
+          self.index_local(e, from)
+          self.out.push(SyncOut::Renamed(e, from, to))
+        }
+      }
       arr_remove(e.pending, len - 1)
-      self.queue_intent(r, e, prev.kind, prev.args)
+      self.queue_intent(r, e, prev.kind, if prev.location_rev == e.location_rev { args } else { "" })
       return
     }
   }
-  self.queue_intent(r, e, if e.pending_create && len == 0 { "doc.create" } else { "doc.write" }, "")
+  self.queue_intent(r, e, if e.pending_create && len == 0 { "doc.create" } else { "doc.write" }, args)
 }
 
 fn Sync::settle_intent(self : Sync, r : WorkspaceReplica, e : Entry, batch : SyncBatch) -> Unit {

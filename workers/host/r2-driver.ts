@@ -53,7 +53,8 @@ interface Upload {
   uploaded: R2UploadedPart[];
   /** Uploads run one after another; commit waits for the last. */
   chain: Promise<void>;
-  committed: boolean;
+  committing: boolean;
+  failed: boolean;
 }
 
 interface Call {
@@ -215,7 +216,8 @@ export function r2Driver(): HostDriver<any> {
       multipart: undefined,
       uploaded: [],
       chain: Promise.resolve(),
-      committed: false,
+      committing: false,
+      failed: false,
     };
     port.credit.grant(WINDOW);
     return state;
@@ -254,13 +256,13 @@ export function r2Driver(): HostDriver<any> {
     // sits here is the part going up and at most one window of the next.
     state.chain.then(
       () => port.credit.grant(cost),
-      error => fail(port, error),
+      error => failUpload(port, state, error),
     );
   }
 
   async function commit(port: PortHandle<any>, state: Upload, key: string) {
     const bucket = bucketOf(port.env);
-    state.committed = true;
+    state.committing = true;
     if (!state.multipart && state.uploaded.length === 0) {
       await state.chain;
       if (!state.multipart) {
@@ -272,6 +274,7 @@ export function r2Driver(): HostDriver<any> {
     await state.chain;
     const multipart = state.multipart!;
     const done = await multipart.complete(state.uploaded);
+    state.multipart = undefined;
     try {
       const source = await bucket.get(done.key);
       if (!source) throw new Error(`the completed upload ${done.key} is gone`);
@@ -286,6 +289,23 @@ export function r2Driver(): HostDriver<any> {
     // under the upload prefix (as with the S3 storage).
     await bucket.delete(done.key).catch(() => undefined);
     reply(port);
+  }
+
+  async function abortMultipart(state: Upload): Promise<void> {
+    const multipart = state.multipart;
+    if (!multipart) return;
+    state.multipart = undefined;
+    await multipart.abort();
+    console.log(`kozo:r2 aborted upload ${multipart.key}`);
+  }
+
+  async function failUpload(port: PortHandle<any>, state: Upload, error: unknown): Promise<void> {
+    if (state.failed) return;
+    state.failed = true;
+    await abortMultipart(state).catch(abortError => {
+      console.warn(`kozo:r2 could not abort failed upload: ${String(abortError)}`);
+    });
+    fail(port, error);
   }
 
   return {
@@ -327,9 +347,13 @@ export function r2Driver(): HostDriver<any> {
         return;
       }
       if (state.kind === 'upload') {
-        if (op === DATA) uploadData(port, state, frame.rest());
-        else if (op === COMMIT) commit(port, state, frame.str()).catch(error => fail(port, error));
-        else throw new Error(`kozo:r2: unexpected frame ${op} in an upload`);
+        if (op === DATA) {
+          uploadData(port, state, frame.rest());
+        } else if (op === COMMIT) {
+          commit(port, state, frame.str()).catch(error => failUpload(port, state, error));
+        } else {
+          throw new Error(`kozo:r2: unexpected frame ${op} in an upload`);
+        }
         return;
       }
       throw new Error(`kozo:r2: unexpected frame ${op}`);
@@ -337,14 +361,9 @@ export function r2Driver(): HostDriver<any> {
     closed(port) {
       const state = states.get(port);
       states.delete(port);
-      // Closed before its commit finished: nothing becomes visible.
-      if (state?.kind === 'upload' && !state.committed) {
-        // Whether or not its last part went up.
-        const abort = async () => {
-          if (!state.multipart) return;
-          await state.multipart.abort();
-          console.log(`kozo:r2 aborted upload ${state.multipart.key}`);
-        };
+      // Once commit starts it owns cleanup, including errors while sending parts.
+      if (state?.kind === 'upload' && !state.committing) {
+        const abort = () => abortMultipart(state);
         state.chain.then(abort, abort).catch(() => undefined);
       }
     },

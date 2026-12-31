@@ -6,7 +6,7 @@
 import gleam/bit_array
 import gleam/bytes_tree
 import gleam/erlang/process
-import gleam/http.{Get, Head, Post, Put}
+import gleam/http.{Get, Head, Post}
 import gleam/http/response
 import gleam/int
 import gleam/json
@@ -111,7 +111,7 @@ pub fn body_limits_and_utf8_test() {
   let #(status, _, body) =
     http_call(
       Post,
-      base <> "/api/v1/workspaces",
+      base <> "/api/v1/sync/workspaces",
       [#("content-type", "application/json")],
       <<big:utf8>>,
     )
@@ -189,7 +189,7 @@ pub fn range_206_and_416_test() {
   let s = services()
   let pair = support.sign_in(s, 7, "lin")
   let owner = support.ctx(s, pair)
-  let assert Ok(ws) = workspace.create(owner, "Paper")
+  let assert Ok(ws) = workspace.create_sync(owner, "Paper", "transport-range")
   let base = server(s)
   let auth = [#("cookie", "kozo_access=" <> pair.access)]
   let movie =
@@ -197,17 +197,8 @@ pub fn range_206_and_416_test() {
       <<24:size(32), "ftypisom":utf8, 512:size(32), "isomiso2":utf8>>,
       <<0:size(80_000)>>,
     ])
-  let #(status, _, body) =
-    http_call(
-      Put,
-      base <> "/api/v1/workspaces/" <> ws.id <> "/assets",
-      auth,
-      movie,
-    )
-  assert status == 201 as text(body)
+  let hash = support.publish_asset(owner, ws.id, "mp4", movie)
   let size = bit_array.byte_size(movie)
-  let assert Ok(#(_, after)) = string.split_once(text(body), "\"hash\":\"")
-  let assert Ok(#(hash, _)) = string.split_once(after, "\"")
   let url = base <> "/api/v1/workspaces/" <> ws.id <> "/assets/" <> hash
   let #(status, headers, body) =
     http_call(Get, url, [#("range", "bytes=4-11"), ..auth], <<>>)
@@ -246,11 +237,12 @@ pub fn range_206_and_416_test() {
 @external(erlang, "kozo_media_test_ffi", "head_only")
 fn head_only(port: Int, head: String) -> String
 
-/// An upload said to be too large is refused at once: no `100 Continue` first.
+/// Reject a stage part with no valid reservation before asking for its body.
 pub fn expect_continue_refused_without_continue_test() {
   let s = services()
   let pair = support.sign_in(s, 7, "lin")
-  let assert Ok(ws) = workspace.create(support.ctx(s, pair), "Paper")
+  let assert Ok(ws) =
+    workspace.create_sync(support.ctx(s, pair), "Paper", "transport-refusal")
   let base = server(s)
   let assert Ok(#(_, port)) = string.split_once(base, "127.0.0.1:")
   let assert Ok(port) = int.parse(port)
@@ -259,14 +251,14 @@ pub fn expect_continue_refused_without_continue_test() {
       port,
       "PUT /api/v1/workspaces/"
         <> ws.id
-        <> "/assets HTTP/1.1\r\n"
+        <> "/stages/00000000000000000000000000000001/parts/0 HTTP/1.1\r\n"
         <> "host: 127.0.0.1\r\ncookie: kozo_access="
         <> pair.access
         <> "\r\n"
         <> "content-type: video/mp4\r\nexpect: 100-continue\r\n"
         <> "content-length: 99999999999\r\n\r\n",
     )
-  assert line == "HTTP/1.1 413 Payload Too Large" as line
+  assert line == "HTTP/1.1 404 Not Found" as line
 }
 
 /// `transport.read_all`: the limit counts every byte, whatever the pieces.

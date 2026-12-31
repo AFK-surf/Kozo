@@ -60,7 +60,12 @@ pub type Identity {
 /// `.kozo/identities/<provider>/<sha256 hex of subject>.json`: which user a
 /// provider account signs in as.
 pub type IdentityLink {
-  IdentityLink(user_id: String, provider: String, subject: String)
+  IdentityLink(
+    user_id: String,
+    provider: String,
+    subject: String,
+    pending: Bool,
+  )
 }
 
 /// The file of a user id, or `Error` if it is not one.
@@ -165,6 +170,7 @@ pub fn identity_link_to_json(l: IdentityLink) -> Json {
     #("user_id", json.string(l.user_id)),
     #("provider", json.string(l.provider)),
     #("subject", json.string(l.subject)),
+    #("pending", json.bool(l.pending)),
   ])
 }
 
@@ -172,7 +178,8 @@ pub fn identity_link_decoder() -> Decoder(IdentityLink) {
   use user_id <- decode.field("user_id", decode.string)
   use provider <- decode.field("provider", decode.string)
   use subject <- decode.field("subject", decode.string)
-  decode.success(IdentityLink(user_id:, provider:, subject:))
+  use pending <- decode.optional_field("pending", False, decode.bool)
+  decode.success(IdentityLink(user_id:, provider:, subject:, pending:))
 }
 
 // ---------------------------------------------------------------- tokens

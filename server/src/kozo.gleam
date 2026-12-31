@@ -1,4 +1,4 @@
-//// Command line entry point: `kozo [serve | smoke | ssh-fingerprint | version | sync …]`.
+//// Command line entry point: `kozo [serve | smoke | version | sync …]`.
 
 import gleam/erlang/process
 import gleam/io
@@ -21,16 +21,6 @@ pub fn main() -> Nil {
       case smoke.run() {
         True -> halt(0)
         False -> halt(1)
-      }
-    // Print the host key fingerprint of the KOZO_STORAGE ssh server (trust
-    // on first use), for KOZO_SSH_HOST_KEY_FP.
-    ["ssh-fingerprint"] ->
-      case app.ssh_fingerprint(config.load()) {
-        Ok(fp) -> {
-          io.println(fp)
-          halt(0)
-        }
-        Error(reason) -> fail(reason)
       }
     ["version"] -> {
       io.println("kozo " <> version.current())

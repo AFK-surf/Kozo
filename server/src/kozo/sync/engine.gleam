@@ -13,11 +13,12 @@ import kozo/storage/port.{type Storage}
 import kozo/store/control
 import kozo/store/id
 import kozo/store/model as account
-import kozo/store/workspace_record
+import kozo/store/workspace_record.{type Location, type Origin}
 import kozo/sync/content
 import kozo/sync/data
 import kozo/sync/digest as canonical
 import kozo/sync/head
+import kozo/sync/migration_checkpoint.{type Checkpoint}
 import kozo/sync/model.{
   type Actor, type Batch, type BatchKey, type Cursor, type Query, type Receipt,
   type ReceiptStatus,
@@ -44,9 +45,9 @@ fn save_commit(
   head.Pointer(commit.cursor, commit.parent, reference)
 }
 
-fn genesis(workspace: account.Workspace) -> Commit {
+fn genesis(workspace: account.Workspace, cursor: Cursor) -> Commit {
   Commit(
-    cursor: model.Cursor(id.new("epoch"), 1, id.new("commit")),
+    cursor:,
     parent: "",
     parent_ref: "",
     records: tree.empty,
@@ -76,18 +77,22 @@ pub fn initialize(
       state.open_registered(root, workspace.id, location)
     Some(_) -> Error(problem.Conflict("workspace id already registered"))
     None -> {
-      use location <- result.try(head.prepare(root, space, None))
-      let commit = genesis(workspace)
+      use location <- result.try(head.prepare(space))
+      let commit =
+        genesis(workspace, model.Cursor(id.new("epoch"), 1, id.new("commit")))
       let publication = head.content(space, location)
       let storage = head.payload(publication, commit.cursor.epoch)
       use pointer <- result.try(save_commit(storage, commit))
-      use location <- result.try(head.activate(
-        root,
+      use _ <- result.try(head.publish_initial(
+        publication,
+        location.format,
+        pointer,
+      ))
+      use location <- result.try(workspace_record.activate(
+        control.new(root),
         workspace.id,
         None,
-        publication,
         location,
-        pointer,
       ))
       state.open_registered(root, workspace.id, location)
     }
@@ -741,99 +746,167 @@ pub fn migration_digest(view: View) -> Option(String) {
 }
 
 pub opaque type Prepared {
-  Prepared(transaction: Transaction)
+  Prepared(
+    transaction: Transaction,
+    progress: Storage,
+    checkpoint: Checkpoint,
+    pending: Int,
+  )
 }
 
 pub opaque type Candidate {
-  Candidate(root: Storage, view: View)
+  Candidate(view: View)
 }
 
 pub fn prepare_migration(
   root: Storage,
-  workspace: account.Workspace,
+  origin: Origin,
   source_digest: String,
 ) -> Result(Prepared, Problem) {
   use _ <- result.try(case data.is_hash(source_digest) {
     True -> Ok(Nil)
     False -> Error(problem.Invalid("invalid source migration digest"))
   })
+  let workspace = origin.workspace
   use space <- result.try(state.scoped(root, workspace.id))
-  use active <- result.try(workspace_record.read(
+  use registration <- result.try(workspace_record.read(
     control.new(root),
     workspace.id,
   ))
-  case active {
-    Some(workspace_record.Ordinary(approved)) if approved == workspace -> {
-      use location <- result.try(head.prepare(root, space, Some(source_digest)))
-      let publication = head.content(space, location)
-      let commit = genesis(workspace)
-      let storage = head.payload(publication, commit.cursor.epoch)
-      let pointer = head.Pointer(commit.cursor, "", "")
-      let view =
-        state.View(
-          space,
-          publication,
-          storage,
-          location,
-          head.Observed(pointer, port.version("")),
-          commit,
-        )
-      let actor = model.Actor(workspace.created_by, [], fn() { Ok(Nil) })
-      let tx =
-        transaction.new(
-          view,
-          root,
-          actor,
-          commit.cursor,
-          commit.cursor,
-          id.now_ms(),
-        )
-      Ok(Prepared(tx))
-    }
-    _ ->
-      Error(problem.Conflict(
-        "ordinary workspace no longer matches migration approval",
+  use _ <- result.try(case registration {
+    Some(workspace_record.Migrating(selected)) if selected == origin -> Ok(Nil)
+    _ -> Error(problem.Conflict("migration candidate is no longer selected"))
+  })
+  use _ <- result.try(head.compatible(space, origin.format))
+  let location =
+    workspace_record.Location(
+      origin.namespace,
+      origin.format,
+      Some(source_digest),
+    )
+  let publication = head.content(space, location)
+  let progress = port.scoped(publication, "migration")
+  use checkpoint <- result.try(migration_checkpoint.open(
+    progress,
+    location.format,
+    origin.epoch,
+    source_digest,
+  ))
+  let cursor = model.Cursor(origin.epoch, 1, origin.genesis_id)
+  let commit = genesis(workspace, cursor)
+  let commit = Commit(..commit, records: checkpoint.records)
+  let storage = head.payload(publication, cursor.epoch)
+  let pointer = head.Pointer(cursor, "", "")
+  let view =
+    state.View(
+      space,
+      publication,
+      storage,
+      location,
+      head.Observed(pointer, port.version("")),
+      commit,
+    )
+  let actor = model.Actor(workspace.created_by, [], fn() { Ok(Nil) })
+  let tx = transaction.new(view, root, actor, cursor, cursor, origin.started_at)
+  Ok(Prepared(tx, progress, checkpoint, 0))
+}
+
+pub fn migration_offset(prepared: Prepared) -> Int {
+  prepared.checkpoint.offset
+}
+
+pub fn import_items(
+  prepared: Prepared,
+  items: List(model.MigrationItem),
+) -> Result(Prepared, Problem) {
+  use tx <- result.map(transaction.import_items(prepared.transaction, items))
+  // Genesis is bootstrapped through a snapshot. Keep only immutable records.
+  Prepared(
+    ..prepared,
+    transaction: transaction.Transaction(..tx, changes: dict.new()),
+    pending: prepared.pending + list.length(items),
+  )
+}
+
+pub fn checkpoint_migration(prepared: Prepared) -> Result(Prepared, Problem) {
+  case prepared.pending {
+    0 -> Ok(prepared)
+    count -> {
+      use tx <- result.try(transaction.flush(prepared.transaction))
+      use checkpoint <- result.map(migration_checkpoint.advance(
+        prepared.progress,
+        tx.view.location.format,
+        prepared.checkpoint,
+        prepared.checkpoint.offset + count,
+        tx.records_root,
       ))
+      Prepared(..prepared, transaction: tx, checkpoint:, pending: 0)
+    }
   }
 }
 
-pub fn import_item(
-  prepared: Prepared,
-  item: model.MigrationItem,
-) -> Result(Prepared, Problem) {
-  use tx <- result.map(transaction.import_item(prepared.transaction, item))
-  // Genesis is bootstrapped through a snapshot. Only the final directory,
-  // body and authorization records belong to this candidate.
-  Prepared(transaction.Transaction(..tx, changes: dict.new()))
-}
-
 pub fn finish_migration(prepared: Prepared) -> Result(Candidate, Problem) {
-  use tx <- result.map(transaction.flush(prepared.transaction))
+  use prepared <- result.try(checkpoint_migration(prepared))
+  let tx = prepared.transaction
   let view = tx.view
   let commit = Commit(..view.commit, records: tx.records_root)
-  Candidate(tx.root, state.View(..view, commit:))
+  use pointer <- result.try(save_commit(view.storage, commit))
+  use _ <- result.try(head.prepare_storage(
+    view.publication,
+    view.location.format,
+  ))
+  use _ <- result.try(head.publish_initial(
+    view.publication,
+    view.location.format,
+    pointer,
+  ))
+  use view <- result.try(state.open(view.space, view.location))
+  use view <- result.try(state.checked_view(view, commit.cursor))
+  case view.commit == commit {
+    True -> Ok(Candidate(view))
+    False ->
+      Error(data.corrupt("initial migration root differs from candidate"))
+  }
 }
 
 pub fn prepared_view(candidate: Candidate) -> View {
   candidate.view
 }
 
-pub fn activate_migration(candidate: Candidate) -> Result(View, Problem) {
-  let view = candidate.view
-  use pointer <- result.try(save_commit(view.storage, view.commit))
-  use location <- result.try(head.activate(
-    candidate.root,
-    view.commit.workspace.id,
-    Some(view.commit.workspace),
-    view.publication,
-    view.location,
-    pointer,
+pub fn activate_migration(
+  root: Storage,
+  origin: Origin,
+  location: Location,
+) -> Result(View, Problem) {
+  let workspace = origin.workspace
+  use _ <- result.try(case location.migration {
+    Some(digest)
+      if location.namespace == origin.namespace
+      && location.format == origin.format
+    ->
+      case data.is_hash(digest) {
+        True -> Ok(Nil)
+        False -> Error(data.corrupt("invalid migration digest"))
+      }
+    _ -> Error(problem.Conflict("migration location differs from candidate"))
+  })
+  use view <- result.try(state.open_registered(root, workspace.id, location))
+  use genesis <- result.try(state.checked_view(
+    view,
+    model.Cursor(origin.epoch, 1, origin.genesis_id),
   ))
-  case location.migration == view.location.migration {
-    True ->
-      state.open_registered(candidate.root, view.commit.workspace.id, location)
-    False -> Error(problem.Conflict("another workspace origin was activated"))
-  }
+  use _ <- result.try(case genesis.commit.workspace == workspace {
+    True -> Ok(Nil)
+    False ->
+      Error(data.corrupt("migration genesis differs from frozen workspace"))
+  })
+  use location <- result.try(workspace_record.activate(
+    control.new(root),
+    workspace.id,
+    Some(workspace),
+    location,
+  ))
+  state.open_registered(root, workspace.id, location)
 }
 
 pub fn shares(

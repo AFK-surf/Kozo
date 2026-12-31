@@ -42,12 +42,16 @@ async function click(name, role, root = page) {
 
 async function press(element) {
   await element.waitFor();
-  const box = await element.boundingBox();
+  const handle = await element.elementHandle();
+  await handle.waitForElementState("stable");
+  const box = await handle.boundingBox();
+  await handle.dispose();
   if (!box) throw new Error("the control did not lay out");
   const x = box.x + box.width / 2;
   const y = box.y + box.height / 2;
   if (desktop) await page.mouse.click(x, y);
   else await page.touchscreen.tap(x, y);
+  return box;
 }
 
 function recoveryItem(fileName) {
@@ -81,13 +85,17 @@ async function focusFirstLine() {
 
 async function openDocuments() {
   if (!await page.getByRole("button", { name: /^Switch workspace:/ }).isVisible()) {
-    await press(page.getByRole("button", { name: "Documents", exact: true }));
+    await click("Documents", "button");
   }
 }
 
 async function openWorkspacePicker(name) {
   await openDocuments();
-  await click(`Switch workspace: ${name}`, "button");
+  const label = name === undefined ? /^Switch workspace:/ : `Switch workspace: ${name}`;
+  const available = page.getByLabel("Offline availability", { exact: true });
+  if (await available.isVisible()) return;
+  await click(label, "button");
+  await available.waitFor();
 }
 
 async function openOfflineAvailability(name) {
@@ -154,6 +162,12 @@ async function tracePicker() {
 }
 
 async function traceDownload() {
+  const describePage = async () => ({
+    url: page.url(),
+    focus: await page.evaluate(() => document.activeElement?.getAttribute("aria-label")),
+    tree: await page.locator('[aria-label="Invar Application"]').ariaSnapshot({ timeout: 1000 }).catch(() => ""),
+  });
+  const before = await describePage();
   const cdp = await context.newCDPSession(page);
   await cdp.send("Runtime.evaluate", { expression: `(() => {
     const host = window.__mbhost.appCalls;
@@ -203,6 +217,7 @@ async function traceDownload() {
     });
     downloadTrace = reply.result.value;
     await cdp.detach();
+    console.error("E2E ZIP browser trace", JSON.stringify({ before, after: await describePage(), operations: downloadTrace }));
   };
 }
 
@@ -244,6 +259,15 @@ const actions = {
     await click("Sign in", "button");
     await page.getByRole("button", { name: "Documents", exact: true }).waitFor();
   },
+  async signInGitHub() {
+    const [me] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/auth/me"
+        && response.status() === 200),
+      click("Continue with GitHub", "button"),
+    ]);
+    await actions.waitAuthenticated();
+    return { user: (await me.json()).user.id };
+  },
   async waitAuthenticated() {
     const me = (response) => new URL(response.url()).pathname === "/api/v1/auth/me" && response.status() === 200;
     if (!requests.some(([path, status]) => path === "/api/v1/auth/me" && status === 200)) {
@@ -269,13 +293,10 @@ const actions = {
     page = await context.newPage();
     tabs.push(page);
     watch(page);
+    await page.bringToFront();
     await page.goto(url, { waitUntil: "domcontentloaded" });
     if (offline) {
-      const resume = page.getByRole("button", { name: "Continue offline", exact: true });
-      const documents = page.getByRole("button", { name: "Documents", exact: true });
-      await resume.or(documents).first().waitFor();
-      if (await resume.isVisible()) await click("Continue offline", "button");
-      await documents.waitFor();
+      await page.getByRole("button", { name: "Documents", exact: true }).waitFor();
     }
   },
   async useTab({ index }) {
@@ -326,11 +347,30 @@ const actions = {
     throw new Error("browser did not read the original PNG from local media; complete candidates " + JSON.stringify(observed));
   },
   async playVideo({ digest }) {
-    const poster = page.getByRole("button", { name: "Play video", exact: true });
-    await press(poster);
-    await page.waitForFunction(() => Array.from(document.querySelectorAll("video")).some(
-      (video) => video.currentTime > 0 && !video.error && new URL(video.currentSrc).pathname.startsWith("/_kozo_local_media/"),
-    ));
+    // The visible poster is inside the editable document surface. Use its
+    // screen position for a real pointer gesture even when IME owns focus.
+    const poster = page.getByLabel("Play video", { exact: true });
+    const hit = await press(poster);
+    try {
+      await page.waitForFunction(() => Array.from(document.querySelectorAll("video")).some(
+        (video) => video.currentTime > 0 && !video.error && new URL(video.currentSrc).pathname.startsWith("/_kozo_local_media/"),
+      ));
+    } catch (error) {
+      const player = await page.evaluate(() => ({
+        poster: Boolean(document.querySelector('[aria-label="Play video"]')),
+        notice: [...document.querySelectorAll('[role="status"]')].map((node) => node.textContent),
+        videos: [...document.querySelectorAll("video")].map((video) => ({
+          sourceKind: video.currentSrc ? new URL(video.currentSrc).pathname.split("/")[1] : "",
+          time: video.currentTime, ready: video.readyState, network: video.networkState,
+          paused: video.paused, error: video.error?.code,
+        })),
+      }));
+      const responses = localMedia.filter(({ tab, response }) => tab === page
+        && response.headers()["content-type"]?.startsWith("video/"))
+        .map(({ response }) => [response.status(), response.headers()["content-range"] ?? "full"]);
+      throw new Error(`${error}; touch ${JSON.stringify(hit)}; ` +
+        `poster and player ${JSON.stringify(player)}; local video responses ${JSON.stringify(responses)}`);
+    }
     const actualDigest = await page.evaluate(async () => {
       const video = [...document.querySelectorAll("video")].find((element) => element.currentTime > 0 && !element.error);
       const response = await fetch(video.currentSrc);
@@ -403,6 +443,34 @@ const actions = {
     await page.keyboard.insertText(newText);
     await nodeMatch(newText);
   },
+  async legacyDraft({ workspace, path, text }) {
+    const draft = await page.evaluate(async ({ workspace, path, text }) => {
+      const keySuffix = "/" + encodeURIComponent(workspace) + "/" + encodeURIComponent(path);
+      const db = await new Promise((resolve, reject) => {
+        const request = indexedDB.open("kozo_offline_v1");
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        const deadline = performance.now() + 15000;
+        while (performance.now() < deadline) {
+          const rows = await new Promise((resolve, reject) => {
+            const request = db.transaction("docs").objectStore("docs").getAll();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          const row = rows.find((row) => row.dirty && row.key.endsWith(keySuffix));
+          const body = row ? JSON.parse(row.body) : null;
+          if (body?.local_body.includes(text)) return body;
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        throw new Error("the released browser did not persist the edited legacy draft");
+      } finally {
+        db.close();
+      }
+    }, { workspace, path, text });
+    return { draft };
+  },
   async pick({ file }) {
     await page.keyboard.press("Control+k");
     await page.getByRole("dialog").waitFor();
@@ -447,7 +515,7 @@ const actions = {
     await openDocuments();
     await click("New folder", "button");
     const dialog = page.getByRole("dialog", { name: "New folder", exact: true });
-    await dialog.getByLabel("Folder name", { exact: true }).focus();
+    await press(dialog.getByLabel("Folder name", { exact: true }));
     await page.waitForFunction(() => document.activeElement?.id === "ime"
       && document.activeElement.getAttribute("aria-label") === "Folder name");
     await page.keyboard.insertText(name);
@@ -458,20 +526,32 @@ const actions = {
     await actions.openDocumentActions();
     await click("Move to folder…", "button");
     const dialog = page.getByRole("dialog", { name: "Move document", exact: true });
+    const filter = dialog.getByLabel("Filter folders…", { exact: true });
+    if (!await page.evaluate(() => document.activeElement?.id === "ime"
+      && document.activeElement.getAttribute("aria-label") === "Filter folders…")) {
+      await press(filter);
+    }
+    await page.waitForFunction(() => document.activeElement?.id === "ime"
+      && document.activeElement.getAttribute("aria-label") === "Filter folders…");
+    await page.keyboard.insertText(folder);
     await click(`Folder ${folder}`, "button", dialog);
-    await click("Move", "button", dialog);
+    const destination = path.split("/").slice(3).join("/");
+    await dialog.getByText(destination, { exact: false }).waitFor();
+    await press(dialog.getByRole("button", { name: "Move", exact: true }));
     await dialog.waitFor({ state: "hidden" });
     await page.waitForURL((url) => decodeURI(url.pathname) === path);
   },
-  async trashAndRestoreCurrent({ title }) {
+  async trashCurrent() {
     await actions.openDocumentActions();
     await click("Move to trash", "button");
+  },
+  async restoreFromTrash({ fileName }) {
     await openDocuments();
     await click("Trash", "button");
-    await page.getByText(title, { exact: true }).waitFor();
+    await page.getByText(fileName, { exact: true }).waitFor();
     // The isolated corpus has exactly one Trash item, created just above.
     await click("Restore", "button");
-    await page.getByRole("button", { name: "Restore", exact: true }).waitFor({ state: "hidden" });
+    await page.getByText("Trash is empty.", { exact: true }).waitFor();
     await click("Back to documents", "button");
   },
   async createDocument({ text }) {
@@ -484,41 +564,81 @@ const actions = {
     await nodeMatch(text);
   },
   async restoreBackup({ name, file }) {
+    const review = page.getByRole("dialog", { name: "Needs attention", exact: true });
+    if (await review.isVisible()) {
+      await page.keyboard.press("Escape");
+      await review.waitFor({ state: "hidden" });
+    }
     await openWorkspacePicker(name);
     await click("Restore offline backup…", "button");
     const dialog = page.getByRole("dialog", { name: "Restore offline backup", exact: true });
-    const [chooser] = await Promise.all([
-      page.waitForEvent("filechooser"),
-      press(dialog.getByRole("button", { name: "Choose backup…", exact: true })),
-    ]);
-    await chooser.setFiles(file);
-    await dialog.waitFor({ state: "hidden", timeout: 120000 });
+    const prior = new URL(page.url()).pathname;
+    const finishTrace = process.env.KOZO_E2E_TRACE_DOWNLOAD === "1" ? await traceDownload() : undefined;
+    try {
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        press(dialog.getByRole("button", { name: "Choose backup…", exact: true })),
+      ]);
+      await chooser.setFiles(file);
+      await page.waitForURL((url) => url.pathname.startsWith("/w/") && url.pathname !== prior, { timeout: 120000 });
+    } finally {
+      await finishTrace?.();
+    }
     await openDocuments();
     await page.getByRole("button", { name: "Switch workspace: Restored backup", exact: true })
-      .waitFor({ timeout: 120000 });
+      .waitFor();
+    return { url: page.url() };
   },
-  async openRecovery({ fileName, anotherFile }) {
-    await click("Documents", "button");
-    await click("Switch workspace: Travel plans", "button");
+  async openRecovery({ fileName, anotherFile, workspace = "Travel plans" }) {
+    await openWorkspacePicker(workspace);
     await click("Needs attention");
-    await recoveryItem(anotherFile).waitFor();
+    if (anotherFile) await recoveryItem(anotherFile).waitFor();
     const entry = recoveryItem(fileName);
     await click("Compare versions", "button", entry);
     await entry.getByText(/Your recovery copy/).waitFor();
   },
+  async openRevokedRecovery({ workspace, workspaceId, personalWorkspace }) {
+    await page.waitForURL((url) => url.pathname === `/w/${personalWorkspace}`);
+    await openWorkspacePicker();
+    if (await page.getByText(workspace, { exact: true }).count() > 0) {
+      throw new Error("the revoked workspace is still selectable");
+    }
+    await click("Needs attention");
+    const named = recoveryItem(workspace);
+    const byId = recoveryItem(workspaceId);
+    await named.or(byId).getByText("Export unpublished work saved on this device.", { exact: true }).waitFor();
+    return { url: page.url(), archiveLabel: await named.count() ? workspace : workspaceId };
+  },
+  async openRestoredPrivateDraft({ fileName, leaveOpen = false }) {
+    await openWorkspacePicker("Restored backup");
+    await click("Needs attention");
+    const entry = recoveryItem(fileName);
+    const control = entry.getByRole("button", { name: "Open private draft", exact: true });
+    await control.waitFor();
+    if (!leaveOpen) await click("Open private draft", "button", entry);
+  },
   async openDocumentActions() {
+    const sidebar = page.getByRole("dialog").filter({
+      has: page.getByRole("button", { name: /^Switch workspace:/ }),
+    });
+    if (!desktop && await sidebar.isVisible()) {
+      await click("Close", "button", sidebar);
+      await sidebar.waitFor({ state: "hidden" });
+    }
     await click(desktop ? "Document actions" : "Document", "button");
   },
   async offlineAvailability({ name }) {
     await openOfflineAvailability(name);
   },
-  async waitWorkspaceReady({ name }) {
+  async waitWorkspaceReady({ name, workspace, close = false }) {
+    if (workspace) await page.waitForURL((url) => url.pathname === `/w/${workspace}`);
     await openOfflineAvailability(name);
-    if (await page.getByRole("button", { name: "Download workspace", exact: true }).isVisible()) {
-      await click("Download workspace", "button");
+    const dialog = page.getByRole("dialog", { name: "Offline availability", exact: true });
+    await dialog.getByText(/Ready offline/).waitFor({ timeout: 240000 });
+    if (close) {
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
     }
-    await page.getByRole("dialog", { name: "Offline availability", exact: true })
-      .getByText(/Ready offline/).waitFor({ timeout: 240000 });
   },
   async download({ name, file, fileName, startsWith = false, deadline = 15000 }) {
     const trace = process.env.KOZO_E2E_TRACE_DOWNLOAD === "1" ? await traceDownload() : undefined;

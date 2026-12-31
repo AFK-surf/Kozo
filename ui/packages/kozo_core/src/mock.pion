@@ -1,23 +1,19 @@
 import "json"
 
-///| An in-memory server speaking `ApiCmd`/`ApiEvent`: what tests, offscreen shots and a server-less preview run
-///| against. Deterministic: revisions are content hashes, times are fixed.
+///| Scripted Kozo responses for UI tests and offscreen shots. Workspace changes use the sync protocol.
 
 pub struct MockServer {
   ///| Whether a web session is there (false: every command answers `Unauthenticated`, as the server's 401).
   mut signed_in : Bool
-  user : User
+  mut user : User
   mut providers : Array[Provider]
   tokens : Array[Token]
   token_operations : Map[String, Token]
   workspaces : Array[Workspace]
   members : Map[String, Array[Member]]
   invites : Map[String, Array[Invite]]
-  docs : Map[String, Array[MockDoc]]
-  ///| Folders made (`folder.create`) by workspace: a folder is also there while a document is below it.
-  folders : Map[String, Array[String]]
-  shares : Array[Share]
-  assets : Array[Asset]
+  spaces : Map[String, MockSpace]
+  creations : Map[String, Workspace]
   mut next : Int
   ///| The network: false, and every command answers `Offline`.
   pub mut net : Bool
@@ -25,14 +21,7 @@ pub struct MockServer {
   pub mut deaf : Bool
   ///| The device's store of the app over it (and of other pages of the same browser).
   pub store : MockStore
-}
-
-struct MockDoc {
-  meta : DocMeta
-  body : String
-  trashed : Bool
-  ///| Its trash entry's name while trashed.
-  trash_name : String
+  pub calls : Array[(String, SyncRpc, String)]
 }
 
 ///| FNV-1a of `s`, as hex: the mock's `rev`.
@@ -51,20 +40,10 @@ pub fn content_rev(s : String) -> String {
   sb.to_string()
 }
 
-fn title_of(body : String, fallback : String) -> String {
-  let t = EditDoc::open(body).title()
-  if t == "" { fallback } else { t }
-}
-
 ///| 2026-12-07T10:00:00Z, the mock's "now".
 pub let mock_now : Int64 = 1796637600000L
 
 let day_ms : Int64 = 86400000L
-
-fn meta(path : String, body : String, updated_at : Int64) -> DocMeta {
-  let slug = path.slice(folder_of(path).length(), path.length())
-  DocMeta::{ path, title: title_of(body, slug), rev: content_rev(body), updated_at }
-}
 
 pub let showcase_doc : String = "---\ntitle: 纸与字 · Paper and Ink\nfont: serif\ntags: [essay, typography]\n---\n\n# 纸与字\n\n写作的时候，界面应当退到纸的后面。Kozo 只留下一张安静的纸：**没有工具栏**，没有侧栏，也没有通知——只有你和正在成形的句子。When you start typing, everything else *steps back*; move the pointer to the top edge and it returns.\n\n> 好的排版是看不见的。它不替文字说话，只让文字被听见。\n> — Beatrice Warde, *The Crystal Goblet*\n\n## 每一篇都是普通的 Markdown\n\n每一篇都是一个普通文件，路径是可读的 `notes/paper-and-ink.md`。Any editor can open it, and any agent can edit it through the same operations the app uses.\n\n- 纸面 100% 实色：Light、Dark、Sepia\n  - 浮动控件才用液态玻璃\n- 三套自托管字体：Sans、Serif、Mono\n- [x] 中英混排的行距与标点挤压\n- [ ] 公开分享单篇文档\n\n1. 打开文档\n2. 选一种字体\n3. 开始写\n\n```pion\nfn main() -> Unit {\n  io_println(\"纸与字\")\n}\n```\n\n![晨光里的书桌](assets/7a/7a3f9c.jpg)\n\n![一段打字的录像](assets/c1/c1d2e3.mp4)\n\n| 预设 | 拉丁 | 中文 |\n| --- | --- | --- |\n| Sans | Inter | 苹方 / Noto Sans SC |\n| Serif | Source Serif 4 | 思源宋体 |\n| Mono | JetBrains Mono | 同 Sans |\n\n---\n\n最后一段：保存只是把这张纸放回原处。The file on disk is exactly what you see, byte for byte, until you change it.\n"
 pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
@@ -77,20 +56,6 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
   }
   let personal = Workspace::{ id: "ws_personal", name: "个人笔记", role: "owner", created_at: mock_now - 30L * day_ms }
   let team = Workspace::{ id: "ws_team", name: "Studio Notes", role: "admin", created_at: mock_now - 9L * day_ms }
-  let docs : Map[String, Array[MockDoc]] = Map::new()
-  let mine : Array[MockDoc] = []
-  let add = fn(list : Array[MockDoc], path : String, body : String, days_ago : Int) {
-    list.push(MockDoc::{ meta: meta(path, body, mock_now - days_ago.to_int64() * day_ms), body, trashed: false, trash_name: "" })
-  }
-  add(mine, "notes/paper-and-ink.md", showcase_doc, 0)
-  add(mine, "notes/reading-list.md", "# 阅读清单\n\n- [ ] 《字体排印》\n- [x] The Elements of Typographic Style\n", 1)
-  add(mine, "journal/kyoto.md", "# 京都的雨\n\n雨落在石板上，像一行没写完的句子。\n", 4)
-  add(mine, "ideas.md", "# Ideas\n\nA quiet place for half-formed thoughts.\n", 6)
-  mine.push(MockDoc::{ meta: meta("old-draft.md", "# Old draft\n", mock_now - 17L * day_ms), body: "# Old draft\n", trashed: true, trash_name: "old-draft.md" })
-  docs.set("ws_personal", mine)
-  let theirs : Array[MockDoc] = []
-  add(theirs, "brief.md", "# Studio brief\n\nShared notes for the team.\n", 2)
-  docs.set("ws_team", theirs)
   let members : Map[String, Array[Member]] = Map::new()
   let me = fn(role : String, at : Int64) -> Member {
     Member::{ user_id: user.id, name: user.name, email: user.email, avatar_url: "", role, joined_at: at }
@@ -112,7 +77,7 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
       expires_at: mock_now + 6L * day_ms,
     },
   ])
-  MockServer::{
+  let server = MockServer::{
     signed_in,
     user,
     providers: [Provider::{ id: "github", label: "GitHub", kind: "oauth", login_url: "/auth/github" }],
@@ -130,59 +95,30 @@ pub fn MockServer::new(signed_in~ : Bool = true) -> MockServer {
     workspaces: [personal, team],
     members,
     invites,
-    docs,
-    folders: Map::new(),
-    shares: [],
-    assets: [
-      Asset::{ src: "assets/7a/7a3f9c.jpg", width: 1600, height: 1000 },
-      Asset::{ src: "assets/c1/c1d2e3.mp4", width: 1920, height: 1080 },
-    ],
+    spaces: Map::new(),
+    creations: Map::new(),
     next: 1,
     net: true,
     deaf: false,
     store: MockStore::new(),
+    calls: [],
   }
+  server.seed(personal.id, "notes/paper-and-ink.md", showcase_doc)
+  server.seed(personal.id, "notes/reading-list.md", "# 阅读清单\n\n- [ ] 《字体排印》\n- [x] The Elements of Typographic Style\n")
+  server.seed(personal.id, "journal/kyoto.md", "# 京都的雨\n\n雨落在石板上，像一行没写完的句子。\n")
+  server.seed(personal.id, "ideas.md", "# Ideas\n\nA quiet place for half-formed thoughts.\n")
+  server.seed(personal.id, "old-draft.md", "# Old draft\n", deleted=true)
+  server.seed(team.id, "brief.md", "# Studio brief\n\nShared notes for the team.\n")
+  server
 }
 
 ///| A session starts (`true`, as after GitHub sign-in) or ends.
+pub fn MockServer::set_user(self : MockServer, user : User) -> Unit {
+  self.user = user
+}
+
 pub fn MockServer::set_signed_in(self : MockServer, on : Bool) -> Unit {
   self.signed_in = on
-}
-
-fn MockServer::docs_of(self : MockServer, ws : String) -> Array[MockDoc] {
-  match self.docs.get(ws) {
-    Some(d) => d
-    None => {
-      let d : Array[MockDoc] = []
-      self.docs.set(ws, d)
-      d
-    }
-  }
-}
-
-fn MockServer::find(self : MockServer, ws : String, path : String) -> Int {
-  let list = self.docs_of(ws)
-  for i in 0..<list.length() {
-    if list[i].meta.path == path {
-      return i
-    }
-  }
-  -1
-}
-
-fn MockServer::find_live(self : MockServer, ws : String, path : String) -> Bool {
-  self.live_at(ws, path) >= 0
-}
-
-///| The document at `path` that is not in the trash.
-fn MockServer::live_at(self : MockServer, ws : String, path : String) -> Int {
-  let list = self.docs_of(ws)
-  for i in 0..<list.length() {
-    if !list[i].trashed && list[i].meta.path == path {
-      return i
-    }
-  }
-  -1
 }
 
 fn MockServer::fresh_id(self : MockServer, prefix : String) -> String {
@@ -197,161 +133,6 @@ fn MockServer::role_in(self : MockServer, ws : String) -> String {
     }
   }
   ""
-}
-
-fn slug_of(title : String) -> String {
-  let sb = StringBuilder::new()
-  for i in 0..<title.length() {
-    let c = title.code_unit_at(i)
-    if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) {
-      sb.write_byte(c.to_byte())
-    } else if c >= 65 && c <= 90 {
-      sb.write_byte((c + 32).to_byte())
-    } else if c == 32 || c == 45 {
-      sb.write_string("-")
-    }
-  }
-  let s = sb.to_string()
-  if s == "" { "untitled" } else { s }
-}
-
-///| A path free in `ws`: `<folder>/<slug>.md`, numbered when taken.
-fn MockServer::free_path(self : MockServer, ws : String, folder : String, slug : String) -> String {
-  let dir = if folder == "" { "" } else { folder + "/" }
-  let mut path = "\{dir}\{slug}.md"
-  let mut k = 2
-  while self.find(ws, path) >= 0 {
-    path = "\{dir}\{slug}-\{k}.md"
-    k += 1
-  }
-  path
-}
-
-fn MockServer::folders_of(self : MockServer, ws : String) -> Array[String] {
-  match self.folders.get(ws) {
-    Some(f) => f
-    None => {
-      let f : Array[String] = []
-      self.folders.set(ws, f)
-      f
-    }
-  }
-}
-
-///| Whether `path` is a folder of `ws`: made, or above a document or a made folder.
-fn MockServer::has_folder(self : MockServer, ws : String, path : String) -> Bool {
-  if path == "" {
-    return false
-  }
-  for f in self.folders_of(ws) {
-    if f == path || f.starts_with(path + "/") {
-      return true
-    }
-  }
-  for d in self.docs_of(ws) {
-    if !d.trashed && d.meta.path.starts_with(path + "/") {
-      return true
-    }
-  }
-  false
-}
-
-///| A folder path as the server makes one: parts that are folders as they are, new ones slugified.
-fn MockServer::folder_path(self : MockServer, ws : String, raw : String) -> String {
-  let mut at = ""
-  for part in trim(raw).split("/") {
-    if part != "" {
-      let named = if at == "" { part } else { at + "/" + part }
-      let slug = if part.starts_with(".") { part } else { slug_of(part) }
-      at = if self.has_folder(ws, named) { named } else if at == "" { slug } else { at + "/" + slug }
-    }
-  }
-  at
-}
-
-///| One page of a folder, as `doc.list` with `recursive=false` answers it: folders, then documents (titled by file
-///| name: nothing is read), each by path, `limit` after `cursor`.
-fn MockServer::list_folder(self : MockServer, ws : String, folder : String, cursor : String, limit : Int) -> Array[ApiEvent] {
-  let prefix = if folder == "" { "" } else { folder + "/" }
-  let child_folders : Map[String, Bool] = Map::new()
-  let docs : Map[String, DocMeta] = Map::new()
-  let under = fn(path : String) -> Unit {
-    if path.starts_with(prefix) && path.length() > prefix.length() {
-      let rest = path.slice(prefix.length(), path.length())
-      let slash = rest.index_of("/")
-      if slash > 0 {
-        child_folders.set(prefix + rest.slice(0, slash), true)
-      }
-    }
-  }
-  for f in self.folders_of(ws) {
-    under(f + "/")
-  }
-  for d in self.docs_of(ws) {
-    if !d.trashed {
-      under(d.meta.path)
-      if folder_of(d.meta.path) == folder {
-        docs.set(d.meta.path, DocMeta::{ path: d.meta.path, title: stem_of(d.meta.path), rev: "", updated_at: d.meta.updated_at })
-      }
-    }
-  }
-  let fpaths = child_folders.keys()
-  fpaths.sort()
-  let dpaths = docs.keys()
-  dpaths.sort()
-  let keys : Array[String] = []
-  for f in fpaths {
-    keys.push("f:" + f)
-  }
-  for d in dpaths {
-    keys.push("d:" + d)
-  }
-  let out_f : Array[FolderMeta] = []
-  let out_d : Array[DocMeta] = []
-  let mut taken = 0
-  let mut last = ""
-  let mut more = false
-  for k in keys {
-    let after = cursor == "" || compare_cursor(k, cursor) > 0
-    if after {
-      if taken >= limit {
-        more = true
-        break
-      }
-      taken += 1
-      last = k
-      let p = k.slice(2, k.length())
-      if k.starts_with("f:") {
-        out_f.push(FolderMeta::{ path: p, name: base_of(p) })
-      } else {
-        match docs.get(p) {
-          Some(d) => out_d.push(d)
-          None => ()
-        }
-      }
-    }
-  }
-  [ApiEvent::FolderPage(ws, folder, cursor, out_f, out_d, if more { last } else { "" }, more)]
-}
-
-///| Folders (`f:`) before documents (`d:`), then by path.
-fn compare_cursor(a : String, b : String) -> Int {
-  let ra = if a.starts_with("f:") { 0 } else { 1 }
-  let rb = if b.starts_with("f:") { 0 } else { 1 }
-  if ra != rb {
-    return ra - rb
-  }
-  compare_paths(a.slice(2, a.length()), b.slice(2, b.length()))
-}
-
-///| Puts a document there at once (fixtures: a workspace of thousands, without a create each).
-pub fn MockServer::seed(self : MockServer, ws : String, path : String, body : String) -> Unit {
-  self.docs_of(ws).push(MockDoc::{
-    meta: DocMeta::{ path, title: stem_of(path), rev: content_rev(body), updated_at: mock_now },
-    body,
-    trashed: false,
-    trash_name: "",
-  })
 }
 
 ///| The ways to sign in it offers from now on.
@@ -372,13 +153,14 @@ pub fn MockServer::handle(self : MockServer, cmd : ApiCmd, page~ : String = "pag
       }
       return out
     }
+    ApiCmd::Scoped(_, inner) if inner is ApiCmd::Local(_) => return self.handle(inner, page~)
     _ => ()
   }
   if !self.net {
     return [ApiEvent::Offline(cmd)]
   }
   let evs = self.answer(cmd)
-  if self.deaf { [ApiEvent::Offline(cmd)] } else { evs }
+  evs
 }
 
 fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
@@ -413,45 +195,22 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
       [ApiEvent::SignedOut]
     }
     ApiCmd::ListTokens => [ApiEvent::Tokens(self.tokens.copy())]
-    ApiCmd::CreateToken(name, scopes) => {
-      if trim(name) == "" {
-        return [ApiEvent::Failed(cmd.name(), "`name` is required")]
-      }
-      if scopes.length() == 0 {
-        return [ApiEvent::Failed(cmd.name(), "a token needs at least one scope")]
-      }
-      let id = self.fresh_id("tok")
-      let secret = "kozo_pat_" + content_rev(id + name) + content_rev(name + id) + "Zq"
-      let t = Token::{ id, name, prefix: secret.slice(0, 14), scopes, created_at: mock_now, expires_at: 0L }
-      arr_insert(self.tokens, 0, t)
-      [ApiEvent::TokenCreated(t, secret)]
-    }
+    ApiCmd::CreateToken(_, _) => [ApiEvent::Failed(cmd.name(), "Use the account operation ID.")]
     ApiCmd::RevokeToken(id) => {
       let mut at = -1
       for i in 0..<self.tokens.length() {
-        if self.tokens[i].id == id {
-          at = i
-        }
+        if self.tokens[i].id == id { at = i }
       }
-      if at < 0 {
-        return [ApiEvent::Failed(cmd.name(), "no such token")]
-      }
+      if at < 0 { return [ApiEvent::Failed(cmd.name(), "no such token")] }
       arr_remove(self.tokens, at)
       [ApiEvent::TokenRevoked(id)]
     }
     ApiCmd::ListWorkspaces => [ApiEvent::Workspaces(self.workspaces.copy())]
-    ApiCmd::CreateSyncWorkspace(_, _) | ApiCmd::WorkspaceSync(_, _, _, _) | ApiCmd::MediaStage(_, _, _, _) | ApiCmd::PrepareImport(_, _, _) =>
-    [ApiEvent::Failed(cmd.name(), "Sync workspace is unavailable on this mock instance.")]
-    ApiCmd::CreateWorkspace(name) => {
-      if trim(name) == "" {
-        return [ApiEvent::Failed(cmd.name(), "`name` is required")]
-      }
-      let w = Workspace::{ id: self.fresh_id("ws"), name: trim(name), role: "owner", created_at: mock_now }
-      self.workspaces.push(w)
-      self.members.set(w.id, [
-        Member::{ user_id: self.user.id, name: self.user.name, email: self.user.email, avatar_url: "", role: "owner", joined_at: mock_now },
-      ])
-      [ApiEvent::WorkspaceCreated(w)]
+    ApiCmd::CreateSyncWorkspace(name, creation) => self.create_sync_fixture(cmd, name, creation)
+    ApiCmd::WorkspaceSync(ws, rpc, _, args) => {
+      self.calls.push((ws, rpc, args))
+      let (status, body) = self.sync_reply(ws, rpc, args)
+      decode_answer(cmd, if self.deaf && rpc == SyncRpc::Push { 0 } else { status }, body)
     }
     ApiCmd::GetWorkspace(ws) => {
       for w in self.workspaces {
@@ -578,353 +337,10 @@ fn MockServer::answer(self : MockServer, cmd : ApiCmd) -> Array[ApiEvent] {
     } else {
       [ApiEvent::Failed(cmd.name(), "unknown or expired invite")]
     }
-    ApiCmd::ListDocs(ws) => {
-      let out : Array[DocMeta] = []
-      for d in self.docs_of(ws) {
-        if !d.trashed {
-          out.push(d.meta)
-        }
-      }
-      [ApiEvent::Docs(ws, out)]
-    }
-    ApiCmd::ListFolder(ws, folder, cursor, limit) => self.list_folder(ws, folder, cursor, limit)
-    ApiCmd::CreateFolder(ws, path, n) => {
-      let p = self.folder_path(ws, path)
-      if p == "" || p.starts_with(".") || p.contains("/.") || p == "assets" {
-        return [ApiEvent::Failed(cmd.name(), "not a folder of documents: \{path}")]
-      }
-      if self.has_folder(ws, p) {
-        return [ApiEvent::Failed(cmd.name(), "a folder is already there: \{p}")]
-      }
-      self.folders_of(ws).push(p)
-      [ApiEvent::FolderCreated(ws, FolderMeta::{ path: p, name: base_of(p) }, n)]
-    }
-    ApiCmd::MoveFolder(ws, from, to, n) => {
-      let dest = self.folder_path(ws, to)
-      if !self.has_folder(ws, from) {
-        return [ApiEvent::Failed(cmd.name(), "no such folder")]
-      }
-      if dest == "" || dest == from || dest.starts_with(from + "/") {
-        return [ApiEvent::Failed(cmd.name(), "a folder cannot move into itself: \{dest}")]
-      }
-      if self.has_folder(ws, dest) {
-        return [ApiEvent::Failed(cmd.name(), "a folder is already there: \{dest}")]
-      }
-      let list = self.docs_of(ws)
-      for i in 0..<list.length() {
-        let d = list[i]
-        if !d.trashed && d.meta.path.starts_with(from + "/") {
-          list[i] = MockDoc::{ meta: d.meta.at(rebase_path(d.meta.path, from, dest)), body: d.body, trashed: false, trash_name: "" }
-        }
-      }
-      let made = self.folders_of(ws)
-      for i in 0..<made.length() {
-        made[i] = rebase_path(made[i], from, dest)
-      }
-      for i in 0..<self.shares.length() {
-        let sh = self.shares[i]
-        if sh.token.starts_with(ws + ".") && sh.path.starts_with(from + "/") {
-          self.shares[i] = Share::{ token: sh.token, path: rebase_path(sh.path, from, dest), url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }
-        }
-      }
-      [ApiEvent::FolderMoved(ws, from, dest, n)]
-    }
-    ApiCmd::DeleteFolder(ws, path, recursive) => {
-      if !self.has_folder(ws, path) {
-        return [ApiEvent::Failed(cmd.name(), "no such folder")]
-      }
-      let list = self.docs_of(ws)
-      let mut held = 0
-      for d in list {
-        if !d.trashed && d.meta.path.starts_with(path + "/") {
-          held += 1
-        }
-      }
-      for f in self.folders_of(ws) {
-        if f.starts_with(path + "/") {
-          held += 1
-        }
-      }
-      if held > 0 && !recursive {
-        return [ApiEvent::Failed(cmd.name(), "the folder still holds \{held} documents, folders or other files: \{path}")]
-      }
-      for i in 0..<list.length() {
-        let d = list[i]
-        if !d.trashed && d.meta.path.starts_with(path + "/") {
-          list[i] = MockDoc::{ meta: d.meta, body: d.body, trashed: true, trash_name: self.fresh_id("trash") + ".md" }
-        }
-      }
-      let kept : Array[String] = []
-      for f in self.folders_of(ws) {
-        if f != path && !f.starts_with(path + "/") {
-          kept.push(f)
-        }
-      }
-      self.folders_of(ws).clear()
-      self.folders_of(ws).extend(kept)
-      [ApiEvent::FolderDeleted(ws, path)]
-    }
-    ApiCmd::ListTrash(ws) => {
-      let out : Array[Trashed] = []
-      for d in self.docs_of(ws) {
-        if d.trashed {
-          out.push(Trashed::{ name: d.trash_name, original_path: d.meta.path, size: d.body.length().to_int64(), deleted_at: mock_now })
-        }
-      }
-      [ApiEvent::Trash(ws, out)]
-    }
-    ApiCmd::OpenDoc(ws, path, k) => {
-      let i = self.live_at(ws, path)
-      if i < 0 {
-        return [ApiEvent::OpenFailed(ws, path, k, "no such document")]
-      }
-      let d = self.docs_of(ws)[i]
-      let used : Array[Asset] = []
-      for a in self.assets {
-        if d.body.contains(a.src) {
-          used.push(Asset::{ src: a.src, width: 0, height: 0 })
-        }
-      }
-      [ApiEvent::DocOpened(d.meta, d.body, used, k)]
-    }
-    ApiCmd::WriteDoc(ws, path, md, base, k, auto_rename) => {
-      let i = self.live_at(ws, path)
-      if i < 0 {
-        if base != "" || self.role_in(ws) == "" {
-          return [ApiEvent::WriteRefused(path, 404, "no such document", k)]
-        }
-        // Made where there is none.
-        let m = meta(path, md, mock_now)
-        self.docs_of(ws).push(MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" })
-        return [ApiEvent::DocSaved(m, k)]
-      }
-      let list = self.docs_of(ws)
-      let d = list[i]
-      if d.meta.rev != base {
-        return [ApiEvent::DocConflict(path, d.meta.rev, d.body, k)]
-      }
-      let mut dest = d.meta.path
-      if auto_rename {
-        let parsed_title = trim(EditDoc::open(md).title())
-        if parsed_title != "" {
-          let folder = folder_of(d.meta.path)
-          let slug = slugify(parsed_title)
-          if strip_hex8_suffix(stem_of(d.meta.path)) != slug {
-            let existing_tag = extract_hex8_suffix(stem_of(d.meta.path))
-            let mut tag = if existing_tag != "" {
-              existing_tag
-            } else {
-              content_rev(d.meta.path + ":" + d.meta.rev).slice(0, 8)
-            }
-            let mut candidate = in_folder(folder, "\{slug}-\{tag}.md")
-            let mut attempt = 0
-            while candidate != d.meta.path {
-              let idx = self.find(ws, candidate)
-              if idx < 0 || list[idx].body == md {
-                break
-              }
-              attempt += 1
-              tag = content_rev("\{d.meta.path}:\{d.meta.rev}:\{attempt}").slice(0, 8)
-              candidate = in_folder(folder, "\{slug}-\{tag}.md")
-            }
-            dest = candidate
-          }
-        }
-      }
-      if dest != d.meta.path {
-        for j in 0..<self.shares.length() {
-          if self.shares[j].path == d.meta.path {
-            let sh = self.shares[j]
-            self.shares[j] = Share::{ token: sh.token, path: dest, url: sh.url, markdown_url: sh.markdown_url, created_at: sh.created_at }
-          }
-        }
-      }
-      let m = DocMeta::{ path: dest, title: title_of(md, d.meta.title), rev: content_rev(md), updated_at: mock_now }
-      list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
-      [ApiEvent::DocSaved(m, k)]
-    }
-    ApiCmd::CreateDoc(ws, folder, title, k) => {
-      let body = if title == "" { "" } else { "# \{title}\n" }
-      let m = meta(self.free_path(ws, folder, slug_of(title)), body, mock_now)
-      self.docs_of(ws).push(MockDoc::{ meta: m, body, trashed: false, trash_name: "" })
-      [ApiEvent::DocCreated(ws, m, k)]
-    }
-    ApiCmd::MoveDoc(ws, from, to, n) => {
-      let i = self.live_at(ws, from)
-      let mut target = trim(to)
-      if target == "" || target.ends_with("/") {
-        target = target + base_of(from)
-      }
-      if i < 0 {
-        return [ApiEvent::Failed(cmd.name(), "no such document")]
-      }
-      if !target.ends_with(".md") || target.starts_with("/") || target.contains("..") {
-        return [ApiEvent::Failed(cmd.name(), "a document's path is `<folder>/<name>.md`")]
-      }
-      if target != from && self.find(ws, target) >= 0 {
-        let folder = folder_of(target)
-        let slug = stem_of(target)
-        let mut k = 2
-        let mut candidate = in_folder(folder, "\{slug}-\{k}.md")
-        while candidate != from && self.find(ws, candidate) >= 0 {
-          k += 1
-          candidate = in_folder(folder, "\{slug}-\{k}.md")
-        }
-        target = candidate
-      }
-      if target == from {
-        return [ApiEvent::DocMoved(ws, from, from, n)]
-      }
-      let list = self.docs_of(ws)
-      let d = list[i]
-      list[i] = MockDoc::{ meta: d.meta.at(target), body: d.body, trashed: false, trash_name: "" }
-      [ApiEvent::DocMoved(ws, from, target, n)]
-    }
-    ApiCmd::TrashDoc(ws, path) => {
-      let i = self.live_at(ws, path)
-      if i >= 0 {
-        let list = self.docs_of(ws)
-        list[i] = MockDoc::{ meta: list[i].meta, body: list[i].body, trashed: true, trash_name: self.fresh_id("trash") + ".md" }
-      }
-      [ApiEvent::DocTrashed(ws, path)]
-    }
-    ApiCmd::RestoreDoc(ws, name) => {
-      let list = self.docs_of(ws)
-      for i in 0..<list.length() {
-        let d = list[i]
-        if d.trashed && d.trash_name == name {
-          let free = if self.find_live(ws, d.meta.path) { self.free_path(ws, folder_of(d.meta.path), "restored") } else { d.meta.path }
-          let m = d.meta.at(free)
-          list[i] = MockDoc::{ meta: m, body: d.body, trashed: false, trash_name: "" }
-          return [ApiEvent::DocRestored(m)]
-        }
-      }
-      [ApiEvent::Failed(cmd.name(), "no such document")]
-    }
-    ApiCmd::Search(ws, query) => {
-      let hits : Array[SearchHit] = []
-      let needle = trim(query)
-      if needle != "" {
-        for d in self.docs_of(ws) {
-          let at = d.body.index_of(needle)
-          if !d.trashed && (at >= 0 || d.meta.title.contains(needle)) {
-            hits.push(SearchHit::{ doc: d.meta, snippet: snippet(d.body, if at < 0 { 0 } else { at }), count: if at < 0 { 0 } else { 1 } })
-          }
-        }
-      }
-      [ApiEvent::Found(query, hits)]
-    }
-    ApiCmd::AssetInfo(_, hash) => {
-      for a in self.assets {
-        if asset_hash(a.src) == hash {
-          return [ApiEvent::AssetSized(a)]
-        }
-      }
-      [ApiEvent::Failed(cmd.name(), "no such asset")]
-    }
-    ApiCmd::UploadAsset(ws, uid, target_path, name, bytes) => {
-      let ext = match name.split(".").pop() {
-        Some(e) => e
-        None => "bin"
-      }
-      let hash = content_rev(name + "\{bytes.length()}")
-      let a = Asset::{ src: "assets/\{hash.slice(0, 2)}/\{hash}.\{ext}", width: 1200, height: 800 }
-      self.assets.push(a)
-      [ApiEvent::AssetUploaded(ws, uid, target_path, name, a)]
-    }
-    ApiCmd::Import(ws, name, content) => {
-      if !name.ends_with(".md") {
-        return [ApiEvent::Failed(cmd.name(), "The mock server imports .md files only.")]
-      }
-      let m = meta(self.free_path(ws, "", slug_of(name.slice(0, name.length() - 3))), content, mock_now)
-      self.docs_of(ws).push(MockDoc::{ meta: m, body: content, trashed: false, trash_name: "" })
-      [ApiEvent::Imported([m.path], [])]
-    }
-    ApiCmd::Export(ws, path, f) => {
-      if self.find(ws, path) < 0 {
-        return [ApiEvent::Failed(cmd.name(), "no such document")]
-      }
-      let mut base = base_of(path)
-      if base.ends_with(".md") {
-        base = base.slice(0, base.length() - 3)
-      }
-      [ApiEvent::Exported(if f == ExportFormat::Zip { "\{base}.zip" } else { "\{base}.md" })]
-    }
-    ApiCmd::ListShares(ws) => {
-      let out : Array[Share] = []
-      for sh in self.shares {
-        if sh.token.starts_with(ws + ".") {
-          out.push(sh)
-        }
-      }
-      [ApiEvent::Shares(ws, out)]
-    }
-    ApiCmd::CreateShare(ws, path) => {
-      if self.find(ws, path) < 0 {
-        return [ApiEvent::Failed(cmd.name(), "no such document")]
-      }
-      for sh in self.shares {
-        if sh.token.starts_with(ws + ".") && sh.path == path {
-          return [ApiEvent::ShareCreated(ws, sh)]
-        }
-      }
-      // The mock's tokens name their workspace (the server's are random).
-      let token = ws + "." + content_rev(ws + ":" + path).slice(0, 10)
-      let url = "https://kozo.example/s/\{token}"
-      let sh = Share::{ token, path, url, markdown_url: url + ".md", created_at: mock_now }
-      self.shares.push(sh)
-      [ApiEvent::ShareCreated(ws, sh)]
-    }
-    ApiCmd::RevokeShare(ws, token) => {
-      let kept : Array[Share] = []
-      for sh in self.shares {
-        if sh.token != token {
-          kept.push(sh)
-        }
-      }
-      if kept.length() == self.shares.length() {
-        return [ApiEvent::Failed(cmd.name(), "no such share")]
-      }
-      self.shares.clear()
-      for sh in kept {
-        self.shares.push(sh)
-      }
-      [ApiEvent::ShareRevoked(ws, token)]
-    }
+    ApiCmd::ListShares(ws) => self.share_list(cmd, ws)
     ApiCmd::Subscribe(_) | ApiCmd::Local(_) => []
+    _ => [ApiEvent::Failed(cmd.name(), "No response fixture for this command.")]
   }
-}
-
-///| Someone else wrote `path` (a test's or a shot's stand-in for an SSE `doc.changed`).
-pub fn MockServer::write_elsewhere(self : MockServer, ws : String, path : String, md : String) -> Array[ApiEvent] {
-  let i = self.live_at(ws, path)
-  if i < 0 {
-    return []
-  }
-  let list = self.docs_of(ws)
-  let d = list[i]
-  let m = DocMeta::{ path: d.meta.path, title: d.meta.title, rev: content_rev(md), updated_at: d.meta.updated_at }
-  list[i] = MockDoc::{ meta: m, body: md, trashed: false, trash_name: "" }
-  [ApiEvent::DocChanged(ws, path, m.rev)]
-}
-
-fn snippet(body : String, at : Int) -> String {
-  // Back to the start of the line, at most 40 bytes, then on to its end: whole UTF-8 characters only.
-  let mut a = at
-  while a > 0 && body.code_unit_at(a - 1) != 10 && at - a < 40 {
-    a -= 1
-  }
-  while a < body.length() && (body.code_unit_at(a) & 0xC0) == 0x80 {
-    a += 1
-  }
-  let mut b = at
-  while b < body.length() && body.code_unit_at(b) != 10 && b - at < 80 {
-    b += 1
-  }
-  while b < body.length() && (body.code_unit_at(b) & 0xC0) == 0x80 {
-    b += 1
-  }
-  trim(body.slice(a, b))
 }
 
 fn MockServer::mock_account_answer(self : MockServer, cmd : ApiCmd, route : Route) -> (Int, String) {
@@ -945,13 +361,30 @@ fn MockServer::mock_account_answer(self : MockServer, cmd : ApiCmd, route : Rout
     let op = match json::parse(route.body) { Ok(v) => s(v, "operation_id"); Err(_) => "" }
     if !sync_id(op) { return (400, "{\"code\":\"invalid_argument\"}") }
     if self.token_operations.contains(op) { return (409, "{\"code\":\"conflict\"}") }
-    let events = self.answer(cmd)
+    let events = match cmd {
+      ApiCmd::CreateToken(name, scopes) => self.issue_token(cmd, name, scopes)
+      _ => return (400, "{\"code\":\"invalid_argument\"}")
+    }
     for event in events {
       if event is ApiEvent::TokenCreated(token, _) { self.token_operations.set(op, token) }
     }
     return mock_account_reply(events)
   }
   mock_account_reply(self.answer(cmd))
+}
+
+fn MockServer::issue_token(self : MockServer, cmd : ApiCmd, name : String, scopes : Array[String]) -> Array[ApiEvent] {
+  if trim(name) == "" {
+    return [ApiEvent::Failed(cmd.name(), "`name` is required")]
+  }
+  if scopes.length() == 0 {
+    return [ApiEvent::Failed(cmd.name(), "a token needs at least one scope")]
+  }
+  let id = self.fresh_id("tok")
+  let secret = "kozo_pat_" + content_rev(id + name) + content_rev(name + id) + "Zq"
+  let t = Token::{ id, name, prefix: secret.slice(0, 14), scopes, created_at: mock_now, expires_at: 0L }
+  arr_insert(self.tokens, 0, t)
+  [ApiEvent::TokenCreated(t, secret)]
 }
 
 fn mock_account_reply(events : Array[ApiEvent]) -> (Int, String) {
@@ -984,7 +417,7 @@ fn mock_account_reply(events : Array[ApiEvent]) -> (Int, String) {
 }
 
 fn mock_workspace_json(row : Workspace) -> String {
-  "{\"id\":\{q(row.id)},\"name\":\{q(row.name)},\"role\":\{q(row.role)},\"created_at\":\{row.created_at},\"sync_mode\":\"files\"}"
+  "{\"id\":\{q(row.id)},\"name\":\{q(row.name)},\"role\":\{q(row.role)},\"created_at\":\{row.created_at},\"sync_mode\":\"sync_v1\"}"
 }
 
 fn mock_member_json(row : Member) -> String {
@@ -1006,4 +439,415 @@ fn mock_json_rows[T](rows : Array[T], encode : (T) -> String) -> String {
   let serialized : Array[String] = []
   for row in rows { serialized.push(encode(row)) }
   serialized.join(",")
+}
+
+///| A row authored for a fixture snapshot or commit.
+pub struct MockSyncRow {
+  pub id : String
+  pub kind : String
+  pub path : String
+  pub body : String
+  pub parent : String
+  pub generation : Int
+  pub content : Int64
+  pub location : Int64
+  pub tree : Int64
+  pub shares : Int64
+  pub deleted : Bool
+}
+
+pub struct MockSyncPush {
+  pub id : String
+  pub kind : String
+  pub target : String
+  pub generation : Int
+  pub parent : String
+  pub name : String
+  pub text : String
+  pub content : Int64
+  pub location : Int64
+  pub token : String
+}
+
+pub struct MockPushReply {
+  pub changes : Array[MockSyncRow]
+  pub token : String
+  pub rejection : String
+}
+
+pub fn mock_committed(changes : Array[MockSyncRow], token~ : String = "") -> MockPushReply {
+  MockPushReply::{ changes, token, rejection: "" }
+}
+
+pub fn mock_rejected(reason : String) -> MockPushReply {
+  MockPushReply::{ changes: [], token: "", rejection: reason }
+}
+
+struct MockCommit {
+  changes : Array[String]
+  inventory : OfflineInventory
+}
+
+struct MockPublishedAsset {
+  hash : String
+  ext : String
+  size : Int64
+  width : Int
+  height : Int
+}
+
+struct MockSpace {
+  rows : Map[String, MockSyncRow]
+  ids : Array[String]
+  assets : Array[MockPublishedAsset]
+  links : Map[String, String]
+  commits : Array[MockCommit]
+  receipts : Map[String, (String, String)]
+  scripts : Array[(MockSyncPush) -> Option[MockPushReply]]
+  mut inventory : OfflineInventory
+  mut snapshot_inventory : OfflineInventory
+  mut snapshot_rows : Array[String]
+  mut snapshot_seq : Int64
+}
+
+fn MockServer::space(self : MockServer, ws : String) -> MockSpace {
+  match self.spaces.get(ws) {
+    Some(space) => space
+    None => {
+      let space = MockSpace::{
+        rows: Map::new(), ids: [], assets: [], links: Map::new(), commits: [], receipts: Map::new(), scripts: [],
+        snapshot_rows: [], snapshot_seq: 0L, inventory: availability_zero(), snapshot_inventory: availability_zero(),
+      }
+      self.spaces.set(ws, space)
+      space
+    }
+  }
+}
+
+fn MockSpace::keep(self : MockSpace, row : MockSyncRow) -> Unit {
+  if !self.rows.contains(row.id) { self.ids.push(row.id) }
+  let old = self.rows.get(row.id)
+  let mut delta = availability_zero()
+  match old {
+    Some(prior) if prior.kind == "doc" => delta = OfflineInventory::{ ..delta, documents: -1L, bytes: -prior.body.length().to_int64() }
+    Some(prior) if prior.kind == "folder" => delta = OfflineInventory::{ ..delta, folders: -1L }
+    _ => ()
+  }
+  let current = self.inventory
+  self.inventory = OfflineInventory::{
+    ..current, documents: current.documents + delta.documents + (if row.kind == "doc" { 1L } else { 0L }),
+    folders: current.folders + delta.folders + (if row.kind == "folder" { 1L } else { 0L }),
+    bytes: current.bytes + delta.bytes + (if row.kind == "doc" { row.body.length().to_int64() } else { 0L }),
+  }
+  self.rows.set(row.id, row)
+}
+
+fn mock_seed_id(kind : String, path : String) -> String {
+  kind + "_" + content_rev(path)
+}
+
+pub fn mock_row(id : String, kind : String, path : String, parent : String, body : String) -> MockSyncRow {
+  MockSyncRow::{ id, kind, path, parent, body, generation: 1, content: 1L, location: 1L, tree: 1L, shares: 0L, deleted: false }
+}
+
+fn MockSpace::seed_parent(self : MockSpace, path : String) -> String {
+  if path == "" { return "" }
+  let id = mock_seed_id("folder", path)
+  if !self.rows.contains(id) {
+    self.keep(mock_row(id, "folder", path, self.seed_parent(folder_of(path)), ""))
+  }
+  id
+}
+
+///| Sets up a document before the client observes the fixture's snapshot.
+pub fn MockServer::seed(self : MockServer, ws : String, path : String, body : String, deleted~ : Bool = false) -> Unit {
+  let space = self.space(ws)
+  let parent = space.seed_parent(folder_of(path))
+  space.keep(MockSyncRow::{ ..mock_row(mock_seed_id("doc", path), "doc", path, parent, body), deleted })
+}
+
+///| Adds a published original to the fixture snapshot and its scoped host.
+pub fn MockServer::seed_asset(
+  self : MockServer, ws : String, hash : String, ext : String, size : Int64, url : String,
+  width~ : Int = 0, height~ : Int = 0, origin~ : String = "https://kozo.example",
+) -> Unit {
+  let space = self.space(ws)
+  space.assets.push(MockPublishedAsset::{ hash, ext, size, width, height })
+  let inventory = space.inventory
+  space.inventory = OfflineInventory::{ ..inventory, assets: inventory.assets + 1L, bytes: inventory.bytes + size }
+  let owner = owner_of(origin, self.user.id)
+  self.store.seed_asset(owner, ws, hash, ext, size, url, width~, height~)
+}
+
+pub fn MockServer::row(self : MockServer, ws : String, path : String) -> Option[MockSyncRow] {
+  let space = self.space(ws)
+  for id in space.ids {
+    match space.rows.get(id) {
+      Some(row) if row.path == path && !row.deleted => return Some(row)
+      _ => ()
+    }
+  }
+  None
+}
+
+pub fn MockServer::kept_document(self : MockServer, owner : String, ws : String, path : String) -> Option[StoredDoc] {
+  match self.row(ws, path) {
+    Some(row) => self.store.doc(owner + "/" + reserved_key(ws, "object/" + row.id))
+    None => None
+  }
+}
+
+pub fn MockServer::published(self : MockServer, ws : String) -> Array[MockSyncRow] {
+  let space = self.space(ws)
+  let rows : Array[MockSyncRow] = []
+  for id in space.ids {
+    match space.rows.get(id) {
+      Some(row) if row.kind == "doc" && !row.deleted => rows.push(row)
+      _ => ()
+    }
+  }
+  rows
+}
+
+pub fn MockServer::body(self : MockServer, ws : String, path : String) -> String {
+  match self.row(ws, path) { Some(row) => row.body; None => "" }
+}
+
+///| State authored by a test for another device's commit.
+pub fn MockServer::publish(self : MockServer, ws : String, changes : Array[MockSyncRow]) -> Unit {
+  ignore(self.space(ws).commit(changes))
+}
+
+///| The next push must match the test's expected operation. Its resulting rows
+///| and optional share token come from the test. An unmatched request stays pending.
+pub fn MockServer::expect_push(self : MockServer, ws : String, script : (MockSyncPush) -> Option[MockPushReply]) -> Unit {
+  self.space(ws).scripts.push(script)
+}
+
+fn MockSpace::seq(self : MockSpace) -> Int64 { self.commits.length().to_int64() + 1L }
+
+pub fn MockServer::next_revision(self : MockServer, ws : String) -> Int64 {
+  self.space(ws).seq() + 1L
+}
+
+fn mock_cursor(seq : Int64) -> SyncCursor {
+  SyncCursor::{ epoch: "fixture_epoch", seq, commit_id: "fixture_commit_\{seq}" }
+}
+
+fn MockSyncRow::wire(self : MockSyncRow) -> String {
+  let content = if self.kind == "doc" {
+    ",\"body\":{\"size\":\{self.body.length()},\"sha256\":\{q(mock_digest(self.body))},\"text\":\{q(self.body)}}"
+  } else { "" }
+  "{\"kind\":\{q(self.kind)},\"object_id\":\{q(self.id)},\"path\":\{q(self.path)},\"name\":\{q(base_of(self.path))}," +
+  "\"parent_id\":\{q(self.parent)},\"generation\":\{self.generation},\"content_rev\":\{self.content},\"location_rev\":\{self.location}," +
+  "\"tree_rev\":\{self.tree},\"share_rev\":\{self.shares},\"deleted\":\{self.deleted},\"updated_at\":\{mock_now}\{content}}"
+}
+
+fn MockSpace::commit(self : MockSpace, changes : Array[MockSyncRow]) -> SyncCursor {
+  let encoded : Array[String] = []
+  for row in changes {
+    self.keep(row)
+    encoded.push(row.wire())
+  }
+  self.commits.push(MockCommit::{ changes: encoded, inventory: self.inventory })
+  mock_cursor(self.seq())
+}
+
+fn MockSpace::snapshot(self : MockSpace, ws : String, args : json::Json) -> String {
+  let page = s(args, "page_token")
+  if page == "" {
+    self.snapshot_seq = self.seq()
+    self.snapshot_rows = []
+    self.snapshot_inventory = self.inventory
+    for id in self.ids {
+      match self.rows.get(id) {
+        Some(row) => self.snapshot_rows.push(row.wire())
+        None => ()
+      }
+    }
+    for asset in self.assets {
+      let url = replica_asset_download_url(ws, asset.hash, asset.ext, mock_cursor(self.snapshot_seq))
+      self.snapshot_rows.push("{\"kind\":\"asset\",\"sha256\":\{q(asset.hash)},\"ext\":\{q(asset.ext)}," +
+        "\"size\":\{asset.size},\"width\":\{asset.width},\"height\":\{asset.height},\"url\":\{q(url)}}")
+    }
+  }
+  let from = mock_page_offset(page)
+  let limit = n(args, "limit")
+  let end = from + (if limit > 0 { limit } else { 100 })
+  let until = if end < self.snapshot_rows.length() { end } else { self.snapshot_rows.length() }
+  let rows : Array[String] = []
+  for i in from..<until { rows.push(self.snapshot_rows[i]) }
+  let next = if until < self.snapshot_rows.length() { until.to_string() } else { "" }
+  "{\"status\":\"ok\",\"snapshot\":\{mock_cursor(self.snapshot_seq).encode()},\"members_rev\":1,\"workspace_revision\":1," +
+  "\"inventory\":\{self.snapshot_inventory.encode()},\"next_page_token\":\{q(next)},\"entries\":[\{rows.join(",")}]}"
+}
+
+fn mock_page_offset(page : String) -> Int {
+  let mut value = 0
+  for i in 0..<page.length() { value = value * 10 + page.code_unit_at(i) - 48 }
+  value
+}
+
+fn MockSpace::pull(self : MockSpace, args : json::Json) -> String {
+  let from = n64(args, "after")
+  let tail = self.seq()
+  let changes : Array[String] = []
+  for at in (from + 1L).to_int()..<(tail + 1L).to_int() {
+    let row = self.commits[at - 2]
+    let cursor = mock_cursor(at.to_int64())
+    let parent = mock_cursor(at.to_int64() - 1L)
+    changes.push("{\"cursor\":\{cursor.encode()},\"parent_commit_id\":\{q(parent.commit_id)},\"members_rev\":1," +
+      "\"workspace_revision\":1,\"inventory\":\{row.inventory.encode()},\"changes\":[\{row.changes.join(",")}]}")
+  }
+  let through = mock_cursor(tail).encode()
+  "{\"status\":\"ok\",\"through\":\{through},\"cursor\":\{through},\"commits\":[\{changes.join(",")}]}"
+}
+
+fn mock_array(value : json::Json, index : Int) -> json::Json {
+  match value.as_array() {
+    Some(fields) if index >= 0 && index < fields.length() => fields[index]
+    _ => json::Json::Null
+  }
+}
+
+fn mock_push(v : json::Json) -> Option[MockSyncPush] {
+  let operations = items(v, "operations")
+  if operations.length() != 1 { return None }
+  let operation = operations[0]
+  let cmd = mock_array(operation, 2)
+  let kind = mock_array(cmd, 0).as_str().unwrap_or("")
+  let target = mock_array(cmd, if kind == "share.revoke" { 2 } else { 1 })
+  let creating = kind == "doc.create" || kind == "folder.create"
+  let parent = if creating || kind == "restore" { 2 } else if kind == "move" { 3 } else { -1 }
+  let rename = mock_array(cmd, 5)
+  Some(MockSyncPush::{
+    id: mock_array(operation, 0).as_str().unwrap_or(""), kind,
+    target: if creating { target.as_str().unwrap_or("") } else { mock_array(target, 0).as_str().unwrap_or("") },
+    generation: if creating { 1 } else { mock_array(target, 1).as_i64().unwrap_or(0L).to_int() },
+    parent: mock_array(mock_array(cmd, parent), 0).as_str().unwrap_or(""),
+    name: if kind == "doc.write" { mock_array(rename, 1).as_str().unwrap_or("") } else { mock_array(cmd, parent + 1).as_str().unwrap_or("") },
+    text: mock_array(mock_array(cmd, if creating { 4 } else { 3 }), 1).as_str().unwrap_or(""),
+    content: if kind == "doc.write" { mock_array(cmd, 2).as_i64().unwrap_or(0L) } else { 0L },
+    location: if kind == "doc.write" { mock_array(rename, 0).as_i64().unwrap_or(0L) } else { mock_array(cmd, 2).as_i64().unwrap_or(0L) },
+    token: if kind == "share.revoke" { mock_array(cmd, 1).as_str().unwrap_or("") } else { "" },
+  })
+}
+
+fn MockSpace::batch(self : MockSpace, rpc : SyncRpc, args : json::Json) -> (Int, String) {
+  let device = s(args, "replica_id")
+  let number = n64(args, "batch_id")
+  let digest = s(args, "digest")
+  if !sync_id(device) || number < 1L || !is_digest(digest) { return (400, "{\"code\":\"invalid_batch\"}") }
+  let key = "\{device}/\{number}"
+  match self.receipts.get(key) {
+    Some((known, receipt)) =>
+    return if known == digest { (200, receipt) } else { (409, "{\"code\":\"different_batch\"}") }
+    None => ()
+  }
+  if rpc == SyncRpc::Status { return (200, "{\"status\":\"not_found\"}") }
+  let push = match mock_push(args) { Some(push) => push; None => return (400, "{\"code\":\"invalid_operations\"}") }
+  let mut accepted : Option[MockPushReply] = None
+  for i in 0..<self.scripts.length() {
+    match self.scripts[i](push) {
+      Some(reply) => {
+        accepted = Some(reply)
+        arr_remove(self.scripts, i)
+        break
+      }
+      None => ()
+    }
+  }
+  let reply = match accepted { Some(reply) => reply; None => return (503, "{\"code\":\"fixture_unexpected_operation\"}") }
+  let at = self.commit(reply.changes)
+  if reply.rejection == "" {
+    if push.kind == "share.create" && reply.token != "" { self.links.set(reply.token, push.target) }
+    if push.kind == "share.revoke" { self.links.remove(push.token) }
+  }
+  let outcome = if reply.rejection == "" { "committed" } else { "rejected" }
+  let result = "{\"status\":\{q(outcome)},\"receipt\":{\"replica_id\":\{q(device)},\"batch_id\":\{number}," +
+  "\"digest\":\{q(digest)},\"cursor\":\{at.encode()},\"reason\":\{q(reply.rejection)},\"results\":[{\"op_id\":\{q(push.id)}," +
+  "\"object_id\":\{q(push.target)},\"token\":\{q(reply.token)}}]}}"
+  self.receipts.set(key, (digest, result))
+  (200, result)
+}
+
+fn MockServer::sync_reply(self : MockServer, ws : String, rpc : SyncRpc, args : String) -> (Int, String) {
+  if self.role_in(ws) == "" { return (404, "{\"code\":\"not_found\"}") }
+  let v = match json::parse(args) { Ok(value) => value; Err(_) => return (400, "{\"code\":\"invalid_json\"}") }
+  let space = self.space(ws)
+  match rpc {
+    SyncRpc::Snapshot => (200, space.snapshot(ws, v))
+    SyncRpc::Pull => (200, space.pull(v))
+    SyncRpc::Push | SyncRpc::Status => space.batch(rpc, v)
+  }
+}
+
+fn MockServer::share_list(self : MockServer, cmd : ApiCmd, ws : String) -> Array[ApiEvent] {
+  let space = self.space(ws)
+  let links : Array[String] = []
+  for token in space.links.keys() {
+    match space.links.get(token) {
+      Some(id) =>
+      match space.rows.get(id) {
+        Some(row) if !row.deleted => links.push("{\"token\":\{q(token)},\"path\":\{q(row.path)},\"object_id\":\{q(id)}," +
+          "\"generation\":\{row.generation},\"share_rev\":\{row.shares},\"created_at\":\{mock_now}}")
+        _ => ()
+      }
+      None => ()
+    }
+  }
+  decode_answer(cmd, 200, "{\"shares\":[\{links.join(",")}]}")
+}
+
+fn MockServer::create_sync_fixture(self : MockServer, cmd : ApiCmd, name : String, creation : String) -> Array[ApiEvent] {
+  if trim(name) == "" || !sync_id(creation) { return decode_answer(cmd, 400, "{\"code\":\"invalid_creation\"}") }
+  let w = match self.creations.get(creation) {
+    Some(prior) => prior
+    None => {
+      let w = Workspace::{ id: self.fresh_id("ws"), name, role: "owner", created_at: mock_now }
+      self.workspaces.push(w)
+      self.creations.set(creation, w)
+      self.members.set(w.id, [
+        Member::{ user_id: self.user.id, name: self.user.name, email: self.user.email, avatar_url: "", role: "owner", joined_at: mock_now },
+      ])
+      w
+    }
+  }
+  decode_answer(cmd, 200, "{\"workspace\":" + mock_workspace_json(w) + "}")
+}
+
+///| Published Markdown changed by another fixture device; SSE only wakes the pull.
+pub fn MockServer::write_elsewhere(self : MockServer, ws : String, path : String, body : String) -> Array[ApiEvent] {
+  match self.row(ws, path) {
+    Some(row) => {
+      self.publish(ws, [MockSyncRow::{ ..row, body, content: self.next_revision(ws) }])
+      [ApiEvent::WorkspaceChanged(ws)]
+    }
+    None => []
+  }
+}
+
+fn mock_digest(text : String) -> String {
+  // Deterministic digest-shaped value for the test host's encode/verify round trip.
+  let hash = content_rev(text)
+  hash + hash + hash + hash
+}
+
+fn snippet(body : String, at : Int) -> String {
+  // Back to the start of the line, at most 40 bytes, then on to its end: whole UTF-8 characters only.
+  let mut a = at
+  while a > 0 && body.code_unit_at(a - 1) != 10 && at - a < 40 {
+    a -= 1
+  }
+  while a < body.length() && (body.code_unit_at(a) & 0xC0) == 0x80 {
+    a += 1
+  }
+  let mut b = at
+  while b < body.length() && body.code_unit_at(b) != 10 && b - at < 80 {
+    b += 1
+  }
+  while b < body.length() && (body.code_unit_at(b) & 0xC0) == 0x80 {
+    b += 1
+  }
+  trim(body.slice(a, b))
 }

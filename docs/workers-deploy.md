@@ -7,7 +7,7 @@ operations, storage layout):
 | --- | --- | --- |
 | Build | `scripts/build-server-beamc.sh`: one executable | `scripts/build-workers.sh`: `workers/build/kozo.wasm` |
 | Transport | `mist` sockets (`kozo/http/mist_adapter`) | the host's ingress (`beamc:ingress/1`, `kozo_workers/ingress`) |
-| Storage | `local://`, `ssh://`, `s3://` | `r2://`: an R2 binding through the host driver `kozo:r2/1` |
+| Storage | `local://`, `s3://` | `r2://`: an R2 binding through the host driver `kozo:r2/1` |
 | Sign-in HTTP | OTP `httpc` | the host's `fetch` (`beamc:http/1`) |
 | Web app | embedded in the executable | Workers Static Assets |
 | Redis (`KOZO_REDIS_URL`) | optional: index, events between replicas | optional, through the host's TCP (`beamc:tcp/1`): index without periodic reconciliation, events between the continents' objects |
@@ -67,7 +67,7 @@ there, each fixed and simple:
    | Variable | Workers | Native default | Over it |
    | --- | --- | --- | --- |
    | `KOZO_MAX_OP_BODY_BYTES` | 8 MiB | 64 MiB | 413 (a body without a length too, once it passes it) |
-   | `KOZO_MAX_DOC_BYTES` | 512 KiB | 16 MiB | a write: 400; a read: 422 `not_text`; never parsed |
+   | `KOZO_MAX_DOC_BYTES` | 512 KiB | 16 MiB | oversized documents are rejected before parsing |
    | media upload | 100 MB (Cloudflare's request body limit on Free and Pro) | 2 GiB | Cloudflare answers 413 |
 
 2. **Requests in the VM at once**, counted by the Durable Object before the VM
@@ -108,10 +108,12 @@ default fails the VM the same way once other requests hold memory beside it.
 A client that leaves an event stream is noticed at the stream's next write (workerd's
 HTTP/1.1 half-close), so its process ends at most one keepalive period (15 s) later.
 
-Media never sit whole in the VM: uploads stream into R2 within credit (up to one 8 MiB part
-they become one `put` at the end; larger ones a multipart upload to `.kozo/.uploads/<random>`,
-completed, streamed into place and deleted); downloads are read in 256 KiB pieces as the
-client takes them. An upload the client abandons is aborted. What is left behind under
+Clients stage originals in resumable parts. Sealing verifies the original hash and streams
+the assembly into R2 within credit: up to one 8 MiB part becomes one `put`, while larger
+originals use a temporary multipart upload under `.kozo/.uploads/<random>`. The original
+becomes available through the workspace only after a sync commit publishes its reference.
+Downloads are read in 256 KiB pieces as the client takes them. An interrupted R2 assembly
+can restart from the staged parts. What is left behind under
 `.kozo/.uploads/` is cleaned up by the bucket's lifecycle rule (above): a temporary object
 whose delete failed after a commit, and a multipart upload whose abort never reached R2
 because the object failed (the host tells the driver of every open upload when the VM
@@ -123,22 +125,43 @@ open afterwards).
 Each continent's object is a replica of the same storage, as native replicas are, and that
 is the default topology here:
 
-- `kozo_lock` excludes within one VM only. Two writes to the same workspace through two
-  continents' objects (collaborators on two continents, or one person whose VPN or roaming
-  changes continent) are not serialized: both may pass the same `base_rev` check and the
-  later write replaces the earlier. Control-plane files (user records, a refresh token's
-  rotation) likewise.
-- Each VM keeps the instance's signing key, read from `.kozo/signing_key.json` when it
-  starts, nothing else: an access token is stateless and valid for its 15 minutes wherever
-  it was issued, a revoked session's or a rotated refresh token's effect is read from R2 on
-  the next refresh, on any object. On a new, empty bucket, objects of two continents that
-  start at the same moment may each create a key (R2 writes are unconditional): tokens of
-  one are then refused by the other and refreshed, until the disagreeing object's VM starts
-  again (DESIGN.md D8); after `.kozo/signing_key.json` is deleted or replaced, reset every object.
-  Send the first request from one place before opening it up.
-- Without `KOZO_REDIS_URL` a change reaches the event streams of the same object only;
-  listeners on other objects see it on their next reload. Listing is folder by folder,
-  `doc.search` and `recursive=true` answer 503, as natively without it.
+- R2 stores one shared workspace history. A replica publishes its successor by conditionally
+  creating the next permanent R2 record. Concurrent writers resolve through that history,
+  and a retried batch can use its original receipt from either continent. Control records,
+  including the signing key, also use conditional publication.
+- Each VM reads the instance signing key from R2. An access token works wherever it was issued
+  until it expires. The next refresh reads the current session from R2. If an operator
+  replaces the signing key, restart every object to load it.
+- Without `KOZO_REDIS_URL` event streams wake only on writes through the same object.
+  Clients catch up from the shared history on reconnect. Published listings read the
+  workspace tree. Full-text search returns 503 without the optional Redis index.
+
+## Upgrading an existing bucket
+
+Drain the previous Workers version across all continents and stop external writers to its
+source prefixes before routing traffic to the new version. Keep the same R2 binding.
+First authorized access to each old workspace, including a valid public link, triggers its
+conversion. Login and workspace listing are available during this process. While a
+workspace is converting, its API returns 503 `workspace_upgrading` with `Retry-After`.
+The public HTML page refreshes automatically.
+
+Migration checkpoints live in the same R2 bucket. A request after a VM reset or eviction
+resumes conversion from the persisted checkpoint. The workspace keeps its ID and existing
+valid share URLs. Original source files remain in the bucket and continue to count toward
+R2 storage usage. An owner can review retained originals and broken references in the
+workspace's migration report. New and personal workspaces start with a published history.
+
+To verify an upgrade on local workerd, build both revisions and install their Workers
+dependencies. Run from the newer checkout with the older checkout's absolute Workers path.
+
+```sh
+node scripts/e2e-sync-workers.mjs --upgrade /path/to/old-checkout/workers
+```
+
+The test writes the fixture with the old Worker over HTTP, stops it, and reuses that
+isolated R2 state for the new Worker. It interrupts the first object after an imported
+checkpoint has reached R2 and verifies the same publication and original bytes in two
+continent objects.
 
 ## Redis (`KOZO_REDIS_URL`, optional)
 
@@ -149,11 +172,11 @@ server name is the URL's host), each object runs the index and the relay of live
 
 - a change reaches the event streams of every object; an object reads the others' events only
   while it has listeners;
-- `doc.search` and `recursive=true` answer from the index;
+- `doc.search` uses the index. Listing, including recursive listing, reads the published tree;
 - **no periodic reconciliation** (`KOZO_REDIS_RECONCILE_SECONDS` is not used): its timer
   would keep the object from being evicted. The index follows Kozo's own writes, and a
-  workspace whose updates were lost is rebuilt at its next use; files changed in the bucket
-  behind Kozo's back (another tool) are indexed only by `index.rebuild` (an admin's op).
+  workspace whose updates were lost is rebuilt at its next use. An admin can also rebuild
+  the index with `index.rebuild`.
 
 An open TCP connection keeps a Durable Object from being evicted, and billed for duration,
 for up to 15 minutes per connection (Cloudflare's TCP sockets and Durable Object lifecycle

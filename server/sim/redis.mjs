@@ -5,7 +5,6 @@ import { Service } from './sim_net.mjs';
 
 const OK = { simple: 'OK' };
 const fail = (text) => ({ error: text });
-const words = (text) => text.split(/\s+/).filter(Boolean);
 
 function encode(reply) {
   if (reply === null) return '$-1\r\n';
@@ -106,7 +105,6 @@ export class Redis {
         if (ex >= 0) this.expiry.set(a[0], this.now + Number(a[ex + 3]) * 1000);
         return OK;
       }
-      case 'INCR': { const n = Number(this.get(a[0]) ?? 0) + 1; this.keys.set(a[0], String(n)); return n; }
       case 'DEL': return a.reduce((n, key) => n + (this.get(key) === undefined ? 0 : this.del(key)), 0);
       case 'HSET': { const hash = this.of(a[0], Map); for (let i = 1; i < a.length; i += 2) hash.set(a[i], a[i + 1]); return (a.length - 1) / 2; }
       case 'HMGET': return a.slice(1).map((field) => this.get(a[0])?.get(field) ?? null);
@@ -117,6 +115,7 @@ export class Redis {
       }
       case 'SREM': case 'ZREM': return a.slice(1).reduce((n, m) => n + this.take(a[0], m), 0);
       case 'SMEMBERS': return [...this.get(a[0]) ?? []];
+      case 'ZCARD': return this.get(a[0])?.size ?? 0;
       case 'ZRANGEBYLEX': {
         const above = (m, [kind, ...rest]) => kind === '-' || (kind === '[' ? m >= rest.join('') : m > rest.join(''));
         const below = (m, [kind, ...rest]) => kind === '+' || (kind === '[' ? m <= rest.join('') : m < rest.join(''));
@@ -158,45 +157,23 @@ export class Redis {
 
   /** What Kozo's scripts do, in one step each. */
   script(name, keys, args) {
-    const assets = (doc, all, prefix, path, hashes) => {
-      const hash = this.get(doc);
-      for (const h of words(hash?.get('assets') ?? '')) this.take(prefix + h, path);
-      for (const h of words(hashes)) { this.of(prefix + h, Set).add(path); this.of(all, Set).add(h); }
-      if (hashes) this.of(doc, Map).set('assets', hashes);
-      else { hash?.delete('assets'); if (hash && !hash.size) this.del(doc); }
-    };
-    const stamped = () => (this.get(keys[0])?.get('stamp') ?? '') === args[2];
     switch (name) {
-      case '-- kozo:assets v1': assets(keys[0], keys[1], args[0], args[1], args[2]); return 1;
-      case '-- kozo:reindex v1':
-        if (!stamped()) return 0;
-        assets(keys[0], keys[3], args[0], args[1], args[3]);
-        this.run(['HSET', keys[0], ...args.slice(4)]);
-        this.of(keys[1], Set).add(args[1]);
-        this.of(keys[2], Set).add(args[1]);
+      case '-- kozo:sync-index v1': {
+        if (this.get(keys[0]) !== args[0]) return 0;
+        this.expiry.set(keys[0], this.now + Number(args[1]) * 1000);
+        const commands = JSON.parse(Buffer.from(args[2], 'latin1').toString('utf8'));
+        for (const decoded of commands) {
+          const command = decoded.map((field) => Buffer.from(field, 'utf8').toString('latin1'));
+          const result = this.run(command);
+          if (result?.error) return result;
+        }
         return 1;
-      case '-- kozo:drop-if v1':
-        if (!stamped()) return 0;
-        for (const h of words(this.get(keys[0])?.get('assets') ?? '')) this.take(args[0] + h, args[1]);
-        this.del(keys[0]);
-        this.take(keys[1], args[1]);
-        this.take(keys[2], args[1]);
-        return 1;
+      }
       case '-- kozo:unlock v1': return this.get(keys[0]) === args[0] ? this.del(keys[0]) : 0;
       case '-- kozo:renew v1':
         if (this.get(keys[0]) !== args[0]) return 0;
         this.expiry.set(keys[0], this.now + Number(args[1]) * 1000);
         return 1;
-      case '-- kozo:finish v2':
-        if (this.get(keys[0]) !== args[0]) return 0;
-        if ((this.get(keys[5]) ?? '0') !== args[3]) return 2;
-        this.run(['SET', keys[1], 'ready']);
-        this.run(['SET', keys[2], args[1]]);
-        this.of(keys[3], Set).add(args[2]);
-        this.del(keys[4]);
-        this.del(keys[0]);
-        return 1;
-      case '-- kozo:invalidate v1': this.run(['INCR', keys[0]]); this.del(keys[1]); return 1;
       default:
         this.world.problems.push(`Redis does not know the script ${name}`);
         return fail('ERR unknown script');

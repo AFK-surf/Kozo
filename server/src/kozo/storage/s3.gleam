@@ -123,11 +123,10 @@ pub fn config(
           )
       }
   })
-  use publication <- result.try(case s.publication, s.endpoint {
-    Some("head"), _ | None, None -> Ok(port.ConditionalHead)
-    Some("append"), _ -> Ok(port.AppendOnly)
-    None, Some(_) -> Ok(port.PublicationUnsupported)
-    Some(_), _ -> Error("KOZO_S3_PUBLICATION must be head or append")
+  use publication <- result.try(case s.publication {
+    Some("head") | None -> Ok(port.ConditionalHead)
+    Some("append") -> Ok(port.AppendOnly)
+    Some(_) -> Error("KOZO_S3_PUBLICATION must be head or append")
   })
   Ok(Config(
     bucket:,

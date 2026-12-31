@@ -191,10 +191,6 @@ static BOOL sync_key(NSString *owner, NSString *key) {
   }
   if ([op isEqualToString:@"keep_session"]) {
     query(_db, "INSERT OR REPLACE INTO sessions VALUES(?,?)", @[key, KozoStr(c, @"value")], nil);
-  } else if ([op isEqualToString:@"keep_folder"]) {
-    owner = [KozoLocalStore recordOwner:key];
-    [self migrate:owner];
-    [self putFolder:key owner:owner value:KozoStr(c, @"value")];
   } else if ([op isEqualToString:@"open"]) {
     [self migrate:owner];
     return [self open:ident owner:owner workspace:KozoStr(c, @"ws") omit:KozoList(c, @"omit")];
@@ -218,15 +214,6 @@ static BOOL sync_key(NSString *owner, NSString *key) {
     if (![c[@"put"] isKindOfClass:NSArray.class] || ![c[@"del"] isKindOfClass:NSArray.class]) invalid(@"invalid changes");
     if (c[@"import"]) return [self commitArchive:ident request:c];
     return [self commit:ident puts:c[@"put"] dels:c[@"del"]];
-  } else if ([op isEqualToString:@"forget"]) {
-    [self migrate:owner];
-    NSMutableArray<NSString *> *forget = [NSMutableArray new];
-    query(_db, "SELECT key FROM docs WHERE owner=? AND dirty=0 AND deleted=0", @[owner], ^(sqlite3_stmt *r) {
-      NSString *k = text_at(r, 0);
-      if (!sync_key(owner, k)) [forget addObject:k];
-    });
-    for (NSString *k in forget) [self tombstone:k owner:owner];
-    query(_db, "DELETE FROM folders WHERE owner=?", @[owner], nil);
   } else {
     invalid(@"unknown store operation");
   }

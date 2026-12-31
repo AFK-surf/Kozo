@@ -4,7 +4,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -25,27 +24,16 @@ public final class Events {
     static final String[] NAMES = {"doc.changed", "doc.moved", "doc.deleted", "folder.moved", "folder.deleted", "workspace.changed"};
 
     private final KozoClient client;
-    private final Listener said;
-    /** The stream is followed again after a gap: what happened in it went unheard. */
-    private final Runnable resumed;
     private Thread thread;
     private volatile KozoClient.Stream open;
     private String following = "";
     private Object binding;
 
-    /** {@code said.onEvent(ws, event, data)} for each event, on the stream's thread. */
-    public Events(KozoClient client, Listener said, Runnable resumed) {
+    public Events(KozoClient client) {
         this.client = client;
-        this.said = said;
-        this.resumed = resumed;
     }
 
-    /** Follows {@code ws} ("" none), letting go of the one followed before. */
-    public synchronized void follow(String ws) {
-        follow(ws, null, Collections.emptyMap(), said);
-    }
-
-    synchronized void follow(String ws, Object scope, Map<String, String> headers, Listener listener) {
+    synchronized void follow(String ws, Object scope, Map<String, String> headers, Listener listener, Runnable resumed) {
         if (ws.equals(following) && scope == binding && thread != null && thread.isAlive()) return;
         stop();
         following = ws;
@@ -53,7 +41,7 @@ public final class Events {
         if (ws.isEmpty()) return;
         Map<String, String> accept = new HashMap<>(headers);
         accept.put("Accept", "text/event-stream");
-        Thread t = new Thread(() -> run(ws, accept, listener), "kozo-events");
+        Thread t = new Thread(() -> run(ws, accept, listener, resumed), "kozo-events");
         t.setDaemon(true);
         thread = t;
         t.start();
@@ -76,7 +64,7 @@ public final class Events {
         }
     }
 
-    private void run(String ws, Map<String, String> headers, Listener listener) {
+    private void run(String ws, Map<String, String> headers, Listener listener, Runnable resumed) {
         long backoff = 1000;
         boolean before = false;
         String path = "/api/v1/workspaces/" + Paths.encode(ws) + "/events";

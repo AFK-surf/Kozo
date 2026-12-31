@@ -1,15 +1,9 @@
 -module(kozo_doc_ffi).
--export([exclusive/2, max_doc_bytes/0, set_max_doc_bytes/1, utf8_prefix/1,
+-export([max_doc_bytes/0, set_max_doc_bytes/1, utf8_prefix/1,
          occurrences/3, replace_once/3, find_all/3, ascii_lower/1,
-         asset_refs/1, utf8_slice/3, now_ms/0, utc_stamp/1,
+         asset_refs/1, utf8_slice/3,
          lines/1, drop_newline/1, trim/1, trim_start/1, trim_end/1, is_blank/1,
          is_rule/1]).
-
-%% --- one writer at a time --------------------------------------------------------
-%% A lock by name (`kozo_lock`): one caller at a time, taken back if the holder dies.
-
-exclusive(Key, Fun) ->
-    kozo_lock:with_lock({kozo_doc, Key}, Fun).
 
 %% --- the deployment's document size limit ----------------------------------------
 %% Configuration set once at start (kozo/services, KOZO_MAX_DOC_BYTES), not state.
@@ -257,13 +251,3 @@ ext(_, Acc) -> Acc.
 
 is_hex(Bin) -> lists:all(fun(C) -> (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f) end,
                          binary_to_list(Bin)).
-
-%% --- time --------------------------------------------------------------------
-
-now_ms() -> erlang:system_time(millisecond).
-
-%% 20261207T070405123Z
-utc_stamp(Ms) ->
-    {{Y, Mo, D}, {H, Mi, S}} = calendar:system_time_to_universal_time(Ms div 1000, second),
-    iolist_to_binary(io_lib:format("~4..0B~2..0B~2..0BT~2..0B~2..0B~2..0B~3..0BZ",
-                                   [Y, Mo, D, H, Mi, S, Ms rem 1000])).

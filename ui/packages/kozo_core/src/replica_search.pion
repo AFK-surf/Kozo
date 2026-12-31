@@ -15,7 +15,8 @@ fn search_index_document(e : Entry) -> Bool {
 }
 
 fn Sync::replica_search_document(self : Sync, entry : Entry) -> Bool {
-  search_index_document(entry) && !self.trashed_on_device(entry)
+  search_index_document(entry) && !self.trashed_on_device(entry) &&
+  (!entry.object_id.starts_with(legacy_copy_prefix) || self.legacy_visible(entry))
 }
 
 fn replica_search_head(e : Entry) -> String {

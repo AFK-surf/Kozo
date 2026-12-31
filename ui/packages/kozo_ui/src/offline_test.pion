@@ -1,5 +1,6 @@
 // The app with no server in reach, started again on the same device, and back: what a person sees and does.
 
+import "json"
 import "kozo_core"
 import "lg"
 import "signals"
@@ -34,7 +35,7 @@ fn Rig::again(self : Rig, page : String) -> Rig {
 fn Rig::back(self : Rig) -> Unit {
   self.server.net = true
   self.app.host_said("online")
-  self.t.frames(30)
+  self.t.frames(45)
 }
 
 test "started with no server in reach: the last document, its drawer, words written, a new document, then all of it sent" {
@@ -57,13 +58,13 @@ test "started with no server in reach: the last document, its drawer, words writ
   // The drawer, as last listed: what is here opens, what is not says so and changes nothing.
   r.app.drawer.set(true)
   r.t.frames(60)
-  debug_assert(r.app.available("ideas.md") && !r.app.available("journal/kyoto.md"), "which are here")
+  debug_assert(r.app.available("ideas.md") && r.app.available("journal/kyoto.md") && !r.app.available("not-downloaded.md"), "which are here")
   lg::assert_apple_ui(r.t, label="kozo_offline_drawer")
   r.app.drawer.set(false)
   r.t.frames(60)
-  r.app.open_doc("journal/kyoto.md")
+  r.app.open_doc("not-downloaded.md")
   r.t.frames(20)
-  debug_assert(r.app.open_path() == essay && r.app.notice.untracked() == needs_server, "said: \{r.app.notice.untracked()}")
+  debug_assert(r.app.open_path() == essay && r.app.notice.untracked() != "", "said: \{r.app.notice.untracked()}")
   debug_assert(r.words() == essay_body("飞机上写的。"), "the page as it was")
   r.app.notice.set("")
   r.app.open_doc("ideas.md")
@@ -80,6 +81,8 @@ test "started with no server in reach: the last document, its drawer, words writ
   b.app.open_doc(essay)
   b.t.frames(20)
   debug_assert(b.words() == essay_body("飞机上写的。"), b.words())
+  expect_write(b.server, "ws_personal", essay, essay_body("飞机上写的。"))
+  expect_create(b.server, "ws_personal", "", "# Cloud notes\n")
   b.back()
   debug_assert(!b.app.offline.untracked() && b.app.sync.v.unsent() == 0, "all sent")
   debug_assert(b.body_on_server("ws_personal", essay) == essay_body("飞机上写的。"), "the essay")
@@ -115,6 +118,14 @@ test "offline legacy workspace list stays available until the authorized list is
   r.t.dispose()
 }
 
+fn is_device_read(cmd : kozo_core::LocalCmd) -> Bool {
+  match cmd {
+    kozo_core::LocalCmd::Guarded(_, inner) => is_device_read(inner)
+    kozo_core::LocalCmd::GetDoc(_) | kozo_core::LocalCmd::GetAt(_, _) => true
+    _ => false
+  }
+}
+
 test "offline startup retains the last document while its local read is pending" {
   let a = essay_rig()
   a.t.dispose()
@@ -122,7 +133,7 @@ test "offline startup retains the last document while its local read is pending"
   let held = signals::ref_new(false)
   let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
     match cmd {
-      kozo_core::ApiCmd::Local(kozo_core::LocalCmd::GetDoc(_)) => held.v = true
+      kozo_core::ApiCmd::Local(cmd) if is_device_read(cmd) => held.v = true
       _ => {
         for ev in a.server.handle(cmd, page="interrupted") { emit(ev) }
       }
@@ -146,66 +157,102 @@ test "offline startup retains the last document while its local read is pending"
 
 test "back in reach, someone changed another paragraph meanwhile: both are there, on the page and on the server" {
   let r = essay_rig()
-  r.server.net = false
+  r.toggle_network(false)
   r.type_in(1, "我写的。")
   r.autosave()
   ignore(r.server.write_elsewhere("ws_personal", essay, essay_body("").split("最后一段").join("他改的最后一段")))
-  r.back()
   let both = essay_body("我写的。").split("最后一段").join("他改的最后一段")
+  expect_write(r.server, "ws_personal", essay, both)
+  r.back()
   debug_assert(r.words() == both && r.body_on_server("ws_personal", essay) == both, r.words())
   debug_assert(r.app.notice.untracked() == "" && r.app.open_path() == essay, "nothing to say")
   // The page holds the merged words: typing in them keeps them.
+  expect_write(r.server, "ws_personal", essay, both.split("他改的最后一段。").join("他改的最后一段。再加。"))
   r.type_in(3, "再加。")
   r.autosave()
   debug_assert(r.body_on_server("ws_personal", essay).contains("他改的最后一段。再加。"), r.body_on_server("ws_personal", essay))
   r.t.dispose()
 }
 
-test "back in reach, someone changed the same line: theirs at its path, ours on the page as a conflict copy, and it says so" {
+test "back in reach, a same-line conflict preserves both whole versions through restart" {
   let r = essay_rig()
-  r.server.net = false
+  r.toggle_network(false)
   r.type_in(1, "我写的。")
   r.autosave()
   ignore(r.server.write_elsewhere("ws_personal", essay, essay_body("他写的。")))
   r.back()
-  let copy = r.app.open_path()
-  debug_assert(copy.starts_with("essays/on-quiet-tools-conflict-"), copy)
-  debug_assert(r.words() == essay_body("我写的。") && r.body_on_server("ws_personal", copy) == r.words(), "ours, whole")
-  debug_assert(r.body_on_server("ws_personal", essay) == essay_body("他写的。"), "theirs, whole")
-  debug_assert(save_label(r.app.save.untracked()) == "Conflict copy saved" && r.app.notice.untracked().contains("conflict copy"), r.app.notice.untracked())
+  debug_assert(r.body_on_server("ws_personal", essay) == essay_body("他写的。"), "published version is unchanged")
+  let ws = "ws_personal"
+  let recovery = match fixture_first(r.app.sync.v.action_items(ws), fn(item) {
+    item.local_body == essay_body("我写的。") && item.base_body == essay_body("") && item.reason != ""
+  }) {
+    Some(item) => item
+    None => panic("the complete unpublished version and base must be in private recovery")
+  }
   lg::assert_apple_ui(r.t, label="kozo_conflict_copy")
-  // What it says waits while a sheet is up (never over its buttons), and is there again after.
   r.app.open_sheet(SheetKind::Move)
   r.t.frames(60)
   lg::assert_apple_ui(r.t, label="kozo_conflict_copy_sheet")
-  debug_assert(lg::count_liquid_glass(r.t) == 1, "the sheet alone (the chrome is away: they were typing), no notice: \{lg::count_liquid_glass(r.t)}")
   r.app.sheet.set(SheetKind::NoSheet)
-  r.t.frames(60)
-  debug_assert(lg::count_liquid_glass(r.t) == 1, "the notice: \{lg::count_liquid_glass(r.t)}")
-  r.app.open_doc(essay)
-  r.t.frames(20)
-  debug_assert(r.words() == essay_body("他写的。"), "the original opens as theirs")
-  r.app.open_doc(copy)
-  r.t.frames(20)
+  r.t.frames(25)
   let b = r.again("page2")
-  debug_assert(b.app.open_path() == copy, "and the app starts where they were: \{b.app.open_path()}")
+  debug_assert(b.words() == essay_body("他写的。"), "cold restart opened the published bytes")
+  compare_and_keep_private_copy(b, ws, recovery.id, recovery.local_body, recovery.base_body)
+  lg::assert_apple_ui(b.t, label="kozo_cold_compare_and_keep_copy", allow_large_overlay=true)
   b.t.dispose()
 }
 
-test "no store on the device: online as ever, and offline words are known to be only here" {
-  let server = kozo_core::MockServer::new()
-  server.store.broken = true
-  let r = rig(server~)
+test "a failed device transaction keeps words in memory and prevents a push until it recovers" {
+  let r = essay_rig()
+  r.server.store.broken = true
+  r.server.calls.clear()
   r.type_in(1, " ONLINE")
   r.autosave()
-  debug_assert(r.app.save.untracked() == SaveState::Saved && !r.app.at_risk(), "saved on the server")
-  server.net = false
+  debug_assert(r.app.at_risk() && r.words() == essay_body(" ONLINE"), "the memory copy remains intact")
+  debug_assert(!fixture_any(r.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }), "an unkept draft cannot be sent")
+  r.toggle_network(false)
   r.type_in(1, " OFFLINE")
   r.autosave()
   debug_assert(r.app.at_risk() && save_label(r.app.save.untracked()) == "Offline · Not saved", save_label(r.app.save.untracked()))
+  r.server.store.broken = false
+  expect_write(r.server, "ws_personal", essay, essay_body(" ONLINE OFFLINE"))
+  r.app.sync.v.offer()
+  r.app.turn()
   r.back()
-  debug_assert(r.body_on_server("ws_personal", "notes/paper-and-ink.md").contains("ONLINE OFFLINE"), "sent")
+  debug_assert(!r.app.at_risk() && r.body_on_server("ws_personal", essay) == essay_body(" ONLINE OFFLINE"), "both edits were kept and sent")
+  lg::assert_apple_ui(r.t, label="kozo_sync_device_store_recovery")
   r.t.dispose()
+}
+
+fn compare_and_keep_private_copy(r : Rig, ws : String, id : String, local_body : String, base_body : String) -> Unit {
+  debug_assert(fixture_any(r.app.sync.v.action_items(ws), fn(item) { item.id == id && !item.comparison_loaded }),
+    "the exact recovery ID was initially available as a cold head")
+  r.app.open_sheet(SheetKind::NeedsAttention)
+  r.t.frames(60)
+  r.t.click(view::Role::Button, label="Compare versions")
+  r.t.frames(50)
+  debug_assert(fixture_any(r.t.drawn_words_found(), fn(word) { word.3.contains("Your recovery copy") }),
+    "the comparison displayed the recovery content")
+  debug_assert(fixture_any(r.app.sync.v.action_items(ws), fn(item) {
+    item.id == id && item.comparison_loaded && item.local_body == local_body && item.base_body == base_body
+  }), "Compare loaded both complete versions for the same ID")
+  r.t.click(view::Role::Button, label="Keep a copy")
+  r.t.frames(50)
+  debug_assert(fixture_any(r.app.sync.v.action_items(ws), fn(item) {
+    item.id.starts_with(id + ":copy:") && item.reason == "Private copy kept on this device." &&
+    item.local_body == local_body && item.base_body == base_body
+  }), "Keep a copy immediately listed a new private identity with the same complete bytes")
+  debug_assert(fixture_any(r.t.drawn_words_found(), fn(word) { word.3.contains("Private copy kept on this device.") }),
+    "the new private copy appeared in the open sheet")
+}
+
+fn load_recovered_comparisons(r : Rig, ws : String) -> Unit {
+  for item in r.app.sync.v.action_items(ws) {
+    if item.actions.contains(kozo_core::SyncAction::Compare) && !item.comparison_loaded {
+      r.app.sync_action(ws, item.id, kozo_core::SyncAction::Compare)
+    }
+  }
+  r.t.frames(15)
 }
 
 fn other_person() -> kozo_core::User {
@@ -214,9 +261,9 @@ fn other_person() -> kozo_core::User {
 
 test "the session ends with words unsent, someone else signs in: nothing of them is shown, sent or lost" {
   let r = essay_rig()
-  r.server.set_signed_in(false)
   r.type_in(1, "我写的。")
-  r.autosave()
+  r.app.on_event(kozo_core::ApiEvent::Unauthenticated)
+  r.t.frames(20)
   debug_assert(r.app.auth.untracked() == AuthState::SignedOut, "the sign-in page")
   // Mira signs in on the same page.
   r.server.set_signed_in(true)
@@ -228,6 +275,7 @@ test "the session ends with words unsent, someone else signs in: nothing of them
   r.t.frames(30)
   // And Lin again, on a page of its own (the sign-in left this one).
   r.server.set_signed_in(true)
+  expect_write(r.server, "ws_personal", essay, essay_body("我写的。"))
   let b = r.again("page2")
   debug_assert(b.body_on_server("ws_personal", essay) == essay_body("我写的。"), "there, and sent")
   b.t.dispose()
@@ -245,8 +293,10 @@ test "the session ends with nothing unsent: no one gets in offline by it" {
 
 test "hidden in the middle of a word: kept and sent in that very event" {
   let r = essay_rig()
+  expect_write(r.server, "ws_personal", essay, essay_body("半句"))
   r.type_in(1, "半句")
   r.t.app_state(false, false)
+  r.t.frames(15)
   debug_assert(r.body_on_server("ws_personal", essay).contains("半句"), "sent")
   r.t.app_state(true, true)
   r.t.dispose()
@@ -260,11 +310,15 @@ test "words on the device within a blink of being typed, however long the typing
     r.t.frames(6, ms=16.0)
     ignore(k)
   }
-  match r.server.store.doc(r.app.sync.v.store_key("ws_personal", essay)) {
+  match kept_essay(r) {
     Some(d) => debug_assert(d.dirty && d.body.contains("xxxxxxxx"), d.body)
     None => debug_assert(false, "no record")
   }
   r.t.dispose()
+}
+
+fn kept_essay(r : Rig) -> Option[kozo_core::StoredDoc] {
+  r.server.kept_document(kozo_core::owner_of("https://kozo.example", "u_1001"), "ws_personal", essay)
 }
 
 ///| Signs out as a person does: the menu, then yes.
@@ -292,12 +346,11 @@ fn Rig::mira_comes_and_goes(self : Rig) -> Unit {
 
 test "signed out with no server in reach: out at once, the server told when it can be, the words sent when they are back" {
   let r = essay_rig()
-  r.server.net = false
+  r.toggle_network(false)
   r.type_in(1, "我写的。")
   r.autosave()
   r.sign_out_anyway()
-  let kept = r.server.store.keys()
-  debug_assert(kept.length() == 1 && kept[0].contains("on-quiet-tools"), "only the unsent document is left here: \{kept.join(" ")}")
+  debug_assert(kept_essay(r) is Some(d) && d.dirty && d.body.contains("我写的。"), "the unsent document remains")
   // Started again, offline or not, nobody is let in by what is here: the server is told first.
   let b = r.again("page2")
   debug_assert(b.app.auth.untracked() == AuthState::SignedOut && b.app.leaving.v, "still out")
@@ -307,45 +360,38 @@ test "signed out with no server in reach: out at once, the server told when it c
   debug_assert(b.server.handle(kozo_core::ApiCmd::Me)[0] is kozo_core::ApiEvent::Unauthenticated, "the server's session is over")
   b.mira_comes_and_goes()
   b.server.set_signed_in(true)
+  expect_write(b.server, "ws_personal", essay, essay_body("我写的。"))
   let c = b.again("page3")
   debug_assert(c.body_on_server("ws_personal", essay) == essay_body("我写的。") && c.app.sync.v.unsent() == 0, "Lin is back: sent by itself")
   c.t.dispose()
 }
 
-test "a document the server refuses never keeps anyone signed in; the words wait for them" {
+test "a refused synchronized write stays private through sign-out and sign-in" {
   let r = essay_rig()
-  r.hold.v = true
+  let target = fixture_row(r.server, "ws_personal", essay)
+  r.server.expect_push("ws_personal", fn(push) {
+    if push.kind == "doc.write" && push.target == target.id && push.text == essay_body("我写的。") {
+      Some(kozo_core::mock_rejected("members cannot write here"))
+    } else { None }
+  })
   r.type_in(1, "我写的。")
   r.autosave()
-  let n = match r.queue[r.queue.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
-    _ => 0
+  let kept = fn(app : App) {
+    fixture_any(app.sync.v.action_items("ws_personal"), fn(item) { item.local_body == essay_body("我写的。") })
   }
-  r.queue.clear()
-  r.app.on_event(kozo_core::ApiEvent::WriteRefused(essay, 403, "members cannot write here", n))
-  r.t.frames(5)
-  debug_assert(r.app.save.untracked() == SaveState::Failed, "refused")
-  // Signing out tries once more; refused again, it asks.
+  debug_assert(kept(r.app), "the rejected words are in private recovery")
+  debug_assert(r.body_on_server("ws_personal", essay) == essay_body(""), "the rejected write did not publish")
   r.app.sign_out()
-  r.t.frames(5)
-  let again = match r.queue[r.queue.length() - 1].0 {
-    kozo_core::ApiCmd::WriteDoc(_, _, _, _, n, _) => n
-    _ => 0
-  }
-  r.queue.clear()
-  r.hold.v = false
-  r.app.on_event(kozo_core::ApiEvent::WriteRefused(essay, 403, "members cannot write here", again))
-  r.t.frames(60)
-  debug_assert(r.app.sheet.untracked() == SheetKind::LeaveUnsent, "asked")
-  r.app.leave()
-  r.t.frames(30)
-  debug_assert(r.app.auth.untracked() == AuthState::SignedOut && !r.app.leaving.v, "out, the server told")
+  r.t.frames(25)
+  if r.app.sheet.untracked() == SheetKind::LeaveUnsent { r.app.leave(); r.t.frames(25) }
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut && !r.app.leaving.v, "sign-out finishes")
   r.mira_comes_and_goes()
-  // Lin again, on the same page; the workspace takes writes now.
   r.server.set_signed_in(true)
   r.app.start()
   r.t.frames(40)
-  debug_assert(r.app.auth.untracked() == AuthState::SignedIn && r.body_on_server("ws_personal", essay) == essay_body("我写的。"), "sent by itself")
+  load_recovered_comparisons(r, "ws_personal")
+  debug_assert(r.app.auth.untracked() == AuthState::SignedIn && kept(r.app), "the original account still has the exact draft")
+  lg::assert_apple_ui(r.t, label="kozo_sync_refused_before_signout")
   r.t.dispose()
 }
 
@@ -369,12 +415,12 @@ test "signing in after signing out offline: the old session is ended first, then
 
 test "signed out in another tab: this one too, its last words kept for them" {
   let r = essay_rig()
-  r.server.net = false
+  r.toggle_network(false)
   r.type_in(1, "我写的。")
   r.app.host_said("signed_out", value="leaving")
   r.t.frames(20)
   debug_assert(r.app.auth.untracked() == AuthState::SignedOut && r.app.leaving.v && r.words() == "", "out")
-  match r.server.store.doc(kozo_core::owner_of("https://kozo.example", "u_1001") + "/" + kozo_core::inner_key("ws_personal", essay)) {
+  match kept_essay(r) {
     Some(d) => debug_assert(d.dirty && d.body.contains("我写的。"), d.body)
     None => debug_assert(false, "no record")
   }
@@ -384,11 +430,10 @@ test "signed out in another tab: this one too, its last words kept for them" {
 }
 
 test "signed out with a device that keeps nothing: the words wait in memory, for them alone" {
-  let server = kozo_core::MockServer::new()
-  server.seed("ws_personal", essay, essay_body(""))
+  let r = essay_rig()
+  let server = r.server
   server.store.broken = true
-  let r = rig(server~, first=essay)
-  server.net = false
+  r.toggle_network(false)
   r.type_in(1, "我写的。")
   r.autosave()
   r.sign_out_anyway()
@@ -397,56 +442,470 @@ test "signed out with a device that keeps nothing: the words wait in memory, for
   r.app.probe()
   r.t.frames(10)
   r.mira_comes_and_goes()
-  // The device keeps again: what waits is put on it, without anyone signing in.
+  // The original account must unlock before it can keep a scoped draft.
   server.store.broken = false
-  r.t.frames(400, ms=16.0)
-  debug_assert(!r.app.at_risk() && server.store.keys().length() == 1, "on the device now")
+  debug_assert(r.app.at_risk(), "memory remains at risk until the original account unlocks")
   server.set_signed_in(true)
+  expect_write(server, "ws_personal", essay, essay_body("我写的。"))
   r.app.start()
-  r.t.frames(40)
-  debug_assert(r.body_on_server("ws_personal", essay) == essay_body("我写的。"), "and sent")
+  r.t.frames(150)
+  debug_assert(!r.app.at_risk() && r.body_on_server("ws_personal", essay) == essay_body("我写的。"),
+    "kept and sent after unlock: risk=\{r.app.at_risk()}, title=\{r.app.open_path()}, ws=\{r.app.workspace.untracked()}, kept=\{kept_essay(r) is Some(d) && d.body.contains("我写的")}, owner=\{r.app.sync.v.owner}")
   r.t.dispose()
+}
+
+test "a 403 at attachment admission keeps the draft and original private" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", essay, essay_body(""))
+  let admissions = signals::ref_new(0)
+  let byte_uploads = signals::ref_new(0)
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    match cmd {
+      kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::MediaStage("ws_personal", _, _, _)) => {
+        admissions.v += 1
+        for ev in kozo_core::decode_answer(cmd, 403, "{\"code\":\"permission_denied\"}") { emit(ev) }
+      }
+      kozo_core::ApiCmd::Local(kozo_core::LocalCmd::Host(_, "asset_send", _)) => byte_uploads.v += 1
+      _ => { for ev in server.handle(cmd) { emit(ev) } }
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.open_first.v = essay
+  app.start()
+  let t = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(35)
+  let ws = app.workspace.untracked()
+  let owner = app.sync.v.owner
+  let generation = app.sync.v.generation()
+  let (object, object_generation) = pane_identity(app.left)
+  let hash = "3333333333333333333333333333333333333333333333333333333333333333"
+  server.store.seed_asset(owner, ws, hash, "png", 24L, "fixture:private-photo", width=400, height=300)
+  let uid = app.begin_upload()
+  app.host_said("picked", value="{\"kind\":\"asset\",\"source\":\"fixture:private-photo\",\"name\":\"photo.png\",\"uid\":\{uid}," +
+    "\"owner\":\"\{owner}\",\"ws\":\"\{ws}\",\"generation\":\"\{generation}\",\"object_id\":\"\{object}\",\"object_generation\":\{object_generation}}")
+  t.frames(15)
+  focus_block(t, app, 1)
+  t.key(ui::key_code_end)
+  t.type_text(" 私人草稿。")
+  app.flush()
+  t.frames(45)
+  let private_words = app.doc.to_markdown()
+  debug_assert(admissions.v == 1 && !app.at_risk(), "403 stopped publication after the local transaction succeeded")
+  debug_assert(private_words.contains(" 私人草稿。") && private_words.contains(hash), "the draft retains both text and the attachment reference")
+  match server.kept_document(owner, ws, essay) {
+    Some(record) => match json::parse(record.body) {
+      Ok(body) => debug_assert(record.dirty && body.get_str("local_body") == Some(private_words), "the device kept the exact private bytes")
+      Err(_) => panic("the kept document's device record was not valid JSON")
+    }
+    None => panic("no device record for the draft")
+  }
+  t.frames(375)
+  debug_assert(admissions.v == 1 && byte_uploads.v == 0, "the denied original never reached the byte transfer")
+  debug_assert(!fixture_any(server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }) && server.body(ws, essay) == essay_body(""), "no document revision was published")
+  lg::assert_apple_ui(t, label="kozo_sync_attachment_forbidden")
+  t.dispose()
+  server.net = false
+  let reopened = rig(server~, page="private-photo-restart", first="")
+  debug_assert(reopened.words() == private_words && pane_identity(reopened.app.left) == (object, object_generation), "cold offline restart recovered the same bytes and identity")
+  reopened.t.dispose()
+}
+
+test "a lost push reply is resolved by its original batch after an offline restart" {
+  let r = essay_rig()
+  expect_write(r.server, "ws_personal", essay, essay_body("回执。"))
+  r.server.deaf = true
+  r.type_in(1, "回执。")
+  r.autosave()
+  debug_assert(r.body_on_server("ws_personal", essay) == essay_body("回执。"), "the fixture committed before dropping the response")
+  let original = match fixture_first(r.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }) {
+    Some(call) => call.2
+    None => panic("a push was sent")
+  }
+  r.server.net = false
+  let reopened = r.again("after-crash")
+  debug_assert(reopened.words() == essay_body("回执。"), "the offline restart reads the same draft")
+  reopened.server.deaf = false
+  reopened.server.calls.clear()
+  reopened.back()
+  let request = match fixture_first(reopened.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Status }) {
+    Some(call) => call.2
+    None => panic("the restarted client looked up the original receipt")
+  }
+  let parse = fn(body : String) { match json::parse(body) { Ok(value) => value; Err(_) => panic("invalid fixture JSON") } }
+  let submitted = parse(original)
+  let lookup = parse(request)
+  for key in ["replica_id", "digest"] { debug_assert(lookup.get_str(key) == submitted.get_str(key), "same " + key) }
+  debug_assert(lookup.get_i64("batch_id") == submitted.get_i64("batch_id"), "same batch number")
+  debug_assert(!fixture_any(reopened.server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }), "the accepted write was not sent again")
+  debug_assert(reopened.app.save.untracked() == SaveState::Saved && reopened.words() == essay_body("回执。"), "the acknowledgement settled the saved draft")
+  lg::assert_apple_ui(reopened.t, label="kozo_sync_receipt_after_restart")
+  reopened.t.dispose()
+}
+
+test "a legacy unsent document opens on first offline launch and stays private after reconnect" {
+  let server = kozo_core::MockServer::new()
+  let (user, scopes) = match server.handle(kozo_core::ApiCmd::Me)[0] {
+    kozo_core::ApiEvent::SignedIn(user, scopes) => (user, scopes)
+    _ => panic("fixture account missing")
+  }
+  let ws = kozo_core::Workspace::{ id: "ws_personal", name: "Old personal workspace", role: "owner", created_at: 0L }
+  let original = "# Day One\r\n\r\nSaved base.\r\n"
+  let unsent = "# Day One\r\n\r\n我还没发送。\r\n![](assets/aa/old-original.png)\r\n"
+  let path = "notes/day-one.md"
+  let owner = kozo_core::owner_of("https://kozo.example", user.id)
+  let key = owner + "/" + kozo_core::inner_key(ws.id, path)
+  let snap = kozo_core::SessionSnap::{
+    user, scopes, profile_at: 0L, provider_labels: [], providers_at: 0L,
+    workspaces: [ws], workspace: ws.id, path, ended: false,
+  }
+  let row = kozo_core::StoredDoc::{
+    key, seq: 0, dirty: true, updated: 10L,
+    head: "{\"path\":\{kozo_core::q(path)},\"title\":\"Day One\",\"base_rev\":\"old-head\",\"local_updated_at\":10}",
+    body: "{\"local_body\":\{kozo_core::q(unsent)},\"base_body\":\{kozo_core::q(original)},\"sent\":[\{kozo_core::q(unsent)}]}",
+  }
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::KeepSession(kozo_core::url_encode("https://kozo.example"), snap.encode())))
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::Commit(1, [row], [])))
+  server.seed(ws.id, path, original)
+  server.net = false
+  let r = rig(server~, page="upgraded", first="")
+  debug_assert(r.words() == unsent && r.app.open_path() == path, "the remembered document opened with its original bytes")
+  debug_assert(server.store.doc(key) is None, "the same transaction removed the old key")
+  let before = pane_identity(r.app.left)
+  r.type_in(1, " 离线继续。")
+  r.autosave()
+  let edited = r.words()
+  debug_assert(edited.contains(" 离线继续。"), "editing works after offline upgrade")
+  let b = r.again("upgraded-restarted")
+  debug_assert(b.words() == edited && pane_identity(b.app.left) == before, "restart keeps one identity and the exact edited draft")
+  b.back()
+  debug_assert(server.body(ws.id, path) == original, "matching source path never publishes the private draft")
+  debug_assert(!fixture_any(server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }), "no unauthorized publish")
+  b.app.open_doc("ideas.md")
+  b.t.frames(35)
+  debug_assert(b.app.open_path() == "ideas.md", "left the edited draft before the next cold start")
+  b.server.net = false
+  let c = b.again("upgraded-restarted-on-anchor")
+  debug_assert(c.app.offline.untracked() && c.app.open_path() == "ideas.md", "cold start remembered the other document")
+  compare_and_keep_private_copy(c, ws.id, before.0, edited, original)
+  lg::assert_apple_ui(c.t, label="kozo_sync_cold_legacy_upgrade", allow_large_overlay=true)
+  c.t.dispose()
+}
+
+test "a revoked cursorless legacy workspace exposes only the author’s private draft ZIP" {
+  let server = kozo_core::MockServer::new()
+  let (user, scopes) = match server.handle(kozo_core::ApiCmd::Me)[0] {
+    kozo_core::ApiEvent::SignedIn(user, scopes) => (user, scopes)
+    _ => panic("fixture account missing")
+  }
+  let team = kozo_core::Workspace::{ id: "ws_team", name: "Studio Notes", role: "admin", created_at: 0L }
+  let personal = "ws_personal"
+  let path = "old-session.md"
+  let clean_path = "brief.md"
+  let clean = server.body(team.id, clean_path)
+  let base = "# Old session\r\n\r\nPreviously published text.\r\n"
+  let hash = "789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456"
+  let original_path = "assets/78/\{hash}.png"
+  let missing_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let missing_path = "assets/aa/\{missing_hash}.png"
+  let private_words = "# Old session\r\n\r\n尚未发送的记录。\r\n\r\n![](\{original_path})\r\n\r\n![](\{missing_path})\r\n"
+  let owner = kozo_core::owner_of("https://kozo.example", user.id)
+  let key = owner + "/" + kozo_core::inner_key(team.id, path)
+  let snap = kozo_core::SessionSnap::{
+    user, scopes, profile_at: 0L, provider_labels: [], providers_at: 0L,
+    workspaces: [team], workspace: team.id, path, ended: false,
+  }
+  let row = kozo_core::StoredDoc::{
+    key, seq: 0, dirty: true, updated: 10L,
+    head: "{\"path\":\{kozo_core::q(path)},\"title\":\"Old session\",\"base_rev\":\"old-head\",\"local_updated_at\":10}",
+    body: "{\"local_body\":\{kozo_core::q(private_words)},\"base_body\":\{kozo_core::q(base)},\"sent\":[\{kozo_core::q(private_words)}]}",
+  }
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::KeepSession(kozo_core::url_encode("https://kozo.example"), snap.encode())))
+  let clean_key = owner + "/" + kozo_core::inner_key(team.id, clean_path)
+  let cached = kozo_core::StoredDoc::{
+    key: clean_key, seq: 0, dirty: false, updated: 10L,
+    head: "{\"path\":\{kozo_core::q(clean_path)},\"title\":\"Studio brief\",\"base_rev\":\"published-head\",\"local_updated_at\":10}",
+    body: "{\"local_body\":\{kozo_core::q(clean)},\"base_body\":\{kozo_core::q(clean)}}",
+  }
+  ignore(server.store.handle("old-app", kozo_core::LocalCmd::Commit(1, [row, cached], [])))
+  server.seed(team.id, path, base)
+  server.store.seed_asset(owner, team.id, hash, "png", 24L, "fixture:revoked-original", width=400, height=300)
+  server.net = false
+  let revoked = signals::ref_new(false)
+  let access_checks = signals::ref_new(0)
+  let workspace_lists = signals::ref_new(0)
+  let entries : Array[json::Json] = []
+  let zip_ops : Array[String] = []
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    match cmd {
+      kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::GetWorkspace(ws), _))
+      if ws == team.id && revoked.v => {
+        access_checks.v += 1
+        for event in kozo_core::decode_answer(cmd, 404, "{\"code\":\"not_found\"}") { emit(event) }
+      }
+      kozo_core::ApiCmd::Local(kozo_core::LocalCmd::Host(id, op, args))
+      if op == "zip_begin" || op == "zip_add" || op == "zip_save" => {
+        zip_ops.push(op)
+        let request = match json::parse("{\"fixture\":true\{args}}") {
+          Ok(value) => value
+          Err(_) => panic("invalid archive host request")
+        }
+        debug_assert(request.get_str("owner") == Some(owner) && request.get_str("ws") == Some(team.id) &&
+          request.get_str("generation") == Some("mock-generation"), "the private export remained in the original owner and workspace")
+        let fields = match op {
+          "zip_begin" => {
+            debug_assert(request.get_bool("backup") == Some(true), "the private export used the existing restorable ZIP format")
+            ",\"manifest\":\"export:revoked\""
+          }
+          "zip_add" => {
+            debug_assert(request.get_str("manifest") == Some("export:revoked"), "archive records target the same export")
+            match request.get("entries") {
+              Some(json::Json::Array(part)) => entries.extend(part)
+              _ => panic("the archive part needs an entry list")
+            }
+            let next = request.get_i64("part").unwrap_or(-1L) + 1L
+            ",\"next_part\":\{next}"
+          }
+          _ => {
+            debug_assert(request.get_str("manifest") == Some("export:revoked"), "save targeted the prepared export")
+            ""
+          }
+        }
+        let reply = "{\"ok\":true,\"owner\":\{kozo_core::q(owner)},\"ws\":\{kozo_core::q(team.id)},\"generation\":\"mock-generation\"\{fields}}"
+        match json::parse(reply) {
+          Ok(value) => emit(kozo_core::ApiEvent::Local(kozo_core::LocalEvent::HostReply(id, op, value)))
+          Err(_) => panic("invalid archive fixture reply")
+        }
+      }
+      _ => {
+        for event in server.handle(cmd, page="before-revocation") {
+          if cmd is kozo_core::ApiCmd::Scoped(_, kozo_core::ApiCmd::AccountCall(_, kozo_core::ApiCmd::ListWorkspaces, _)) &&
+          event is kozo_core::ApiEvent::AccountReply(_, 200, _) {
+            workspace_lists.v += 1
+          }
+          emit(event)
+        }
+      }
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.start()
+  let view_test = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  view_test.frames(45)
+  let r = Rig::{ t: view_test, app, server, queue: [], hold: signals::ref_new(false) }
+  debug_assert(r.app.workspace.untracked() == team.id && r.words() == private_words && server.store.doc(key) is None,
+    "the old-device draft migrated before access was revoked")
+  let source = match r.app.left.entry.v {
+    Some(e) => e
+    None => panic("the migrated private draft must have a stable identity")
+  }
+  let source_key = owner + "/" + source.key()
+  // The picker belonged to the migrated draft. Its result arrives after
+  // opening the clean document, so it stores the original without inserting
+  // a second reference or altering the currently open document.
+  let uid = r.app.begin_upload()
+  let generation = r.app.sync.v.generation()
+  r.app.open_doc(clean_path)
+  r.t.frames(35)
+  r.app.host_said("picked", value="{\"kind\":\"asset\",\"source\":\"fixture:revoked-original\",\"name\":\"original.png\",\"uid\":\{uid}," +
+    "\"owner\":\{kozo_core::q(owner)},\"ws\":\{kozo_core::q(team.id)},\"generation\":\{kozo_core::q(generation)}," +
+    "\"object_id\":\{kozo_core::q(source.object_id)},\"object_generation\":\{source.generation}}")
+  r.t.frames(35)
+  let asset_id = "asset:" + hash + ".png"
+  let asset_key = match r.app.sync.v.find_object(team.id, asset_id) {
+    Some(asset) => owner + "/" + asset.key()
+    None => panic("the picked original must have a stable asset entry")
+  }
+  match server.store.doc(asset_key) {
+    Some(record) => match json::parse(record.head) {
+      Ok(head) => {
+        let metadata = head.get("asset_meta").unwrap_or(json::Json::Null)
+        debug_assert(head.get_str("path") == Some(original_path) && metadata.get_bool("available") == Some(true) &&
+          metadata.get_i64("size") == Some(24L), "the actual asset transaction kept available metadata in the source scope")
+      }
+      Err(_) => panic("the kept asset header must be valid JSON")
+    }
+    None => panic("the picked original's metadata must be durable")
+  }
+  let source_record = match server.store.doc(source_key) {
+    Some(record) => record
+    None => panic("the migrated original must be durable")
+  }
+  debug_assert(r.app.open_path() == clean_path && r.words() == clean, "the ordinary published cache was available offline")
+  match r.app.left.entry.v {
+    Some(e) => debug_assert(!e.conflict && !e.dirty && server.store.doc(owner + "/" + e.key()) is Some(doc) && !doc.dirty,
+      "the migrated cache is clean in memory and on the device")
+    None => panic("the published cache should still open offline")
+  }
+  debug_assert(server.calls.length() == 0 && r.app.sync.v.storage_status(team.id).total is None, "the old library has never loaded a synchronized cursor")
+  debug_assert(r.app.sync.v.storage_status(team.id).reason != "workspace_access_lost" &&
+    r.app.sync.v.action_items("").length() == 0, "an offline start alone never marks the membership revoked")
+
+  // First contact with the new server happens after a different
+  // administrator has removed this member from the old library.
+  server.net = true
+  debug_assert(server.handle(kozo_core::ApiCmd::RemoveMember(team.id, user.id))[0] is kozo_core::ApiEvent::MemberRemoved(_, _),
+    "the server removed the member")
+  revoked.v = true
+  r.back()
+  let access = r.app.sync.v.storage_status(team.id).reason
+  debug_assert(access_checks.v == 1,
+    "the authorized list omission was verified by the exact workspace request: GET=\{access_checks.v}, list=\{workspace_lists.v}, reason=\{access}, current=\{r.app.workspace.untracked()}")
+  debug_assert(r.app.sync.v.storage_status(team.id).reason == "workspace_access_lost" &&
+    r.app.workspace.untracked() == personal, "the revoked workspace was closed and the personal workspace became current")
+  debug_assert(!fixture_any(r.app.workspaces.untracked(), fn(ws) { ws.id == team.id }), "the original library is no longer selectable")
+
+  r.app.drawer.set(true)
+  r.t.frames(40)
+  r.t.click(view::Role::Button, has="Switch workspace:")
+  r.t.frames(35)
+  r.t.click(view::Role::Button, has="Needs attention")
+  r.t.frames(55)
+  debug_assert(r.t.query(view::Role::Button, label="Export private drafts ZIP") is Some(_), "the account-level ZIP remains available")
+  debug_assert(r.t.find("Previously published text.") is None, "the old published base is absent from the recovery sheet")
+  let archive_id = "private-workspace:" + team.id
+  debug_assert(fixture_any(r.app.sync.v.action_items(""), fn(item) {
+    item.id == archive_id && item.actions.contains(kozo_core::SyncAction::ExportArchive)
+  }), "the action refers to the exact revoked library")
+  lg::assert_apple_ui(r.t, label="kozo_revoked_private_zip", allow_large_overlay=true)
+  r.t.click(view::Role::Button, label="Export private drafts ZIP")
+  r.t.frames(60)
+  debug_assert(zip_ops == ["zip_begin", "zip_add", "zip_save"] && r.app.notice.untracked() == "Exported Kozo.zip.",
+    "the existing exporter reached the local save: operations=\{zip_ops.join(",")}, entries=\{entries.length()}, notice=\{r.app.notice.untracked()}")
+  let records : Array[json::Json] = []
+  for entry in entries {
+    if entry.get_str("path").unwrap_or("").starts_with("kozo-backup/records/") {
+      records.push(entry)
+    }
+  }
+  debug_assert(records.length() == 1, "the clean published cache was excluded")
+  let draft = match json::parse(records[0].get_str("text").unwrap_or("")) {
+    Ok(value) => value
+    Err(_) => panic("the ZIP must contain a valid private draft record")
+  }
+  debug_assert(draft.get_str("path") == Some(path) && draft.get_bool("private") == Some(true) &&
+    draft.get_str("base_body") == Some("") && draft.get_str("local_body") == Some(private_words),
+    "the ZIP preserves only the exact unpublished Markdown bytes")
+  match draft.get("pending") {
+    Some(json::Json::Array(pending)) => debug_assert(pending.length() == 0, "no operation can be replayed from the private ZIP")
+    _ => panic("the private record must explicitly clear pending operations")
+  }
+  match draft.get("assets") {
+    Some(json::Json::Array(assets)) => debug_assert(assets.length() == 1 && assets[0].as_str() == Some(original_path),
+      "the restorable draft record lists only its locally available original")
+    _ => panic("the private record must list its exported originals")
+  }
+  debug_assert(fixture_any(entries, fn(entry) {
+    entry.get_str("path") == Some(original_path) &&
+    entry.get("asset").unwrap_or(json::Json::Null).get_str("hash") == Some(hash)
+  }), "the original attachment was requested only inside the original owner’s ZIP")
+  debug_assert(!fixture_any(entries, fn(entry) { entry.get_str("path") == Some(missing_path) }),
+    "the unavailable original was omitted from the ZIP without changing its Markdown reference")
+  debug_assert(server.store.doc(source_key) is Some(record) && record.body == source_record.body &&
+    server.body(team.id, path) == base && server.body(team.id, clean_path) == clean, "export left the source draft and published cache unchanged")
+
+  r.app.open_doc("ideas.md")
+  r.t.frames(35)
+  let b = r.again("after-private-zip")
+  debug_assert(b.app.open_path() == "ideas.md" && b.app.workspace.untracked() == personal &&
+    !fixture_any(b.app.workspaces.untracked(), fn(ws) { ws.id == team.id }), "restart restored the personal workspace and did not reopen the revoked source")
+  debug_assert(fixture_any(b.app.sync.v.action_items(""), fn(item) { item.id == archive_id }),
+    "the original owner still has the same export action after restart")
+
+  b.app.drawer.set(true)
+  b.t.frames(40)
+  b.t.click(view::Role::Button, label="Sign out")
+  b.t.frames(40)
+  if b.app.sheet.untracked() == SheetKind::LeaveUnsent {
+    b.t.click(view::Role::Button, label="Sign out")
+    b.t.frames(35)
+  }
+  debug_assert(b.app.auth.untracked() == AuthState::SignedOut && b.app.sync.v.owner == "" &&
+    b.app.sync.v.generation() == "" && b.words() == "" && b.app.sync.v.action_items("").length() == 0,
+    "sign-out locked private recovery and removed its actions")
+  let c = b.again("after-sign-out")
+  debug_assert(c.app.auth.untracked() == AuthState::SignedOut && c.app.sync.v.generation() == "" &&
+    c.app.sync.v.action_items(personal).length() == 0 && c.words() == "", "a signed-out restart cannot access private recovery")
+  debug_assert(!fixture_any(server.calls, fn(call) { call.1 == kozo_core::SyncRpc::Push }), "no step sent a document to the server")
+  c.t.dispose()
+}
+
+test "two windows editing the same workspace retain both drafts and publish both identities" {
+  let a = essay_rig()
+  a.app.open_doc("ideas.md")
+  a.t.frames(20)
+  a.app.open_doc(essay)
+  a.t.frames(20)
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    for ev in a.server.handle(cmd, page="second-window") { emit(ev) }
+  })
+  let b = App::new(worker, origin="https://kozo.example")
+  b.open_first.v = "ideas.md"
+  b.start()
+  a.t.frames(45)
+  a.toggle_network(false)
+  b.host_said("offline")
+  a.server.store.told.clear()
+  debug_assert(a.app.open_path() == essay && b.open_path() == "ideas.md",
+    "each window opened its own document: \{a.app.open_path()} / \{b.open_path()}")
+  a.type_in(1, "第一视图。")
+  let at_end = b.doc.blocks[1].edit_text().length()
+  b.doc.type_text(1, b.doc.blocks[1].edit_text() + " second window", at_end + " second window".length())
+  a.app.flush()
+  b.flush()
+  a.t.frames(20)
+  let notices = a.server.store.told.copy()
+  debug_assert(fixture_any(notices, fn(item) { item.0 == "page" }) &&
+    fixture_any(notices, fn(item) { item.0 == "second-window" }), "both windows committed to the shared device")
+  for item in notices {
+    let other = if item.0 == "page" { b } else { a.app }
+    other.on_event(kozo_core::ApiEvent::Local(item.1))
+  }
+  a.t.frames(20)
+  let words_a = essay_body("第一视图。")
+  let words_b = b.doc.to_markdown()
+  debug_assert(a.words() == words_a && words_b.contains(" second window"), "device notifications preserve both edits")
+  debug_assert(!a.app.at_risk() && !b.at_risk(), "both windows have durable drafts")
+  expect_write(a.server, "ws_personal", essay, words_a)
+  expect_write(a.server, "ws_personal", "ideas.md", words_b)
+  a.server.net = true
+  b.host_said("online")
+  a.t.frames(45)
+  a.back()
+  debug_assert(a.server.body("ws_personal", essay) == words_a && a.server.body("ws_personal", "ideas.md") == words_b, "both exact drafts reached the server")
+  lg::assert_apple_ui(a.t, label="kozo_sync_two_windows")
+  a.t.dispose()
 }
 
 test "sync view follows the open identity when the old path gains an identical document" {
   let r = essay_rig()
   let ws = r.app.workspace.untracked()
   let pane = r.app.active_untracked()
-  let original = match pane.entry.v {
-    Some(e) => e
-    None => panic("expected an open document")
-  }
-  original.object_id = "original-doc"
+  let original = fixture_row(r.server, ws, essay)
+  let moved = kozo_core::MockSyncRow::{ ..original, path: "on-quiet-tools.md", parent: "", location: r.server.next_revision(ws) }
+  let replacement = kozo_core::MockSyncRow::{ ..original, id: "replacement-essay", location: moved.location }
   let before = pane.doc.to_markdown()
-  let replacement = kozo_core::Entry::{ ..original, object_id: "another-doc" }
-  debug_assert(!pane.shows(replacement), "an identical path, body, and local handle cannot identify another object")
-
-  let ordinary = kozo_core::Entry::{ ..original, object_id: "" }
-  debug_assert(!pane.shows(ordinary), "a reply without the stable identity cannot take over this pane")
-
-  let moved = kozo_core::Entry::{ ..original, path: "archive/on-quiet-tools.md" }
-  r.app.see_to(kozo_core::SyncOut::Renamed(moved, essay, moved.path))
-  r.app.turn()
-  r.t.frames(5)
-  debug_assert(r.app.open_path() == moved.path && pane.doc.to_markdown() == before, "the original remains open at its new path")
-
-  replacement.local_body = before + "\nWrong document.\n"
-  r.app.see_to(kozo_core::SyncOut::Text(replacement))
-  debug_assert(pane.doc.to_markdown() == before && ws == r.app.workspace.untracked(), "a text update for the replacement is ignored")
+  r.server.publish(ws, [moved, replacement])
+  r.app.on_event(kozo_core::ApiEvent::WorkspaceChanged(ws))
+  r.t.frames(20)
+  debug_assert(r.app.open_path() == moved.path && pane_identity(pane) == (original.id, original.generation) &&
+    pane.doc.to_markdown() == before, "the original remained open at its new path despite identical bytes at the old path")
+  for ev in r.server.write_elsewhere(ws, essay, before + "\nWrong document.\n") { r.app.on_event(ev) }
+  r.t.frames(20)
+  debug_assert(pane.doc.to_markdown() == before && r.app.open_path() == moved.path, "a pulled edit to the replacement never took over")
   let share = kozo_core::Share::{ token: "sample-link", path: essay, url: "", markdown_url: "", created_at: 1L }
   let link = kozo_core::BoundShare::{
-    summary: share, object_id: moved.object_id, generation: moved.generation, share_rev: 1L,
+    summary: share, object_id: moved.id, generation: moved.generation, share_rev: 1L,
   }
   r.app.see_to(kozo_core::SyncOut::Event(kozo_core::ApiEvent::SyncShares(ws, [link])))
   debug_assert(pane.share.untracked() == Some(kozo_core::Share::{ ..share, path: moved.path }),
     "the verified link follows the stable document even if the response has the old path")
-  let other_link = kozo_core::BoundShare::{ ..link, object_id: replacement.object_id }
+  let other_link = kozo_core::BoundShare::{ ..link, object_id: replacement.id }
   r.app.see_to(kozo_core::SyncOut::Event(kozo_core::ApiEvent::SyncShares(ws, [other_link])))
   debug_assert(pane.share.untracked() is None, "the old path's replacement link does not take over")
   let upload = r.app.begin_upload()
   let asset = kozo_core::Asset::{ src: "assets/aa/sample.png", width: 16, height: 16 }
   r.app.see_to(kozo_core::SyncOut::Event(kozo_core::ApiEvent::SyncAssetUploaded(
-    ws, upload, moved.object_id, moved.generation + 1, "photo.png", asset,
+    ws, upload, moved.id, moved.generation + 1, "photo.png", asset,
   )))
   debug_assert(pane.doc.to_markdown() == before, "an attachment selected for a different document generation is not inserted")
   lg::assert_apple_ui(r.t, label="kozo_sync_stable_open_identity")

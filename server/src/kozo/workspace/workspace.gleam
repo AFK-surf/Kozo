@@ -1,16 +1,10 @@
-//// Multi-tenant workspaces: `.kozo/workspaces/<id>.json`
-//// holds the name, members with roles, and pending invites; the files live
-//// in `workspaces/<id>/` of the instance storage.  Each user's record
-//// indexes their workspaces, so listing reads only the caller's own.
-////
-//// Index updates are ordered so a crash leaves only stale index entries,
-//// which readers skip. Hints are added before joining. Removing a hint
-//// after a membership change could race with a new invitation being accepted.
+//// Workspace discovery uses the user's index. The published root alone
+//// authorizes writes, records receipts and decides current membership.
 
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context.{type AuthContext, type Services}
@@ -18,13 +12,12 @@ import kozo/auth/problem.{type Problem, Conflict, Forbidden, Invalid, Missing}
 import kozo/auth/tokens
 import kozo/auth/users
 import kozo/storage/port
-import kozo/store/control.{type Control, Put, Remove}
+import kozo/store/control.{type Control, Put}
 import kozo/store/id
 import kozo/store/model.{
   type Invite, type Membership, type Role, type User, type Workspace, Invite,
   Membership, Workspace,
 }
-import kozo/store/workspace_record
 import kozo/sync/digest
 import kozo/sync/engine
 import kozo/sync/model as sync
@@ -33,24 +26,21 @@ import kozo/workspace/access
 
 // ---------------------------------------------------------------- workspaces
 
-/// The workspace made on a user's first sign-in.
+/// The first sign-in reserves the same personal workspace on every retry,
+/// including before a web session exists.
 pub fn create_personal(
   services: Services,
   user: User,
 ) -> Result(Workspace, Problem) {
-  let name = case user.name {
+  let name = case string.trim(user.name) {
     "" -> "My workspace"
-    n -> n
+    name -> string.slice(name, 0, 100)
   }
-  create_for(services.control, services, user, name)
+  let path = model.operation_path(user.id, "personal_workspace", "initial")
+  create_at(services.control, user, name, path, False, fn() { Ok(Nil) })
 }
 
-pub fn create(ctx: AuthContext, name: String) -> Result(Workspace, Problem) {
-  use user <- result.try(context.require_user(ctx))
-  create_for(ctx.store, ctx.services, user, name)
-}
-
-/// Create a synchronized workspace once for this account and operation.
+/// Create a workspace once for this account and operation.
 pub fn create_sync(
   ctx: AuthContext,
   name: String,
@@ -60,20 +50,28 @@ pub fn create_sync(
   use _ <- result.try(context.revalidate(ctx))
   use name <- result.try(check_name(name))
   use _ <- result.try(case creation_id {
-    "" -> Error(Invalid("a synchronized workspace needs a creation_id"))
-    _ -> Ok(Nil)
-  })
-  let c = ctx.store
-  let root = control.storage(c)
-  use _ <- result.try(case root.publication {
-    port.PublicationUnsupported ->
-      Error(problem.Unavailable(
-        "this storage cannot publish synchronized workspaces",
-      ))
+    "" -> Error(Invalid("a workspace needs a creation_id"))
     _ -> Ok(Nil)
   })
   let path = model.operation_path(user.id, "workspace_create", creation_id)
-  use reserved <- result.try(
+  create_at(ctx.store, user, name, path, True, fn() { context.revalidate(ctx) })
+}
+
+fn create_at(
+  c: Control,
+  user: User,
+  name: String,
+  path: String,
+  check_original_name: Bool,
+  revalidate: fn() -> Result(Nil, Problem),
+) -> Result(Workspace, Problem) {
+  let root = control.storage(c)
+  use _ <- result.try(case root.publication {
+    port.PublicationUnsupported ->
+      Error(problem.Unavailable("this storage cannot publish workspaces"))
+    _ -> Ok(Nil)
+  })
+  use #(reserved, first) <- result.try(
     control.update(
       c,
       path,
@@ -82,31 +80,39 @@ pub fn create_sync(
       problem.storage_problem,
       fn(found) {
         case found {
-          Some(ws) if ws.created_by == user.id && ws.name == name ->
-            Ok(#(control.Keep, ws))
+          Some(ws)
+            if ws.created_by == user.id
+            && { !check_original_name || ws.name == name }
+          -> Ok(#(control.Keep, #(ws, False)))
           Some(_) ->
             Error(Conflict(
               "creation_id was already used for different parameters",
             ))
           None -> {
             let ws = new_workspace(user, name)
-            Ok(#(Put(ws), ws))
+            Ok(#(Put(ws), #(ws, True)))
           }
         }
       },
     ),
   )
   use _ <- result.try(index_add(c, user.id, reserved.id))
-  use _ <- result.try(context.revalidate(ctx))
+  use _ <- result.try(revalidate())
   use view <- result.try(engine.initialize(root, reserved))
-  case state.terminated(view) {
-    True -> Error(Missing("no such workspace"))
-    False -> {
-      let ws = state.workspace(view)
-      use _ <- result.map(access.check(ws, user.id, model.Member))
-      ws
-    }
+  use _ <- result.try(state.not_terminated(view))
+  let ws = state.workspace(view)
+  use _ <- result.map(access.check(ws, user.id, model.Member))
+  case first {
+    True ->
+      control.audit(
+        c,
+        tokens.event("workspace.create", user.id, [
+          #("workspace_id", json.string(ws.id)),
+        ]),
+      )
+    False -> Nil
   }
+  ws
 }
 
 fn new_workspace(user: User, name: String) -> Workspace {
@@ -119,30 +125,6 @@ fn new_workspace(user: User, name: String) -> Workspace {
     members: [Membership(user.id, model.Owner, now)],
     invites: [],
   )
-}
-
-fn create_for(
-  c: Control,
-  services: Services,
-  user: User,
-  name: String,
-) -> Result(Workspace, Problem) {
-  use name <- result.try(check_name(name))
-  let ws = new_workspace(user, name)
-  let ws_id = ws.id
-  use _ <- result.try(index_add(c, user.id, ws_id))
-  use _ <- result.try(
-    { context.workspace_storage(services.storage, ws_id) }.mkdir_p("")
-    |> result.map_error(problem.storage_problem),
-  )
-  use _ <- result.map(workspace_record.create_files(c, ws))
-  control.audit(
-    c,
-    tokens.event("workspace.create", user.id, [
-      #("workspace_id", json.string(ws_id)),
-    ]),
-  )
-  ws
 }
 
 fn index_add(
@@ -162,46 +144,6 @@ fn index_add(
   |> result.replace(Nil)
 }
 
-/// Clean ordinary discovery after the ACL commits. A rejoin can have
-/// pre-indexed the user while the removal was still in progress.
-fn index_remove(c: Control, user_id: String, ws_id: String) -> Nil {
-  let updated =
-    users.update(c, user_id, fn(user) {
-      let departed = case access.read_plain(c, ws_id) {
-        Ok(ws) -> !result.is_ok(access.membership(ws, user_id))
-        Error(Missing(_)) -> True
-        Error(_) -> False
-      }
-      case departed {
-        True ->
-          Ok(
-            model.User(
-              ..user,
-              workspace_ids: list.filter(user.workspace_ids, fn(w) {
-                w != ws_id
-              }),
-            ),
-          )
-        False -> Ok(user)
-      }
-    })
-  case
-    result.map(updated, fn(user) { list.contains(user.workspace_ids, ws_id) })
-  {
-    Ok(False) -> {
-      let _ = {
-        use #(ws, _) <- result.try(access.read_with_mode(c, ws_id))
-        case access.membership(ws, user_id) {
-          Ok(_) -> index_add(c, user_id, ws_id)
-          Error(_) -> Ok(Nil)
-        }
-      }
-      Nil
-    }
-    _ -> Nil
-  }
-}
-
 fn check_name(name: String) -> Result(String, Problem) {
   let name = string.trim(name)
   case string.length(name) {
@@ -215,20 +157,14 @@ fn check_name(name: String) -> Result(String, Problem) {
 pub fn list_mine(
   ctx: AuthContext,
 ) -> Result(List(#(Workspace, Role)), Problem) {
-  list_mine_with_mode(ctx)
-  |> result.map(list.map(_, fn(found) { #(found.0, found.1) }))
-}
-
-pub fn list_mine_with_mode(
-  ctx: AuthContext,
-) -> Result(List(#(Workspace, Role, String)), Problem) {
   use user <- result.try(context.require_user(ctx))
+  use _ <- result.try(context.revalidate(ctx))
   use user <- result.try(users.current(ctx.store, user.id))
   list.try_fold(user.workspace_ids, [], fn(found, ws_id) {
-    case access.read_with_mode(ctx.store, ws_id) {
-      Ok(#(ws, mode)) ->
+    case access.summary(ctx.store, ws_id) {
+      Ok(ws) ->
         case access.membership(ws, user.id) {
-          Ok(m) -> Ok([#(ws, m.role, mode), ..found])
+          Ok(member) -> Ok([#(ws, member.role), ..found])
           Error(_) -> Ok(found)
         }
       Error(Missing(_)) -> Ok(found)
@@ -238,30 +174,28 @@ pub fn list_mine_with_mode(
   |> result.map(list.reverse)
 }
 
-/// `None` for what is not there; a storage that cannot say so stays an error.
-fn there(found: Result(a, Problem)) -> Result(Option(a), Problem) {
-  case found {
-    Ok(it) -> Ok(Some(it))
-    Error(Missing(_)) -> Ok(None)
-    Error(e) -> Error(e)
-  }
-}
-
 pub fn get(
   ctx: AuthContext,
   ws_id: String,
 ) -> Result(#(Workspace, Role), Problem) {
-  get_with_mode(ctx, ws_id) |> result.map(fn(found) { #(found.0, found.1) })
+  use #(view, role) <- result.map(get_view(ctx, ws_id))
+  #(state.workspace(view), role)
 }
 
-pub fn get_with_mode(
+/// Return the exact view that authorizes the role. Response fields with
+/// narrower visibility, such as an owner's migration report, use this view.
+pub fn get_view(
   ctx: AuthContext,
   ws_id: String,
-) -> Result(#(Workspace, Role, String), Problem) {
+) -> Result(#(state.View, Role), Problem) {
   use user <- result.try(context.require_user(ctx))
-  use #(ws, mode) <- result.try(access.read_with_mode(ctx.store, ws_id))
-  use m <- result.map(access.check(ws, user.id, model.Member))
-  #(ws, m.role, mode)
+  use view <- result.try(access.resolve(ctx, ws_id, model.Member))
+  use member <- result.map(access.check(
+    state.workspace(view),
+    user.id,
+    model.Member,
+  ))
+  #(view, member.role)
 }
 
 pub type WriteGuard {
@@ -269,12 +203,12 @@ pub type WriteGuard {
 }
 
 type MutationRequest {
-  Guarded(guard: option.Option(WriteGuard), action: String, args: List(Json))
+  Guarded(guard: WriteGuard, action: String, args: List(Json))
   InviteAcceptance(hash: String)
 }
 
 type Mutation(a) {
-  Applied(a, String)
+  Applied(a)
   Published(sync.Cursor)
 }
 
@@ -284,20 +218,21 @@ fn change(
   ws_id: String,
   min: Role,
   request: MutationRequest,
-  f: fn(Workspace, Membership) ->
-    Result(#(control.Change(Workspace), a), Problem),
+  f: fn(Workspace, Membership) -> Result(#(Workspace, a), Problem),
   replay: fn(Workspace, Membership) -> Result(a, Problem),
 ) -> Result(a, Problem) {
   use user <- result.try(context.require_user(ctx))
+  use view <- result.try(access.resolve(ctx, ws_id, min))
   use outcome <- result.try(
-    mutate(ctx, ws_id, request, fn(ws, revision) {
+    mutate(ctx, view, request, fn(current) {
+      let ws = state.workspace(current)
       use me <- result.try(access.check(ws, user.id, min))
-      use _ <- result.try(check_revision(request, revision))
+      use _ <- result.try(check_revision(request, current))
       f(ws, me)
     }),
   )
   case outcome {
-    Applied(result, _) -> Ok(result)
+    Applied(result) -> Ok(result)
     Published(at) -> {
       use actor <- result.try(context.sync_actor(ctx))
       use current <- result.try(state.current(
@@ -316,13 +251,17 @@ fn change(
 
 fn check_revision(
   request: MutationRequest,
-  revision: option.Option(Int),
+  view: state.View,
 ) -> Result(Nil, Problem) {
-  case request, revision {
-    Guarded(guard: Some(guard), ..), Some(revision)
-      if guard.revision != revision
-    -> Error(Conflict("workspace changed since confirmation"))
-    _, _ -> Ok(Nil)
+  let revision = case request {
+    Guarded(action: "update_role", ..) | Guarded(action: "remove_member", ..) ->
+      state.members_rev(view)
+    _ -> state.revision(view)
+  }
+  case request {
+    Guarded(guard, ..) if guard.revision != revision ->
+      Error(Conflict("workspace changed since confirmation"))
+    _ -> Ok(Nil)
   }
 }
 
@@ -331,7 +270,7 @@ fn query_for(
   view: state.View,
 ) -> Result(sync.Query, Problem) {
   case request {
-    Guarded(guard: Some(guard), action:, args:) if guard.operation_id != "" -> {
+    Guarded(guard:, action:, args:) if guard.operation_id != "" -> {
       let digest =
         json.array(
           [
@@ -373,78 +312,25 @@ fn query_for(
 
 fn mutate(
   ctx: AuthContext,
-  ws_id: String,
+  view: state.View,
   request: MutationRequest,
-  f: fn(Workspace, option.Option(Int)) ->
-    Result(#(control.Change(Workspace), a), Problem),
+  change: fn(state.View) -> Result(#(Workspace, a), Problem),
 ) -> Result(Mutation(a), Problem) {
   let root = control.storage(ctx.store)
-  use record <- result.try(workspace_record.read(ctx.store, ws_id))
-  case record {
-    None | Some(workspace_record.Retired) -> Error(Missing("no such workspace"))
-    Some(workspace_record.Ordinary(ws)) -> {
-      use _ <- result.try(case request_is_sync(request) {
-        True -> {
-          use user <- result.try(context.require_user(ctx))
-          use _ <- result.try(guard_member(request, ws, user.id))
-          Error(Conflict("sync_not_enabled"))
-        }
-        False -> Ok(Nil)
-      })
-      workspace_record.update_files(ctx.store, ws_id, fn(ws) {
-        use _ <- result.try(context.revalidate(ctx))
-        use #(decision, value) <- result.map(f(ws, None))
-        #(decision, Applied(value, "files"))
-      })
-    }
-    Some(workspace_record.Synced(location)) -> {
-      use view <- result.try(state.open_registered(root, ws_id, location))
-      use actor <- result.try(context.sync_actor(ctx))
-      use _ <- result.try(guard_member(
-        request,
-        state.workspace(view),
-        actor.user_id,
-      ))
-      use query <- result.try(query_for(request, view))
-      use #(receipt, applied) <- result.try(
-        engine.alter_workspace(root, ws_id, actor, query, fn(view) {
-          let ws = state.workspace(view)
-          use #(decision, value) <- result.try(f(ws, Some(state.revision(view))))
-          case decision {
-            Put(updated) -> Ok(#(updated, value))
-            control.Keep -> Ok(#(ws, value))
-            Remove ->
-              Error(problem.PreconditionRequired(
-                "workspace deletion requires if_revision",
-              ))
-          }
-        }),
-      )
-      use _ <- result.map(accepted(receipt))
-      case applied {
-        Some(value) -> Applied(value, "sync_v1")
-        None -> Published(receipt.cursor)
-      }
-    }
-  }
-}
-
-fn request_is_sync(request: MutationRequest) -> Bool {
-  case request {
-    Guarded(guard: Some(_), ..) -> True
-    _ -> False
-  }
-}
-
-fn guard_member(
-  request: MutationRequest,
-  workspace: Workspace,
-  user_id: String,
-) -> Result(Nil, Problem) {
-  case request {
-    Guarded(..) ->
-      access.check(workspace, user_id, model.Member) |> result.replace(Nil)
-    InviteAcceptance(_) -> Ok(Nil)
+  let ws_id = state.workspace(view).id
+  use actor <- result.try(context.sync_actor(ctx))
+  use query <- result.try(query_for(request, view))
+  use #(receipt, applied) <- result.try(engine.alter_workspace(
+    root,
+    ws_id,
+    actor,
+    query,
+    change,
+  ))
+  use _ <- result.map(accepted(receipt))
+  case applied {
+    Some(value) -> Applied(value)
+    None -> Published(receipt.cursor)
   }
 }
 
@@ -456,19 +342,11 @@ fn accepted(receipt: sync.Receipt) -> Result(Nil, Problem) {
   }
 }
 
-pub fn rename(
-  ctx: AuthContext,
-  ws_id: String,
-  name: String,
-) -> Result(#(Workspace, Role), Problem) {
-  rename_guarded(ctx, ws_id, name, None)
-}
-
 pub fn rename_guarded(
   ctx: AuthContext,
   ws_id: String,
   name: String,
-  guard: option.Option(WriteGuard),
+  guard: WriteGuard,
 ) -> Result(#(Workspace, Role), Problem) {
   let request = Guarded(guard, "rename", [json.string(name)])
   use name <- result.try(check_name(name))
@@ -479,38 +357,13 @@ pub fn rename_guarded(
     request,
     fn(ws, me) {
       let ws = Workspace(..ws, name:)
-      Ok(#(Put(ws), #(ws, me.role)))
+      Ok(#(ws, #(ws, me.role)))
     },
     fn(ws, me) { Ok(#(ws, me.role)) },
   )
 }
 
-/// Owners only. The access record is retired and the files under
-/// `workspaces/<id>/` stay for the operator to recover or remove.
-pub fn delete(ctx: AuthContext, ws_id: String) -> Result(Nil, Problem) {
-  use previous_members <- result.map(
-    change(
-      ctx,
-      ws_id,
-      model.Owner,
-      Guarded(None, "delete", []),
-      fn(ws, _) { Ok(#(Remove, ws.members)) },
-      fn(_, _) { Ok([]) },
-    ),
-  )
-  list.each(previous_members, fn(member) {
-    index_remove(ctx.store, member.user_id, ws_id)
-  })
-  control.audit(
-    ctx.store,
-    tokens.event("workspace.delete", actor(ctx), [
-      #("workspace_id", json.string(ws_id)),
-    ]),
-  )
-}
-
-/// A synchronized workspace terminates through the same sequence as
-/// document writes, using the revision shown in the deletion confirmation.
+/// Terminate the workspace through the same publication as document writes.
 pub fn delete_at(
   ctx: AuthContext,
   ws_id: String,
@@ -524,7 +377,12 @@ pub fn delete_at(
       ))
     _ -> Ok(Nil)
   })
-  use _ <- result.try(access.valid_id(ws_id))
+  use _ <- result.try(context.revalidate(ctx))
+  use _ <- result.try(
+    access.open(ctx.store, ws_id, fn(ws) {
+      access.check(ws, user.id, model.Owner) |> result.replace(Nil)
+    }),
+  )
   let root = control.storage(ctx.store)
   use actor <- result.try(context.sync_actor(ctx))
   let key = guard.operation_id
@@ -565,27 +423,24 @@ fn actor(ctx: AuthContext) -> String {
 pub fn members(
   ctx: AuthContext,
   ws_id: String,
-) -> Result(#(List(#(Membership, User)), option.Option(Int)), Problem) {
-  use user <- result.try(context.require_user(ctx))
-  use _ <- result.try(context.revalidate(ctx))
-  use #(ws, revision) <- result.try(access.read_with_revision(ctx.store, ws_id))
-  use _ <- result.try(access.check(ws, user.id, model.Member))
+) -> Result(#(List(#(Membership, User)), Int), Problem) {
+  use view <- result.try(access.resolve(ctx, ws_id, model.Member))
   use found <- result.map(
-    list.try_map(ws.members, fn(member) {
-      use current <- result.try(there(users.get(ctx.store, member.user_id)))
-      case current, revision {
-        None, Some(_) ->
-          Error(problem.Unavailable("workspace member profile is missing"))
-        _, _ -> Ok(option.map(current, fn(user) { #(member, user) }))
-      }
+    list.try_map(state.workspace(view).members, fn(member) {
+      use user <- result.map(
+        users.get(ctx.store, member.user_id)
+        |> result.map_error(fn(error) {
+          case error {
+            Missing(_) ->
+              problem.Unavailable("workspace member profile is missing")
+            _ -> error
+          }
+        }),
+      )
+      #(member, user)
     }),
   )
-  #(option.values(found), revision)
-}
-
-fn get_with_membership(ctx: AuthContext, ws_id: String, min: Role) {
-  use user <- result.try(context.require_user(ctx))
-  access.require(ctx.store, user, ws_id, min)
+  #(found, state.members_rev(view))
 }
 
 fn owners(ws: Workspace) -> Int {
@@ -606,21 +461,12 @@ fn replace_member(ws: Workspace, m: Membership) -> Workspace {
 
 /// Admins manage members and admins; only owners grant, change or take
 /// away `owner`; the last owner always stays.
-pub fn update_role(
-  ctx: AuthContext,
-  ws_id: String,
-  target_id: String,
-  role: Role,
-) -> Result(Membership, Problem) {
-  update_role_guarded(ctx, ws_id, target_id, role, None)
-}
-
 pub fn update_role_guarded(
   ctx: AuthContext,
   ws_id: String,
   target_id: String,
   role: Role,
-  guard: option.Option(WriteGuard),
+  guard: WriteGuard,
 ) -> Result(Membership, Problem) {
   let request =
     Guarded(guard, "update_role", [
@@ -657,7 +503,7 @@ pub fn update_role_guarded(
           },
         )
         let updated = Membership(..target, role:)
-        #(Put(replace_member(ws, updated)), updated)
+        #(replace_member(ws, updated), updated)
       },
       fn(ws, _) {
         access.membership(ws, target_id)
@@ -678,19 +524,11 @@ pub fn update_role_guarded(
 
 /// Anyone may leave; admins remove members and admins; owners remove
 /// owners; the last owner always stays.
-pub fn remove_member(
-  ctx: AuthContext,
-  ws_id: String,
-  target_id: String,
-) -> Result(Nil, Problem) {
-  remove_member_guarded(ctx, ws_id, target_id, None)
-}
-
 pub fn remove_member_guarded(
   ctx: AuthContext,
   ws_id: String,
   target_id: String,
-  guard: option.Option(WriteGuard),
+  guard: WriteGuard,
 ) -> Result(Nil, Problem) {
   let request = Guarded(guard, "remove_member", [json.string(target_id)])
   use user <- result.try(context.require_user(ctx))
@@ -724,15 +562,11 @@ pub fn remove_member_guarded(
             ..ws,
             members: list.filter(ws.members, fn(m) { m.user_id != target_id }),
           )
-        #(Put(ws), Nil)
+        #(ws, Nil)
       },
       fn(_, _) { Ok(Nil) },
     ),
   )
-  case guard {
-    None -> index_remove(ctx.store, target_id, ws_id)
-    Some(_) -> Nil
-  }
   control.audit(
     ctx.store,
     tokens.event("member.remove", user.id, [
@@ -748,21 +582,12 @@ pub const max_invite_ttl_seconds = 2_592_000
 
 /// A single-use invite.  The secret names its workspace
 /// (`kozo_inv.<workspace id>.<random>`) and is shown only here.
-pub fn create_invite(
-  ctx: AuthContext,
-  ws_id: String,
-  role: Role,
-  ttl_seconds: Int,
-) -> Result(#(Invite, String), Problem) {
-  create_invite_guarded(ctx, ws_id, role, ttl_seconds, None)
-}
-
 pub fn create_invite_guarded(
   ctx: AuthContext,
   ws_id: String,
   role: Role,
   ttl_seconds: Int,
-  guard: option.Option(WriteGuard),
+  guard: WriteGuard,
 ) -> Result(#(Invite, String), Problem) {
   let request =
     Guarded(guard, "create_invite", [
@@ -798,7 +623,7 @@ pub fn create_invite_guarded(
         )
       // Expired invites are dropped whenever the list changes.
       let live = list.filter(ws.invites, fn(i) { i.expires_at > now })
-      #(Put(Workspace(..ws, invites: [invite, ..live])), #(invite, secret))
+      #(Workspace(..ws, invites: [invite, ..live]), #(invite, secret))
     },
     fn(_, _) {
       Error(Conflict("invite already created; its secret cannot be recovered"))
@@ -819,9 +644,9 @@ pub fn invites(
   ctx: AuthContext,
   ws_id: String,
 ) -> Result(List(Invite), Problem) {
-  use #(ws, _) <- result.map(get_with_membership(ctx, ws_id, model.Admin))
+  use view <- result.map(access.resolve(ctx, ws_id, model.Admin))
   let now = id.now_ms()
-  list.filter(ws.invites, fn(i) { i.expires_at > now })
+  list.filter(state.workspace(view).invites, fn(i) { i.expires_at > now })
   |> list.sort(fn(a, b) { int.compare(a.created_at, b.created_at) })
 }
 
@@ -830,14 +655,6 @@ pub fn accept_invite(
   ctx: AuthContext,
   secret: String,
 ) -> Result(#(Workspace, Role), Problem) {
-  accept_invite_with_mode(ctx, secret)
-  |> result.map(fn(found) { #(found.0, found.1) })
-}
-
-pub fn accept_invite_with_mode(
-  ctx: AuthContext,
-  secret: String,
-) -> Result(#(Workspace, Role, String), Problem) {
   use user <- result.try(context.require_user(ctx))
   let gone = Missing("no such invite, or it expired")
   use ws_id <- result.try(case string.split(secret, ".") {
@@ -848,34 +665,40 @@ pub fn accept_invite_with_mode(
     _ -> Error(gone)
   })
   let hash = id.sha256_hex(secret)
-  // Index first. If the token has already been consumed the caller may
-  // still be looking up a receipt, which itself cannot grant membership.
-  use _ <- result.try(case access.read_with_mode(ctx.store, ws_id) {
-    Ok(#(ws, mode)) ->
-      case
-        list.any(ws.invites, fn(i) {
-          i.hash == hash && i.expires_at > id.now_ms()
-        })
-        || { mode == "sync_v1" && result.is_ok(access.membership(ws, user.id)) }
-      {
-        True -> index_add(ctx.store, user.id, ws_id)
-        False -> Error(gone)
+  use _ <- result.try(context.revalidate(ctx))
+  let find_invite = fn(ws: Workspace) {
+    let now = id.now_ms()
+    list.find(ws.invites, fn(i) { i.hash == hash && i.expires_at > now })
+    |> result.replace_error(gone)
+  }
+  use view <- result.try(
+    access.open(ctx.store, ws_id, fn(ws) {
+      // A current member may be retrieving the receipt for their own join.
+      case access.membership(ws, user.id) {
+        Ok(_) -> Ok(Nil)
+        Error(_) -> find_invite(ws) |> result.replace(Nil)
       }
-    Error(Missing(_)) -> Error(gone)
-    Error(error) -> Error(error)
-  })
-  use result <- result.try(
-    mutate(ctx, ws_id, InviteAcceptance(hash), fn(ws, _) {
+    })
+    |> result.map_error(fn(error) {
+      case error {
+        Missing(_) -> gone
+        _ -> error
+      }
+    }),
+  )
+  use _ <- result.try(state.not_terminated(view))
+  // Keep the discovery hint before joining. Stale hints never grant access.
+  use _ <- result.try(index_add(ctx.store, user.id, ws_id))
+  use outcome <- result.try(
+    mutate(ctx, view, InviteAcceptance(hash), fn(current) {
+      let ws = state.workspace(current)
       let now = id.now_ms()
-      use invite <- result.try(
-        list.find(ws.invites, fn(i) { i.hash == hash && i.expires_at > now })
-        |> result.replace_error(gone),
-      )
+      use invite <- result.try(find_invite(ws))
       let invites = list.filter(ws.invites, fn(i) { i.hash != hash })
       case access.membership(ws, user.id) {
         Ok(m) -> {
           let ws = Workspace(..ws, invites:)
-          Ok(#(Put(ws), #(ws, m.role, False)))
+          Ok(#(ws, #(ws, m.role, False)))
         }
         Error(_) -> {
           let ws =
@@ -886,24 +709,17 @@ pub fn accept_invite_with_mode(
                 Membership(user.id, invite.role, now),
               ]),
             )
-          Ok(#(Put(ws), #(ws, invite.role, True)))
+          Ok(#(ws, #(ws, invite.role, True)))
         }
       }
     }),
   )
-  use #(ws, role, mode, joined) <- result.try(case result {
-    Applied(#(ws, role, joined), mode) -> Ok(#(ws, role, mode, joined))
+  use #(ws, role, joined) <- result.try(case outcome {
+    Applied(value) -> Ok(value)
     Published(_) ->
-      get_with_mode(ctx, ws_id)
-      |> result.map(fn(found) { #(found.0, found.1, found.2, False) })
+      get(ctx, ws_id)
+      |> result.map(fn(found) { #(found.0, found.1, False) })
   })
-  case mode {
-    "files" -> {
-      let _ = index_add(ctx.store, user.id, ws_id)
-      Nil
-    }
-    _ -> Nil
-  }
   case joined {
     True ->
       control.audit(
@@ -915,22 +731,14 @@ pub fn accept_invite_with_mode(
       )
     False -> Nil
   }
-  Ok(#(ws, role, mode))
-}
-
-pub fn revoke_invite(
-  ctx: AuthContext,
-  ws_id: String,
-  invite_id: String,
-) -> Result(Nil, Problem) {
-  revoke_invite_guarded(ctx, ws_id, invite_id, None)
+  Ok(#(ws, role))
 }
 
 pub fn revoke_invite_guarded(
   ctx: AuthContext,
   ws_id: String,
   invite_id: String,
-  guard: option.Option(WriteGuard),
+  guard: WriteGuard,
 ) -> Result(Nil, Problem) {
   let request = Guarded(guard, "revoke_invite", [json.string(invite_id)])
   use _ <- result.map(
@@ -944,11 +752,9 @@ pub fn revoke_invite_guarded(
           False -> Error(Missing("no such invite"))
           True ->
             Ok(#(
-              Put(
-                Workspace(
-                  ..ws,
-                  invites: list.filter(ws.invites, fn(i) { i.id != invite_id }),
-                ),
+              Workspace(
+                ..ws,
+                invites: list.filter(ws.invites, fn(i) { i.id != invite_id }),
               ),
               Nil,
             ))
@@ -969,12 +775,8 @@ pub fn revoke_invite_guarded(
 // ---------------------------------------------------------------- JSON
 
 pub fn to_json(ws: Workspace, role: Role) -> Json {
-  to_json_mode(ws, role, "files")
-}
-
-pub fn to_json_mode(ws: Workspace, role: Role, sync_mode: String) -> Json {
   json.object([
-    #("sync_mode", json.string(sync_mode)),
+    #("sync_mode", json.string("sync_v1")),
     #("id", json.string(ws.id)),
     #("name", json.string(ws.name)),
     #("role", json.string(model.role_name(role))),

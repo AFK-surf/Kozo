@@ -150,7 +150,6 @@
     const r = parseRouteObj(p);
     return r.ws ? `${r.ws}\n${r.doc}` : '';
   };
-  let currentRoute = parseRouteObj(location.pathname);
   const initialRoute = (() => {
     const fromPath = parseRoute(location.pathname);
     if (fromPath) {
@@ -161,7 +160,6 @@
     const fromSaved = parseRoute(saved);
     if (fromSaved) {
       writePendingRoute('');
-      currentRoute = parseRouteObj(saved);
       history.replaceState(null, '', saved + (location.search || '') + (location.hash || ''));
       return fromSaved;
     }
@@ -169,7 +167,6 @@
   })();
   const setRoute = (path) => {
     if (!path || !path.startsWith('/')) return;
-    currentRoute = parseRouteObj(path);
     if (path === '/') writePendingRoute('');
     if (location.pathname === path) return;
     history.replaceState(null, '', path + (location.search || '') + (location.hash || ''));
@@ -177,48 +174,10 @@
 
   // --- the workspace's events ------------------------------------------------------------------------------
   let events = null;
-  let following = '';
-  const subscribe = (ws) => {
-    if (ws.startsWith('{')) return subscribeScoped(JSON.parse(ws));
-    following = ws;
-    if (events) events.close();
-    events = null;
-    if (!ws || typeof EventSource !== 'function') return;
-    const evWs = ws;
-    const source = new EventSource(`/api/v1/workspaces/${encodeURIComponent(evWs)}/events`, { withCredentials: true });
-    events = source;
-    // Each event by its `event:` name (server/src/kozo/events/event.gleam); its data is one JSON object.
-    for (const name of ['doc.changed', 'doc.moved', 'doc.deleted', 'folder.moved', 'folder.deleted', 'workspace.changed']) {
-      source.addEventListener(name, (m) => answer({ sse: String(m.data), event: name, ws: evWs }));
-    }
-    // Followed again after a gap: what happened in it went unheard.
-    let opened = false;
-    source.onopen = () => {
-      if (opened) answer({ host: 'resumed', value: '' });
-      opened = true;
-    };
-    // The browser retries a dropped stream itself, but not one refused (an expired access cookie: 401): renew the
-    // session and follow again, a moment later.
-    source.onerror = () => {
-      if (source.readyState !== EventSource.CLOSED || events !== source) return;
-      const again = (ms) => setTimeout(() => {
-        if (events !== source || following !== ws) return;
-        refresh().then((how) => {
-          if (events !== source) return;
-          if (how === 'renewed') { subscribe(ws); answer({ host: 'resumed', value: '' }); }
-          if (how === 'offline') again(Math.min(ms * 2, 30000));
-          if (how === 'ended') answer({ unauthenticated: true });
-        });
-      }, ms);
-      again(1000);
-    };
-  };
-
   // EventSource cannot attach the expected-account header. A scoped stream
   // uses fetch and stays under the same abort and authorization as other RPCs.
   const subscribeScoped = (scope) => {
     events?.close();
-    following = '';
     const { owner, ws, generation, server_ws } = scope;
     if (!server_ws) { events = null; return; }
     const stop = new AbortController();
@@ -279,45 +238,11 @@
     run();
   };
 
-  // --- files: picked or dropped go straight to the server (their bytes never enter the program) -------------
-  // Media: `PUT …/assets` of the raw bytes (streamed by the server, answered 201 with the asset). Markdown and ZIP:
-  // `import.markdown` { name, content } and `import.zip` { data_base64 }, as ops.gleam declares them.
-  let workspace = '';
+  // The selected file is owned by the scoped local file store.
   let pickContext = null;
   const isMedia = (f) => /^(image|video)\//.test(f.type) || /\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm|mp3|m4a)$/i.test(f.name);
   const isZip = (f) => /\.zip$/i.test(f.name);
   const isMarkdown = (f) => /\.(md|markdown)$/i.test(f.name);
-  const base64Of = async (f) => {
-    const bytes = new Uint8Array(await f.arrayBuffer());
-    let bin = '';
-    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
-    return btoa(bin);
-  };
-  const send = async (f, targetWs, uid = 0, targetPath = '') => {
-    const ws = targetWs || workspace;
-    if (!ws) return;
-    const base = `/api/v1/workspaces/${encodeURIComponent(ws)}`;
-    const kind = isMedia(f) ? 'upload' : (isZip(f) || isMarkdown(f)) ? 'import' : '';
-    if (!kind) return;
-    try {
-      let path, init;
-      if (kind === 'upload') {
-        path = `${base}/assets?name=${encodeURIComponent(f.name)}`;
-        init = { method: 'PUT', body: f, headers: { 'content-type': f.type || 'application/octet-stream' } };
-      } else if (isZip(f)) {
-        path = `${base}/import/zip`;
-        init = { method: 'POST', body: JSON.stringify({ data_base64: await base64Of(f) }), headers: { 'content-type': 'application/json' } };
-      } else {
-        path = `${base}/import/markdown`;
-        init = { method: 'POST', body: JSON.stringify({ name: f.name, content: await f.text() }), headers: { 'content-type': 'application/json' } };
-      }
-      // (a large file takes as long as it takes)
-      const r = await authed(path, init, (p, i) => fetch(p, { credentials: 'same-origin', ...i }));
-      answer({ [kind]: f.name, ws, uid, target_path: targetPath, status: r.status, body: await r.text() });
-    } catch (e) {
-      answer({ [kind]: f.name, ws, uid, target_path: targetPath, status: 0, body: offline(e) });
-    }
-  };
   const picked = async (file, context) => {
     const kind = isMedia(file) ? 'asset' : isZip(file) ? 'zip' : isMarkdown(file) ? 'markdown' : '';
     if (!kind) return;
@@ -328,8 +253,8 @@
     }
   };
   const pickLocal = (arg, onlyImport = false) => {
-    const context = JSON.parse(arg);
-    if (!context.local) return;
+    const context = arg.startsWith('{') ? JSON.parse(arg) : null;
+    if (!context?.local) return;
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = !context.restore;
@@ -337,39 +262,11 @@
     input.onchange = () => { for (const file of input.files || []) picked(file, context); };
     input.click();
   };
-  const pick = (arg) => {
-    if (arg.startsWith('{')) return pickLocal(arg);
-    const parts = String(arg || '').split('\n');
-    const pickWs = parts[0] || workspace;
-    const pickUid = parts.length > 1 ? (parseInt(parts[1], 10) || 0) : 0;
-    if (pickWs) workspace = pickWs;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.multiple = true;
-    input.accept = 'image/*,video/*,.mp3,.m4a,.md,.markdown,.zip';
-    input.onchange = () => { for (const f of input.files || []) send(f, pickWs, pickUid, ''); };
-    input.click();
-  };
-  const pickImport = (arg) => {
-    if (arg.startsWith('{')) return pickLocal(arg, true);
-    const pickWs = String(arg || '').trim() || workspace;
-    if (pickWs) workspace = pickWs;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.multiple = true;
-    input.accept = '.md,.markdown,.zip';
-    input.onchange = () => { for (const f of input.files || []) send(f, pickWs, 0, ''); };
-    input.click();
-  };
   window.addEventListener('dragover', (e) => { e.preventDefault(); });
   window.addEventListener('drop', (e) => {
     e.preventDefault();
-    const dropWs = currentRoute.ws || workspace;
-    const dropDoc = currentRoute.doc || '';
-    for (const f of (e.dataTransfer && e.dataTransfer.files) || []) {
-      if (pickContext?.local) picked(f, pickContext);
-      else send(f, dropWs, 0, dropDoc);
-    }
+    if (!pickContext?.local) return;
+    for (const f of (e.dataTransfer?.files || [])) picked(f, pickContext);
   });
 
   const saveFile = (name, type, data) => {
@@ -399,7 +296,6 @@
     return { owner: origin + '/' + user, ws: decodeURIComponent(ws || '') };
   };
   const record = (d) => ({ key: d.key, seq: d.seq, dirty: d.dirty, updated: d.updated, head: d.head, body: d.body || '' });
-  const DOCS_MOST = 500;
   let unlocked;
   const running = new Set();
   const abortIn = (owner, ws) => {
@@ -410,14 +306,6 @@
     return { ...c, page, generation: unlocked.generation };
   };
   const scopeGuard = (access, c) => D.authorize(access, grant(c));
-  const checkBookOwner = async (access, owner) => {
-    if (D.isLocal(owner)) {
-      if (unlocked?.owner !== owner) throw new Error('locked');
-      return;
-    }
-    const account = await asked(access.get(D.accountKey));
-    if (account && account.owner !== owner) throw new Error('locked');
-  };
   const verify = (c) => transact(['access'], 'readonly', (access) => scopeGuard(access, c));
   const notifyWorker = (data) => globalThis.navigator?.serviceWorker?.controller?.postMessage(data);
   const localLock = (owner, ws) => {
@@ -438,7 +326,8 @@
         if (data.lock.account && pageOwner === data.lock.owner) answer({ host: 'signed_out', value: '' });
         return;
       }
-      if (!data.sync_changed) { answer(data); return; }
+      if (data.host === "signed_out") { answer(data); return; }
+      if (!data.sync_changed) return;
       const { owner, ws, seq } = data.sync_changed;
       const current = unlocked;
       if (!current || owner !== current.owner) return;
@@ -539,10 +428,8 @@
     ['docs', 'heads', 'meta', 'access', 'archives'], 'readwrite', async (docs, heads, meta, access, archives) => {
       const check = new Set();
       const keys = new Set();
-      if (generation !== undefined || staged) {
-        if (!owner || !generation) throw new Error('locked');
-        await scopeGuard(access, { owner, ws, generation });
-      }
+      if (!owner || !generation) throw new Error('locked');
+      await scopeGuard(access, { owner, ws, generation });
       let archive, commitDigest;
       if (staged) {
         if (!ws || !staged.manifest?.startsWith('zip:') || !Number.isSafeInteger(staged.parts) ||
@@ -561,11 +448,10 @@
         if (current !== staged.workspace_version || archive.restore && current !== 0) throw new Error('view_changed');
       }
       for (const { key } of [...put, ...del]) {
-        if (generation === undefined && !D.syncKey(key)) continue;
         if (keys.has(key)) throw new Error('duplicate_record');
         keys.add(key);
         const scope = scopeOf(key);
-        if (owner && owner !== scope.owner) throw new Error('locked');
+        if (owner !== scope.owner || !scope.ws) throw new Error('locked');
         if (ws && ws !== scope.ws) throw new Error('locked');
         if (check.has(scope.ws)) continue;
         await scopeGuard(access, { ...scope, generation });
@@ -573,9 +459,9 @@
       }
       const there = await Promise.all(put.map((p) => asked(heads.get(p.key))));
       const gone = await Promise.all(del.map((d) => asked(heads.get(d.key))));
-      const stale = (p, r) => D.syncKey(p.key) ? (r?.seq || 0) !== p.seq : r?.dirty && r.by !== page && r.seq !== p.seq;
+      const stale = (p, r) => (r?.seq || 0) !== p.seq;
       const mismatches = put.filter((p, i) => stale(p, there[i]))
-        .concat(del.filter((d, i) => D.syncKey(d.key) && stale(d, gone[i])));
+        .concat(del.filter((d, i) => stale(d, gone[i])));
       if (mismatches.length) {
         const clash = await Promise.all(mismatches.map(async (p) => {
           const row = await asked(docs.get(p.key));
@@ -585,7 +471,6 @@
       }
       const count = await asked(meta.get('seq'));
       let seq = count?.value || 0;
-      const said = [];
       const changed = new Map();
       const changedKey = (key, seq) => {
         const scope = scopeOf(key);
@@ -593,29 +478,13 @@
       };
       const seqs = [];
       const write = (p) => {
-        const r = { key: p.key, seq: ++seq, dirty: !!p.dirty, updated: p.updated, head: p.head, body: p.body, by: page };
+        const r = { key: p.key, seq: ++seq, dirty: !!p.dirty, updated: p.updated, head: p.head, body: p.body };
         docs.put(r);
         heads.put(D.head(r));
         if (D.syncKey(r.key)) changedKey(r.key, r.seq);
-        else said.push({ stored: record(r) });
         return seq;
       };
-      for (let i = 0; i < put.length; i++) {
-        const p = put[i];
-        // Preserve the v1 draft and its merge base when this space first
-        // acquires a strong-sync record.
-        if (D.spaceKey(p.key) && !there[i]) {
-          const prefix = p.key.slice(0, p.key.lastIndexOf('/') + 1);
-          const oldHeads = await asked(heads.getAll(D.below(prefix)));
-          for (const h of oldHeads) {
-            if (!D.syncKey(h.key) && h.dirty) {
-              const original = await asked(docs.get(h.key));
-              archives.put({ key: 'legacy:' + original.key, original });
-            }
-          }
-        }
-        seqs.push(write(p));
-      }
+      for (const p of put) seqs.push(write(p));
       let imported, records = 0;
       if (archive) {
         for (let part = 0; part < staged.parts; part++) {
@@ -637,19 +506,12 @@
           archives.put({ key: row.key, digest: row.digest });
         }
       }
-      del.forEach((d, i) => {
-        const r = gone[i];
-        if (D.syncKey(d.key)) {
-          const tombstone = { key: d.key, seq: ++seq, head: '', body: '', dirty: false, updated: 0, tombstone: true };
-          docs.put(tombstone);
-          heads.put(D.head(tombstone));
-          changedKey(d.key, tombstone.seq);
-        } else if (r && !stale(d, r)) {
-          docs.delete(d.key);
-          heads.delete(d.key);
-          said.push({ unstored: d.key, to: d.to || '', seq: ++seq });
-        }
-      });
+      for (const { key } of del) {
+        const tombstone = { key, seq: ++seq, head: '', body: '', dirty: false, updated: 0, tombstone: true };
+        docs.put(tombstone);
+        heads.put(D.head(tombstone));
+        if (D.syncKey(key)) changedKey(key, seq);
+      }
       if (archive) {
         const workspace_version = changed.get(D.partKey(owner, ws))?.sync_changed.seq || archive.workspace_version;
         if (!workspace_version) throw new Error('invalid_archive_commit');
@@ -661,13 +523,8 @@
         meta.put({ key: D.workspaceVersion(scope.owner, scope.ws), value: scope.seq });
       }
       meta.put({ key: 'seq', value: seq });
-      return { seqs, said: said.concat([...changed.values()]), imported };
+      return { seqs, said: [...changed.values()], imported };
     });
-  const evict = (most) => transact(['docs', 'heads'], 'readwrite', async (docs, heads) => {
-    const clean = (await asked(heads.getAll())).filter((d) => !D.syncKey(d.key) && !d.dirty).sort((a, b) => b.updated - a.updated);
-    for (const d of clean.slice(most)) { docs.delete(d.key); heads.delete(d.key); }
-    return clean.length;
-  });
   const guestSpace = (row) => {
     if (!row?.body || !D.spaceKey(row.key)) return null;
     const state = JSON.parse(row.body);
@@ -761,6 +618,41 @@
       return {};
     });
   };
+  // Older builds copied dirty rows here when a workspace first gained a
+  // replica. Restore unique source rows for the shared device migration.
+  const restoreLegacyDrafts = async ({ owner, ws, generation }) => {
+    const range = D.below('legacy:' + owner + '/' + (ws ? D.encode(ws) + '/' : ''));
+    const find = (archives) => asked(archives.getAllKeys(range));
+    if (!(await transact(['archives'], 'readonly', find)).length) return;
+    await transact(['archives', 'docs', 'heads', 'access'], 'readwrite', async (archives, docs, heads, access) => {
+      await scopeGuard(access, { owner, ws, generation });
+      for (const archiveKey of await find(archives)) {
+        const original = (await asked(archives.get(archiveKey)))?.original;
+        if (typeof original?.key !== 'string' || archiveKey !== 'legacy:' + original.key || D.syncKey(original.key) ||
+            typeof original.body !== 'string' || typeof original.head !== 'string' ||
+            !Number.isSafeInteger(original.seq) || original.seq <= 0) continue;
+        const sourceScope = scopeOf(original.key);
+        if (sourceScope.owner !== owner || !sourceScope.ws || (ws && sourceScope.ws !== ws)) continue;
+        if (await asked(access.get(D.workspaceKey(owner, sourceScope.ws)))) continue;
+        if (original.dirty) {
+          const current = await asked(docs.get(original.key));
+          if (!current?.tombstone && (current?.head !== original.head || current?.body !== original.body)) {
+            const pathAt = original.key.lastIndexOf('/') + 1;
+            const key = original.key.slice(0, pathAt) + '%00legacy%2F' + original.key.slice(pathAt) + '%2F' + original.seq;
+            const recovered = await asked(docs.get(key));
+            if (!recovered) {
+              const row = { ...original, key };
+              await asked(docs.add(row));
+              heads.put(D.head(row));
+            } else if (!recovered.tombstone && (recovered.head !== original.head || recovered.body !== original.body)) {
+              continue;
+            }
+          }
+        }
+        archives.delete(archiveKey);
+      }
+    });
+  };
   const storeOps = {
     session: async ({ key }) => ({ value: (await transact(['session'], 'readonly', (s) => asked(s.get(key))))?.value || '' }),
     keep_session: async ({ key, value }) => {
@@ -788,43 +680,41 @@
       if (!Number.isSafeInteger(count) || count < 1 || count > 1024) throw new Error('invalid_count');
       return { ids: Array.from({ length: count }, () => crypto.randomUUID()) };
     },
-    keep_folder: ({ key, value }) => transact(['folders'], 'readwrite', async (s) => { s.put({ key, value }); }),
     open: async ({ owner, ws, generation }) => {
-      const found = await transact(['docs', 'heads', 'folders', 'access', 'meta'], 'readonly', async (docs, heads, folders, access, meta) => {
-        await checkBookOwner(access, owner);
-        if (generation !== undefined) await scopeGuard(access, { owner, ws, generation });
+      if (!generation || !owner) throw new Error('locked');
+      await restoreLegacyDrafts({ owner, ws, generation });
+      return transact(['docs', 'heads', 'folders', 'access', 'meta'], 'readonly', async (docs, heads, folders, access, meta) => {
+        await scopeGuard(access, { owner, ws, generation });
         const range = D.below(owner + '/' + (ws ? D.encode(ws) + '/' : ''));
         const [d, f] = await Promise.all([asked(heads.getAll(range)), asked(folders.getAll(range))]);
         const allowed = new Map();
+        const visibleKey = async (key) => {
+          const { ws: source } = scopeOf(key);
+          if (!allowed.has(source)) {
+            allowed.set(source, !await asked(access.get(D.workspaceKey(owner, source))));
+          }
+          return allowed.get(source);
+        };
         const visible = [];
         for (const row of d) {
-          if (row.tombstone) continue;
-          if (D.syncKey(row.key)) {
-            const scope = scopeOf(row.key);
-            if (!allowed.has(scope.ws)) {
-              const ok = await Promise.resolve().then(() => scopeGuard(access, { ...scope, generation })).then(() => true, () => false);
-              allowed.set(scope.ws, ok);
-            }
-            if (!allowed.get(scope.ws)) continue;
-          }
+          if (row.tombstone || !await visibleKey(row.key)) continue;
           visible.push(record(row.dirty && !D.syncKey(row.key) ? await asked(docs.get(row.key)) : row));
         }
+        const listings = [];
+        for (const folder of f) {
+          if (await visibleKey(folder.key)) listings.push(folder);
+        }
         const version = ws ? (await asked(meta.get(D.workspaceVersion(owner, ws))))?.value || 0 : undefined;
-        return { docs: visible, folders: f, workspace_version: version };
+        return { docs: visible, folders: listings, workspace_version: version };
       });
-      if (found.docs.filter((d) => !D.syncKey(d.key)).length > DOCS_MOST) evict(DOCS_MOST).catch(() => {});
-      return found;
     },
     get: ({ key, owner, ws, generation, seq }) => transact(['docs', 'access'], 'readonly', async (docs, access) => {
-      if (generation !== undefined || D.syncKey(key)) {
-        const scope = scopeOf(key);
-        if ((owner && owner !== scope.owner) || (ws && ws !== scope.ws)) throw new Error('locked');
-        await scopeGuard(access, { ...scope, generation });
-      }
-      await checkBookOwner(access, scopeOf(key).owner);
+      const scope = scopeOf(key);
+      if (!generation || owner !== scope.owner || !scope.ws || (ws && ws !== scope.ws)) throw new Error('locked');
+      await scopeGuard(access, { ...scope, generation });
       const d = await asked(docs.get(key));
       if (seq !== undefined && (!d || d.seq !== seq || d.tombstone)) throw new Error('view_changed');
-      return { doc: d ? record(d) : null };
+      return { doc: d && !d.tombstone ? record(d) : null };
     }),
     commit: async (c) => {
       let r;
@@ -837,21 +727,12 @@
           }).catch(() => {});
         }
         if (e.clash?.length) return { ok: false, clash: e.clash };
-        if (c.import || e.name !== 'QuotaExceededError' || [...(c.put || []), ...(c.del || [])].some((d) => D.syncKey(d.key))) throw e;
-        if (!await evict(0)) throw e;
-        r = await commit(c);
+        throw e;
       }
       if (r.clash) return { ok: false, clash: r.clash };
       for (const s of r.said) tellPages(s);
       return { seqs: r.seqs, import: r.imported };
     },
-    forget: ({ owner }) => transact(['docs', 'heads', 'folders'], 'readwrite', async (docs, heads, folders) => {
-      const range = D.below(owner + '/');
-      for (const d of await asked(heads.getAll(range))) {
-        if (!d.dirty && !D.syncKey(d.key)) { docs.delete(d.key); heads.delete(d.key); }
-      }
-      folders.delete(range);
-    }),
     sha256,
     storage: async ({ persist }) => {
       const storage = globalThis.navigator?.storage;
@@ -981,12 +862,9 @@
     tell(name, arg) {
       if (name === 'kozo.request') return request(JSON.parse(arg));
       if (name === 'kozo.store') { store(arg); return; }
-      if (name === 'kozo.subscribe') {
-        workspace = arg.startsWith('{') ? JSON.parse(arg).ws : arg;
-        return subscribe(arg);
-      }
-      if (name === 'kozo.pick') return pick(arg);
-      if (name === 'kozo.pick_import') return pickImport(arg);
+      if (name === 'kozo.subscribe') return subscribeScoped(arg.startsWith('{') ? JSON.parse(arg) : {});
+      if (name === 'kozo.pick') return pickLocal(arg);
+      if (name === 'kozo.pick_import') return pickLocal(arg, true);
       if (name === 'kozo.pick_context') { pickContext = arg.startsWith('{') ? JSON.parse(arg) : null; return; }
       if (name === 'kozo.sign_in') return signIn(arg);
       if (name === 'kozo.invite_taken') return inviteTaken(arg);

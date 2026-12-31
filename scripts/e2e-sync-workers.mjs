@@ -6,13 +6,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { Client } from "../workers/test/harness.mjs";
+import { verifyUpgrade } from "../workers/test/upgrade.mjs";
 
 const password = "isolated r2 sync";
-const baseURL = new URL(process.argv[2]);
-if (baseURL.protocol !== "http:" || baseURL.hostname !== "127.0.0.1" || !baseURL.port) {
+const upgrading = process.argv[2] === "--upgrade";
+const baseURL = upgrading ? null : new URL(process.argv[2]);
+if (baseURL && (baseURL.protocol !== "http:" || baseURL.hostname !== "127.0.0.1" || !baseURL.port)) {
   throw new Error("pass the loopback URL for the running Kozo Workers test environment");
 }
-const client = new Client(baseURL.origin);
+const client = baseURL ? new Client(baseURL.origin) : null;
 const route = (object, bearer) => ({ headers: { "x-kozo-test-continent": object }, bearer });
 
 function insist(condition, message) {
@@ -29,8 +31,8 @@ async function mcp(object, name, args, bearer) {
 
 async function verify() {
   await client.json("POST", "/auth/password", { password }, 200, route("NA"));
-  const { secret } = await client.json("POST", "/api/v1/tokens", {
-    name: "sync-release-r2", scopes: ["read", "write"],
+  const { secret } = await client.json("POST", "/api/v1/sync/tokens", {
+    operation_id: randomUUID(), name: "sync-release-r2", scopes: ["read", "write"],
   }, 200, route("NA"));
   const create = { name: "R2 durable commits", creation_id: randomUUID() };
   const { workspace } = await client.json("POST", "/api/v1/sync/workspaces", create, 200, route("NA", secret));
@@ -116,8 +118,8 @@ async function verifyBrowser(profile) {
     "the browser and verifier must reach distinct Durable Objects");
 
   await client.json("POST", "/auth/password", { password }, 200, route(browserObject));
-  const { secret } = await client.json("POST", "/api/v1/tokens", {
-    name: "r2-browser-fixture", scopes: ["read", "write"],
+  const { secret } = await client.json("POST", "/api/v1/sync/tokens", {
+    operation_id: randomUUID(), name: "r2-browser-fixture", scopes: ["read", "write"],
   }, 200, route(browserObject));
   const name = "Local R2 offline";
   const { workspace } = await client.json("POST", "/api/v1/sync/workspaces", {
@@ -187,6 +189,7 @@ async function verifyBrowser(profile) {
 }
 
 const [mode, profile] = process.argv.slice(3);
-if (mode === "--browser" && profile) await verifyBrowser(profile);
-else if (mode === undefined) await verify();
-else throw new Error("pass --browser <isolated Chromium profile> or no mode");
+if (upgrading && mode && !profile) await verifyUpgrade(mode);
+else if (!upgrading && mode === "--browser" && profile) await verifyBrowser(profile);
+else if (!upgrading && mode === undefined) await verify();
+else throw new Error("pass <loopback URL> [--browser <profile>] or --upgrade <old workers directory>");

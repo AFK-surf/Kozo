@@ -6,7 +6,6 @@
 #import "KozoReplicaArchive.h"
 #import "KozoServerUrl.h"
 
-static const long long kImportMax = 64LL << 20;
 /// The most of a video's bytes handed to the program at once.
 static const NSUInteger kMediaPiece = 256u << 10;
 
@@ -29,15 +28,10 @@ static const NSUInteger kMediaPiece = 256u << 10;
   NSString *_token;
   /// The token the last auth.me took: kept from then on.
   NSString *_keptToken;
-  NSString *_workspace, *_pickWorkspace, *_invite, *_mediaRoot, *_fontsDir;
+  NSString *_invite, *_mediaRoot, *_fontsDir;
   KozoLocalStore *_store;
   KozoReplica *_replica;
   NSDictionary *_subscription;
-  NSString * (^_mediaPath)(NSString *url);
-}
-
-+ (long long)importMax {
-  return kImportMax;
 }
 
 - (instancetype)initWithPlatform:(id<KozoPlatform>)platform origin:(NSString *)origin token:(NSString *)token cookies:(NSString *)cookies {
@@ -48,7 +42,7 @@ static const NSUInteger kMediaPiece = 256u << 10;
   _reads = [NSMutableDictionary new];
   _token = [token ?: @"" copy];
   _keptToken = _token;
-  _workspace = _pickWorkspace = _invite = _mediaRoot = _fontsDir = @"";
+  _invite = _mediaRoot = _fontsDir = @"";
   _jar = [KozoCookieJar new];
   [_jar load:cookies now:(int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0)];
   __weak KozoCore *weakSelf = self;
@@ -58,13 +52,7 @@ static const NSUInteger kMediaPiece = 256u << 10;
   }];
   _client = [[KozoClient alloc] initWithJar:_jar credentials:self];
   [_client setOrigin:origin];
-  _events = [[KozoEvents alloc] initWithClient:_client
-      said:^(NSString *ws, NSString *event, NSString *data) {
-        [weakSelf workspaceEvent:ws event:event data:data scope:nil];
-      }
-      resumed:^{
-        [weakSelf host:@"resumed"];
-      }];
+  _events = [[KozoEvents alloc] initWithClient:_client];
   _pool = [NSOperationQueue new];
   _pool.maxConcurrentOperationCount = 4;
   _pool.name = @"kozo-net";
@@ -83,21 +71,9 @@ static const NSUInteger kMediaPiece = 256u << 10;
   return _client;
 }
 
-- (NSString *)workspace {
-  @synchronized(_lock) {
-    return _workspace;
-  }
-}
-
 - (void)setMediaRoot:(NSString *)root {
   @synchronized(_lock) {
     _mediaRoot = [root copy] ?: @"";
-  }
-}
-
-- (void)setMediaPath:(NSString * (^)(NSString *))mediaPath {
-  @synchronized(_lock) {
-    _mediaPath = [mediaPath copy];
   }
 }
 
@@ -159,13 +135,12 @@ static const NSUInteger kMediaPiece = 256u << 10;
 
 - (void)workspaceEvent:(NSString *)ws event:(NSString *)event data:(NSString *)data scope:(NSDictionary *)scope {
   @synchronized(_lock) {
-    if (scope != _subscription || ![_workspace isEqualToString:ws]) return;
+    if (scope != _subscription || ![KozoStr(scope, @"server_ws") isEqualToString:ws]) return;
   }
-  if (scope && (![_replica allows:scope] || ![KozoStr(scope, @"server_ws") isEqualToString:ws])) return;
-  NSMutableDictionary *answer = [@{@"sse" : data, @"event" : event, @"ws" : ws} mutableCopy];
-  if (scope) {
-    for (NSString *key in @[@"owner", @"ws", @"generation", @"server_ws"]) answer[key] = KozoStr(scope, key);
-  }
+  if (![_replica allows:scope]) return;
+  NSDictionary *message = event.length ? @{@"sse" : data, @"event" : event} : @{@"host" : @"resumed", @"value" : @""};
+  NSMutableDictionary *answer = [message mutableCopy];
+  for (NSString *key in @[@"owner", @"ws", @"generation", @"server_ws"]) answer[key] = KozoStr(scope, key);
   [self answer:KozoJsonString(answer)];
 }
 
@@ -177,58 +152,27 @@ static const NSUInteger kMediaPiece = 256u << 10;
   } else if ([name isEqualToString:@"kozo.subscribe"]) {
     NSDictionary *scope = [arg hasPrefix:@"{"] ? KozoJsonParse(arg) : nil;
     if (scope && ![_replica allows:scope]) return;
-    NSString *ws = scope ? KozoStr(scope, @"server_ws") : arg;
+    NSString *ws = KozoStr(scope, @"server_ws");
     if (scope && ([KozoStr(scope, @"owner") hasSuffix:@"/local"] ||
         [ws rangeOfString:@"^[A-Za-z0-9_-]+$" options:NSRegularExpressionSearch].location == NSNotFound)) return;
     @synchronized(_lock) {
       if (scope && [scope isEqual:_subscription]) scope = _subscription;
       _subscription = scope;
-      _workspace = [ws copy];
     }
     if (scope) {
       __weak KozoCore *weakSelf = self;
       [_events follow:ws binding:scope headers:[_replica headers:scope] said:^(NSString *source, NSString *event, NSString *data) {
         [weakSelf workspaceEvent:source event:event data:data scope:scope];
+      } resumed:^{
+        [weakSelf workspaceEvent:ws event:@"" data:@"" scope:scope];
       }];
     } else {
-      [_events follow:ws];
+      [_events stop];
     }
   } else if ([name isEqualToString:@"kozo.pick"]) {
-    if ([arg hasPrefix:@"{"]) {
-      [_platform pick:arg uid:0];
-      return;
-    }
-    NSRange nl = [arg rangeOfString:@"\n"];
-    NSString *pickWs = nl.location != NSNotFound ? [arg substringToIndex:nl.location] : arg;
-    long long uid = 0;
-    if (nl.location != NSNotFound) {
-      NSString *u = [[arg substringFromIndex:nl.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-      NSScanner *sc = [NSScanner scannerWithString:u];
-      if (!([sc scanLongLong:&uid] && sc.isAtEnd)) uid = 0;
-    }
-    NSString *target;
-    @synchronized(_lock) {
-      if (pickWs.length) {
-        _workspace = pickWs;
-        _pickWorkspace = pickWs;
-      } else {
-        _pickWorkspace = _workspace;
-      }
-      target = _pickWorkspace;
-    }
-    [_platform pick:target uid:uid];
+    if ([arg hasPrefix:@"{"]) [_platform pick:arg];
   } else if ([name isEqualToString:@"kozo.pick_import"]) {
-    if ([arg hasPrefix:@"{"]) {
-      [_platform pickImport:arg];
-      return;
-    }
-    NSString *importWs = [arg stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-    NSString *target;
-    @synchronized(_lock) {
-      target = importWs.length ? importWs : _workspace;
-      if (importWs.length) _workspace = importWs;
-    }
-    [_platform pickImport:target];
+    if ([arg hasPrefix:@"{"]) [_platform pickImport:arg];
   } else if ([name isEqualToString:@"kozo.sign_in"]) {
     [self signIn:arg];
   } else if ([name isEqualToString:@"kozo.server"]) {
@@ -512,90 +456,31 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
 
 // --- picked files ----------------------------------------------------------------------------------------------------
 
-- (void)upload:(NSString *)targetWs uid:(long long)uid name:(NSString *)name type:(NSString *)type source:(id<KozoSource>)src {
-  NSString *ws;
-  @synchronized(_lock) {
-    ws = targetWs.length ? targetWs : (_pickWorkspace.length ? _pickWorkspace : _workspace);
-  }
-  NSString *ctype = type.length ? type : @"application/octet-stream";
-  [_pool addOperationWithBlock:^{
-    KozoResponse *r = ws.length
-                          ? [self->_client send:@"PUT"
-                                           path:[NSString stringWithFormat:@"%@/assets?name=%@", [KozoPaths workspace:ws], [KozoPaths encode:name]]
-                                           body:src
-                                    contentType:ctype]
-                          : [[KozoResponse alloc] initWithStatus:0 body:[KozoClient offline:@"no workspace is open"]];
-    if ([src respondsToSelector:@selector(finished)]) [src finished];
-    [self answer:KozoJsonString(@{@"upload" : name, @"ws" : ws, @"uid" : @(uid), @"status" : @(r.status), @"body" : r.text})];
-  }];
-}
-
-- (void)importFile:(NSString *)targetWs name:(NSString *)name source:(id<KozoSource>)src {
-  NSString *ws;
-  @synchronized(_lock) {
-    ws = targetWs.length ? targetWs : _workspace;
-  }
-  [_pool addOperationWithBlock:^{
-    KozoResponse *r;
-    NSError *e = nil;
-    NSData *data = [KozoCore readBounded:src most:kImportMax error:&e];
-    if ([src respondsToSelector:@selector(finished)]) [src finished];
-    if (data) {
-      BOOL zip = [name.lowercaseString hasSuffix:@".zip"];
-      NSString *body = zip ? KozoJsonString(@{@"data_base64" : [data base64EncodedStringWithOptions:0]})
-                           : KozoJsonString(@{@"name" : name, @"content" : KozoText(data)});
-      r = ws.length ? [self->_client request:@"POST"
-                                        path:[[KozoPaths workspace:ws] stringByAppendingString:zip ? @"/import/zip" : @"/import/markdown"]
-                                        body:body]
-                    : [[KozoResponse alloc] initWithStatus:0 body:[KozoClient offline:@"no workspace is open"]];
-    } else {
-      NSString *msg = [@"The file could not be read: " stringByAppendingString:e.localizedDescription ?: @"unreadable"];
-      r = [[KozoResponse alloc] initWithStatus:0
-                                          body:[KozoJsonString(@{@"code" : @"unreadable", @"message" : msg}) dataUsingEncoding:NSUTF8StringEncoding]];
-    }
-    [self answer:KozoJsonString(@{@"import" : name, @"status" : @(r.status), @"body" : r.text})];
-  }];
-}
-
-- (BOOL)handlePicked:(NSString *)targetWs
-                 uid:(long long)uid
+- (BOOL)handlePicked:(NSString *)context
                 name:(NSString *)name
                 type:(NSString *)type
               source:(id<KozoSource>)src
           importOnly:(BOOL)importOnly {
+  if (!_replica || ![context hasPrefix:@"{"]) return NO;
   NSString *kind = [KozoCore kindOf:name type:type importOnly:importOnly];
-  if (_replica && [targetWs hasPrefix:@"{"]) {
-    if (!kind.length) return NO;
-    NSString *localKind = [kind isEqualToString:@"upload"] ? @"asset" :
-        ([name.pathExtension.lowercaseString isEqualToString:@"zip"] ? @"zip" : @"markdown");
-    NSString *response = [_replica picked:KozoJsonParse(targetWs) kind:localKind name:name type:type ?: @"" source:src];
-    if (response) [self answer:response];
-    return response != nil;
-  }
-
-  if ([kind isEqualToString:@"upload"]) {
-    [self upload:targetWs uid:uid name:name type:type source:src];
-    return YES;
-  }
-  if ([kind isEqualToString:@"import"]) {
-    [self importFile:targetWs name:name source:src];
-    return YES;
-  }
-  if ([src respondsToSelector:@selector(finished)]) [src finished];
-  return NO;
+  if (!kind.length) return NO;
+  NSString *response = [_replica picked:KozoJsonParse(context) kind:kind name:name type:type ?: @"" source:src];
+  if (response) [self answer:response];
+  return response != nil;
 }
 
 + (NSString *)kindOf:(NSString *)name type:(NSString *)type importOnly:(BOOL)importOnly {
   NSString *n = name.lowercaseString, *t = type.lowercaseString ?: @"";
-  if ([n hasSuffix:@".zip"] || [n hasSuffix:@".md"] || [n hasSuffix:@".markdown"]) return @"import";
+  if ([n hasSuffix:@".zip"]) return @"zip";
+  if ([n hasSuffix:@".md"] || [n hasSuffix:@".markdown"]) return @"markdown";
   if (importOnly) return @"";
   static NSRegularExpression *media;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    media = [NSRegularExpression regularExpressionWithPattern:@"\\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm)$" options:0 error:NULL];
+    media = [NSRegularExpression regularExpressionWithPattern:@"\\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm|mp3|m4a)$" options:0 error:NULL];
   });
   if ([t hasPrefix:@"image/"] || [t hasPrefix:@"video/"] || [media firstMatchInString:n options:0 range:NSMakeRange(0, n.length)]) {
-    return @"upload";
+    return @"asset";
   }
   return @"";
 }
@@ -607,40 +492,6 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
   return safe;
 }
 
-+ (NSData *)readBounded:(id<KozoSource>)src most:(long long)most error:(NSError **)error {
-  NSError *(^tooLarge)(void) = ^{
-    return [NSError errorWithDomain:@"kozo"
-                               code:2
-                           userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"larger than %lld MB", most >> 20]}];
-  };
-  if ([src length] > most) {
-    if (error) *error = tooLarge();
-    return nil;
-  }
-  NSInputStream *in = [src open:error];
-  if (!in) return nil;
-  [in open];
-  NSMutableData *out = [NSMutableData new];
-  uint8_t buf[64 * 1024];
-  for (;;) {
-    NSInteger n = [in read:buf maxLength:sizeof buf];
-    if (n < 0) {
-      if (error) *error = in.streamError;
-      [in close];
-      return nil;
-    }
-    if (n == 0) break;
-    [out appendBytes:buf length:(NSUInteger)n];
-    if ((long long)out.length > most) {
-      if (error) *error = tooLarge();
-      [in close];
-      return nil;
-    }
-  }
-  [in close];
-  return out;
-}
-
 // --- a video's bytes -------------------------------------------------------------------------------------------------
 
 /// `rid \n at \n length \n url`: that many bytes (0: to the end) from `at` of the video at `url`, handed on as they come.
@@ -650,13 +501,11 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
   long long rid = f[0].longLongValue, at = MAX(0, f[1].longLongValue), len = MAX(0, f[2].longLongValue);
   NSString *url = [[f subarrayWithRange:NSMakeRange(3, f.count - 3)] componentsJoinedByString:@"\n"];
   NSMutableDictionary *read = [NSMutableDictionary dictionaryWithDictionary:@{@"stopped" : @NO}];
-  NSString * (^mediaPath)(NSString *);
   @synchronized(_lock) {
     _reads[@(rid)] = read;
-    mediaPath = _mediaPath;
   }
   [_media addOperationWithBlock:^{
-    [self readVideo:rid at:at length:len url:url path:mediaPath ? mediaPath(url) : nil read:read];
+    [self readVideo:rid at:at length:len url:url read:read];
     @synchronized(self->_lock) {
       [self->_reads removeObjectForKey:@(rid)];
     }
@@ -669,12 +518,11 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
   }
 }
 
-- (void)readVideo:(long long)rid at:(long long)at length:(long long)len url:(NSString *)url path:(NSString *)path read:(NSMutableDictionary *)read {
+- (void)readVideo:(long long)rid at:(long long)at length:(long long)len url:(NSString *)url read:(NSMutableDictionary *)read {
   if ([self stopped:read]) return;
   NSDictionary *range = @{@"Range" : len > 0 ? [NSString stringWithFormat:@"bytes=%lld-%lld", at, at + len - 1]
                                               : [NSString stringWithFormat:@"bytes=%lld-", at]};
-  KozoStream *s = path ? [_client open:path headers:range readTimeoutMs:KozoClient.readTimeoutMs error:NULL]
-                       : [KozoClient openURL:url headers:range error:NULL];
+  KozoStream *s = [KozoClient openURL:url headers:range error:NULL];
   if (!s) {
     [_platform mediaRead:rid data:[NSData data] total:-2 more:NO];
     return;

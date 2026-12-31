@@ -260,20 +260,20 @@ static NSString *mime_for(NSString *name) {
       if ([op isEqualToString:@"guest_list"]) return [self store:store answer:q];
       return [self claim:q store:store];
     }
-    if ([op isEqualToString:@"open"] || [op isEqualToString:@"forget"]) {
+    if ([op isEqualToString:@"open"]) {
       @synchronized(self) {
         BOOL allowed = KozoStr(q, @"generation").length ? [self allows:q] : want.length && !_wholeLocked && ([_person isEqualToString:want] || [_owner isEqualToString:want]);
         if (!allowed || (ws.length && ![self allows:q])) reject(@"locked");
       }
       return [self store:store answer:q];
     }
-    if ([op isEqualToString:@"get"] || [op isEqualToString:@"keep_folder"]) {
+    if ([op isEqualToString:@"get"]) {
       if (![self allowsRecord:KozoStr(q, @"key") request:q]) reject(@"locked");
       return [self store:store answer:q];
     }
     if ([op isEqualToString:@"commit"]) {
       @synchronized(self) {
-        if (q[@"import"]) [self require:q];
+        if (![self allows:q] || (q[@"import"] && !ws.length)) reject(@"locked");
         for (NSString *field in @[@"put", @"del"]) {
           for (id row in KozoList(q, field)) if (![self allowsRecord:KozoStr(row, @"key") request:q]) reject(@"locked");
         }
@@ -409,13 +409,15 @@ static NSString *mime_for(NSString *name) {
   CC_SHA256_Init(&digest);
   long long count = 0;
   for (;;) {
-    [self require:q];
-    NSData *frame = pull();
-    if (!frame.length) break;
-    count += frame.length;
-    if (size >= 0 && count > size) reject(@"size_mismatch");
-    CC_SHA256_Update(&digest, frame.bytes, (CC_LONG)frame.length);
-    write(frame);
+    @autoreleasepool {
+      [self require:q];
+      NSData *frame = pull();
+      if (!frame.length) break;
+      count += frame.length;
+      if (size >= 0 && count > size) reject(@"size_mismatch");
+      CC_SHA256_Update(&digest, frame.bytes, (CC_LONG)frame.length);
+      write(frame);
+    }
   }
   [self require:q];
   if (size >= 0 && count != size) reject(@"size_mismatch");

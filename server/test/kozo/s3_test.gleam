@@ -1,6 +1,6 @@
 //// `S3` against the loopback S3 (`kozo/storage/s3_loopback`, which checks
 //// every SigV4 signature itself): the same 9-primitive contract as
-//// `LocalFs` and `OtpSsh` (ranges, listing with paging, the jail, deletes),
+//// `LocalFs` (ranges, listing with paging, the jail, deletes),
 //// streamed writes in one `PUT` and as a multipart upload (commit, abort,
 //// a dying opener), retries, credentials and session tokens, and the
 //// control plane and documents (Chinese paths, moves, trash, media) on it.
@@ -12,15 +12,18 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import kozo/auth/context
-import kozo/doc/service.{Workspace}
 import kozo/media/asset
-import kozo/sshd
+import kozo/media/stage
 import kozo/storage/instance
 import kozo/storage/port.{Entry, InvalidPath, IoError, NotFound, Stat}
 import kozo/storage/s3
 import kozo/storage/s3_loopback.{type Loopback}
 import kozo/storage/s3_sigv4
+import kozo/store/model as account
 import kozo/support
+import kozo/sync/engine
+import kozo/sync/model
+import kozo/sync/state
 import kozo/workspace/workspace
 
 const small_part = 16_384
@@ -226,13 +229,14 @@ pub fn aborted_and_orphaned_uploads_are_cleaned_up_test() {
   let assert Error(InvalidPath(_)) = h2.commit(".kozo-tmp-x")
   assert s3_loopback.stats(lb.server).uploads == 0
   // The opener dies mid-upload.
-  sshd.spawn_holder(fn() {
-    let assert Ok(h) = s.open_temp_write("uploads")
-    list.each(support.seq(1, 5), fn(i) {
-      let assert Ok(Nil) = h.write(pattern(i))
+  let _ =
+    process.spawn_unlinked(fn() {
+      let assert Ok(h) = s.open_temp_write("uploads")
+      list.each(support.seq(1, 5), fn(i) {
+        let assert Ok(Nil) = h.write(pattern(i))
+      })
+      Nil
     })
-    Nil
-  })
   support.sleep(300)
   assert s3_loopback.stats(lb.server).uploads == 0
   assert s3_loopback.keys(lb.server) == []
@@ -312,78 +316,128 @@ pub fn instance_open_tests_the_connection_test() {
       access_key_id: Some(s3_loopback.access_key),
       secret_access_key: Some(s3_loopback.secret_key),
     )
-  let assert Ok(st) = instance.open(spec, None, None, settings)
+  let assert Ok(st) = instance.open(spec, settings)
+  assert st.publication == port.ConditionalHead
+  let assert Ok(append) =
+    instance.open(spec, s3.Settings(..settings, publication: Some("append")))
+  assert append.publication == port.AppendOnly
+  let assert Ok(Nil) = append.publish("slots/1", port.Absent, <<"published">>)
+  assert append.publish("slots/1", port.Absent, <<"shadow">>)
+    == Error(port.PreconditionFailed)
+  let assert Ok(found) = append.read_head("slots/1")
+  assert found.bytes == <<"published">>
   let assert Ok(Nil) = st.write_atomic("x.md", <<"x">>)
-  assert s3_loopback.keys(lb.server) == ["kozo/prod/x.md"]
+  assert s3_loopback.keys(lb.server) == ["kozo/prod/slots/1", "kozo/prod/x.md"]
   let assert Error(reason) =
     instance.open(
       spec,
-      None,
-      None,
       s3.Settings(..settings, secret_access_key: Some("wrong")),
     )
   assert string.contains(reason, "cannot reach s3://kozo-test/kozo/prod")
   let assert Error(_) =
-    instance.open(
-      spec,
-      None,
-      None,
-      s3.Settings(..settings, access_key_id: None),
-    )
+    instance.open(spec, s3.Settings(..settings, access_key_id: None))
   let assert Ok(bad_bucket) = instance.parse("s3://other-bucket")
-  let assert Error(_) = instance.open(bad_bucket, None, None, settings)
+  let assert Error(_) = instance.open(bad_bucket, settings)
   s3_loopback.stop(lb.server)
 }
 
-/// Sign-in, workspaces, documents with Chinese paths, a move, the trash and
-/// a streamed image upload over S3, as the server runs them.
+/// Sign-in and published documents, directories, trash and uploads over S3.
 pub fn control_plane_and_documents_test() {
   let #(lb, root) = fresh("kozo")
   let services = support.services_on(root, "http://127.0.0.1:9")
   let pair = support.sign_in(services, 7, "Lin")
   let ctx = support.ctx(services, pair)
-  let assert Ok(ws_record) = workspace.create(ctx, "S3")
-  let ws =
-    Workspace(
-      key: "s3-" <> ws_record.id,
-      storage: context.workspace_storage(root, ws_record.id),
-      notify: fn(_) { Nil },
-      moved: fn(_) { Ok(Nil) },
-      now_ms: fn() { 1_796_627_045_123 },
-      index: service.no_index,
-    )
-  let assert Ok(doc) =
-    service.create(
-      ws,
-      folder: "笔记",
-      title: "纸与墨",
-      body: "# 纸与墨\n\n晨间写作。\n",
-      font: None,
-      tags: [],
-      actor: "t",
-    )
-  let assert Ok(edited) =
-    service.edit(
-      ws,
-      path: doc.path,
-      edits: [service.Edit("晨间写作", "夜间写作")],
-      base_rev: Some(doc.rev),
-      actor: "t",
-    )
-  let assert Ok(service.Hit(count: 1, ..)) = service.match(edited, "夜间")
-  // A move (S3 has no rename: copy, then delete) into a Chinese folder.
-  let assert Ok(moved) = service.move(ws, from: doc.path, to: "归档/", actor: "t")
-  assert moved.to == "归档/" <> string.drop_start(doc.path, string.length("笔记/"))
-  let assert Ok(got) = service.get(ws, moved.to)
-  assert got.rev == edited.rev
-  let assert Error(_) = service.get(ws, doc.path)
-  // Deleted to the trash and back.
-  let assert Ok(trashed) = service.delete(ws, moved.to, "t")
-  let assert Ok([listed]) = service.trash_list(ws)
-  assert listed.name == trashed.name
-  let assert Ok(_) = service.trash_restore(ws, trashed.name, "t")
-  let assert Ok(_) = service.get(ws, moved.to)
-  // A streamed image larger than a part, read back by range.
+  let assert Ok(user) = context.require_user(ctx)
+  let actor = model.Actor(user.id, account.all_scopes, fn() { Ok(Nil) })
+  let assert Ok(ws) = workspace.create_sync(ctx, "S3", "create-s3-test")
+  let assert Ok(Some(initial)) = state.probe(root, ws.id)
+  let top = model.Target("", 0)
+  let audience = model.Audience(state.members_rev(initial), 0)
+  let original = <<"# 纸与墨\n\n晨间写作。\n":utf8>>
+  let updated = <<"# 纸与墨\n\n夜间写作。\n":utf8>>
+  let seeded =
+    commit(root, actor, initial, "seed", [
+      model.Operation(
+        "folder",
+        [],
+        model.CreateFolder("notes", top, "笔记", audience),
+      ),
+      model.Operation(
+        "archive",
+        [],
+        model.CreateFolder("archive", top, "归档", audience),
+      ),
+      model.Operation(
+        "doc",
+        [],
+        model.CreateDocument(
+          "paper",
+          model.Target("notes", 1),
+          "纸与墨.md",
+          model.Inline(original),
+          audience,
+        ),
+      ),
+    ])
+  let assert Ok(doc) = state.at_path(seeded, "笔记/纸与墨.md")
+  assert state.body(seeded, doc.id) == Ok(original)
+  let target = model.Target(doc.id, doc.generation)
+  let moved =
+    commit(root, actor, seeded, "edit-and-move", [
+      model.Operation(
+        "edit",
+        [],
+        model.Write(target, doc.content_rev, model.Inline(updated), audience),
+      ),
+      model.Operation(
+        "move",
+        [],
+        model.Move(
+          target,
+          doc.location_rev,
+          model.Target("archive", 1),
+          "纸与墨.md",
+          audience,
+        ),
+      ),
+    ])
+  let assert Error(_) = state.at_path(moved, "笔记/纸与墨.md")
+  let assert Ok(doc) = state.at_path(moved, "归档/纸与墨.md")
+  assert state.body(moved, doc.id) == Ok(updated)
+  let trashed =
+    commit(root, actor, moved, "trash", [
+      model.Operation(
+        "delete",
+        [],
+        model.Delete(
+          target,
+          doc.location_rev,
+          doc.content_rev,
+          doc.tree_rev,
+          False,
+        ),
+      ),
+    ])
+  let assert Ok(page) = state.trash(trashed, None, 10)
+  let assert [deleted] = page.items
+  let assert Ok(trash_doc) = state.object(trashed, doc.id)
+  let restored =
+    commit(root, actor, trashed, "restore", [
+      model.Operation(
+        "restore",
+        [],
+        model.Restore(
+          model.Target(deleted.id, trash_doc.generation),
+          model.Target("archive", 1),
+          "纸与墨.md",
+          model.Audience(state.members_rev(trashed), trash_doc.share_rev),
+        ),
+      ),
+    ])
+  let assert Ok(doc) = state.at_path(restored, "归档/纸与墨.md")
+  assert state.body(restored, doc.id) == Ok(updated)
+
+  // Exercise the staging sink and retrieve a range of the verified original.
   let image =
     bit_array.concat([
       <<
@@ -392,16 +446,17 @@ pub fn control_plane_and_documents_test() {
       >>,
       ..list.map(support.seq(1, 6), pattern)
     ])
-  let assert Ok(up) = asset.begin(ws.storage, 10_000_000)
+  let space = context.workspace_storage(root, ws.id)
+  let assert Ok(up) = asset.begin_at(space, ".kozo/test-stage", 10_000_000)
   let assert <<a:bytes-size(20_000), b:bits>> = image
   let assert Ok(up) = asset.feed(up, a)
   let assert Ok(up) = asset.feed(up, b)
-  let assert Ok(stored) = asset.finish(up)
+  let assert Ok(stored) = asset.finish_as(up, None, stage.payload_path)
   assert stored.width == Some(3)
   let assert Ok(bytes) =
-    ws.storage.read_range(asset.path_of(stored.hash, stored.ext), 8, 8)
+    space.read_range(stage.payload_path(stored.hash, stored.ext), 8, 8)
   assert bytes == <<0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52>>
-  // A restarted server sees the same user and workspace.
+
   let again = support.services_on(root, "http://127.0.0.1:9")
   let assert Ok([_, _]) =
     workspace.list_mine(
@@ -412,61 +467,52 @@ pub fn control_plane_and_documents_test() {
   s3_loopback.stop(lb.server)
 }
 
-/// Folders on S3, where a directory is only a key prefix: an empty folder is
-/// its marker, a page of one folder is one `delimiter=/` listing whatever
-/// lies below it, and a folder moves and goes as on disk.
-pub fn folders_test() {
-  let #(lb, root) = fresh("kozo")
-  let ws =
-    Workspace(
-      key: "s3-folders-" <> int.to_string(unique_int()),
-      storage: port.scoped(root, "workspaces/ws_folders"),
-      notify: fn(_) { Nil },
-      moved: fn(_) { Ok(Nil) },
-      now_ms: fn() { 1_796_627_045_123 },
-      index: service.no_index,
+fn commit(
+  storage: port.Storage,
+  actor: model.Actor,
+  view: state.View,
+  id: String,
+  operations: List(model.Operation),
+) -> state.View {
+  let ws_id = state.workspace(view).id
+  let batch =
+    model.Batch(
+      model.Idempotent(id),
+      engine.digest(operations),
+      state.cursor(view),
+      0,
+      operations,
     )
-  let assert Ok(_) = ws.storage.mkdir_p("")
-  let assert Ok(service.Folder("inbox", "inbox")) =
-    service.create_folder(ws, at: "Inbox", actor: "t")
-  // 3 folders of 10 documents each, 2 documents at the top.
-  list.each(support.seq(1, 3), fn(f) {
-    list.each(support.seq(1, 10), fn(d) {
-      let assert Ok(_) =
-        ws.storage.write_atomic(
-          "f" <> int.to_string(f) <> "/d" <> int.to_string(d) <> ".md",
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(storage, ws_id, actor, batch)
+  let assert Ok(Some(next)) = state.probe(storage, ws_id)
+  next
+}
+
+/// A legacy directory is a key prefix. Its snapshot listing must page
+/// through only direct descendants, regardless of its deeper files.
+pub fn legacy_prefix_lists_only_direct_children_test() {
+  let #(lb, root) = fresh("kozo")
+  let files = port.scoped(root, "workspaces/ws_folders")
+  let assert Ok(Nil) = files.write_atomic("inbox/.keep", <<>>)
+  list.each(support.seq(1, 3), fn(folder) {
+    list.each(support.seq(1, 10), fn(doc) {
+      let assert Ok(Nil) =
+        files.write_atomic(
+          "f" <> int.to_string(folder) <> "/d" <> int.to_string(doc) <> ".md",
           <<"# d\n">>,
         )
     })
   })
-  let assert Ok(_) = ws.storage.write_atomic("a.md", <<"# a\n">>)
-  let assert Ok(_) = ws.storage.write_atomic("b.md", <<"# b\n">>)
+  let assert Ok(Nil) = files.write_atomic("a.md", <<"# a\n">>)
+  let assert Ok(Nil) = files.write_atomic("b.md", <<"# b\n">>)
   let before = s3_loopback.stats(lb.server).requests
-  let assert Ok(page) =
-    service.list_page(ws, folder: "", limit: Some(500), cursor: None)
-  // 6 entries at 2 keys a listing page: 3 requests, not one per document.
+  assert paths(files.list(""))
+    == Ok(["a.md", "b.md", "f1", "f2", "f3", "inbox"])
   assert s3_loopback.stats(lb.server).requests - before == 3
-  assert list.map(page.folders, fn(f) { f.path }) == ["f1", "f2", "f3", "inbox"]
-  assert list.map(page.docs, fn(e) { e.path }) == ["a.md", "b.md"]
-  let assert Ok(service.FolderMoved("f1", "archive/f1", 10)) =
-    service.move_folder(ws, from: "f1", to: "archive/f1", actor: "t")
-  let assert Ok(service.Page([], moved, None, False)) =
-    service.list_page(ws, folder: "archive/f1", limit: None, cursor: None)
-  assert list.length(moved) == 10
-  let assert Error(port.NotFound) = ws.storage.stat("f1")
-  let assert Ok(#(_, 0)) =
-    service.delete_folder(ws, at: "inbox", recursive: False, actor: "t")
-  let assert Ok(#(_, 10)) =
-    service.delete_folder(ws, at: "archive", recursive: True, actor: "t")
-  let assert Ok(after) =
-    service.list_page(ws, folder: "", limit: None, cursor: None)
-  assert list.map(after.folders, fn(f) { f.path }) == ["f2", "f3"]
   assert s3_loopback.stats(lb.server).bad_signatures == 0
   s3_loopback.stop(lb.server)
 }
-
-@external(erlang, "erlang", "unique_integer")
-fn unique_int() -> Int
 
 pub fn conditional_put_wins_once_and_recovers_lost_reply_test() {
   let #(lb, storage) = fresh("conditional")

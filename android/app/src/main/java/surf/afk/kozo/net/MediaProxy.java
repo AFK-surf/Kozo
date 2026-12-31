@@ -16,31 +16,20 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.function.Supplier;
 
-/**
- * Where the app's images and videos are read from: a reader on this device's loopback that asks the server for a
- * document's media file with the session's cookies or the token ({@link KozoClient}), Range and all, and hands the
- * bytes on as they come. The host's own image and video readers (Invar's) know nothing of Kozo's credentials; the
- * program names its media under {@link #root()} instead of the server ({@code App::media_root}). Only this app's
- * readers know the root: it carries 128 random bits, and anything else is answered 404.
- */
+/** Streams verified device originals to Invar's image and video readers on loopback. */
 public final class MediaProxy {
-    private final KozoClient client;
-    private final Supplier<String> workspace;
     private final String secret;
     private final ServerSocket socket;
-    private volatile KozoCore local;
+    private final KozoCore local;
     private final ExecutorService pool = Executors.newFixedThreadPool(6, r -> {
         Thread t = new Thread(r, "kozo-media");
         t.setDaemon(true);
         return t;
     });
 
-    /** Media of the workspace {@code workspace} says (the one followed), read through {@code client}. */
-    public MediaProxy(KozoClient client, Supplier<String> workspace) throws IOException {
-        this.client = client;
-        this.workspace = workspace;
+    public MediaProxy(KozoCore core) throws IOException {
+        local = core;
         byte[] r = new byte[16];
         new SecureRandom().nextBytes(r);
         StringBuilder b = new StringBuilder();
@@ -56,10 +45,6 @@ public final class MediaProxy {
     /** {@code App::media_root}: a document's {@code src} is read at {@code root + "/" + src}. */
     public String root() {
         return "http://127.0.0.1:" + socket.getLocalPort() + "/" + secret + "/media";
-    }
-
-    public void setLocal(KozoCore core) {
-        local = core;
     }
 
     public void close() {
@@ -100,38 +85,11 @@ public final class MediaProxy {
             }
             String prefix = "/" + secret + "/media/";
             String resource = parts[1].startsWith(prefix) ? decode(parts[1].substring(prefix.length())) : "";
-            if (resource.startsWith(ReplicaFiles.MEDIA)) {
-                KozoCore core = local;
-                ReplicaFiles files = core == null ? null : core.replicaFiles();
-                ReplicaFiles.Handle handle = files == null ? null : files.media(resource.substring(ReplicaFiles.MEDIA.length()));
-                if (handle == null) answer(out, 404, "Not Found");
-                else serveLocal(out, parts[0], heads.get("range"), files, handle);
-                return;
-            }
-            String path = Paths.media(workspace.get(), resource);
-            if (path == null) {
-                answer(out, 404, "Not Found");
-                return;
-            }
-            Map<String, String> ask = new HashMap<>();
-            if (heads.containsKey("range")) ask.put("Range", heads.get("range"));
-            try (KozoClient.Stream r = client.open(path, ask, KozoClient.READ_TIMEOUT_MS)) {
-                StringBuilder head = new StringBuilder();
-                head.append("HTTP/1.1 ").append(r.status).append(' ').append(r.status < 400 ? "OK" : "Error").append("\r\n");
-                for (String k : new String[] {"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"}) {
-                    String v = r.header(k);
-                    if (v != null) head.append(k).append(": ").append(v).append("\r\n");
-                }
-                head.append("Cache-Control: no-store\r\nConnection: close\r\n\r\n");
-                out.write(head.toString().getBytes(StandardCharsets.ISO_8859_1));
-                if (parts[0].equals("GET") && r.in != null) {
-                    byte[] buf = new byte[64 * 1024];
-                    for (int n; (n = r.in.read(buf)) > 0; ) out.write(buf, 0, n);
-                }
-                out.flush();
-            } catch (IOException e) {
-                answer(out, 502, "Bad Gateway");
-            }
+            ReplicaFiles files = local.replicaFiles();
+            ReplicaFiles.Handle handle = resource.startsWith(ReplicaFiles.MEDIA) && files != null
+                    ? files.media(resource.substring(ReplicaFiles.MEDIA.length())) : null;
+            if (handle == null) answer(out, 404, "Not Found");
+            else serveLocal(out, parts[0], heads.get("range"), files, handle);
         } catch (IOException ignored) {
             // the reader went away
         }

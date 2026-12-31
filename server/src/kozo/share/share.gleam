@@ -1,11 +1,5 @@
-//// Public sharing of one document (DESIGN.md D12).
-////
-//// Ordinary-file shares follow paths. Synchronized spaces resolve the
-//// token's active document identity and generation from the published root.
-//// Rendering always uses the document and storage selected by its resolver.
+//// Public sharing renders one published document and its authorized media.
 
-import gleam/bit_array
-import gleam/crypto
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -13,91 +7,10 @@ import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/doc/markdown
 import kozo/doc/published
-import kozo/doc/service.{type Doc, type DocError, type Workspace}
+import kozo/doc/service.{type Doc}
 import kozo/media/asset.{type Reply, Bytes, Reply}
 import kozo/share/html
-import kozo/store/model.{type Share, Share}
-
-/// The record store, as the control plane provides it.  Every change of a
-/// workspace's shares sees the one before it (within one instance).
-pub type Shares {
-  Shares(
-    /// Keep a new share, unless its path has one: then that one.
-    add: fn(Share) -> Result(Share, ShareError),
-    get: fn(String) -> Result(Share, ShareError),
-    /// `#(workspace_id, token)`: `NotFound` when it is not that workspace's.
-    remove: fn(String, String) -> Result(Nil, ShareError),
-    /// The workspace's shares of each `from` now point at its `to`.
-    follow: fn(String, List(#(String, String))) -> Result(Nil, ShareError),
-    /// Every share of a workspace.
-    of_workspace: fn(String) -> Result(List(Share), ShareError),
-  )
-}
-
-pub type ShareError {
-  Doc(DocError)
-  /// No such share in this workspace.
-  NotFound
-  Store(String)
-}
-
-/// 192 random bits, URL-safe: 32 characters of `A-Z a-z 0-9 - _`.
-pub fn new_token() -> String {
-  crypto.strong_random_bytes(24) |> bit_array.base64_url_encode(False)
-}
-
-/// Share the document at `path`.  Sharing it again answers with the share it
-/// already has.
-pub fn create(
-  shares: Shares,
-  ws: Workspace,
-  workspace_id: String,
-  path: String,
-  actor: String,
-) -> Result(Share, ShareError) {
-  use doc <- result.try(service.get(ws, path) |> result.map_error(Doc))
-  shares.add(Share(
-    token: new_token(),
-    workspace_id:,
-    path: doc.path,
-    created_by: actor,
-    created_at: ws.now_ms(),
-  ))
-}
-
-pub fn of_workspace(
-  shares: Shares,
-  workspace_id: String,
-) -> Result(List(Share), ShareError) {
-  shares.of_workspace(workspace_id)
-}
-
-/// Stop sharing.  The token must be one of this workspace's.
-pub fn revoke(
-  shares: Shares,
-  workspace_id: String,
-  token: String,
-) -> Result(Nil, ShareError) {
-  shares.remove(workspace_id, token)
-}
-
-/// The `moved` callback of a workspace: a link survives a rename (or its
-/// folder's move).  The workspace's shares are read once, however many
-/// documents moved.
-pub fn follow_moves(
-  shares: Shares,
-  workspace_id: String,
-) -> fn(List(#(String, String))) -> Result(Nil, String) {
-  fn(moves) {
-    case moves {
-      [] -> Ok(Nil)
-      _ ->
-        shares.follow(workspace_id, moves) |> result.map_error(string.inspect)
-    }
-  }
-}
-
-// --- the public routes -------------------------------------------------------
+import kozo/storage/port.{type Storage}
 
 pub type Site {
   Site(
@@ -150,7 +63,6 @@ const private_headers = [
   #("referrer-policy", "no-referrer"),
   #("x-robots-tag", "noindex"),
   #("x-content-type-options", "nosniff"),
-  #("cache-control", "private, no-cache"),
   #("vary", "Accept"),
 ]
 
@@ -158,51 +70,11 @@ const private_headers = [
 /// a media address to a separate check of the current publication.
 pub type Resolved {
   Resolved(
-    workspace: Workspace,
+    storage: Storage,
     doc: Doc,
-    media_authorizer: Option(
-      fn(String, String) -> Result(fn() -> Result(Nil, Problem), Problem),
-    ),
+    media_authorizer: fn(String, String) ->
+      Result(fn() -> Result(Nil, Problem), Problem),
   )
-}
-
-/// Answer a public request.  `open` gives the workspace of a share.  An
-/// unknown token, a revoked share, a missing document and an asset the
-/// document does not use are all the same `404`; a storage that does not
-/// answer is a `503`, as the link may well be good.
-pub fn respond(
-  shares: Shares,
-  open: fn(String) -> Result(Workspace, ShareError),
-  site: Site,
-  route: Route,
-  range range: Option(String),
-  if_none_match if_none_match: Option(String),
-) -> Reply {
-  respond_resolved(
-    fn(token) {
-      use share <- result.try(shares.get(token) |> result.map_error(as_problem))
-      use ws <- result.try(
-        open(share.workspace_id) |> result.map_error(as_problem),
-      )
-      use doc <- result.map(
-        service.get(ws, share.path)
-        |> result.map_error(fn(error) { as_problem(Doc(error)) }),
-      )
-      Resolved(ws, doc, None)
-    },
-    site,
-    route,
-    range:,
-    if_none_match:,
-  )
-}
-
-fn as_problem(error: ShareError) -> Problem {
-  case error {
-    Store(message) -> problem.Unavailable(message)
-    Doc(service.Storage(error)) -> problem.storage_problem(error)
-    _ -> problem.Missing("no such share")
-  }
 }
 
 /// Render all share formats from a single authorized document and media view.
@@ -214,8 +86,9 @@ pub fn respond_resolved(
   if_none_match if_none_match: Option(String),
 ) -> Reply {
   case resolve(route.token), route {
+    Error(problem.WorkspaceUpgrading), _ -> upgrading(route)
     Error(error), _ -> share_problem(error)
-    Ok(Resolved(ws, doc, media_authorizer)), Asset(token: _, name:) -> {
+    Ok(Resolved(storage, doc, media_authorizer)), Asset(token: _, name:) -> {
       let hash = case string.split_once(name, ".") {
         Ok(#(hash, _)) -> hash
         Error(_) -> name
@@ -223,14 +96,14 @@ pub fn respond_resolved(
       // Only what the document mentions now, under the extension it mentions.
       case list.key_find(doc.assets, hash) {
         Ok(ext) if name == hash || name == hash <> "." <> ext ->
-          case media_authorizer {
-            None -> asset.serve(ws.storage, hash:, ext:, range:, if_none_match:)
-            Some(authorize) ->
-              case authorize(hash, ext) {
+          case media_authorizer(hash, ext) {
+            Error(error) -> share_problem(error)
+            Ok(check) ->
+              case check() {
                 Error(error) -> share_problem(error)
-                Ok(check) ->
+                Ok(_) ->
                   asset.serve_published(
-                    ws.storage,
+                    storage,
                     asset.path_of(hash, ext),
                     hash,
                     ext,
@@ -249,7 +122,7 @@ pub fn respond_resolved(
       conditional(if_none_match, "\"" <> doc.rev <> "\"", fn() {
         #([#("content-type", "text/markdown; charset=utf-8")], doc.content)
       })
-    Ok(Resolved(workspace: ws, doc:, ..)), Page(token) -> {
+    Ok(Resolved(storage:, doc:, media_authorizer:)), Page(token) -> {
       let parsed = markdown.parse(doc.content)
       let font = option.unwrap(doc.font, markdown.Sans)
       // The page changes with the document and with how it is typeset.
@@ -264,7 +137,7 @@ pub fn respond_resolved(
             origin: site.origin,
             href: "/s/" <> token,
             fonts_href: site.fonts_href,
-            size_of: sizes(ws, parsed, doc.assets),
+            size_of: sizes(storage, parsed, doc.assets, media_authorizer),
           )
         #(html_headers, html.page(parsed, page))
       })
@@ -282,9 +155,10 @@ fn share_problem(error: Problem) -> Reply {
 /// Pixel sizes of the images the document shows as blocks, read from the
 /// start of each file.
 fn sizes(
-  ws: Workspace,
+  storage: Storage,
   doc: markdown.Document,
   assets: List(#(String, String)),
+  authorize: fn(String, String) -> Result(fn() -> Result(Nil, Problem), Problem),
 ) -> fn(String) -> Option(#(Int, Int)) {
   let shown =
     list.flat_map(doc.blocks, fn(b) {
@@ -298,7 +172,11 @@ fn sizes(
   let known =
     list.filter_map(shown, fn(ref) {
       use ext <- result.try(list.key_find(assets, ref.0))
-      case asset.describe(ws.storage, ref.0, ext) {
+      use check <- result.try(
+        authorize(ref.0, ext) |> result.replace_error(Nil),
+      )
+      use _ <- result.try(check() |> result.replace_error(Nil))
+      case asset.describe_at(storage, asset.path_of(ref.0, ext), ref.0, ext) {
         Ok(asset.Asset(width: Some(w), height: Some(h), ..)) ->
           Ok(#(ref.0, #(w, h)))
         _ -> Error(Nil)
@@ -320,15 +198,39 @@ fn conditional(
     None -> False
   }
   case has_it {
-    True -> Reply(304, [#("etag", etag), ..private_headers], Bytes(<<>>))
+    True -> Reply(304, page_headers(etag), Bytes(<<>>))
     False -> {
       let #(headers, body) = make()
-      Reply(
-        200,
-        list.flatten([headers, [#("etag", etag)], private_headers]),
-        Bytes(<<body:utf8>>),
-      )
+      Reply(200, list.append(headers, page_headers(etag)), Bytes(<<body:utf8>>))
     }
+  }
+}
+
+fn page_headers(etag: String) -> List(#(String, String)) {
+  [#("etag", etag), #("cache-control", "private, no-cache"), ..private_headers]
+}
+
+fn upgrading(route: Route) -> Reply {
+  let headers = [
+    #("retry-after", "1"),
+    #("cache-control", "no-store"),
+    ..private_headers
+  ]
+  case route {
+    Page(_) ->
+      Reply(
+        503,
+        list.append(html_headers, headers),
+        Bytes(<<
+          "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"refresh\" content=\"1\"><title>Preparing this document</title><p>This workspace is being upgraded. This page will reload automatically.</p></html>":utf8,
+        >>),
+      )
+    Markdown(_) | Asset(_, _) ->
+      Reply(
+        503,
+        [#("content-type", "application/json"), ..headers],
+        Bytes(<<"{\"error\":\"workspace_upgrading\"}":utf8>>),
+      )
   }
 }
 

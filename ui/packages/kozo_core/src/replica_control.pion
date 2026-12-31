@@ -152,6 +152,7 @@ fn Sync::send_account(
 ) -> Unit {
   let k = self.number()
   if intent > 0L { r.flight = k }
+  if cmd is ApiCmd::GetWorkspace(_) && !checking_access { r.upgrade_issue_request = k }
   self.account_calls.set(k, AccountCall::{ ws: r.id, cmd, intent, checking_token, checking_access })
   self.out.push(SyncOut::Send(ApiCmd::Scoped(self.account_scope(r), ApiCmd::AccountCall(k, cmd, route))))
 }
@@ -350,6 +351,36 @@ fn Sync::drive_account(self : Sync, r : WorkspaceReplica) -> Bool {
   true
 }
 
+#derive(Eq)
+pub struct WorkspaceUpgradeIssue {
+  pub path : String
+  pub reason : String
+}
+
+pub fn Sync::workspace_upgrade_issues(self : Sync, ws : String) -> Array[WorkspaceUpgradeIssue] {
+  if self.unlocked == "" { return [] }
+  match self.replicas.get(ws) {
+    Some(r) => r.upgrade_issues.copy()
+    None => []
+  }
+}
+
+fn read_workspace_upgrade_issues(status : Int, body : String, workspace : String) -> Array[WorkspaceUpgradeIssue] {
+  if status != 200 { return [] }
+  let value = match json::parse(body) { Ok(value) => value; Err(_) => return [] }
+  match obj(value, "workspace") {
+    Some(w) if s(w, "id") == workspace && s(w, "role") == "owner" => ()
+    _ => return []
+  }
+  let issues : Array[WorkspaceUpgradeIssue] = []
+  for issue in items(value, "upgrade_issues") {
+    let path = s(issue, "path")
+    let reason = s(issue, "reason")
+    if path != "" && reason != "" { issues.push(WorkspaceUpgradeIssue::{ path, reason }) }
+  }
+  issues
+}
+
 fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Unit {
   let call = match self.account_calls.get(k) { Some(call) => call; None => return }
   self.account_calls.remove(k)
@@ -375,6 +406,11 @@ fn Sync::account_reply(self : Sync, k : Int, status : Int, body : String) -> Uni
     if call.cmd is ApiCmd::ListWorkspaces {
       self.workspace_list_reply(r, status, body)
       return
+    }
+    if k == r.upgrade_issue_request && call.cmd is ApiCmd::GetWorkspace(_) {
+      r.upgrade_issues = read_workspace_upgrade_issues(status, body, r.server_id)
+      r.upgrade_issue_request = 0
+      self.state_changed = true
     }
     if status == 403 {
       r.account_summaries.remove(call.cmd.name())

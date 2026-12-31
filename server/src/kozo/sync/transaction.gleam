@@ -8,6 +8,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import gleam/set as sets
 import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/doc/markdown
@@ -23,8 +24,8 @@ import kozo/sync/content
 import kozo/sync/data
 import kozo/sync/inventory
 import kozo/sync/model.{
-  type Actor, type Audience, type Change, type Command, type Cursor, type Object,
-  type Outcome, type Target,
+  type Actor, type Audience, type Change, type Command, type Cursor,
+  type MigrationItem, type Object, type Outcome, type Target,
 }
 import kozo/sync/records
 import kozo/sync/state.{type View}
@@ -39,6 +40,7 @@ pub type Transaction {
     next: Cursor,
     now: Int,
     edits: Dict(String, Option(String)),
+    prefetched: Dict(String, Option(String)),
     changes: Dict(String, Change),
     records_root: String,
     changes_root: String,
@@ -68,6 +70,7 @@ pub fn new(
     now,
     dict.new(),
     dict.new(),
+    dict.new(),
     view.commit.records,
     tree.empty,
     [],
@@ -82,7 +85,12 @@ pub fn new(
 pub fn get(tx: Transaction, key: String) -> Result(Option(String), Problem) {
   case dict.get(tx.edits, key) {
     Ok(value) -> Ok(value)
-    Error(_) -> tree.get(tx.view.storage, tx.records_root, key)
+    Error(_) -> {
+      case dict.get(tx.prefetched, key) {
+        Ok(value) -> Ok(value)
+        Error(_) -> tree.get(tx.view.storage, tx.records_root, key)
+      }
+    }
   }
 }
 
@@ -131,6 +139,7 @@ pub fn flush(tx: Transaction) -> Result(Transaction, Problem) {
     records_root:,
     changes_root:,
     edits: dict.new(),
+    prefetched: dict.new(),
     changes: dict.new(),
   )
 }
@@ -492,37 +501,65 @@ fn refs(bytes: BitArray) -> Result(List(#(String, String)), Problem) {
   markdown.asset_refs(text)
 }
 
+type ReferenceMode {
+  RequireAsset
+  ImportLegacyReference
+}
+
 fn set_refs(
   tx: Transaction,
   id: String,
   old: List(#(String, String)),
   next: List(#(String, String)),
 ) -> Result(Transaction, Problem) {
+  let keep = sets.from_list(next)
   let tx =
     list.fold(old, tx, fn(work, ref) {
-      set(
-        work,
-        state.asset_reference_prefix(ref.0, ref.1) <> state.segment(id),
-        None,
-      )
+      case sets.contains(keep, ref) {
+        True -> work
+        False ->
+          work
+          |> set(state.asset_reference_key(id, ref.0, ref.1), None)
+          |> set(state.missing_asset_reference_key(id, ref.0, ref.1), None)
+      }
     })
-  list.try_fold(next, tx, fn(work, ref) {
-    use asset <- result.try(get(work, state.asset_key(ref.0, ref.1)))
-    let asset = case asset {
-      Some(_) -> Ok(asset)
-      None -> get(work, state.retained_asset_key(ref.0, ref.1))
+  index_refs(tx, id, next, RequireAsset)
+}
+
+fn set_ref(
+  tx: Transaction,
+  id: String,
+  ref: #(String, String),
+  mode: ReferenceMode,
+) -> Result(Transaction, Problem) {
+  let missing = state.missing_asset_reference_key(id, ref.0, ref.1)
+  use previously_missing <- result.try(get(tx, missing))
+  case previously_missing {
+    Some(_) -> Ok(tx)
+    None -> {
+      use asset <- result.try(get(tx, state.asset_key(ref.0, ref.1)))
+      use asset <- result.try(case asset {
+        Some(_) -> Ok(asset)
+        None -> get(tx, state.retained_asset_key(ref.0, ref.1))
+      })
+      case asset, mode {
+        Some(_), _ ->
+          Ok(set(tx, state.asset_reference_key(id, ref.0, ref.1), Some(id)))
+        None, ImportLegacyReference -> Ok(set(tx, missing, Some(id)))
+        None, RequireAsset ->
+          Error(problem.PreconditionRequired("missing_objects"))
+      }
     }
-    use asset <- result.try(asset)
-    case asset {
-      None -> Error(problem.PreconditionRequired("missing_objects"))
-      Some(_) ->
-        Ok(set(
-          work,
-          state.asset_reference_prefix(ref.0, ref.1) <> state.segment(id),
-          Some(id),
-        ))
-    }
-  })
+  }
+}
+
+fn index_refs(
+  tx: Transaction,
+  id: String,
+  refs: List(#(String, String)),
+  mode: ReferenceMode,
+) -> Result(Transaction, Problem) {
+  list.try_fold(refs, tx, fn(work, ref) { set_ref(work, id, ref, mode) })
 }
 
 fn old_refs(
@@ -545,6 +582,10 @@ fn old_refs(
   refs(bytes)
 }
 
+fn purged_key(id: String) -> String {
+  "purged/" <> state.segment(id)
+}
+
 fn create(
   tx: Transaction,
   item_id: String,
@@ -557,7 +598,7 @@ fn create(
   use _ <- result.try(validate_id(item_id))
   use _ <- result.try(parent(tx, dest))
   use existing <- result.try(get(tx, state.object_key(item_id)))
-  use purged <- result.try(get(tx, "purged/" <> state.segment(item_id)))
+  use purged <- result.try(get(tx, purged_key(item_id)))
   use _ <- result.try(require(
     existing == None && purged == None,
     "object id already used",
@@ -862,7 +903,7 @@ fn purge_tree(tx: Transaction, item: Object) -> Result(Transaction, Problem) {
   )
   remove_trash_links(tx, item, group)
   |> set(state.object_key(item.id), None)
-  |> set("purged/" <> state.segment(item.id), Some("1"))
+  |> set(purged_key(item.id), Some("1"))
   |> changed(model.ObjectPurged(item.id))
 }
 
@@ -1261,96 +1302,196 @@ pub fn apply(
   validate_private(tx)
 }
 
-/// Migration imports verified legacy bytes into a root that readers
-/// cannot open until the operator compares and activates it.
-pub fn import_item(
+type MigrationEdit {
+  MigrationEdit(
+    keys: List(String),
+    apply: fn(Transaction) -> Result(Transaction, Problem),
+  )
+}
+
+type ImportBody {
+  ImportBody(
+    bytes: BitArray,
+    hash: String,
+    references: Result(List(#(String, String)), Problem),
+  )
+}
+
+/// Resolve a bounded import's known keys against exactly its starting root.
+pub fn import_items(
   tx: Transaction,
-  item: model.MigrationItem,
+  items: List(MigrationItem),
 ) -> Result(Transaction, Problem) {
+  let edits = list.map(items, migration_edit)
+  let keys = list.flat_map(edits, fn(edit) { edit.keys })
+  use found <- result.try(tree.get_many(tx.view.storage, tx.records_root, keys))
+  let prefetched =
+    list.fold(keys, dict.new(), fn(known, key) {
+      dict.insert(known, key, dict.get(found, key) |> option.from_result)
+    })
+  use tx <- result.map(
+    list.try_fold(edits, Transaction(..tx, prefetched:), fn(tx, edit) {
+      edit.apply(tx)
+    }),
+  )
+  Transaction(..tx, prefetched: dict.new())
+}
+
+fn create_keys(id: String, parent: String, name: String) -> List(String) {
+  let keys = [
+    state.object_key(id),
+    purged_key(id),
+    state.child_key(parent, name),
+  ]
+  case parent {
+    "" -> keys
+    _ -> [state.object_key(parent), ..keys]
+  }
+}
+
+fn import_body(bytes: BitArray) -> ImportBody {
+  ImportBody(bytes, data.hash(bytes), refs(bytes))
+}
+
+fn import_body_keys(id: String, body: ImportBody) -> List(String) {
+  let references = result.unwrap(body.references, [])
+  [
+    state.body_key(body.hash),
+    ..list.flat_map(references, fn(ref) {
+      [
+        state.missing_asset_reference_key(id, ref.0, ref.1),
+        state.asset_key(ref.0, ref.1),
+        state.retained_asset_key(ref.0, ref.1),
+      ]
+    })
+  ]
+}
+
+fn migration_edit(item: MigrationItem) -> MigrationEdit {
   case item {
-    model.ImportFolder(id, at, name) -> {
-      use parent <- result.try(migration_parent(tx, at))
-      use #(tx, _) <- result.map(create(
-        tx,
-        id,
-        parent,
-        name,
-        model.Folder,
-        "",
-        0,
-      ))
-      tx
-    }
+    model.ImportFolder(id, at, name) ->
+      MigrationEdit(create_keys(id, at, name), fn(tx) {
+        use parent <- result.try(migration_parent(tx, at))
+        use #(tx, _) <- result.map(create(
+          tx,
+          id,
+          parent,
+          name,
+          model.Folder,
+          "",
+          0,
+        ))
+        tx
+      })
     model.ImportDocument(id, at, name, bytes, mtime) -> {
-      use parent <- result.try(migration_parent(tx, at))
-      use #(tx, digest, size, bytes) <- result.try(import_bytes(tx, bytes))
-      use references <- result.try(refs(bytes))
-      use #(tx, object) <- result.try(create(
-        tx,
-        id,
-        parent,
-        name,
-        model.Document,
-        digest,
-        size,
-      ))
-      use tx <- result.map(set_refs(tx, id, [], references))
-      store_object(tx, model.Object(..object, updated_at: mtime))
+      let body = import_body(bytes)
+      let keys =
+        list.append(create_keys(id, at, name), import_body_keys(id, body))
+      MigrationEdit(keys, fn(tx) {
+        use parent <- result.try(migration_parent(tx, at))
+        use #(tx, size) <- result.try(save_import_body(tx, body))
+        use references <- result.try(body.references)
+        use #(tx, object) <- result.try(create(
+          tx,
+          id,
+          parent,
+          name,
+          model.Document,
+          body.hash,
+          size,
+        ))
+        use tx <- result.map(index_refs(
+          tx,
+          id,
+          references,
+          ImportLegacyReference,
+        ))
+        store_object(tx, model.Object(..object, updated_at: mtime))
+      })
     }
     model.ImportTrash(id, original, bytes, deleted_at) -> {
-      use _ <- result.try(validate_id(id))
-      use existing <- result.try(get(tx, state.object_key(id)))
-      use _ <- result.try(require(existing == None, "object id already used"))
-      use #(tx, digest, size, bytes) <- result.try(import_bytes(tx, bytes))
-      use references <- result.try(refs(bytes))
-      use tx <- result.try(set_refs(tx, id, [], references))
-      let name = case original {
-        Some(path) -> path.1
-        None -> ""
-      }
-      let object =
-        model.Object(
-          id,
-          model.Document,
-          "",
-          name,
-          1,
-          tx.next.seq,
-          tx.next.seq,
-          0,
-          0,
-          tx.next.seq,
-          digest,
-          size,
-          deleted_at,
-          Some(deleted_at),
-        )
-      let tx = case original {
-        Some(#(folder, name)) ->
-          set(tx, state.trash_origin_key(id), Some(path.join(folder, name)))
-        None -> tx
-      }
-      Ok(set(tx, state.trash_key(id), Some(id)) |> store_object(object))
+      let body = import_body(bytes)
+      MigrationEdit(
+        [state.object_key(id), ..import_body_keys(id, body)],
+        fn(tx) {
+          import_trash(
+            tx,
+            id,
+            original,
+            body,
+            deleted_at,
+            ImportLegacyReference,
+          )
+        },
+      )
     }
-    model.ImportAsset(asset) -> {
-      use _ <- result.try(require(
-        data.is_hash(asset.sha256)
-          && asset.payload_path == stage.payload_path(asset.sha256, asset.ext),
-        "invalid imported asset location",
-      ))
-      asset_record(tx, asset)
-    }
-    model.ImportShare(share) -> {
-      use item <- result.try(same_generation(tx, share.target))
-      use _ <- result.try(live(item))
-      use existing <- result.try(get(tx, state.share_key(share.token)))
-      use _ <- result.try(require(
-        existing == None && item.kind == model.Document,
-        "invalid imported share",
-      ))
-      Ok(put_share(tx, share, item))
-    }
+    model.ImportAsset(asset) ->
+      MigrationEdit([state.asset_key(asset.sha256, asset.ext)], fn(tx) {
+        use _ <- result.try(require(
+          data.is_hash(asset.sha256)
+            && asset.payload_path == stage.payload_path(asset.sha256, asset.ext),
+          "invalid imported asset location",
+        ))
+        asset_record(tx, asset)
+      })
+    model.ImportShare(share) ->
+      MigrationEdit(
+        [state.object_key(share.target.id), state.share_key(share.token)],
+        fn(tx) {
+          use item <- result.try(same_generation(tx, share.target))
+          use _ <- result.try(live(item))
+          use existing <- result.try(get(tx, state.share_key(share.token)))
+          use _ <- result.try(require(
+            existing == None && item.kind == model.Document,
+            "invalid imported share",
+          ))
+          Ok(put_share(tx, share, item))
+        },
+      )
   }
+}
+
+fn import_trash(
+  tx: Transaction,
+  id: String,
+  original: Option(#(String, String)),
+  body: ImportBody,
+  deleted_at: Int,
+  mode: ReferenceMode,
+) -> Result(Transaction, Problem) {
+  use _ <- result.try(validate_id(id))
+  use existing <- result.try(get(tx, state.object_key(id)))
+  use _ <- result.try(require(existing == None, "object id already used"))
+  use #(tx, size) <- result.try(save_import_body(tx, body))
+  use references <- result.try(body.references)
+  use tx <- result.try(index_refs(tx, id, references, mode))
+  let name = case original {
+    Some(path) -> path.1
+    None -> ""
+  }
+  let object =
+    model.Object(
+      id,
+      model.Document,
+      "",
+      name,
+      1,
+      tx.next.seq,
+      tx.next.seq,
+      0,
+      0,
+      tx.next.seq,
+      body.hash,
+      size,
+      deleted_at,
+      Some(deleted_at),
+    )
+  let tx = case original {
+    Some(#(folder, name)) ->
+      set(tx, state.trash_origin_key(id), Some(path.join(folder, name)))
+    None -> tx
+  }
+  Ok(set(tx, state.trash_key(id), Some(id)) |> store_object(object))
 }
 
 fn migration_parent(tx: Transaction, id: String) -> Result(Target, Problem) {
@@ -1363,24 +1504,24 @@ fn migration_parent(tx: Transaction, id: String) -> Result(Target, Problem) {
   }
 }
 
-fn import_bytes(
+fn save_import_body(
   tx: Transaction,
-  bytes: BitArray,
-) -> Result(#(Transaction, String, Int, BitArray), Problem) {
-  let size = bit_array.byte_size(bytes)
-  let digest = data.hash(bytes)
-  use _ <- result.try(valid_body(size, digest))
-  use saved <- result.try(get(tx, state.body_key(digest)))
+  body: ImportBody,
+) -> Result(#(Transaction, Int), Problem) {
+  let size = bit_array.byte_size(body.bytes)
+  use _ <- result.try(valid_body(size, body.hash))
+  let key = state.body_key(body.hash)
+  use saved <- result.try(get(tx, key))
   case saved {
-    Some(_) -> Ok(#(tx, digest, size, bytes))
+    Some(_) -> Ok(#(tx, size))
     None -> {
       use index <- result.map(
-        content.put(tx.view.storage, size, digest, fn(offset, size) {
-          bit_array.slice(bytes, offset, size)
+        content.put(tx.view.storage, size, body.hash, fn(offset, size) {
+          bit_array.slice(body.bytes, offset, size)
           |> result.replace_error(data.corrupt("invalid Markdown byte range"))
         }),
       )
-      #(set(tx, state.body_key(digest), Some(index)), digest, size, bytes)
+      #(set(tx, key, Some(index)), size)
     }
   }
 }
@@ -1463,8 +1604,9 @@ fn import_entry(
       use bytes <- result.try(
         importer.body(manifest, hash, size) |> result.map_error(import_error),
       )
-      use #(tx, hash, size, bytes) <- result.try(import_bytes(tx, bytes))
-      use references <- result.try(refs(bytes))
+      let body = import_body(bytes)
+      use #(tx, size) <- result.try(save_import_body(tx, body))
+      use references <- result.try(body.references)
       let id = import_id(salt, "document", path)
       use #(tx, _) <- result.try(create(
         tx,
@@ -1472,7 +1614,7 @@ fn import_entry(
         dest,
         name,
         model.Document,
-        hash,
+        body.hash,
         size,
       ))
       set_refs(tx, id, [], references)
@@ -1481,9 +1623,13 @@ fn import_entry(
       use bytes <- result.try(
         importer.body(manifest, hash, size) |> result.map_error(import_error),
       )
-      import_item(
+      import_trash(
         tx,
-        model.ImportTrash(import_id(salt, "trash", path), None, bytes, tx.now),
+        import_id(salt, "trash", path),
+        None,
+        import_body(bytes),
+        tx.now,
+        RequireAsset,
       )
     }
   }

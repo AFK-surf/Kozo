@@ -1,28 +1,36 @@
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/atom
+import gleam/erlang/process.{type Subject}
 import gleam/http
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/string
 import kozo/auth/context
+import kozo/auth/problem
 import kozo/auth/tokens
+import kozo/doc/published
+import kozo/doc_service_test as fixture
 import kozo/http/router
 import kozo/http/transport
 import kozo/media/asset
 import kozo/media/stage
-import kozo/media/zip
 import kozo/media_fixtures as fx
+import kozo/mem_storage
 import kozo/sim
 import kozo/storage/port
+import kozo/store/control
 import kozo/store/model as account
+import kozo/store/workspace_record
 import kozo/support
+import kozo/sync/content
 import kozo/sync/engine
 import kozo/sync/head
 import kozo/sync/model
 import kozo/sync/state
+import kozo/transfer_test
 import kozo/workspace/workspace
 
 pub fn retained_original_is_downloadable_and_in_the_workspace_archive_test_() {
@@ -39,7 +47,8 @@ fn retained_original_is_downloadable_and_in_the_workspace_archive() {
   let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
   let assert Ok(ws) = workspace.create_sync(ctx, "Archive", "new_archive")
   let assert Ok(actor) = context.sync_actor(ctx)
-  let assert Ok(token) = tokens.create(ctx, "reader", [account.ScopeRead], None)
+  let assert Ok(token) =
+    tokens.create_once(ctx, "reader", [account.ScopeRead], None, "reader")
   let assert Ok(initial) = state.current(root, ws.id, actor, account.Member)
   let members_rev = state.members_rev(initial)
   let #(upload, hash, bytes) = stage_image(root, ws.id, actor, members_rev)
@@ -115,7 +124,10 @@ fn retained_original_is_downloadable_and_in_the_workspace_archive() {
   let archive = request(http.Get, url) |> router.handle(services)
   assert archive.status == 200
   let assert Ok(files) =
-    support.unzip(sim.read_body_bits(archive), zip.default_limits)
+    transfer_test.unpack(
+      sim.read_body_bits(archive),
+      transfer_test.fixture_limits,
+    )
   assert list.key_find(files, path) == Ok(bytes)
   assert list.key_find(files, ".trash/" <> id <> ".md") == Ok(body)
 
@@ -124,6 +136,243 @@ fn retained_original_is_downloadable_and_in_the_workspace_archive() {
     |> sim.json_body(json.object([#("object_id", json.string(id))]))
     |> router.handle(services)
   assert single.status == 404
+}
+
+pub fn export_keeps_migrated_broken_links_without_attaching_later_uploads_test() {
+  let #(_, root) = mem_storage.new()
+  let c = control.new(root)
+  let actor = model.Actor("usr_TEST", account.all_scopes, fn() { Ok(Nil) })
+  let ws =
+    account.Workspace(
+      fixture.ws_id,
+      "Migrated",
+      actor.user_id,
+      1,
+      [
+        account.Membership(actor.user_id, account.Owner, 1),
+      ],
+      [],
+    )
+  let original = fx.decode(fx.png_37x21)
+  let hash = stage.digest(original)
+  let path = asset.path_of(hash, "png")
+  let body = <<"![Missing image](":utf8, path:utf8, ")\r\n":utf8>>
+  let id = "migrated_note"
+  let at = account.workspace_path(ws.id)
+  let assert Ok(_) = root.mkdir_p(".kozo/workspaces")
+  let assert Ok(_) =
+    root.write_atomic(at, <<json.to_string(account.workspace_to_json(ws)):utf8>>)
+  let assert Ok(workspace_record.Migrating(origin)) =
+    workspace_record.fence(c, ws)
+  let assert Ok(prepared) =
+    engine.prepare_migration(root, origin, stage.digest(body))
+  let assert Ok(with_doc) =
+    engine.import_items(prepared, [
+      model.ImportDocument(id, "", "Note.md", body, 1),
+    ])
+  let assert Ok(candidate) = engine.finish_migration(with_doc)
+  let checked = engine.prepared_view(candidate)
+  let assert Ok(location) =
+    workspace_record.verify_candidate(c, origin, checked.location)
+  let assert Ok(view) = engine.activate_migration(root, origin, location)
+  assert state.document_missing_asset(view, id, hash, "png") == Ok(True)
+
+  let originals = context.workspace_storage(root, ws.id)
+  let allow = fn() { Ok(Nil) }
+  let unpack = fn(view, destination, document) {
+    let assert Ok(source) =
+      published.export_zip(view, originals, root, destination, document, allow)
+    let assert Ok(bytes) = source.read(0, source.size)
+    let assert Ok(entries) =
+      transfer_test.unpack(bytes, transfer_test.fixture_limits)
+    assert list.key_find(entries, "Note.md") == Ok(body)
+    assert list.key_find(entries, path) == Error(Nil)
+  }
+  unpack(view, "workspace.zip", None)
+
+  let #(upload, _, _) = stage_image(root, ws.id, actor, state.members_rev(view))
+  let published =
+    fixture.submit(root, actor, view, "new_attachment", [
+      model.PublishAsset(upload, hash, "png", None, fixture.audience(view, 0)),
+    ])
+  let assert Ok(_) = state.asset(published, hash, "png")
+  assert state.document_references_asset(published, id, hash, "png")
+    == Ok(False)
+  unpack(published, "note.zip", Some(id))
+}
+
+pub fn workspace_archive_reads_pinned_pages_and_aborts_on_revocation_test_() {
+  #(
+    atom.create("timeout"),
+    30,
+    workspace_archive_reads_pinned_pages_and_aborts_on_revocation,
+  )
+}
+
+fn workspace_archive_reads_pinned_pages_and_aborts_on_revocation() {
+  let services = support.services()
+  let root = services.storage
+  let owner = support.ctx(services, support.sign_in(services, 1, "lin"))
+  let assert Ok(ws) =
+    workspace.create_sync(owner, "Pinned Archive", "pinned_archive")
+  let assert Ok(actor) = context.sync_actor(owner)
+  let assert Ok(token) =
+    tokens.create_once(
+      owner,
+      "archive",
+      [account.ScopeRead],
+      None,
+      "archive_reader",
+    )
+  let reader =
+    context.AuthContext(
+      ..owner,
+      via: context.PersonalToken(token.token),
+      token_scopes: [account.ScopeRead],
+    )
+  let assert Ok(reader) = context.sync_actor(reader)
+  let assert Ok(base) = state.current(root, ws.id, actor, account.Member)
+  let visible = fixture.audience(base, 0)
+  let folder = model.Target("folder", 1)
+  let large = string.repeat("z", 21 * content.chunk_bytes)
+  let documents =
+    list.map(support.seq(1, 101), fn(n) {
+      let id = "note_" <> string.pad_start(int.to_string(n), 3, "0")
+      let subject = "# 原始记录 " <> int.to_string(n) <> "\r\n"
+      let bytes = case n {
+        101 -> <<subject:utf8, large:utf8>>
+        _ -> <<239, 187, 191, subject:utf8, "\r\n原件\r\n":utf8>>
+      }
+      #(id, bytes)
+    })
+  let commands =
+    list.map(documents, fn(doc) {
+      let #(id, body) = doc
+      model.Operation(
+        id,
+        [],
+        model.CreateDocument(
+          id,
+          folder,
+          id <> ".md",
+          model.Inline(body),
+          visible,
+        ),
+      )
+    })
+  let pinned =
+    commit(services, ws.id, actor, base, "seed_archive", [
+      model.Operation(
+        "parent",
+        [],
+        model.CreateFolder("parent", fixture.workspace_root, "Notes", visible),
+      ),
+      model.Operation(
+        "folder",
+        [],
+        model.CreateFolder(
+          "folder",
+          model.Target("parent", 1),
+          "Same folder",
+          visible,
+        ),
+      ),
+      ..commands
+    ])
+  let assert Ok(first) = state.object(pinned, "note_001")
+  let _ =
+    commit(services, ws.id, actor, pinned, "edit_after_pin", [
+      model.Operation(
+        "edit_new",
+        [],
+        model.Write(
+          fixture.target(first),
+          first.content_rev,
+          model.Inline(<<"Later change\n">>),
+          visible,
+        ),
+      ),
+    ])
+  let pin = state.cursor(pinned)
+  let authorize = fn() {
+    let result = published.authorize_cursor(root, ws.id, reader, pin)
+    case result {
+      Ok(_) -> Ok(Nil)
+      Error(error) -> Error(error)
+    }
+  }
+  let chunks = process.new_subject()
+  let storage = pinned.storage
+  let pinned =
+    state.View(
+      ..pinned,
+      storage: port.Storage(..storage, read_all: fn(at) {
+        case string.starts_with(at, "body/") {
+          True -> process.send(chunks, Nil)
+          False -> Nil
+        }
+        storage.read_all(at)
+      }),
+    )
+  let originals = context.workspace_storage(root, ws.id)
+  let assert Ok(source) =
+    published.export_zip(pinned, originals, root, "fixed.zip", None, authorize)
+  let assert Ok(archive) = source.read(0, source.size)
+  let assert Ok(entries) =
+    transfer_test.unpack(archive, transfer_test.fixture_limits)
+  let bodies =
+    list.filter(entries, fn(entry) { string.ends_with(entry.0, ".md") })
+  assert list.length(bodies) == list.length(documents)
+  list.each(documents, fn(doc) {
+    let #(id, bytes) = doc
+    assert list.key_find(bodies, "Notes/Same folder/" <> id <> ".md")
+      == Ok(bytes)
+  })
+  let assert Ok(last) = list.key_find(documents, "note_101")
+  let expected =
+    { bit_array.byte_size(last) + content.chunk_bytes - 1 }
+    / content.chunk_bytes
+  assert count_reads(chunks, 0) == expected
+
+  let halted = process.new_subject()
+  let assert Ok(first_bytes) = list.key_find(documents, "note_001")
+  let output =
+    port.Storage(..root, open_temp_write: fn(directory) {
+      case root.open_temp_write(directory) {
+        Error(error) -> Error(error)
+        Ok(handle) ->
+          Ok(
+            port.WriteHandle(..handle, write: fn(bytes) {
+              case handle.write(bytes) {
+                Ok(Nil) if bytes == first_bytes -> {
+                  let assert Ok(Nil) = tokens.revoke(owner, token.token.id)
+                  process.send(halted, Nil)
+                  Ok(Nil)
+                }
+                result -> result
+              }
+            }),
+          )
+      }
+    })
+  let assert Error(problem.Forbidden(_)) =
+    published.export_zip(
+      pinned,
+      originals,
+      output,
+      "revoked.zip",
+      None,
+      authorize,
+    )
+  assert process.receive(halted, 0) == Ok(Nil)
+  assert root.stat("revoked.zip") == Error(port.NotFound)
+}
+
+fn count_reads(inbox: Subject(Nil), count: Int) -> Int {
+  case process.receive(inbox, 0) {
+    Ok(Nil) -> count_reads(inbox, count + 1)
+    Error(_) -> count
+  }
 }
 
 pub fn removed_asset_can_be_downloaded_at_its_pull_cursor_until_revoked_test_() {
@@ -140,7 +389,8 @@ fn removed_asset_can_be_downloaded_at_its_pull_cursor_until_revoked() {
   let ctx = support.ctx(services, support.sign_in(services, 1, "lin"))
   let assert Ok(ws) = workspace.create_sync(ctx, "Assets", "new_assets")
   let assert Ok(actor) = context.sync_actor(ctx)
-  let assert Ok(token) = tokens.create(ctx, "reader", [account.ScopeRead], None)
+  let assert Ok(token) =
+    tokens.create_once(ctx, "reader", [account.ScopeRead], None, "reader")
   let assert Ok(initial) = state.current(root, ws.id, actor, account.Member)
   let members = state.members_rev(initial)
   let #(upload, hash, bytes) = stage_image(root, ws.id, actor, members)
@@ -291,7 +541,13 @@ fn published_history_keeps_identity_across_rename_and_rotation() {
   let assert Ok(ws) = workspace.create_sync(ctx, "History", "new_history")
   let assert Ok(actor) = context.sync_actor(ctx)
   let assert Ok(token) =
-    tokens.create(ctx, "history-reader", [account.ScopeRead], None)
+    tokens.create_once(
+      ctx,
+      "history-reader",
+      [account.ScopeRead],
+      None,
+      "history-reader",
+    )
   let assert Ok(initial) = state.current(root, ws.id, actor, account.Member)
   let parent = model.Target("", 0)
   let audience = model.Audience(state.members_rev(initial), 0)

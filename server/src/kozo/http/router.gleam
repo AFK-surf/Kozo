@@ -31,15 +31,14 @@ import kozo/auth/session
 import kozo/auth/tokens
 import kozo/auth/users
 import kozo/doc/published
-import kozo/doc/service
 import kozo/events/hubs
 import kozo/events/sse
 import kozo/http/transport.{type In, type Reply}
 import kozo/http/web
 import kozo/mcp
 import kozo/media/asset
-import kozo/media/http as media_http
 import kozo/media/stage
+import kozo/media/stream as media_stream
 import kozo/openapi
 import kozo/ops.{type Op}
 import kozo/share/html
@@ -65,7 +64,6 @@ pub type Infra {
   Refresh
   Logout
   /// Raw media bytes, streamed both ways.
-  AssetUpload
   AssetDownload
   StagePart
   ContentDownload
@@ -97,7 +95,6 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Post, "/auth/password", PasswordSignIn),
     #(Post, "/auth/refresh", Refresh),
     #(Post, "/auth/logout", Logout),
-    #(Put, "/api/v1/workspaces/{workspace_id}/assets", AssetUpload),
     #(Get, "/api/v1/workspaces/{workspace_id}/assets/{hash}", AssetDownload),
     #(
       Put,
@@ -208,24 +205,20 @@ fn scoped_credential(
   case allowed {
     Ok(ctx) -> next(ctx)
     Error(Refusal(status:, code:, message:, headers:)) ->
-      list.fold(
-        headers,
-        media_http.problem(status, code, message),
-        fn(resp, header) { response.set_header(resp, header.0, header.1) },
-      )
+      list.fold(headers, problem(status, code, message), fn(resp, header) {
+        response.set_header(resp, header.0, header.1)
+      })
   }
 }
 
 fn workspace_stream(
   ctx: AuthContext,
   ws_id: String,
-  next: fn(Storage, option.Option(state.View)) -> Reply,
+  next: fn(state.View) -> Reply,
 ) -> Reply {
   case access.resolve(ctx, ws_id, model.Member) {
     Error(p) -> op_error(ops.from_problem(p))
-    Ok(access.Ordinary(storage)) -> next(storage, None)
-    Ok(access.Synced(view)) ->
-      next(context.workspace_storage(ctx.services.storage, ws_id), Some(view))
+    Ok(view) -> next(view)
   }
 }
 
@@ -236,21 +229,9 @@ fn refusal(problem: auth_problem.Problem) -> Refusal {
 
 /// A public share: no credentials, the token is the capability.
 fn shared(req: In, services: Services, found: share.Route) -> Reply {
-  let published_open = fn(view) {
-    let ws_id = state.workspace(view).id
-    let storage = context.workspace_storage(services.storage, ws_id)
-    Ok(
-      service.workspace(
-        ws_id,
-        published.files(view, storage),
-        fn(_) { Nil },
-        fn(_) { Ok(Nil) },
-      ),
-    )
-  }
   share_http.handle_resolved(
     req,
-    share_store.resolve_public(services.control, _, published_open),
+    share_store.resolve_public(services.control, _),
     // The share page uses the same self-hosted fonts as the app.
     share.Site(origin: services.public_url, fonts_href: web.fonts_css),
     found,
@@ -258,8 +239,17 @@ fn shared(req: In, services: Services, found: share.Route) -> Reply {
 }
 
 fn op_error(failure: ops.Failure) -> Reply {
-  let #(status, _, _) = ops.failure_status(failure)
-  respond(status, ops.failure_json(failure))
+  let #(status, code, _) = ops.failure_status(failure)
+  let reply = respond(status, ops.failure_json(failure))
+  case code {
+    "workspace_upgrading" ->
+      response.set_header(
+        reply,
+        "retry-after",
+        int.to_string(ops.workspace_upgrade_retry_seconds),
+      )
+    _ -> reply
+  }
 }
 
 fn published_asset(
@@ -319,11 +309,11 @@ fn published_asset(
         found.payload_path,
         found.sha256,
         found.ext,
-        media_http.header(req, "range"),
-        media_http.header(req, "if-none-match"),
+        request.get_header(req, "range") |> option.from_result,
+        request.get_header(req, "if-none-match") |> option.from_result,
       )
       |> asset.with_authorized_read(authorize)
-      |> media_http.send
+      |> media_stream.send
     }
   }
 }
@@ -337,14 +327,9 @@ fn content_download(
 ) -> Reply {
   let found = {
     use at <- result.try(query_cursor(req))
-    use _ <- result.try(access.valid_id(ws_id))
+    use current <- result.try(access.resolve(ctx, ws_id, model.Member))
     use actor <- result.try(context.sync_actor(ctx))
-    use view <- result.try(state.historical(
-      ctx.services.storage,
-      ws_id,
-      actor,
-      at,
-    ))
+    use view <- result.try(state.checked_view(current, at))
     use object <- result.try(state.object(view, id))
     case object.kind, object.body_hash == hash && asset.is_hash(hash) {
       sync_model.Document, True -> Ok(#(view, object, actor, at))
@@ -440,15 +425,15 @@ fn export_download(
     use at <- result.try(
       query_cursor(req) |> result.map_error(ops.from_problem),
     )
-    use _ <- result.try(
-      access.valid_id(ws_id) |> result.map_error(ops.from_problem),
+    use current <- result.try(
+      access.resolve(ctx, ws_id, model.Member)
+      |> result.map_error(ops.from_problem),
     )
     use actor <- result.try(
       context.sync_actor(ctx) |> result.map_error(ops.from_problem),
     )
     use _ <- result.try(
-      state.historical(root, ws_id, actor, at)
-      |> result.map_error(ops.from_problem),
+      state.checked_view(current, at) |> result.map_error(ops.from_problem),
     )
     use scope <- result.try(
       stage.make(root, ws_id, actor.user_id)
@@ -501,7 +486,8 @@ fn ranged(
   read: fn(Int, Int) -> Result(BitArray, Nil),
 ) -> Reply {
   let wanted =
-    media_http.header(req, "range")
+    request.get_header(req, "range")
+    |> option.from_result
     |> option.map(asset.parse_range)
     |> option.unwrap(asset.Whole)
   let total = int.to_string(size)
@@ -569,32 +555,17 @@ fn length(reply: Reply, size: Int) -> Reply {
 
 fn dispatch(req: In, services: Services) -> Reply {
   case route(req.method, segments(req)) {
-    InfraRoute(AssetUpload, args) -> {
-      use ctx <- scoped_credential(req, services, model.ScopeWrite)
-      let ws_id = arg(args, "workspace_id")
-      use storage, view <- workspace_stream(ctx, ws_id)
-      case view {
-        Some(_) ->
-          op_error(
-            ops.from_problem(auth_problem.PreconditionRequired(
-              "Stage the original and publish its reference in a sync batch.",
-            )),
-          )
-        None -> media_http.upload(req, storage, services.max_asset_bytes)
-      }
-    }
     InfraRoute(AssetDownload, args) -> {
       use ctx <- scoped_credential(req, services, model.ScopeRead)
       let ws_id = arg(args, "workspace_id")
       let name = arg(args, "hash")
-      use raw, view <- workspace_stream(ctx, ws_id)
-      case view, optional_query_cursor(req) {
-        _, Error(error) -> op_error(ops.from_problem(error))
-        None, Ok(None) -> media_http.download(req, raw, name)
-        None, Ok(Some(_)) ->
-          op_error(ops.from_problem(auth_problem.Conflict("sync_not_enabled")))
-        Some(view), Ok(cursor) ->
-          published_asset(req, ctx, view, cursor, raw, name)
+      use view <- workspace_stream(ctx, ws_id)
+      case optional_query_cursor(req) {
+        Error(error) -> op_error(ops.from_problem(error))
+        Ok(cursor) -> {
+          let originals = context.workspace_storage(ctx.services.storage, ws_id)
+          published_asset(req, ctx, view, cursor, originals, name)
+        }
       }
     }
     InfraRoute(StagePart, args) -> {
@@ -645,11 +616,10 @@ fn dispatch(req: In, services: Services) -> Reply {
     InfraRoute(Events, args) -> {
       use ctx <- scoped_credential(req, services, model.ScopeRead)
       let ws_id = arg(args, "workspace_id")
-      use _, _ <- workspace_stream(ctx, ws_id)
+      use _ <- workspace_stream(ctx, ws_id)
       case hubs.listen(services.events, ws_id) {
         Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
-        Error(_) ->
-          media_http.problem(503, "unavailable", "events are not available")
+        Error(_) -> problem(503, "unavailable", "events are not available")
       }
     }
     InfraRoute(SharePage, args) ->

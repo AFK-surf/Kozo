@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copy the one file scripts/build-server-beamc.sh built ALONE into an empty directory and
-# prove that HTTP, the embedded web app, crypto, ssh_sftp, ssl and zlib work in it, then run the
-# end-to-end walk (scripts/e2e-single-file.py) over local://, ssh:// and s3://.
+# prove that HTTP, the embedded web app, crypto, ssl and zlib work in it, then run the
+# end-to-end walk (scripts/e2e-single-file.py) over local:// and s3://.
 #
 # It runs with an empty environment and a PATH without Erlang, and the engine it reports
 # (/proc/self/exe) must be that copy: stock `erl` can never stand in for a beamc failure.
@@ -19,8 +19,17 @@ mkdir "$ISOLATED"
 cp "$BUILT" "$ISOLATED/kozo"
 EXE="$ISOLATED/kozo"
 server_pid=""
+owned_server() {
+  [ -n "$server_pid" ] &&
+    [ "$server_pid" -gt 0 ] &&
+    [ "$(ps -p "$server_pid" -o ppid= -o uid= | xargs)" = "$$ $(id -u)" ]
+}
 cleanup() {
-  if [ -n "$server_pid" ]; then kill -KILL "$server_pid" 2> /dev/null || true; fi
+  if owned_server; then
+    kill -KILL "$server_pid" 2> /dev/null || true
+    wait "$server_pid" 2> /dev/null || true
+    ps -p "$server_pid" -o pid= >&2 || true
+  fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -57,13 +66,13 @@ for run in $(seq 1 100); do
 done
 echo "PASS kozo $version, 100 of 100 starts with nothing else on stdout or stderr"
 
-# The OTP subsystems an AOT build is most likely to break: crypto, ssh_sftp, ssl, zlib
+# The OTP subsystems an AOT build is most likely to break: crypto, ssl, zlib
 # perl's alarm is the portable `timeout` (macOS has none).
 (cd "$ISOLATED" && "${native[@]}" perl -e 'alarm shift; exec @ARGV or die' 60 ./kozo smoke) | tee "$WORK/smoke.log"
 if [ "$(uname -s)" = Linux ] && ! grep -qxF "smoke: engine $(realpath "$EXE")" "$WORK/smoke.log"; then
   fail "the checks did not run in the isolated executable"
 fi
-if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 5 ]; then fail "expected 5 passing checks"; fi
+if [ "$(grep -c '^PASS ' "$WORK/smoke.log")" != 4 ]; then fail "expected 4 passing checks"; fi
 
 # HTTP
 port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
@@ -90,10 +99,10 @@ sys.exit(0 if eval(sys.argv[2]) else 1)' "$WORK/body" "$predicate" \
 }
 check "GET /healthz" 'body == "ok"' "$base/healthz"
 check "GET /api/v1/openapi.json" \
-  '(lambda d: d["openapi"].startswith("3.1") and "/api/v1/system/health" in d["paths"] and "/api/v1/workspaces/{workspace_id}/doc/edit" in d["paths"])(json.loads(body))' \
+  '(lambda d: d["openapi"].startswith("3.1") and "/api/v1/system/health" in d["paths"] and "/api/v1/workspaces/{workspace_id}/doc/edit" in d["paths"] and "post" in d["paths"]["/api/v1/sync/workspaces"] and "post" in d["paths"]["/api/v1/sync/tokens"] and "post" not in d["paths"]["/api/v1/workspaces"] and "post" not in d["paths"]["/api/v1/tokens"])(json.loads(body))' \
   "$base/api/v1/openapi.json"
 check "POST /mcp tools/list" \
-  '[t["name"] for t in json.loads(body)["result"]["tools"]].count("system_health") == 1' \
+  '(lambda names: all(names.count(name) == 1 for name in ("system_health", "workspace_create", "token_create")) and not {"workspace_create_sync", "token_create_sync"}.intersection(names))([t["name"] for t in json.loads(body)["result"]["tools"]])' \
   -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "$base/mcp"
 
@@ -123,13 +132,14 @@ echo "PASS http unknown sign-in provider is 404"
 status="$(curl -sS -m 10 -o "$WORK/body" -w '%{http_code}' "$base/s/no-such-share-token-0000000000000")" || fail "share: no answer"
 if [ "$status" != 404 ] || ! grep -q "no longer shared" "$WORK/body"; then fail "GET /s/<unknown>: HTTP $status"; fi
 echo "PASS http unknown share is the 404 page"
-status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X PUT --data-binary 'x' "$base/api/v1/workspaces/ws_NONE/assets")" || fail "upload: no answer"
+status="$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X PUT --data-binary 'x' "$base/api/v1/workspaces/ws_NONE/stages/fixture/parts/0")" || fail "upload: no answer"
 if [ "$status" != 401 ]; then fail "anonymous PUT assets: HTTP $status, expected 401"; fi
 echo "PASS http anonymous asset upload is 401"
 # Stateless: the only state is the instance storage (default local://$HOME/.kozo).
 if [ ! -s "$WORK/.kozo/.kozo/signing_key.json" ]; then fail "no signing key in the instance storage"; fi
 echo "PASS storage signing key created in KOZO_STORAGE"
 
+if ! owned_server; then fail "the server process could not be verified"; fi
 kill -TERM "$server_pid"
 for _ in $(seq 1 50); do
   if ! kill -0 "$server_pid" 2> /dev/null; then break; fi
@@ -141,5 +151,5 @@ echo "PASS http SIGTERM stops the server with status 0"
 if [ "$(ls -A "$ISOLATED")" != kozo ]; then fail "the server wrote beside itself: $(ls -A "$ISOLATED")"; fi
 
 # The whole walk, from another empty directory: web app and fonts, sign-in, documents,
-# streamed media with Range, a share, a PAT and MCP, over local:// and ssh://.
+# staged media with Range, a share, a PAT and MCP, over local:// and s3://.
 python3 -I "$ROOT/scripts/e2e-single-file.py" "$EXE"

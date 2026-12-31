@@ -208,7 +208,7 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
     await initialize(b);
     const cb = { ws, owner, generation: (await ask(b, 'unlock', { owner })).generation };
     assert.ok(ca.generation && cb.generation);
-    const old = await ask(a, 'get', { key: oldKey });
+    const old = await ask(a, 'get', { ...ca, key: oldKey });
     assert.equal(old.doc.body, oldBody);
     assert.equal(old.doc.head, original.head);
     const state = await ask(a, 'commit', { ...ca, put: [record(spaceKey, '{"mode":"sync"}'), record(syncKey, oldBody)] });
@@ -240,9 +240,17 @@ test('Chromium IndexedDB upgrade, transaction abort, offline restart, tab CAS, r
     assert.equal(staleView.error, 'view_changed');
     assert.equal(staleView.doc, undefined);
     assert.deepEqual([conflict.owner, conflict.ws, conflict.generation], [owner, ws, one.ok ? cb.generation : ca.generation]);
+    const archived = { ...original, seq: original.seq - 1, body: oldBody + 'unique archived text' };
+    await a.evaluate((r) => KozoDisk.transact(['archives'], 'readwrite', (archives) =>
+      KozoDisk.asked(archives.put({ key: 'legacy:' + r.key, original: r }))), archived);
+    const recoveredKey = oldKey.slice(0, oldKey.lastIndexOf('/') + 1) + '%00legacy%2F' +
+      oldKey.slice(oldKey.lastIndexOf('/') + 1) + '%2F' + archived.seq;
+    const openedWithArchive = await ask(a, 'open', ca);
+    assert.equal(openedWithArchive.docs.find((r) => r.key === recoveredKey).body, archived.body);
+    assert.equal((await ask(a, 'get', { ...ca, key: oldKey })).doc.body, oldBody);
     const oldRaw = await a.evaluate((key) => KozoDisk.transact(['archives'], 'readonly', (s) =>
       KozoDisk.asked(s.get('legacy:' + key))), oldKey);
-    assert.deepEqual(oldRaw.original, original);
+    assert.equal(oldRaw, undefined);
     const inline = [oldBody, '文字🦊', ''].map((text) => ({ text, sha256: hash(text), size: Buffer.byteLength(text) }));
     const scopedPage = await ask(a, 'sha256', { ...ca, items: inline });
     assert.deepEqual({ ...scopedPage, store: null }, { ...ca, ok: true, store: null });

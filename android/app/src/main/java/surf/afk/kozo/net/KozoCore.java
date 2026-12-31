@@ -1,9 +1,7 @@
 package surf.afk.kozo.net;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -35,10 +33,10 @@ public final class KozoCore {
         /** Keeps the cookies ({@link CookieJar#save}). */
         void keepCookies(String saved);
 
-        /** The system's document picker for media, Markdown and ZIP files ({@link #upload} / {@link #importFile}). */
+        /** The system's document picker for media, Markdown and ZIP files (scoped to a device workspace). */
         void pick(String workspace);
 
-        /** The system's document picker restricted to Markdown and ZIP imports only ({@link #importFile}). */
+        /** The system's document picker restricted to Markdown and ZIP imports only. */
         void pickImport(String workspace);
 
         /** Saves an export where the person says ({@code done(true)} once written, false where they declined). */
@@ -60,9 +58,6 @@ public final class KozoCore {
         long length();
     }
 
-    /** The most of a Markdown or ZIP file imported (it travels as JSON, as the web's import does). */
-    public static final long IMPORT_MAX = 64L << 20;
-
     private final Platform platform;
     private final CookieJar jar = new CookieJar();
     private final KozoClient client;
@@ -77,9 +72,6 @@ public final class KozoCore {
     private volatile String token = "";
     /** The token the last {@code auth.me} took: kept from then on. */
     private volatile String keptToken = "";
-    private volatile String workspace = "";
-    private volatile String pickWorkspace = "";
-    private volatile long pickUid = 0;
     private volatile String invite = "";
     private volatile String mediaRoot = "";
     private volatile String fontsDir = "";
@@ -114,15 +106,11 @@ public final class KozoCore {
             }
         });
         client.setOrigin(origin);
-        events = new Events(client, this::workspaceEvent, () -> host("resumed"));
+        events = new Events(client);
     }
 
     public KozoClient client() {
         return client;
-    }
-
-    public String workspace() {
-        return workspace;
     }
 
     public void setMediaRoot(String root) {
@@ -171,19 +159,15 @@ public final class KozoCore {
         }
     }
 
-    private void workspaceEvent(String ws, String event, String data) {
-        workspaceEvent(ws, event, data, null);
-    }
-
-    private void workspaceEvent(String ws, String event, String data, Object scope) {
-        if (scope != subscription || !workspace.equals(ws)) return;
-        if (scope == null) {
-            answer(Json.object("sse", data, "event", event, "ws", ws));
-            return;
-        }
+    private void workspaceEvent(String remote, String event, String data, Object scope) {
+        if (scope != subscription || !remote.equals(Json.str(scope, "server_ws"))) return;
         String owner = Json.str(scope, "owner"), local = Json.str(scope, "ws"), generation = Json.str(scope, "generation");
-        if (!ws.equals(Json.str(scope, "server_ws")) || !access.allows(owner, local, generation)) return;
-        answer(Json.object("sse", data, "event", event, "owner", owner, "ws", local, "generation", generation, "server_ws", ws));
+        if (!access.allows(owner, local, generation)) return;
+        if (event.isEmpty()) {
+            answer(Json.object("host", "resumed", "value", "", "owner", owner, "ws", local, "generation", generation, "server_ws", remote));
+        } else {
+            answer(Json.object("sse", data, "event", event, "owner", owner, "ws", local, "generation", generation, "server_ws", remote));
+        }
     }
 
     /** The program asks for something done (on its own thread: handed to the bridge's, at once). */
@@ -200,52 +184,20 @@ public final class KozoCore {
                     if (owner.endsWith("/local") || !remote.matches("[A-Za-z0-9_-]+")) break;
                     Object binding = scope.equals(subscription) ? subscription : scope;
                     subscription = binding;
-                    workspace = remote;
-                    events.follow(remote, binding, ReplicaAccess.expectedUser(owner), (ws, event, data) -> workspaceEvent(ws, event, data, binding));
+                    events.follow(remote, binding, ReplicaAccess.expectedUser(owner),
+                            (ws, event, data) -> workspaceEvent(ws, event, data, binding),
+                            () -> workspaceEvent(remote, "", "", binding));
                 } else {
                     subscription = null;
-                    workspace = arg;
-                    events.follow(workspace);
+                    events.stop();
                 }
                 break;
-            case "kozo.pick": {
-                if (arg.startsWith("{")) {
-                    platform.pick(arg);
-                    break;
-                }
-                int nl = arg.indexOf('\n');
-                String pickWs = nl >= 0 ? arg.substring(0, nl) : arg;
-                long uid = 0;
-                if (nl >= 0) {
-                    try {
-                        uid = Long.parseLong(arg.substring(nl + 1).trim());
-                    } catch (NumberFormatException ignored) {
-                        uid = 0;
-                    }
-                }
-                if (!pickWs.isEmpty()) {
-                    workspace = pickWs;
-                    pickWorkspace = pickWs;
-                } else {
-                    pickWorkspace = workspace;
-                }
-                pickUid = uid;
-                platform.pick(pickWorkspace);
+            case "kozo.pick":
+                if (arg.startsWith("{")) platform.pick(arg);
                 break;
-            }
-            case "kozo.pick_import": {
-                if (arg.startsWith("{")) {
-                    platform.pickImport(arg);
-                    break;
-                }
-                String importWs = arg.trim();
-                String targetWs = !importWs.isEmpty() ? importWs : workspace;
-                if (!importWs.isEmpty()) {
-                    workspace = importWs;
-                }
-                platform.pickImport(targetWs);
+            case "kozo.pick_import":
+                if (arg.startsWith("{")) platform.pickImport(arg);
                 break;
-            }
             case "kozo.sign_in": signIn(arg); break;
             case "kozo.server": useServer(arg); break;
             case "kozo.token": useToken(arg); break;
@@ -322,10 +274,9 @@ public final class KozoCore {
                         reply = f.guestClaim(s, question);
                         break;
                     case "open":
-                    case "forget":
                         if (!access.allowsBook(owner, generation) ||
                                 (!ws.isEmpty() && !access.allows(owner, ws, generation))) throw new IOException("locked");
-                        if (op.equals("open") && question instanceof Map) {
+                        if (question instanceof Map) {
                             @SuppressWarnings("unchecked")
                             Map<String, Object> storeQuestion = (Map<String, Object>) question;
                             storeQuestion.put("omit", new ArrayList<>(access.blockedWorkspaces()));
@@ -335,14 +286,14 @@ public final class KozoCore {
                         }
                         break;
                     case "get":
-                    case "keep_folder":
                         if (!access.allowsRecord(Json.str(question, "key"), owner, generation, ws)) throw new IOException("locked");
                         reply = s.answer(arg);
                         break;
                     case "commit":
                         synchronized (access) {
-                            if (((Map<?, ?>) question).containsKey("import") &&
-                                    (ws.isEmpty() || !access.allows(owner, ws, generation))) throw new IOException("locked");
+                            if (!access.allows(owner, ws, generation) || (((Map<?, ?>) question).containsKey("import") && ws.isEmpty())) {
+                                throw new IOException("locked");
+                            }
                             for (String field : new String[]{"put", "del"}) {
                                 Object rows = ((Map<?, ?>) question).get(field);
                                 if (!(rows instanceof List)) throw new IOException("invalid changes");
@@ -371,7 +322,7 @@ public final class KozoCore {
             }
             if (epoch == access.epoch()) {
                 if (!generation.isEmpty() && (op.equals("open") || op.equals("get") || op.equals("commit")
-                        || op.equals("forget") || op.equals("keep_folder") || op.equals("guest_list"))) {
+                        || op.equals("guest_list"))) {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> fields = (Map<String, Object>) Json.parse(reply);
                     fields.put("owner", owner);
@@ -594,48 +545,6 @@ public final class KozoCore {
         }
     }
 
-    /** Uploads a picked image or video into an explicit {@code targetWs}. */
-    public void upload(String targetWs, String name, String type, Source src) {
-        String ws = (targetWs == null || targetWs.isEmpty()) ? (pickWorkspace.isEmpty() ? workspace : pickWorkspace) : targetWs;
-        long uid = pickUid;
-        pool.execute(() -> {
-            KozoClient.Response r = ws.isEmpty()
-                    ? new KozoClient.Response(0, KozoClient.offline("no workspace is open"))
-                    : client.send("PUT", Paths.workspace(ws) + "/assets?name=" + Paths.encode(name), new KozoClient.Body() {
-                        @Override public InputStream open() throws IOException {
-                            return src.open();
-                        }
-
-                        @Override public long length() {
-                            return src.length();
-                        }
-                    }, type == null || type.isEmpty() ? "application/octet-stream" : type);
-            answer(Json.object("upload", name, "ws", ws, "uid", uid, "status", r.status, "body", r.text()));
-        });
-    }
-
-    /** Imports a picked Markdown or ZIP file into an explicit {@code targetWs}. */
-    public void importFile(String targetWs, String name, Source src) {
-        String ws = (targetWs == null || targetWs.isEmpty()) ? workspace : targetWs;
-        pool.execute(() -> {
-            KozoClient.Response r;
-            try {
-                byte[] data = readBounded(src, IMPORT_MAX);
-                boolean zip = name.toLowerCase(Locale.ROOT).endsWith(".zip");
-                String body = zip
-                        ? Json.object("data_base64", Base64.getEncoder().encodeToString(data))
-                        : Json.object("name", name, "content", new String(data, StandardCharsets.UTF_8));
-                r = ws.isEmpty()
-                        ? new KozoClient.Response(0, KozoClient.offline("no workspace is open"))
-                        : client.request("POST", Paths.workspace(ws) + (zip ? "/import/zip" : "/import/markdown"), body);
-            } catch (IOException e) {
-                r = new KozoClient.Response(0, Json.object("code", "unreadable", "message", "The file could not be read: "
-                        + e.getMessage()).getBytes(StandardCharsets.UTF_8));
-            }
-            answer(Json.object("import", name, "status", r.status, "body", r.text()));
-        });
-    }
-
     public void pickerUnreadable(String target, String name) {
         ReplicaFiles f = files;
         if (f == null || target == null || !target.startsWith("{")) return;
@@ -646,43 +555,24 @@ public final class KozoCore {
     /** Routes a picked file into {@code targetWs}: when {@code importOnly} is true, only Markdown/ZIP imports are accepted. */
     public boolean handlePicked(String targetWs, String name, String type, Source src, boolean importOnly) {
         ReplicaFiles f = files;
-        if (f != null && targetWs != null && targetWs.startsWith("{")) {
-            String typeOf = kindOf(name, type, importOnly);
-            if (typeOf.isEmpty()) return false;
-            String kind = typeOf.equals("upload") ? "asset" : name.toLowerCase(Locale.ROOT).endsWith(".zip") ? "zip" : "markdown";
-            String picked = f.picked(targetWs, kind, name, type == null ? "" : type, src);
-            if (!picked.isEmpty()) answer(picked);
-            return !picked.isEmpty();
-        }
-        switch (kindOf(name, type, importOnly)) {
-            case "upload": upload(targetWs, name, type, src); return true;
-            case "import": importFile(targetWs, name, src); return true;
-            default: return false;
-        }
+        if (f == null || targetWs == null || !targetWs.startsWith("{")) return false;
+        String kind = kindOf(name, type, importOnly);
+        if (kind.isEmpty()) return false;
+        String picked = f.picked(targetWs, kind, name, type == null ? "" : type, src);
+        if (!picked.isEmpty()) answer(picked);
+        return !picked.isEmpty();
     }
 
     /** What a picked file is, optionally restricted to Markdown/ZIP imports only (rejecting images and videos). */
     public static String kindOf(String name, String type, boolean importOnly) {
         String n = name.toLowerCase(Locale.ROOT);
         String t = type == null ? "" : type.toLowerCase(Locale.ROOT);
-        if (n.endsWith(".zip") || n.endsWith(".md") || n.endsWith(".markdown")) return "import";
+        if (n.endsWith(".zip")) return "zip";
+        if (n.endsWith(".md") || n.endsWith(".markdown")) return "markdown";
         if (importOnly) return "";
         if (t.startsWith("image/") || t.startsWith("video/")
-                || n.matches(".*\\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm)$")) return "upload";
+                || n.matches(".*\\.(png|jpe?g|gif|webp|avif|svg|mp4|m4v|mov|webm|mp3|m4a)$")) return "asset";
         return "";
-    }
-
-    static byte[] readBounded(Source src, long max) throws IOException {
-        if (src.length() > max) throw new IOException("larger than " + (max >> 20) + " MB");
-        try (InputStream in = src.open()) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[64 * 1024];
-            for (int n; (n = in.read(buf)) > 0; ) {
-                out.write(buf, 0, n);
-                if (out.size() > max) throw new IOException("larger than " + (max >> 20) + " MB");
-            }
-            return out.toByteArray();
-        }
     }
 
     /** Lets go of the event stream and the threads (the app is gone). */

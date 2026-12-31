@@ -2,7 +2,6 @@
 //// last-owner rule, deletion, the user's workspace index, and the
 //// `workspaces/<id>/` sandbox of each workspace's storage.
 
-import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http.{Get, Post}
@@ -13,16 +12,22 @@ import gleam/option.{Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context
-import kozo/auth/problem.{Conflict, Forbidden, Invalid, Missing}
+import kozo/auth/login
+import kozo/auth/problem.{Conflict, Forbidden, Invalid, Missing, Unavailable}
+import kozo/auth/provider
 import kozo/auth/session
-import kozo/auth/users
+import kozo/doc/published
 import kozo/http/router
 import kozo/sim as simulate
 import kozo/storage/port
 import kozo/store/control
+import kozo/store/id
 import kozo/store/model
 import kozo/store/workspace_record
 import kozo/support
+import kozo/sync/engine
+import kozo/sync/model as sync
+import kozo/sync/state
 import kozo/workspace/access
 import kozo/workspace/workspace
 
@@ -36,98 +41,221 @@ fn first(ctx: context.AuthContext) -> String {
   ws.id
 }
 
+fn guard(ctx: context.AuthContext, ws: String, member_write: Bool) {
+  let assert Ok(view) = access.resolve(ctx, ws, model.Member)
+  let rev = case member_write {
+    True -> state.members_rev(view)
+    False -> state.revision(view)
+  }
+  workspace.WriteGuard(id.new("test_op"), rev, state.cursor(view))
+}
+
 pub fn cross_tenant_isolation_and_roles_test() {
   let services = support.services()
   let lin = support.ctx(services, support.sign_in(services, 1, "lin"))
   let kai = support.ctx(services, support.sign_in(services, 2, "kai"))
   let ws = first(lin)
 
+  let unauthorized = guard(lin, ws, False)
+
   // Kai cannot see, read, change or use Lin's workspace: all `Missing`.
   let assert Error(Missing(_)) = workspace.get(kai, ws)
   let assert Error(Missing(_)) = workspace.members(kai, ws)
-  let assert Error(Missing(_)) = workspace.rename(kai, ws, "mine")
-  let assert Error(Missing(_)) = workspace.delete(kai, ws)
   let assert Error(Missing(_)) =
-    workspace.create_invite(kai, ws, model.Member, 600)
-  let assert Error(Missing(_)) = access.storage(kai, ws, model.Member)
+    workspace.rename_guarded(kai, ws, "mine", unauthorized)
+  let assert Error(Missing(_)) = workspace.delete_at(kai, ws, unauthorized)
+  let assert Error(Missing(_)) =
+    workspace.create_invite_guarded(kai, ws, model.Member, 600, unauthorized)
+  let assert Error(Missing(_)) = access.resolve(kai, ws, model.Member)
   let assert Error(Missing(_)) = workspace.get(lin, first(kai))
   // Ids that are not workspace ids never reach the storage.
   let assert Error(Missing(_)) = workspace.get(lin, "../users/1")
   let assert Error(Missing(_)) = workspace.get(lin, "ws_a/../b")
 
-  // Lin's storage is `workspaces/<id>/` of the instance storage.
-  let assert Ok(s) = access.storage(lin, ws, model.Member)
-  let assert Ok(Nil) = s.write_atomic("hello.md", <<"hi">>)
-  assert { services.storage }.read_all("workspaces/" <> ws <> "/hello.md")
-    == Ok(<<"hi">>)
+  let assert Ok(view) = access.resolve(lin, ws, model.Member)
+  let assert Ok(actor) = context.sync_actor(lin)
+  let command =
+    sync.Operation(
+      "test-doc",
+      [],
+      sync.CreateDocument(
+        "doc_hello",
+        sync.Target("", 0),
+        "hello.md",
+        sync.Inline(<<"hi">>),
+        sync.Audience(state.members_rev(view), 0),
+      ),
+    )
+  let commands = [command]
+  let assert Ok(sync.Receipt(decision: sync.Accepted(_), ..)) =
+    engine.push(
+      services.storage,
+      ws,
+      actor,
+      sync.Batch(
+        sync.Idempotent("test-doc"),
+        engine.digest(commands),
+        state.cursor(view),
+        0,
+        commands,
+      ),
+    )
   let assert Error(port.InvalidPath(_)) =
-    s.read_all("../../.kozo/signing_key.json")
+    view.space.read_all("../../.kozo/signing_key.json")
+  assert view.space.read_all("hello.md") == Error(port.NotFound)
 
-  // Invite Kai as a member; the invite is single-use.
+  // An invite is single-use across accounts. The original recipient can
+  // replay their receipt while they are a current member.
   let assert Ok(#(_, secret)) =
-    workspace.create_invite(lin, ws, model.Member, 600)
+    workspace.create_invite_guarded(
+      lin,
+      ws,
+      model.Member,
+      600,
+      guard(lin, ws, False),
+    )
   let assert Ok(#(_, model.Member)) = workspace.accept_invite(kai, secret)
-  let assert Error(Missing(_)) = workspace.accept_invite(kai, secret)
+  let assert Ok(#(_, model.Member)) = workspace.accept_invite(kai, secret)
+  let mia = support.ctx(services, support.sign_in(services, 3, "mia"))
+  let assert Error(Missing(_)) = workspace.accept_invite(mia, secret)
   let assert Error(Missing(_)) = workspace.accept_invite(kai, "kozo_inv.x.y")
   let assert Ok(#(_, model.Member)) = workspace.get(kai, ws)
-  let assert Ok(ks) = access.storage(kai, ws, model.Member)
-  assert ks.read_all("hello.md") == Ok(<<"hi">>)
+  let assert Ok(read_view) = access.resolve(kai, ws, model.Member)
+  let files = published.files(read_view, view.space)
+  assert files.read_all("hello.md") == Ok(<<"hi">>)
   // Kai's index lists it.
   let assert Ok(mine) = workspace.list_mine(kai)
   assert list.map(mine, fn(p) { { p.0 }.id }) == [first_of(mine), ws]
 
   // Members cannot manage; admins cannot touch owners.
-  let assert Error(Forbidden(_)) = workspace.rename(kai, ws, "x")
   let assert Error(Forbidden(_)) =
-    workspace.create_invite(kai, ws, model.Member, 600)
+    workspace.rename_guarded(kai, ws, "x", guard(kai, ws, False))
+  let assert Error(Forbidden(_)) =
+    workspace.create_invite_guarded(
+      kai,
+      ws,
+      model.Member,
+      600,
+      guard(kai, ws, False),
+    )
   let assert Error(Forbidden(_)) = workspace.invites(kai, ws)
   let assert Error(Forbidden(_)) =
-    workspace.update_role(kai, ws, user_id(kai), model.Admin)
-  let assert Ok(_) = workspace.update_role(lin, ws, user_id(kai), model.Admin)
-  let assert Ok(_) = workspace.rename(kai, ws, "Team")
+    workspace.update_role_guarded(
+      kai,
+      ws,
+      user_id(kai),
+      model.Admin,
+      guard(kai, ws, True),
+    )
+  let assert Ok(_) =
+    workspace.update_role_guarded(
+      lin,
+      ws,
+      user_id(kai),
+      model.Admin,
+      guard(lin, ws, True),
+    )
+  let assert Ok(_) =
+    workspace.rename_guarded(kai, ws, "Team", guard(kai, ws, False))
   let assert Error(Forbidden(_)) =
-    workspace.update_role(kai, ws, user_id(kai), model.Owner)
+    workspace.update_role_guarded(
+      kai,
+      ws,
+      user_id(kai),
+      model.Owner,
+      guard(kai, ws, True),
+    )
   let assert Error(Forbidden(_)) =
-    workspace.update_role(kai, ws, user_id(lin), model.Member)
+    workspace.update_role_guarded(
+      kai,
+      ws,
+      user_id(lin),
+      model.Member,
+      guard(kai, ws, True),
+    )
   let assert Error(Forbidden(_)) =
-    workspace.remove_member(kai, ws, user_id(lin))
+    workspace.remove_member_guarded(kai, ws, user_id(lin), guard(kai, ws, True))
   let assert Error(Forbidden(_)) =
-    workspace.create_invite(kai, ws, model.Owner, 600)
-  let assert Error(Forbidden(_)) = workspace.delete(kai, ws)
+    workspace.create_invite_guarded(
+      kai,
+      ws,
+      model.Owner,
+      600,
+      guard(kai, ws, False),
+    )
+  let assert Error(Forbidden(_)) =
+    workspace.delete_at(kai, ws, guard(kai, ws, False))
   let assert Error(Invalid(_)) =
-    workspace.create_invite(lin, ws, model.Member, 1)
+    workspace.create_invite_guarded(
+      lin,
+      ws,
+      model.Member,
+      1,
+      guard(lin, ws, False),
+    )
 
   // The last owner stays.
   let assert Error(Conflict(_)) =
-    workspace.update_role(lin, ws, user_id(lin), model.Admin)
-  let assert Error(Conflict(_)) = workspace.remove_member(lin, ws, user_id(lin))
+    workspace.update_role_guarded(
+      lin,
+      ws,
+      user_id(lin),
+      model.Admin,
+      guard(lin, ws, True),
+    )
+  let assert Error(Conflict(_)) =
+    workspace.remove_member_guarded(lin, ws, user_id(lin), guard(lin, ws, True))
   // With a second owner, the first may step down.
-  let assert Ok(_) = workspace.update_role(lin, ws, user_id(kai), model.Owner)
-  let assert Ok(_) = workspace.update_role(lin, ws, user_id(lin), model.Member)
-  let assert Error(Conflict(_)) = workspace.remove_member(kai, ws, user_id(kai))
+  let assert Ok(_) =
+    workspace.update_role_guarded(
+      lin,
+      ws,
+      user_id(kai),
+      model.Owner,
+      guard(lin, ws, True),
+    )
+  let assert Ok(_) =
+    workspace.update_role_guarded(
+      lin,
+      ws,
+      user_id(lin),
+      model.Member,
+      guard(lin, ws, True),
+    )
+  let assert Error(Conflict(_)) =
+    workspace.remove_member_guarded(kai, ws, user_id(kai), guard(kai, ws, True))
 
-  // Revoked invites do not work; members may leave (and drop from their
-  // index).
+  // Revoked invites do not work. A member who leaves disappears from discovery.
   let assert Ok(#(inv, secret2)) =
-    workspace.create_invite(kai, ws, model.Admin, 600)
+    workspace.create_invite_guarded(
+      kai,
+      ws,
+      model.Admin,
+      600,
+      guard(kai, ws, False),
+    )
   let assert Ok([_]) = workspace.invites(kai, ws)
-  let assert Ok(Nil) = workspace.revoke_invite(kai, ws, inv.id)
-  let mia = support.ctx(services, support.sign_in(services, 3, "mia"))
+  let assert Ok(Nil) =
+    workspace.revoke_invite_guarded(kai, ws, inv.id, guard(kai, ws, False))
   let assert Error(Missing(_)) = workspace.accept_invite(mia, secret2)
-  let assert Ok(Nil) = workspace.remove_member(lin, ws, user_id(lin))
+  let assert Ok(Nil) =
+    workspace.remove_member_guarded(lin, ws, user_id(lin), guard(lin, ws, True))
   let assert Error(Missing(_)) = workspace.get(lin, ws)
-  let assert Ok(lin_user) = users.get(services.control, user_id(lin))
-  assert !list.contains(lin_user.workspace_ids, ws)
+  assert workspace.list_mine(lin) == Ok([])
 
-  // The owner deletes: the registration retires and the files stay.
-  let assert Ok(Nil) = workspace.delete(kai, ws)
+  // Deletion is durable in the published root. It stays hidden from its
+  // former owner, and the immutable historical bytes remain available.
+  let assert Ok(before_delete) = access.resolve(kai, ws, model.Owner)
+  let assert Ok(Nil) = workspace.delete_at(kai, ws, guard(kai, ws, False))
   let assert Error(Missing(_)) = workspace.get(kai, ws)
-  assert workspace_record.read(services.control, ws)
-    == Ok(Some(workspace_record.Retired))
-  assert { services.storage }.read_all("workspaces/" <> ws <> "/hello.md")
-    == Ok(<<"hi">>)
-  let assert Ok(kai_user) = users.get(services.control, user_id(kai))
-  assert !list.contains(kai_user.workspace_ids, ws)
+  let assert Ok(Some(workspace_record.Synced(_))) =
+    workspace_record.read(services.control, ws)
+  let assert Ok(Some(terminated)) = state.probe(services.storage, ws)
+  assert state.terminated(terminated)
+  let archived = published.files(before_delete, view.space)
+  assert archived.read_all("hello.md") == Ok(<<"hi">>)
+  let assert Ok([#(remaining, model.Owner)]) = workspace.list_mine(kai)
+  assert remaining.id != ws
 }
 
 fn first_of(l: List(#(model.Workspace, model.Role))) -> String {
@@ -135,61 +263,143 @@ fn first_of(l: List(#(model.Workspace, model.Role))) -> String {
   w.id
 }
 
-pub fn a_concurrent_ordinary_rejoin_keeps_the_workspace_in_the_index_test() {
+pub fn rejoin_keeps_the_workspace_discoverable_after_published_removal_test() {
   let services = support.services()
   let owner = support.ctx(services, support.sign_in(services, 1, "owner"))
   let member = support.ctx(services, support.sign_in(services, 2, "member"))
   let ws = first(owner)
   let member_id = user_id(member)
   let assert Ok(#(_, first_token)) =
-    workspace.create_invite(owner, ws, model.Member, 600)
+    workspace.create_invite_guarded(
+      owner,
+      ws,
+      model.Member,
+      600,
+      guard(owner, ws, False),
+    )
   let assert Ok(_) = workspace.accept_invite(member, first_token)
   let assert Ok(#(_, new_token)) =
-    workspace.create_invite(owner, ws, model.Member, 600)
-  let storage = services.storage
-  let assert Ok(member_path) = model.user_path(member_id)
-  let publishing = process.new_subject()
-  let paused_storage =
-    port.Storage(..storage, publish: fn(path, expected, bytes) {
-      let keeping_workspace =
-        bit_array.to_string(bytes)
-        |> result.map(string.contains(_, ws))
-        |> result.unwrap(False)
-      case path == member_path && !keeping_workspace {
+    workspace.create_invite_guarded(
+      owner,
+      ws,
+      model.Member,
+      600,
+      guard(owner, ws, False),
+    )
+  let removal = guard(owner, ws, True)
+  let published = process.new_subject()
+  let completed = process.new_subject()
+  let root = services.storage
+  let paused =
+    port.Storage(..root, publish: fn(path, expected, bytes) {
+      use _ <- result.map(root.publish(path, expected, bytes))
+      case
+        string.starts_with(path, "workspaces/" <> ws <> "/")
+        && string.ends_with(path, "/head")
+      {
         True -> {
           let resume = process.new_subject()
-          process.send(publishing, resume)
-          let assert Ok(_) = process.receive(resume, 1000)
+          process.send(published, resume)
+          let assert Ok(Nil) = process.receive(resume, 2000)
           Nil
         }
         False -> Nil
       }
-      storage.publish(path, expected, bytes)
     })
-  let owner = context.AuthContext(..owner, store: control.new(paused_storage))
-  let removed = process.new_subject()
+  let paused_owner = context.AuthContext(..owner, store: control.new(paused))
   process.spawn(fn() {
-    process.send(removed, workspace.remove_member(owner, ws, member_id))
+    process.send(
+      completed,
+      workspace.remove_member_guarded(paused_owner, ws, member_id, removal),
+    )
   })
-  let assert Ok(resume) = process.receive(publishing, 1000)
+  let assert Ok(resume) = process.receive(published, 2000)
   let assert Error(Missing(_)) = workspace.get(member, ws)
+  let assert Ok([#(_, model.Owner)]) = workspace.list_mine(member)
+  let assert Error(Missing(_)) = workspace.accept_invite(member, first_token)
   let assert Ok(_) = workspace.accept_invite(member, new_token)
   process.send(resume, Nil)
-  let assert Ok(Ok(Nil)) = process.receive(removed, 1000)
+  let assert Ok(Ok(Nil)) = process.receive(completed, 2000)
+  let assert Ok(Nil) =
+    workspace.remove_member_guarded(owner, ws, member_id, removal)
   let assert Ok(#(_, model.Member)) = workspace.get(member, ws)
-  let assert Ok(user) = users.get(services.control, member_id)
-  assert list.contains(user.workspace_ids, ws)
+  let assert Ok(mine) = workspace.list_mine(member)
+  assert list.any(mine, fn(found) { found.0.id == ws })
 }
 
 pub fn workspaces_survive_a_restart_test() {
   let services = support.services()
   let pair = support.sign_in(services, 1, "lin")
   let lin = support.ctx(services, pair)
-  let assert Ok(ws) = workspace.create(lin, "Second")
+  let assert Ok(ws) = workspace.create_sync(lin, "Second", "second-workspace")
   let restarted = support.services_on(services.storage, "http://127.0.0.1:9")
   let lin2 = support.ctx(restarted, pair)
   let assert Ok([_, #(again, model.Owner)]) = workspace.list_mine(lin2)
   assert again == ws
+}
+
+pub fn interrupted_first_login_reuses_the_same_user_and_personal_space_test() {
+  let services = support.services()
+  let root = services.storage
+  let interrupted =
+    port.Storage(..root, publish: fn(path, expected, bytes) {
+      case string.starts_with(path, ".kozo/workspaces/") {
+        True -> Error(port.IoError("interrupted workspace registration"))
+        False -> root.publish(path, expected, bytes)
+      }
+    })
+  let interrupted =
+    context.Services(
+      ..services,
+      storage: interrupted,
+      control: control.new(interrupted),
+    )
+  let profile = provider.ExternalProfile("fixture", "account-1", "Lin", "", "")
+  let assert Error(Unavailable("interrupted workspace registration")) =
+    login.sign_in(interrupted, profile)
+  let assert Ok(path) = model.identity_path(profile.provider, profile.subject)
+  let assert Ok(Some(link)) =
+    control.read(services.control, path, model.identity_link_decoder())
+  assert link.pending
+  let assert Ok(#(user, pair)) = login.sign_in(services, profile)
+  assert user.id == link.user_id
+  let assert [ws_id] = user.workspace_ids
+  let assert Ok(Some(workspace_record.Synced(_))) =
+    workspace_record.read(services.control, ws_id)
+  assert control.names(services.control, ".kozo/workspaces") == Ok([ws_id])
+  assert control.names(services.control, ".kozo/users") == Ok([user.id])
+  let ctx = support.ctx(services, pair)
+  let assert Ok([#(personal, model.Owner)]) = workspace.list_mine(ctx)
+  assert personal.id == ws_id
+  let assert Ok(#(same, _)) = login.sign_in(services, profile)
+  assert same.workspace_ids == [ws_id]
+}
+
+pub fn untrusted_requests_cannot_start_a_legacy_workspace_upgrade_test() {
+  let services = support.services()
+  let owner = support.ctx(services, support.sign_in(services, 1, "owner"))
+  let outsider = support.ctx(services, support.sign_in(services, 2, "outsider"))
+  let ws_id = "ws_old"
+  let old =
+    model.Workspace(
+      ws_id,
+      "Legacy workspace",
+      user_id(owner),
+      0,
+      [model.Membership(user_id(owner), model.Owner, 0)],
+      [],
+    )
+  let root = services.storage
+  let assert Ok(Nil) =
+    root.write_atomic(model.workspace_path(ws_id), <<
+      json.to_string(model.workspace_to_json(old)):utf8,
+    >>)
+  let assert Error(Missing(_)) = access.resolve(outsider, ws_id, model.Member)
+  let assert Error(Missing(_)) =
+    workspace.accept_invite(outsider, "kozo_inv.ws_old.unknown")
+  assert workspace_record.read(services.control, ws_id)
+    == Ok(Some(workspace_record.Ordinary(old)))
+  assert workspace_record.pinned(services.control, ws_id) == Ok(option.None)
 }
 
 pub fn rest_and_mcp_enforce_rbac_test() {
@@ -240,7 +450,14 @@ pub fn rest_and_mcp_enforce_rbac_test() {
   assert string.contains(denied, "not_found")
   assert is_error(mcp(kai, "workspace_delete", ws_arg))
   let created =
-    mcp(kai, "workspace_create", json.object([#("name", json.string("Two"))]))
+    mcp(
+      kai,
+      "workspace_create",
+      json.object([
+        #("name", json.string("Two")),
+        #("creation_id", json.string("mcp-workspace")),
+      ]),
+    )
   assert !is_error(created)
   let assert Ok("owner") =
     json.parse(

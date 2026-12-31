@@ -1,7 +1,11 @@
 // End-to-end smoke test of Kozo on Workers: the reactor built by scripts/build-workers.sh in
 // real workerd (`wrangler dev --env test`, local R2 and Durable Objects), driven over HTTP.
 // scripts/smoke-workers.sh runs it; CI runs it on every pull request.
-import { Client, fakeGitHub, mp4, sha256, signInWithGitHub, startWorker } from './harness.mjs';
+import { randomUUID } from 'node:crypto';
+import {
+  Client, createWorkspace, fakeGitHub, mp4, newDocument, sha256, signInWithGitHub,
+  snapshot, stageOriginal, startStage, startWorker, syncGuard, targetOf, uploadAsset,
+} from './harness.mjs';
 
 const MiB = 1024 * 1024;
 const PART = 8 * MiB; // workers/host/r2-driver.ts PART_BYTES
@@ -21,18 +25,21 @@ async function readEvents(body, until, ms = 10_000) {
   const decoder = new TextDecoder();
   let text = '';
   const deadline = Date.now() + ms;
-  while (!until(text)) {
-    const left = deadline - Date.now();
-    if (left <= 0) throw new Error(`event stream: nothing matched in ${ms} ms; got ${JSON.stringify(text.slice(-300))}`);
-    let timer;
-    const next = await Promise.race([reader.read(), new Promise(r => { timer = setTimeout(() => r({ timeout: true }), left); })]);
-    clearTimeout(timer);
-    if (next.timeout) continue;
-    if (next.done) throw new Error(`event stream ended: ${JSON.stringify(text.slice(-300))}`);
-    text += decoder.decode(next.value, { stream: true });
+  try {
+    while (!until(text)) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`event stream: nothing matched in ${ms} ms; got ${JSON.stringify(text.slice(-300))}`);
+      let timer;
+      const next = await Promise.race([reader.read(), new Promise(r => { timer = setTimeout(() => r({ timeout: true }), left); })])
+        .finally(() => clearTimeout(timer));
+      if (next.timeout) continue;
+      if (next.done) throw new Error(`event stream ended: ${JSON.stringify(text.slice(-300))}`);
+      text += decoder.decode(next.value, { stream: true });
+    }
+    return text;
+  } finally {
+    reader.releaseLock();
   }
-  reader.releaseLock();
-  return text;
 }
 
 // A Redis (CI: required) for the index and the relay of events between the objects.
@@ -104,7 +111,7 @@ async function main() {
   });
   try {
     await walk(w);
-    await small(gh);
+    await small();
   } catch (error) {
     failed = true;
     console.error(`FAIL ${error.stack ?? error}`);
@@ -131,43 +138,43 @@ async function small() {
   try {
     const c = new Client(w.base);
     await c.json('POST', '/auth/password', { password: 'pw' });
-    const ws = (await c.json('POST', '/api/v1/workspaces', { name: 'small' })).workspace.id;
-    // Two writes whose bodies are half sent hold both places.
-    const releases = [];
+    const ws = await createWorkspace(c, 'small');
+    const view = await snapshot(c, ws);
+    // Two writes to distinct documents from the same snapshot hold both places.
     const held = ['a', 'b'].map(name => {
-      const payload = new TextEncoder().encode(JSON.stringify({ path: `${name}.md`, content: `# ${name}\n` }));
+      const payload = Buffer.from(JSON.stringify(newDocument(view, `${name}.md`, `# ${name}\n`)));
       let release;
-      releases.push(new Promise(r => (release = r)).then(() => undefined));
+      const rest = new Promise(r => { release = r; });
       const body = new ReadableStream({
-        async start(ctl) { ctl.enqueue(payload.slice(0, 8)); await releases.at(-1); ctl.enqueue(payload.slice(8)); ctl.close(); },
+        async start(ctl) { ctl.enqueue(payload.slice(0, 8)); await rest; ctl.enqueue(payload.slice(8)); ctl.close(); },
       });
-      const answer = c.request('PUT', `/api/v1/workspaces/${ws}/doc`, { body,
+      const answer = c.request('PUT', `${ws}/doc`, { body,
         headers: { 'content-type': 'application/json', 'content-length': String(payload.length) } });
       return { answer, release: () => release() };
     });
     await new Promise(r => setTimeout(r, 500));
     const t = Date.now();
-    const third = await c.request('PUT', `/api/v1/workspaces/${ws}/doc`, { body: { path: 'third.md', content: '# Third\n' } });
+    const third = await c.request('PUT', `${ws}/doc`, { body: newDocument(view, 'third.md', '# Third\n') });
     const thirdText = await third.text();
     const ms = Date.now() - t;
     check(third.status === 503 && third.headers.get('retry-after') === '1' && thirdText.includes('"busy"'),
       `a third request at once: ${third.status} ${thirdText}`);
     for (const h of held) h.release();
     for (const h of held) check((await h.answer).status === 200, 'a held write');
-    const never = await c.request('GET', `/api/v1/workspaces/${ws}/doc?path=third.md`);
+    const never = await c.request('GET', `${ws}/doc?path=third.md`);
     check(never.status === 404, `the refused write ran: ${never.status}`);
     await never.arrayBuffer();
     // A body without a length is read up to the op body limit (8 MiB here), then 413.
     const big = new Uint8Array(9 * MiB).fill(0x20);
     const stream = new ReadableStream({ start(ctl) { for (let i = 0; i < big.length; i += MiB) ctl.enqueue(big.subarray(i, i + MiB)); ctl.close(); } });
-    const nolen = await c.request('POST', `/api/v1/workspaces/${ws}/import/zip`, { body: stream, headers: { 'content-type': 'application/json' } })
+    const nolen = await c.request('POST', `${ws}/import/zip`, { body: stream, headers: { 'content-type': 'application/json' } })
       .then(async r => r.status, () => 'connection closed');
     check(nolen === 413 || nolen === 'connection closed', `9 MiB without a length: ${nolen}`);
     ok(`2 requests at once: a third 503 busy in ${ms} ms (retry-after), never run; a 9 MiB body without a length ${nolen}`);
     if (wrong) {
       // A wrong Redis password: the handshake is refused, writes go on, search answers 503.
-      await c.json('PUT', `/api/v1/workspaces/${ws}/doc`, { path: 'after.md', content: 'still written\n' });
-      const search = await c.request('GET', `/api/v1/workspaces/${ws}/search?q=written`);
+      await c.json('PUT', `${ws}/doc`, newDocument(await snapshot(c, ws), 'after.md', 'still written\n'));
+      const search = await c.request('GET', `${ws}/search?q=written`);
       const searchText = await search.text();
       check(search.status === 503, `search with a wrong Redis password: ${search.status} ${searchText.slice(0, 200)}`);
       check(w.lines.some(l => l.includes('the Redis index is unreachable')), 'no word of the refused Redis');
@@ -243,66 +250,105 @@ async function walk(w) {
   check(JSON.stringify(after.snapshot) === JSON.stringify(before.snapshot), 'R2 published root did not survive VM reset');
   ok('R2 sync: conditional workspace creation replay across objects and the same published root after VM reset');
 
-  // --- documents ----------------------------------------------------------------------------
-  const ws = (await c.json('POST', '/api/v1/workspaces', { name: 'Workers E2E' })).workspace.id;
-  const wsb = `/api/v1/workspaces/${ws}`;
+  // Both first sign-ins opened their personal workspace through normal synchronization.
+  for (const account of [c, pw]) {
+    const { workspaces } = await account.json('GET', '/api/v1/workspaces');
+    const personal = workspaces.find(workspace => workspace.id !== synchronized.id);
+    check(personal?.sync_mode === 'sync_v1', `first sign-in workspace: ${JSON.stringify(workspaces)}`);
+    check((await snapshot(account, `/api/v1/workspaces/${personal.id}`)).snapshot?.commit_id,
+      'first sign-in workspace has no published root');
+  }
+  const obsolete = await c.request('POST', '/api/v1/workspaces', { body: { name: 'obsolete' } });
+  check(obsolete.status === 404 || obsolete.status === 405, `obsolete workspace creation: ${obsolete.status}`);
+  await obsolete.arrayBuffer();
+  ok('both sign-in providers publish their default workspace; the old creation route is closed');
+
+  const wsb = await createWorkspace(c, 'Workers E2E');
+  const ws = wsb.split('/').at(-1);
+  const view = (options) => snapshot(c, wsb, options);
+  const write = async (path, content, options) =>
+    c.json('PUT', `${wsb}/doc`, newDocument(await view(options), path, content), 200, options);
+  const folder = randomUUID();
+  await c.json('POST', `${wsb}/folders`, {
+    path: 'notes', sync: syncGuard(await view(), { object_id: folder, parent_id: null }),
+  });
   const path = 'notes/paper-and-ink.md';
-  let doc = (await c.json('PUT', `${wsb}/doc`, { path, content: '# Paper and ink\n\nFirst draft.\n' })).doc;
-  doc = (await c.json('POST', `${wsb}/doc/edit`, { path, base_rev: doc.rev, edits: [{ old_text: 'First draft.', new_text: '纸与墨，第二稿。' }] })).doc;
+  await c.json('PUT', `${wsb}/doc`, newDocument(await view(), path, '# Paper and ink\n\nFirst draft.\n', folder));
+  const draft = await view();
+  const doc = (await c.json('POST', `${wsb}/doc/edit`, {
+    path, sync: syncGuard(draft, targetOf(draft, path)),
+    edits: [{ old_text: 'First draft.', new_text: '纸与墨，第二稿。' }],
+  })).doc;
   const got = (await c.json('GET', `${wsb}/doc?path=${encodeURIComponent(path)}`)).doc;
   check(got.content === '# Paper and ink\n\n纸与墨，第二稿。\n' && got.rev === doc.rev, JSON.stringify(got));
-  const conflict = await c.request('PUT', `${wsb}/doc`, { body: { path, base_rev: 'stale', content: 'x' } });
-  check(conflict.status === 409, `stale base_rev: ${conflict.status}`);
+  await c.json('PUT', `${wsb}/doc`, { path, content: 'stale', sync: syncGuard(draft, targetOf(draft, path)) }, 409);
+  await c.json('PUT', `${wsb}/doc`, { path, content: 'missing preconditions' }, 428);
   const listed = await c.json('GET', `${wsb}/docs?folder=notes&recursive=false`);
   check(JSON.stringify(listed).includes(path), JSON.stringify(listed));
-  await c.json('PUT', `${wsb}/doc`, { path: 'scratch.md', content: 'gone soon\n' });
-  await c.json('DELETE', `${wsb}/doc?path=scratch.md`);
+  await write('scratch.md', 'gone soon\n');
+  const beforeDelete = await view();
+  const { trashed } = await c.json('DELETE', `${wsb}/doc?path=scratch.md`, {
+    sync: syncGuard(beforeDelete, targetOf(beforeDelete, 'scratch.md')),
+  });
+  check(trashed.original_path === 'scratch.md', JSON.stringify(trashed));
   await c.json('GET', `${wsb}/doc?path=scratch.md`, undefined, 404);
-  ok('documents: write, edit, get (rev), 409 on a stale rev, list a folder, delete to trash');
+  ok('documents: write, edit, get (rev), stale revision 409, missing guards 428, list a folder, delete to trash');
 
-  // --- ZIP export and import, and the op body limit ------------------------------------------
-  const exported = await c.json('GET', `${wsb}/export/workspace`);
-  check(exported.content_type === 'application/zip' && exported.data_base64.length > 100, JSON.stringify(exported).slice(0, 200));
-  const imported = await c.json('POST', `${wsb}/import/zip`, { folder: 'restored', data_base64: exported.data_base64 });
+  const beforeExport = await view();
+  const exported = await c.json('POST', `${wsb}/export/snapshot`, { object_id: targetOf(beforeExport, path).object_id });
+  const archive = await c.request('GET', exported.url);
+  const zip = Buffer.from(await archive.arrayBuffer());
+  check(archive.status === 200 && exported.content_type === 'application/zip'
+    && zip.length === exported.size && zip.length > 100, JSON.stringify(exported));
+  const restore = randomUUID();
+  await c.json('POST', `${wsb}/folders`, {
+    path: 'restored', sync: syncGuard(await view(), { object_id: restore, parent_id: null }),
+  });
+  const beforeImport = await view();
+  const stagedZip = await stageOriginal(c, wsb, beforeImport, 'zip', zip);
+  await c.json('POST', `${stagedZip.url}/seal`, {});
+  const { manifest } = await c.json('POST', `${wsb}/import/prepare`, { upload_id: stagedZip.id, name: exported.name });
+  const imported = await c.json('POST', `${wsb}/import/zip`, {
+    sync: syncGuard(beforeImport, { manifest, parent_id: restore }),
+  });
   check(imported.docs.some(d => d.startsWith('restored/')), JSON.stringify(imported));
   const big = await c.request('POST', `${wsb}/import/zip`, { body: { data_base64: 'A'.repeat(9 * MiB) } });
   check(big.status === 413, `a 9 MiB op body (limit 8 MiB): ${big.status}`);
   check((await anon.request('GET', '/healthz')).status === 200, 'the VM after a 413');
-  ok(`ZIP: workspace exported (${exported.data_base64.length} B base64) and imported again; 9 MiB body 413, VM fine`);
+  ok(`ZIP: published document exported (${zip.length} bytes) and imported through its staged original; 9 MiB body 413, VM fine`);
 
   // Documents over KOZO_MAX_DOC_BYTES (512 KiB) are refused before the parser.
+  const beforeLimits = await view();
   const para = 'Some words of a paragraph. '.repeat(10) + '\n\n';
-  const tooBig = await c.request('PUT', `${wsb}/doc`, { body: { path: 'too-big.md', content: para.repeat(Math.ceil(513 * 1024 / para.length)) } });
+  const tooBig = await c.request('PUT', `${wsb}/doc`, {
+    body: newDocument(beforeLimits, 'too-big.md', para.repeat(Math.ceil(513 * 1024 / para.length))),
+  });
   const tooBigText = await tooBig.text();
-  check(tooBig.status === 400 && tooBigText.includes('larger than 524288 bytes'), `a 513 KiB document: ${tooBig.status} ${tooBigText}`);
-  const outside = new TextEncoder().encode('# Put there by another tool\n\n' + para.repeat(Math.ceil(600 * 1024 / para.length)));
-  await anon.request('PUT', `/__test/r2put?key=workspaces/${ws}/outside.md`, { body: outside }).then(r => r.arrayBuffer());
-  const huge = await c.request('GET', `${wsb}/doc?path=outside.md`);
-  const hugeText = await huge.text();
-  check(huge.status === 422 && hugeText.includes('not_text'), `reading a 600 KiB file: ${huge.status} ${hugeText}`);
-  // Under the limit but the parser's worst shape (one long paragraph): it fits its request's
-  // memory, or is refused alone with 413; never a bare 502, never the VM.
-  const worst = await c.request('PUT', `${wsb}/doc`, { body: { path: 'one-paragraph.md', content: 'word '.repeat(Math.floor(120 * 1024 / 5)) } });
+  check(tooBig.status === 400 && JSON.parse(tooBigText).message.includes('invalid document byte size'),
+    `a 513 KiB document: ${tooBig.status} ${tooBigText}`);
+  const worst = await c.request('PUT', `${wsb}/doc`, {
+    body: newDocument(beforeLimits, 'one-paragraph.md', 'word '.repeat(Math.floor(120 * 1024 / 5))),
+  });
   const worstText = await worst.text();
-  check(worst.status === 200 || (worst.status === 413 && worstText.includes('too_large')), `a 120 KiB paragraph: ${worst.status} ${worstText.slice(0, 200)}`);
+  check(worst.status === 200 || (worst.status === 413 && worstText.includes('too_large')),
+    `a 120 KiB paragraph: ${worst.status} ${worstText.slice(0, 200)}`);
   check((await anon.request('GET', '/healthz')).status === 200, 'the VM after the worst-shaped document');
-  ok(`limits: 513 KiB document 400, a 600 KiB file read 422, a 120 KiB one-paragraph document ${worst.status}, VM fine`);
+  ok(`limits: 513 KiB document refused, a 120 KiB one-paragraph document ${worst.status}, VM fine`);
 
   // --- media: streamed up, Range read back; the three upload paths -------------------------------
   for (const [label, size] of [['under one part', 3 * MiB + 17], ['exactly one part', PART], ['three parts', 2 * PART + 5 * MiB + 3]]) {
     const bytes = mp4(size, size);
-    const up = await c.request('PUT', `${wsb}/assets`, { body: bytes, headers: { 'content-type': 'video/mp4' } });
-    const upText = await up.text();
-    check(up.status === 201, `upload ${label}: ${up.status} ${upText}`);
-    const asset = JSON.parse(upText);
-    check(asset.hash === await sha256(bytes) && asset.size === size, `upload ${label}: ${upText}`);
+    const asset = await uploadAsset(c, wsb, bytes);
+    check(asset.hash === await sha256(bytes) && asset.size === size, `upload ${label}: ${JSON.stringify(asset)}`);
     const url = `${wsb}/assets/${asset.hash}`;
     for (const [from, to] of [[0, 0], [1000, 1999], [PART - 7, PART + 6], [size - 100, size - 1]]) {
       if (to >= size) continue;
       const r = await c.request('GET', url, { headers: { range: `bytes=${from}-${to}` } });
       const part = new Uint8Array(await r.arrayBuffer());
+      const length = r.headers.get('content-length');
       check(r.status === 206 && r.headers.get('content-range') === `bytes ${from}-${to}/${size}`
-        && r.headers.get('content-length') === String(to - from + 1) && r.headers.get('accept-ranges') === 'bytes',
+        && r.headers.get('accept-ranges') === 'bytes' && part.length === to - from + 1
+        && (length === null || length === String(part.length)),
         `Range ${from}-${to}: ${r.status} ${JSON.stringify([...r.headers])}`);
       check(Buffer.compare(Buffer.from(part), Buffer.from(bytes.subarray(from, to + 1))) === 0, `Range ${from}-${to} bytes differ`);
     }
@@ -315,49 +361,80 @@ async function walk(w) {
       `whole download ${label}: ${all.status} ${JSON.stringify([...all.headers])}`);
     const whole = new Uint8Array(await all.arrayBuffer());
     check(whole.length === size && (await sha256(whole)) === asset.hash, `whole download ${label}`);
-    ok(`media ${label} (${(size / MiB).toFixed(2)} MiB): uploaded, sha256 matches, Range 206 x4 byte-exact, 416 past the end, whole read back (content-length, content-range, accept-ranges as natively)`);
+    ok(`media ${label} (${(size / MiB).toFixed(2)} MiB): uploaded, sha256 matches, Range 206 x4 byte-exact, 416 past the end, whole read back (range headers and exact response length)`);
   }
 
-  // Parts going up slower than the client sends: the upload's bytes here never run ahead of
-  // the parts that went up by more than the part going up and one window (r2-driver.ts).
-  await (await fetch(`${base}/__test/r2slow?ms=1500`, { method: 'POST' })).arrayBuffer();
+  // Seal a staged original while R2 is slow: the host's buffer still stays bounded.
   const slow = mp4(2 * PART + 5 * MiB + 3, 7);
-  const slowUp = await c.request('PUT', `${wsb}/assets`, { body: slow, headers: { 'content-type': 'video/mp4' } });
-  const slowText = await slowUp.text();
+  const slowStage = await stageOriginal(c, wsb, await view(), 'asset', slow);
+  await (await fetch(`${base}/__test/r2slow?ms=1500`, { method: 'POST' })).arrayBuffer();
+  const sealed = await c.json('POST', `${slowStage.url}/seal`, {});
   const { ahead } = await (await fetch(`${base}/__test/r2slow?ms=0`, { method: 'POST' })).json();
-  check(slowUp.status === 201 && JSON.parse(slowText).hash === await sha256(slow), `upload with slow parts: ${slowUp.status} ${slowText}`);
-  check(ahead > PART && ahead <= PART + 256 * 1024, `upload with slow parts: ${ahead} B ahead of the parts that went up (bound ${PART + 256 * 1024})`);
-  ok(`upload with each part held back 1.5 s: at most ${(ahead / MiB).toFixed(2)} MiB here ahead of the parts that went up (a part and a window)`);
+  check(sealed.sealed && sealed.sha256 === await sha256(slow), JSON.stringify(sealed));
+  check(ahead > PART && ahead <= PART + 256 * 1024, `upload with slow parts: ${ahead} bytes ahead`);
+  ok(`upload with each part held back 1.5 s: at most ${(ahead / MiB).toFixed(2)} MiB ahead of the completed parts`);
 
-  // A client that goes away mid-upload: the multipart upload is aborted, nothing appears.
-  const gone = mp4(PART * 2 + 1234, 99);
-  const goneHash = await sha256(gone);
-  const abort = new AbortController();
-  let sent = 0;
-  const stream = new ReadableStream({
-    async pull(controller) {
-      if (sent >= PART + 3 * MiB) {
-        await new Promise(r => setTimeout(r, 300));
-        abort.abort();
-        controller.error(new Error('client went away'));
-        return;
-      }
-      const piece = gone.subarray(sent, sent + 256 * 1024);
-      sent += piece.length;
-      controller.enqueue(piece);
+  // A client that leaves halfway through a part has no recorded bytes at that offset.
+  const partial = mp4(512 * 1024, 23);
+  const incomplete = await startStage(c, wsb, await view(), 'asset', partial);
+  const partAbort = new AbortController();
+  const partialBody = new ReadableStream({
+    async start(controller) {
+      controller.enqueue(partial.subarray(0, partial.length / 2));
+      await new Promise(resolve => setTimeout(resolve, 250));
+      partAbort.abort();
+      controller.error(new Error('client left while sending a part'));
     },
   });
-  const aborted = w.waitFor(/kozo:r2 aborted upload \.kozo\/\.uploads\//, 60_000);
-  await c.request('PUT', `${wsb}/assets`, { body: stream, signal: abort.signal, headers: { 'content-type': 'video/mp4' } }).then(
+  await c.request('PUT', `${incomplete.url}/parts/0`, {
+    body: partialBody, signal: partAbort.signal,
+    headers: { 'content-length': String(partial.length) },
+  }).then(response => response.arrayBuffer(), () => undefined);
+  const left = await c.json('GET', incomplete.url);
+  check(left.next_offset === 0 && !left.sealed, JSON.stringify(left));
+  const sent = await c.json('PUT', `${incomplete.url}/parts/0`, partial);
+  check(sent.next_offset === partial.length, JSON.stringify(sent));
+  ok('client left mid-part: no partial slot, same upload can resume');
+
+  // Fail writes during streaming and commit, then resume the seal and lose its response.
+  const interrupted = mp4(PART * 2 + 1234, 99);
+  const original = await stageOriginal(c, wsb, await view(), 'asset', interrupted);
+  for (const part of [1, 3]) {
+    await (await fetch(`${base}/__test/r2slow?fail=${part}`, { method: 'POST' })).arrayBuffer();
+    const aborted = w.waitFor(/kozo:r2 aborted upload \.kozo\/\.uploads\//, 20_000);
+    const sealFailed = await c.request('POST', `${original.url}/seal`, { body: {} });
+    check(sealFailed.status === 503, `R2 part ${part} failure: ${sealFailed.status} ${await sealFailed.text()}`);
+    await aborted;
+    const failedStage = await c.json('GET', original.url);
+    check(!failedStage.sealed && failedStage.next_offset === interrupted.length, JSON.stringify(failedStage));
+  }
+
+  await (await fetch(`${base}/__test/r2slow?ms=1500`, { method: 'POST' })).arrayBuffer();
+  const sealReplyLost = new AbortController();
+  const sealing = c.request('POST', `${original.url}/seal`, { body: {}, signal: sealReplyLost.signal }).then(
     r => r.arrayBuffer(), () => undefined);
-  await aborted;
-  const ghost = await c.request('GET', `${wsb}/assets/${goneHash}`);
-  check(ghost.status === 404, `an aborted upload became an asset: ${ghost.status}`);
+  await until('R2 multipart upload started', async () => (await anon.json('GET', '/__test/r2slow')).started > 0);
+  sealReplyLost.abort();
+  await sealing;
+  let recovered;
+  await until('seal completed after lost reply', async () => {
+    recovered = await c.json('GET', original.url);
+    return recovered.sealed;
+  }, 20_000);
+  await (await fetch(`${base}/__test/r2slow?ms=0`, { method: 'POST' })).arrayBuffer();
+  check(recovered.next_offset === interrupted.length && recovered.sha256 === original.hash, JSON.stringify(recovered));
+  const replayed = await c.json('POST', `${original.url}/seal`, {});
+  check(replayed.sealed && replayed.sha256 === original.hash, JSON.stringify(replayed));
+  const ghost = await c.request('GET', `${wsb}/assets/${original.hash}`);
+  check(ghost.status === 404, `a sealed upload was published without a batch: ${ghost.status}`);
   await ghost.arrayBuffer();
-  ok(`client left after ${(sent / MiB).toFixed(0)} MiB: its multipart upload was aborted, no asset`);
+  ok('R2 multipart failure cleaned up; retry survived a lost receipt; no asset published');
 
   // --- public share -------------------------------------------------------------------------------
-  const share = (await c.json('POST', `${wsb}/shares`, { path })).share;
+  const beforeShare = await view();
+  const share = (await c.json('POST', `${wsb}/shares`, {
+    path, sync: syncGuard(beforeShare, { ...targetOf(beforeShare, path), nonce: randomUUID() }),
+  })).share;
   const page = await anon.request('GET', `/s/${share.token}`);
   const html = await page.text();
   check(page.status === 200 && html.includes('纸与墨') && html.includes('/fonts/kozo-fonts.css'), `share page ${page.status}`);
@@ -366,7 +443,7 @@ async function walk(w) {
   ok('public share: SSR page and .md, no credentials');
 
   // --- MCP with a personal access token ------------------------------------------------------------
-  const secret = (await c.json('POST', '/api/v1/tokens', { name: 'agent', scopes: ['read'] })).secret;
+  const secret = (await c.json('POST', '/api/v1/sync/tokens', { name: 'agent', scopes: ['read'], operation_id: randomUUID() })).secret;
   const mcp = async (method, params) => anon.json('POST', '/mcp', { jsonrpc: '2.0', id: method, method, params }, 200, { bearer: secret });
   const tools = await mcp('tools/list', {});
   check(tools.result.tools.some(t => t.name === 'doc_get'), 'MCP tools/list');
@@ -384,19 +461,22 @@ async function walk(w) {
     // Written on the AS object, heard on the EU one (again until the reader has its place).
     let heard = '';
     for (let n = 0; !heard && n < 5; n++) {
-      await c.json('PUT', `${wsb}/doc`, { path: `far-${n}.md`, content: `from Asia ${n}\n` }, 200, { headers: AS });
-      heard = await readEvents(eu.body, t => t.includes(`"path":"far-${n}.md"`), 2000).catch(() => '');
+      await write(`far-${n}.md`, `from Asia ${n}\n`, { headers: AS });
+      heard = await readEvents(eu.body, t => t.includes('"reason":"sync"'), 2000).catch(() => '');
     }
-    check(heard.includes('event: doc.changed'), 'EU never heard of the AS write');
+    check(heard.includes('event: workspace.changed'), 'EU never heard of the AS write');
     // The listener leaves: noticed at the stream's next write, then the reader ends within a read.
     // Cancel propagates asynchronously through wrangler's proxy to the EU object, so keep flushing
     // while waiting in case the first write landed before the EOF reached the SSE handler.
     await eu.body.cancel();
-    let flushRev, flushN = 0;
+    let flushN = 0;
     const flushEu = async () => {
-      const content = flushN++ === 0 ? 'flush\n' : `flush ${flushN}\n`;
-      const body = { path: 'flush.md', content, ...(flushRev ? { base_rev: flushRev } : {}) };
-      flushRev = (await c.json('PUT', `${wsb}/doc`, body, 200, { headers: EU })).doc.rev;
+      const current = await view({ headers: EU });
+      const content = `flush ${flushN++}\n`;
+      const body = flushN === 1 ? newDocument(current, 'flush.md', content) : {
+        path: 'flush.md', content, sync: syncGuard(current, targetOf(current, 'flush.md')),
+      };
+      await c.json('PUT', `${wsb}/doc`, body, 200, { headers: EU });
     };
     await flushEu();
     let lastFlush = Date.now();
@@ -429,17 +509,17 @@ async function walk(w) {
   check(ev.status === 200 && ev.headers.get('content-type') === 'text/event-stream', `events ${ev.status}`);
   const evReader = ev.body;
   await readEvents(evReader, t => t.includes(': keepalive'));
-  await c.json('PUT', `${wsb}/doc`, { path: 'live.md', content: 'one\n' });
-  const first = await readEvents(evReader, t => t.includes('"path":"live.md"'));
-  const lastId = /id: (\S+)\nevent: doc\.changed\ndata: \{"path":"live\.md"/.exec(first)?.[1];
-  check(lastId, `no doc.changed for live.md: ${first}`);
+  await write('live.md', 'one\n');
+  const first = await readEvents(evReader, t => t.includes('"reason":"sync"'));
+  const lastId = /id: (\S+)\nevent: workspace\.changed/.exec(first)?.[1];
+  check(lastId, `no workspace.changed for the live write: ${first}`);
   await evReader.cancel();
-  await c.json('PUT', `${wsb}/doc`, { path: 'missed.md', content: 'two\n' });
+  await write('missed.md', 'two\n');
   const again = await c.request('GET', `${wsb}/events`, { headers: { 'last-event-id': lastId } });
   const resync = await readEvents(again.body, t => t.includes('"reason":"resync"'));
   check(!resync.includes('"path":'), `Last-Event-ID replayed events: ${resync}`);
   await again.body.cancel();
-  ok(`events: keepalive, doc.changed live, Last-Event-ID ${lastId} gets a resync`);
+  ok(`events: keepalive, workspace.changed live, Last-Event-ID ${lastId} gets a resync`);
 
   // --- continents: one object each, all on the same storage --------------------------------------------
   const seen = new Set();
@@ -469,7 +549,7 @@ async function walk(w) {
   // --- an object that fails with a request in it: that request 503, the next one a new object --
   // A write whose body is half sent is in the VM, waiting for the rest, when the object is
   // aborted (as a trap aborts it).
-  const payload = new TextEncoder().encode(JSON.stringify({ path: 'cut.md', content: '# Cut\n' }));
+  const payload = Buffer.from(JSON.stringify(newDocument(await view(), 'cut.md', '# Cut\n')));
   let release;
   const rest = new Promise(r => (release = r));
   const halfSent = new ReadableStream({

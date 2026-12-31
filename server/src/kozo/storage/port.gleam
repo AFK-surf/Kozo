@@ -29,7 +29,6 @@ pub type StorageError {
   InvalidPath(String)
   AlreadyExists
   ConnectionFailed(String)
-  HostKeyMismatch(expected: String, actual: String)
   IoError(String)
   UnsupportedPublication
   PreconditionFailed
@@ -99,8 +98,7 @@ pub type Storage {
     delete: fn(String) -> Result(Nil, StorageError),
     /// Create a directory and any missing parents; fine if it exists.
     mkdir_p: fn(String) -> Result(Nil, StorageError),
-    /// Check that the storage is reachable: a human-readable summary (for
-    /// SSH, the server's `SHA256:` host key fingerprint).
+    /// Check that the storage is reachable and return its description.
     test_connection: fn() -> Result(String, StorageError),
     /// Start a streamed write in directory `prefix` (`""` for the root; it
     /// is created if missing), e.g. to hash an upload while it arrives and
@@ -126,6 +124,22 @@ pub type Storage {
 /// (the path rules forbid `..`, absolute paths and empty segments).
 /// `mkdir_p("")` creates the prefix itself.
 pub fn scoped(root: Storage, prefix: String) -> Storage {
+  // A scoped operation must capture only its delegate. Sending a closure
+  // between processes can copy every reference to a captured Storage.
+  let Storage(
+    list: root_list,
+    stat: root_stat,
+    read_range: root_read_range,
+    read_all: root_read_all,
+    write_atomic: root_write_atomic,
+    delete: root_delete,
+    mkdir_p: root_mkdir_p,
+    test_connection:,
+    open_temp_write: root_open_temp_write,
+    publication:,
+    read_head: root_read_head,
+    publish: root_publish,
+  ) = root
   let under = fn(p: String) {
     case p {
       "" -> prefix
@@ -151,7 +165,7 @@ pub fn scoped(root: Storage, prefix: String) -> Storage {
   Storage(
     list: fn(p) {
       use full <- checked(p)
-      case root.list(full) {
+      case root_list(full) {
         Ok(entries) ->
           Ok(
             list.map(entries, fn(e: Entry) {
@@ -161,28 +175,28 @@ pub fn scoped(root: Storage, prefix: String) -> Storage {
         Error(e) -> Error(e)
       }
     },
-    stat: fn(p) { checked(p, root.stat) },
+    stat: fn(p) { checked(p, root_stat) },
     read_range: fn(p, offset, length) {
       use full <- checked(p)
-      root.read_range(full, offset, length)
+      root_read_range(full, offset, length)
     },
-    read_all: fn(p) { checked(p, root.read_all) },
+    read_all: fn(p) { checked(p, root_read_all) },
     write_atomic: fn(p, data) {
       use full <- checked(p)
-      root.write_atomic(full, data)
+      root_write_atomic(full, data)
     },
-    delete: fn(p) { checked(p, root.delete) },
-    mkdir_p: fn(p) { checked(p, root.mkdir_p) },
-    test_connection: root.test_connection,
-    publication: root.publication,
-    read_head: fn(p) { record(p, root.read_head) },
+    delete: fn(p) { checked(p, root_delete) },
+    mkdir_p: fn(p) { checked(p, root_mkdir_p) },
+    test_connection:,
+    publication:,
+    read_head: fn(p) { record(p, root_read_head) },
     publish: fn(p, expected, data) {
       use full <- record(p)
-      root.publish(full, expected, data)
+      root_publish(full, expected, data)
     },
     open_temp_write: fn(p) {
       use full <- checked(p)
-      case root.open_temp_write(full) {
+      case root_open_temp_write(full) {
         Ok(h) ->
           Ok(
             WriteHandle(..h, commit: fn(target) {

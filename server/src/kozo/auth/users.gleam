@@ -71,10 +71,9 @@ pub fn update(
   )
 }
 
-/// The user a provider account signs in as, `#(user, is_new)`.  The first
-/// sign-in of an account makes a new user (`usr_<random>`) and links the
-/// account to it; later ones refresh the profile fields the provider still
-/// gives. Competing first sign-ins publish only one identity link.
+/// Reserve one account identity before creating its user and personal
+/// workspace. A crash can leave a pending reservation that any replica can
+/// complete. Existing identity records decode as ready.
 pub fn sign_in(
   c: Control,
   p: ExternalProfile,
@@ -84,57 +83,95 @@ pub fn sign_in(
     model.identity_path(p.provider, p.subject)
     |> result.replace_error(problem.Invalid("bad provider or subject")),
   )
+  use link <- result.try(
+    update_link(c, path, fn(found) {
+      case found {
+        Some(link) if link.provider == p.provider && link.subject == p.subject ->
+          Ok(#(Keep, link))
+        Some(_) -> Error(problem.Unavailable("identity record does not match"))
+        None -> {
+          let link = IdentityLink(id.new("usr"), p.provider, p.subject, True)
+          Ok(#(Put(link), link))
+        }
+      }
+    }),
+  )
+  case link.pending {
+    False ->
+      update(c, link.user_id, fn(u) { Ok(refresh(u, p)) })
+      |> result.map(fn(user) { #(user, False) })
+    True -> {
+      use user <- result.try(prepare_user(c, link.user_id, p))
+      use _ <- result.try(prepare(user))
+      let ready = IdentityLink(..link, pending: False)
+      use first <- result.try(
+        update_link(c, path, fn(found) {
+          case found {
+            Some(current) if current == link -> Ok(#(Put(ready), True))
+            Some(current) if current == ready -> Ok(#(Keep, False))
+            _ -> Error(problem.Unavailable("identity reservation changed"))
+          }
+        }),
+      )
+      use user <- result.map(get(c, user.id))
+      #(user, first)
+    }
+  }
+}
+
+fn update_link(
+  c: Control,
+  path: String,
+  decide: fn(option.Option(model.IdentityLink)) ->
+    Result(#(control.Change(model.IdentityLink), a), Problem),
+) -> Result(a, Problem) {
   control.update(
     c,
     path,
     model.identity_link_decoder(),
     model.identity_link_to_json,
     problem.storage_problem,
-    fn(found) {
-      let linked = case found {
-        Some(link) -> update(c, link.user_id, fn(u) { Ok(refresh(u, p)) })
-        None -> Error(problem.Missing("no such user"))
-      }
-      case linked {
-        Ok(u) -> Ok(#(Keep, #(u, False)))
-        // New, or linked to a user that is gone: a new user.
-        Error(problem.Missing(_)) -> {
-          use u <- result.try(create(c, p))
-          use _ <- result.try(prepare(u))
-          use ready <- result.map(
-            read(c, u.id)
-            |> result.try(option.to_result(
-              _,
-              problem.Unavailable("new account could not be read"),
-            )),
-          )
-          #(Put(IdentityLink(u.id, p.provider, p.subject)), #(ready, True))
-        }
-        Error(e) -> Error(e)
-      }
-    },
+    decide,
   )
 }
 
-fn create(c: Control, p: ExternalProfile) -> Result(User, Problem) {
-  let now = id.now_ms()
-  let u =
-    User(
-      id: id.new("usr"),
-      name: p.name,
-      email: p.email,
-      avatar_url: p.avatar_url,
-      identities: [identity(p, now)],
-      created_at: now,
-      workspace_ids: [],
-      token_hashes: [],
-    )
-  // The user file is written before the link to it, so a crash in between
-  // leaves an unreachable user, never a link to nothing.
-  let assert Ok(path) = model.user_path(u.id)
-  control.create(c, path, model.user_decoder(), model.user_to_json, u)
-  |> result.map_error(problem.storage_problem)
-  |> result.replace(u)
+fn prepare_user(
+  c: Control,
+  user_id: String,
+  p: ExternalProfile,
+) -> Result(User, Problem) {
+  use path <- result.try(
+    model.user_path(user_id)
+    |> result.replace_error(problem.Unavailable("invalid reserved user ID")),
+  )
+  control.update(
+    c,
+    path,
+    model.user_decoder(),
+    model.user_to_json,
+    problem.storage_problem,
+    fn(found) {
+      case found {
+        Some(user) if user.id == user_id -> Ok(#(Keep, user))
+        Some(_) -> Error(problem.Unavailable("reserved user ID does not match"))
+        None -> {
+          let now = id.now_ms()
+          let user =
+            User(
+              id: user_id,
+              name: p.name,
+              email: p.email,
+              avatar_url: p.avatar_url,
+              identities: [identity(p, now)],
+              created_at: now,
+              workspace_ids: [],
+              token_hashes: [],
+            )
+          Ok(#(Put(user), user))
+        }
+      }
+    },
+  )
 }
 
 fn identity(p: ExternalProfile, now: Int) -> Identity {

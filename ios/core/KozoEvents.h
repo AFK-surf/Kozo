@@ -27,11 +27,9 @@ typedef void (^KozoEventListener)(NSString *ws, NSString *event, NSString *data)
 + (NSArray<NSString *> *)names;
 /// `said(ws, event, data)` for each event, on the stream's thread; `resumed` once it is followed again after a gap
 /// (what happened in it went unheard).
-- (instancetype)initWithClient:(KozoClient *)client said:(KozoEventListener)said resumed:(void (^)(void))resumed;
-/// Follows `ws` ("" none), letting go of the one followed before.
-- (void)follow:(NSString *)ws;
-- (void)follow:(NSString *)ws binding:(nullable id)binding headers:(NSDictionary<NSString *, NSString *> *)headers
-          said:(KozoEventListener)said;
+- (instancetype)initWithClient:(KozoClient *)client;
+- (void)follow:(NSString *)ws binding:(id)binding headers:(NSDictionary<NSString *, NSString *> *)headers
+          said:(KozoEventListener)said resumed:(void (^)(void))resumed;
 - (void)stop;
 @end
 
