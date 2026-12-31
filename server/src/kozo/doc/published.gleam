@@ -18,6 +18,8 @@ import kozo/media/stage
 import kozo/storage/path as storage_path
 import kozo/storage/port.{type Entry, type Stat, type Storage, type StorageError}
 import kozo/store/model as account
+import kozo/sync/content
+import kozo/sync/data
 import kozo/sync/model
 import kozo/sync/state.{type View}
 
@@ -409,8 +411,22 @@ pub fn export_zip(
   document: Option(String),
   authorize: fn() -> Result(Nil, Problem),
 ) -> Result(stage.Source, Problem) {
+  use _ <- result.try(authorize())
+  let output =
+    port.Storage(..output, open_temp_write: fn(directory) {
+      use handle <- result.map(output.open_temp_write(directory))
+      port.WriteHandle(..handle, commit: fn(path) {
+        case authorize() {
+          Ok(Nil) -> handle.commit(path)
+          Error(error) -> {
+            handle.abort()
+            Error(storage_error(error))
+          }
+        }
+      })
+    })
   archive.prepare(output, destination, fn(writer) {
-    case document {
+    use writer <- result.try(case document {
       None -> {
         use writer <- result.try(archive_objects(view, writer, None, authorize))
         use writer <- result.try(archive_assets(
@@ -439,27 +455,24 @@ pub fn export_zip(
               archive_problem(problem.Missing("No live document to export.")),
             )
         })
-        use at <- result.try(
-          state.path_of(view, id) |> result.map_error(archive_problem),
+        use rows <- result.try(
+          state.object_entries(view, [object], fn(_) { True })
+          |> result.map_error(archive_problem),
         )
-        use references <- result.try(export_references(
-          view,
-          at,
-          object,
-          authorize,
-        ))
-        use writer <- result.try(archive_object(
+        let assert [row] = rows
+        use #(writer, references) <- result.try(archive_object(
           view,
           writer,
-          at,
-          object,
+          row,
           authorize,
         ))
         list.try_fold(references, writer, fn(writer, found) {
           archive_asset(originals, writer, found, authorize)
         })
       }
-    }
+    })
+    use _ <- result.map(authorize() |> result.map_error(archive_problem))
+    writer
   })
   |> result.map_error(export_problem)
 }
@@ -470,23 +483,26 @@ fn archive_objects(
   after: Option(String),
   authorize: fn() -> Result(Nil, Problem),
 ) -> Result(archive.Writer, archive.Error) {
+  use _ <- result.try(authorize() |> result.map_error(archive_problem))
   use page <- result.try(
     state.objects(view, after, 100) |> result.map_error(archive_problem),
   )
+  use rows <- result.try(
+    state.object_entries(view, page.items, fn(_) { True })
+    |> result.map_error(archive_problem),
+  )
   use writer <- result.try(
-    list.try_fold(page.items, writer, fn(writer, object) {
-      use at <- result.try(case object.deleted_at {
-        None ->
-          state.path_of(view, object.id) |> result.map_error(archive_problem)
-        Some(_) -> Ok(path.trash <> "/" <> object.id <> ".md")
-      })
-      use _ <- result.try(case object.kind {
-        model.Document -> export_references(view, at, object, authorize)
-        model.Folder -> Ok([])
-      })
-      archive_object(view, writer, at, object, authorize)
+    list.try_fold(rows, writer, fn(writer, row) {
+      use #(writer, _) <- result.map(archive_object(
+        view,
+        writer,
+        row,
+        authorize,
+      ))
+      writer
     }),
   )
+  use _ <- result.try(authorize() |> result.map_error(archive_problem))
   case page.next {
     None -> Ok(writer)
     Some(_) -> archive_objects(view, writer, page.next, authorize)
@@ -496,24 +512,112 @@ fn archive_objects(
 fn archive_object(
   view: View,
   writer: archive.Writer,
-  at: String,
-  object: model.Object,
+  row: state.ObjectEntry,
   authorize: fn() -> Result(Nil, Problem),
-) -> Result(archive.Writer, archive.Error) {
+) -> Result(#(archive.Writer, List(model.Asset)), archive.Error) {
+  let object = row.object
   case object.kind, object.deleted_at {
-    model.Document, _ ->
-      archive.add(
+    model.Folder, Some(_) -> Ok(#(writer, []))
+    model.Folder, None -> {
+      use at <- result.try(option.to_result(
+        row.path,
+        archive.Missing(object.name),
+      ))
+      use writer <- result.map(archive.add_directory(writer, at))
+      #(writer, [])
+    }
+    model.Document, deleted_at -> {
+      use at <- result.try(case deleted_at {
+        Some(_) -> Ok(path.trash <> "/" <> object.id <> ".md")
+        None -> option.to_result(row.path, archive.Missing(object.name))
+      })
+      use index <- result.try(option.to_result(
+        row.body_index,
+        archive.Missing(at),
+      ))
+      // Use windows of about one MiB without straddling stored chunks.
+      let window = content.chunk_bytes * 20
+      let large = object.size > window
+      use bytes <- result.try(
+        case large {
+          False ->
+            content.range(
+              view.storage,
+              index,
+              object.body_hash,
+              object.size,
+              0,
+              object.size,
+            )
+          True -> {
+            use bytes <- result.try(export_body_chunks(
+              view,
+              object,
+              index,
+              window,
+              0,
+              [],
+              authorize,
+            ))
+            case data.hash(bytes) == object.body_hash {
+              True -> Ok(bytes)
+              False -> Error(data.corrupt("stored Markdown digest differs"))
+            }
+          }
+        }
+        |> result.map_error(archive_problem),
+      )
+      use references <- result.try(export_references(view, at, object, bytes))
+      use writer <- result.map(archive.add(
         writer,
         at,
         object.body_hash,
         stage.Source(object.size, fn(offset, length) {
-          use _ <- result.try(authorize() |> result.map_error(storage_error))
-          state.body_range(view, object.id, object.body_hash, offset, length)
-          |> result.map_error(storage_error)
+          use _ <- result.try(case large {
+            True -> authorize() |> result.map_error(storage_error)
+            False -> Ok(Nil)
+          })
+          bit_array.slice(bytes, offset, length)
+          |> result.replace_error(port.IoError("invalid export Markdown range"))
         }),
+      ))
+      #(writer, references)
+    }
+  }
+}
+
+fn export_body_chunks(
+  view: View,
+  object: model.Object,
+  index: String,
+  window: Int,
+  offset: Int,
+  chunks: List(BitArray),
+  authorize: fn() -> Result(Nil, Problem),
+) -> Result(BitArray, Problem) {
+  case offset == object.size {
+    True -> Ok(bit_array.concat(list.reverse(chunks)))
+    False -> {
+      use _ <- result.try(authorize())
+      let length = int.min(window, object.size - offset)
+      use part <- result.try(content.range(
+        view.storage,
+        index,
+        object.body_hash,
+        object.size,
+        offset,
+        length,
+      ))
+      export_body_chunks(
+        view,
+        object,
+        index,
+        window,
+        offset + length,
+        [part, ..chunks],
+        authorize,
       )
-    model.Folder, None -> archive.add_directory(writer, at)
-    model.Folder, Some(_) -> Ok(writer)
+    }
   }
 }
 
@@ -521,18 +625,8 @@ fn export_references(
   view: View,
   at: String,
   object: model.Object,
-  authorize: fn() -> Result(Nil, Problem),
+  bytes: BitArray,
 ) -> Result(List(model.Asset), archive.Error) {
-  use _ <- result.try(authorize() |> result.map_error(archive_problem))
-  use bytes <- result.try(
-    state.body(view, object.id)
-    |> result.map_error(fn(error) {
-      case error {
-        problem.Missing(_) -> archive.Missing(at)
-        _ -> archive_problem(error)
-      }
-    }),
-  )
   use contents <- result.try(
     bit_array.to_string(bytes)
     |> result.replace_error(archive.BadContents(at)),
@@ -574,12 +668,14 @@ fn archive_assets(
   load: fn(Option(String), Int) -> Result(model.Page(model.Asset), Problem),
   authorize: fn() -> Result(Nil, Problem),
 ) -> Result(archive.Writer, archive.Error) {
+  use _ <- result.try(authorize() |> result.map_error(archive_problem))
   use page <- result.try(load(after, 100) |> result.map_error(archive_problem))
   use writer <- result.try(
     list.try_fold(page.items, writer, fn(writer, asset) {
       archive_asset(originals, writer, asset, authorize)
     }),
   )
+  use _ <- result.try(authorize() |> result.map_error(archive_problem))
   case page.next {
     None -> Ok(writer)
     Some(_) -> archive_assets(originals, writer, page.next, load, authorize)

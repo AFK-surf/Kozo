@@ -13,7 +13,6 @@ import gleam/result
 import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/auth/signing
-import kozo/doc/path
 import kozo/storage/port.{type Storage}
 import kozo/store/control
 import kozo/store/model as account
@@ -26,7 +25,6 @@ import kozo/sync/model.{type Actor, type Cursor}
 import kozo/sync/operations
 import kozo/sync/records
 import kozo/sync/state
-import kozo/sync/tree
 
 type Args =
   Dict(String, Dynamic)
@@ -393,13 +391,13 @@ fn history_entry(
   let body = case version.size <= content.inline_bytes {
     False -> Ok(None)
     True -> {
-      let key = state.body_key(version.body_hash)
-      use index <- result.try(state.raw(view, key))
-      let rows = case index {
-        Some(index) -> dict.insert(dict.new(), key, index)
-        None -> dict.new()
-      }
-      object_text(version, rows, dict.new()) |> result.map(fn(text) { text.0 })
+      use index <- result.try(state.raw(view, state.body_key(version.body_hash)))
+      use index <- result.try(option.to_result(
+        index,
+        data.corrupt("missing published body index"),
+      ))
+      object_text(version, Some(index), dict.new())
+      |> result.map(fn(text) { text.0 })
     }
   }
   use text <- result.map(body)
@@ -558,31 +556,25 @@ fn object_entries(
   view: state.View,
   items: List(model.Object),
 ) -> Result(Dict(String, Entry), Problem) {
-  let keys =
-    list.flat_map(items, fn(item) {
-      let keys = case item.deleted_at {
-        Some(_) -> [state.trash_origin_key(item.id)]
-        None -> []
-      }
-      case item.kind == model.Document && item.size <= content.inline_bytes {
-        True -> [state.body_key(item.body_hash), ..keys]
-        False -> keys
-      }
-    })
-  use rows <- result.try(tree.get_many(view.storage, view.commit.records, keys))
-  use #(entries, _, _) <- result.map(
-    list.try_fold(items, #(dict.new(), dict.new(), dict.new()), fn(acc, item) {
-      let #(entries, parents, bodies) = acc
-      use #(position, parents) <- result.try(object_path(
-        view,
-        item,
-        rows,
-        parents,
+  use objects <- result.try(
+    state.object_entries(view, items, fn(item) {
+      item.size <= content.inline_bytes
+    }),
+  )
+  use #(entries, _) <- result.map(
+    list.try_fold(objects, #(dict.new(), dict.new()), fn(acc, row) {
+      let #(entries, bodies) = acc
+      use #(text, bodies) <- result.map(object_text(
+        row.object,
+        row.body_index,
+        bodies,
       ))
-      use #(text, bodies) <- result.map(object_text(item, rows, bodies))
       #(
-        dict.insert(entries, item.id, object_json(view, item, position, text)),
-        parents,
+        dict.insert(
+          entries,
+          row.object.id,
+          object_json(view, row.object, row.path, text),
+        ),
         bodies,
       )
     }),
@@ -590,49 +582,18 @@ fn object_entries(
   entries
 }
 
-fn object_path(
-  view: state.View,
-  item: model.Object,
-  rows: Dict(String, String),
-  parents: Dict(String, String),
-) -> Result(#(Option(String), Dict(String, String)), Problem) {
-  case item.deleted_at, item.parent {
-    Some(_), _ ->
-      Ok(#(
-        option.from_result(dict.get(rows, state.trash_origin_key(item.id))),
-        parents,
-      ))
-    None, "" -> Ok(#(Some(item.name), parents))
-    None, parent -> {
-      let location = case dict.get(parents, parent) {
-        Ok(location) -> Ok(location)
-        Error(_) -> state.parent_path(view, parent)
-      }
-      use location <- result.map(location)
-      #(
-        Some(path.join(location, item.name)),
-        dict.insert(parents, parent, location),
-      )
-    }
-  }
-}
-
 fn object_text(
   item: model.Object,
-  rows: Dict(String, String),
+  body_index: Option(String),
   bodies: Dict(String, Option(#(Int, String))),
 ) -> Result(#(Option(String), Dict(String, Option(#(Int, String)))), Problem) {
-  case item.kind == model.Document && item.size <= content.inline_bytes {
-    False -> Ok(#(None, bodies))
-    True -> {
+  case body_index {
+    None -> Ok(#(None, bodies))
+    Some(index) -> {
       let hash = item.body_hash
       let loaded = case dict.get(bodies, hash) {
         Ok(text) -> Ok(text)
         Error(_) -> {
-          use index <- result.try(
-            dict.get(rows, state.body_key(hash))
-            |> result.replace_error(data.corrupt("missing published body index")),
-          )
           use inline <- result.try(content.inline(index, hash))
           case inline {
             None -> Ok(None)

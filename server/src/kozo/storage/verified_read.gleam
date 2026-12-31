@@ -9,7 +9,7 @@ import kozo/storage/port.{type Storage, type StorageError}
 
 /// Match the media part size for one bounded storage read. R2 can return
 /// this in multiple 64 KiB transport frames.
-const chunk_bytes = 1_048_576
+pub const chunk_bytes = 1_048_576
 
 pub fn digest(
   storage: Storage,

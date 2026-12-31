@@ -29,8 +29,8 @@ pub fn list_at(store: Storage, at: String) -> Result(List(Entry), String) {
   }
 }
 
-fn hex(hasher: crypto.Hasher) -> String {
-  crypto.digest(hasher) |> bit_array.base16_encode |> string.lowercase
+fn hex(hash: BitArray) -> String {
+  hash |> bit_array.base16_encode |> string.lowercase
 }
 
 pub fn digest(store: Storage, at: String, size: Int) -> Result(String, String) {
@@ -45,15 +45,29 @@ pub fn copy_file(
   size: Int,
   expected: String,
 ) -> Result(Nil, String) {
+  copy_checked(source, from, target, to, size, expected, None)
+}
+
+fn copy_checked(
+  source: Storage,
+  from: String,
+  target: Storage,
+  to: String,
+  size: Int,
+  expected: String,
+  contents: Option(BitArray),
+) -> Result(Nil, String) {
   // An incomplete operation can resume from a verified file. Any other
   // occupant is foreign to the copy and must never be overwritten.
-  case target.stat(to) {
-    Ok(port.Stat(size: found, is_dir: False, ..)) if found == size -> {
+  case target.stat(to), contents {
+    Ok(port.Stat(size: found, is_dir: False, ..)), _ if found == size -> {
       use actual <- result.try(digest(target, to, size))
       check_digest(to, actual, expected)
     }
-    Ok(_) -> Error("destination already occupied: " <> to)
-    Error(port.NotFound) -> {
+    Ok(_), _ -> Error("destination already occupied: " <> to)
+    Error(port.NotFound), Some(bytes) ->
+      target.write_atomic(to, bytes) |> result.map_error(error(to, _))
+    Error(port.NotFound), None -> {
       use writer <- result.try(
         target.open_temp_write(path.split(to).0)
         |> result.map_error(error(to, _)),
@@ -69,7 +83,7 @@ pub fn copy_file(
         Ok(_) -> writer.commit(to) |> result.map_error(error(to, _))
       }
     }
-    Error(reason) -> Error(error(to, reason))
+    Error(reason), _ -> Error(error(to, reason))
   }
 }
 
@@ -107,7 +121,7 @@ fn inventory(
   use #(hasher, files, dirs, bytes) <- result.map(
     walk(source, target, "", skip, #(crypto.new_hasher(crypto.Sha256), 0, 0, 0)),
   )
-  Manifest(hex(hasher), files, dirs, bytes)
+  Manifest(hex(crypto.digest(hasher)), files, dirs, bytes)
 }
 
 fn walk(
@@ -148,11 +162,7 @@ fn visit(
       walk(source, target, at, skip, #(hasher, files, dirs + 1, bytes))
     }
     False -> {
-      use hash <- result.try(digest(source, at, entry.size))
-      use _ <- result.try(case target {
-        None -> Ok(Nil)
-        Some(dest) -> copy_file(source, at, dest, at, entry.size, hash)
-      })
+      use hash <- result.try(inventory_file(source, target, at, entry.size))
       let size = int.to_string(entry.size)
       let hasher =
         crypto.hash_chunk(hasher, <<
@@ -167,4 +177,34 @@ fn visit(
       Ok(#(hasher, files + 1, dirs, bytes + entry.size))
     }
   }
+}
+
+fn inventory_file(
+  source: Storage,
+  target: Option(Storage),
+  at: String,
+  size: Int,
+) -> Result(String, String) {
+  use #(hash, contents) <- result.try(
+    case size >= 0 && size < verified_read.chunk_bytes {
+      True -> {
+        // The extra byte detects growth after listing, even for empty files.
+        use bytes <- result.try(
+          source.read_range(at, 0, size + 1) |> result.map_error(error(at, _)),
+        )
+        case bit_array.byte_size(bytes) == size {
+          True -> Ok(#(hex(crypto.hash(crypto.Sha256, bytes)), Some(bytes)))
+          False ->
+            Error(error(at, port.IoError("unexpected file size: " <> at)))
+        }
+      }
+      False ->
+        digest(source, at, size) |> result.map(fn(hash) { #(hash, None) })
+    },
+  )
+  use _ <- result.map(case target {
+    None -> Ok(Nil)
+    Some(dest) -> copy_checked(source, at, dest, at, size, hash, contents)
+  })
+  hash
 }
