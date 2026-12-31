@@ -48,7 +48,8 @@ class Users {
     const said = `${method} ${path} from ${from} at ${ip}: ${r.status ?? r.error}${r.status >= 400 ? ` ${r.body.toString().slice(0, 200)}` : ''}`;
     world.log(`${said}${body && !Buffer.isBuffer(body) ? ` to ${JSON.stringify(body).slice(0, 300)}` : ''}`);
     const calm = from > world.calmAt();
-    const expectedUnavailable = r.status === 503 && options.unavailable?.includes(r.json?.code);
+    const expectedUnavailable = r.status === 503 && options.unavailable?.includes(r.json?.code)
+      || r.status === 504 && options.pending && r.json?.code === 'outcome_unknown';
     if (r.status === 500 || (calm && !(r.status < 500) && !expectedUnavailable)) this.problem(`${said}${calm ? ' though nothing was broken' : ''}`);
     if (r.status === 401 && token && token === account?.token) this.problem(`${said} to a valid token`);
     else if (options.expect && r.status < 500 && !options.expect.includes(r.status)) this.problem(said);
@@ -99,13 +100,38 @@ class Users {
     const auth = session ? this.cookie(session, 'kozo_access') : { raw: true, token: account.token };
     const operation_id = this.id('token');
     const body = { name: operation_id, scopes: SCOPES, operation_id };
-    const r = await this.call(account, 'POST', '/api/v1/sync/tokens', body, { ...auth, expect: [200], ...at });
-    if (r.status === 200 && r.json.secret) return { secret: r.json.secret, id: r.json.token.id };
-    if (r.outcome !== undefined) return undefined;
-    const status = await this.sure(account, 'GET', `/api/v1/tokens/status?operation_id=${q(operation_id)}`, undefined, { ...auth, expect: [200, 404], ...at });
-    // A committed issuance with a lost secret can be revoked using its receipt.
-    if (status.status === 200) await this.sure(account, 'DELETE', `/api/v1/tokens/${status.json.token.id}`, undefined, { ...auth, expect: [200], ...at });
-    return undefined;
+    const issue = async () => {
+      const r = await this.call(account, 'POST', '/api/v1/sync/tokens', body, { ...auth, expect: [200, 409], ...at });
+      this.problemIf(r.status === 200 && !(r.json?.secret && r.json.token?.id), `${operation_id} was issued at ${r.from} without its secret or ID`);
+      return r;
+    };
+    const issued = (r) => (r.status === 200 && r.json?.secret && r.json.token?.id ? { secret: r.json.secret, id: r.json.token.id } : undefined);
+    const first = await issue();
+    this.problemIf(first.status === 409, `the new operation ${operation_id} was answered 409 at ${first.from}`);
+    if (first.outcome !== undefined) return issued(first);
+    // As the app does: ask what became of it, and repeat the request if it was not completed. That completes it, but
+    // the secret of the first request is lost: 409. From then on the token is there to be found, and is revoked.
+    for (let complete = false; ;) {
+      const r = await this.call(account, 'GET', `/api/v1/tokens/status?operation_id=${q(operation_id)}`, undefined,
+        { ...auth, expect: complete ? [200] : [200, 404], pending: !complete, ...at });
+      if (r.status === 200) {
+        const token = r.json?.token;
+        if (!token?.id || token.name !== operation_id) return void this.problem(`the status of ${operation_id} at ${r.from} has another token`);
+        await this.sure(account, 'DELETE', `/api/v1/tokens/${token.id}`, undefined, { ...auth, expect: [200], ...at });
+        return undefined;
+      }
+      const unknown = r.status === 504 && r.json?.code === 'outcome_unknown', none = r.status === 404 && r.json?.code === 'not_found';
+      if (complete ? r.outcome === false || (unknown && r.json.message.startsWith('issuance reserved')) : r.outcome === false && !none) {
+        return void this.problem(`${operation_id}${complete ? ' was completed, but' : ''} has no status at ${r.from}: ${r.status} ${r.body}`);
+      }
+      if (!complete && (unknown || none)) {
+        const again = await issue();
+        if (again.status === 200) return issued(again);
+        if (again.outcome === false && again.status !== 409) return undefined;
+        complete = again.status === 409;
+      }
+      await this.sleep(500 + this.below(4000));
+    }
   }
 
   async setUp({ accounts, workspaces }) {
