@@ -57,7 +57,7 @@ conditional publication across replicas. The final check drops the S3 response t
 write with a durable receipt, and checks that listeners wake and can pull the same publication. It verifies share
 continuity and revocation across replicas.
 
-The workflow also runs its first seed twice, and fails when the two runs differ. To repeat a seed of the workflow, use
+The workflow also runs its quickest seed twice, and fails when the two runs differ. To repeat a seed of the workflow, use
 the module in the artifacts of its run: it decides how a seed goes. `LOG=2` prints events as they happen, `SHOW=N` the
 last N characters of the replicas' output, `FAULTS=store,crash` only those faults, `STOP=MS` ends early.
 

@@ -101,19 +101,18 @@ jobs:
           exit $s
 
       # The same seed and the same module must repeat a run, or a seed that fails is of no use.
-      - name: Repeat the first seed
+      - name: Repeat a seed
         working-directory: server
         run: |
-          # One that was left out stopped at a moment of real time.
-          file=$(grep -lE '^seed [0-9]+ (ok|FAIL)' build/sim/out/*.txt | sort | head -1)
-          seed=$(basename "$file" .txt)
+          # The quickest, for the job's time. One that was left out stopped at a moment of real time.
+          seed=$(sed -nE 's/^seed ([0-9]+) (ok|FAIL) .*\(([0-9]+) ms\).*/\3 \1/p' build/sim/out/*.txt | sort -n | head -1 | cut -d' ' -f2)
           sim/sweep.sh build/sim/kozo.wasm "$seed" "$seed" 1 build/sim/again
           # All but the real time that the run took.
           for d in out again; do sed '/^seed/s/([0-9]* ms)//' "build/sim/$d/$seed.txt" > "build/sim/$d.run"; done
           if ! cmp build/sim/out.run build/sim/again.run; then
             echo "::error::seed $seed did not repeat"
             mv build/sim/again.run "build/sim/out/$seed.again"
-            mv "$file" "build/sim/out/$seed.first"
+            mv "build/sim/out/$seed.txt" "build/sim/out/$seed.first"
             exit 1
           fi
 
@@ -182,7 +181,7 @@ jobs:
             printf 'then `LOG=1 node sim/cluster.mjs build/sim/kozo.wasm SEED`. '
             printf 'Another build of the module can run the seed differently. The events of each failed seed are in the artifacts of the run.\n\n```\n'
             failed=$(grep -l "^seed [0-9]* FAIL" out/*.txt 2>/dev/null || true)
-            echo "$(wc -w <<< "$failed") failed seeds, the first 20 of them (with none, the first seed did not repeat, or the run did not end: see it):"
+            echo "$(wc -w <<< "$failed") failed seeds, the first 20 of them (with none, a seed did not repeat, or the run did not end: see it):"
             for f in $(head -20 <<< "$failed"); do
               grep -m1 -A8 "^seed" "$f" | sed '/^[0-9]/,$d' | cut -c1-300
             done
