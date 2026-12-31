@@ -752,6 +752,8 @@ def sync_proxy(upstream, port=0):
                         return
                     if api:
                         self.server.api_requests += 1
+                    if is_push:
+                        self.server.push_attempts += 1
                     gated = is_push and self.server.armed
                     if gated:
                         self.server.pushes_in_flight += 1
@@ -786,6 +788,7 @@ def sync_proxy(upstream, port=0):
                         batch = json.loads(body)
                         key = (batch["replica_id"], batch["batch_id"], batch["digest"])
                         self.server.push_requests[key] += 1
+                        self.server.delivery.notify_all()
                     if gated:
                         self.server.pushes_in_flight -= 1
                         gated = False
@@ -845,6 +848,7 @@ def sync_proxy(upstream, port=0):
         proxy.snapshot_rows = 0
         proxy.snapshot_done = threading.Event()
         proxy.push_requests = Counter()
+        proxy.push_attempts = 0
         proxy.recent_requests = deque(maxlen=24)
         proxy.dropped = threading.Event()
         proxy.recovered = threading.Event()
@@ -1638,6 +1642,54 @@ def assert_private_legacy_draft(phone, top, name, path, expected, output):
         fail("the old browser's private recovery did not preserve the original draft bytes")
 
 
+def restore_revoked_draft(phone, top, workspace, path, original, original_workspace, personal):
+    personal_workspace = personal["id"]
+    phone("waitWorkspaceReady", name=personal["name"], workspace=personal_workspace, close=True, seconds=125)
+    recovery = phone("openRevokedRecovery", workspace=workspace, workspaceId=original_workspace,
+                     personalWorkspace=personal_workspace)
+    personal_url = recovery["url"]
+    if urllib.parse.urlsplit(personal_url).path != f"/w/{personal_workspace}":
+        fail("the revoked browser did not switch to an authorized workspace")
+    exported = Path(top, "revoked-member-drafts.zip")
+    phone("download", name="Export private drafts ZIP", fileName=recovery["archiveLabel"], file=str(exported))
+    with zipfile.ZipFile(exported) as archive:
+        manifest = json.loads(archive.read("kozo-backup/manifest.json"))
+        records = [json.loads(archive.read(name)) for name in archive.namelist()
+                   if name.startswith("kozo-backup/records/") and name.endswith(".json")]
+    if (manifest != {"format": "kozo-local-backup", "version": 1}
+            or len(records) != 1 or records[0]["path"] != path or records[0]["private"] is not True
+            or records[0]["local_body"].encode() != original
+            or records[0]["base_body"] != "" or records[0]["pending"] != []):
+        fail("the revoked device's private archive did not contain exactly its own unsent draft")
+    ok("the revoked old OAuth device exported only its exact unpublished Markdown with empty base and pending")
+
+    phone("offline", enabled=True)
+    restored_url = phone("restoreBackup", file=str(exported), seconds=140)["url"]
+    restored_path = urllib.parse.urlsplit(restored_url).path.split("/")
+    if (restored_path[:2] != ["", "w"] or len(restored_path) < 3
+            or restored_path[2] in {"", original_workspace, personal_workspace}):
+        fail("the private archive did not restore to a new workspace on this device")
+    file_name = Path(path).name
+    old_line = original.splitlines()[0]
+    new_line = "Revoked draft continued offline."
+    phone("openRestoredPrivateDraft", fileName=file_name)
+    phone("waitLine", text=old_line.decode())
+    phone("replaceLine", oldText=old_line.decode(), newText=new_line)
+    phone("waitText", text="Offline · Saved locally")
+    phone("close")
+    phone("launch", origin=restored_url, offline=True)
+    phone("openRestoredPrivateDraft", fileName=file_name)
+    phone("waitLine", text=new_line)
+    phone("openRestoredPrivateDraft", fileName=file_name, leaveOpen=True)
+    saved = Path(top, "revoked-member-continued.md")
+    phone("download", name="Export Markdown", fileName=file_name, file=str(saved))
+    if saved.read_bytes() != original.replace(old_line, new_line.encode(), 1):
+        fail("offline restore, continued editing and cold reopen changed the recovery Markdown")
+    phone("offline", enabled=False)
+    phone("waitAuthenticated")
+    ok("the standard offline backup chooser and private editor durably restored and continued the unpublished draft")
+
+
 def migration_sync(top, work, env, scale=False):
     old = baseline_work(top)
     destination = Path(top, "upgrade-original")
@@ -1797,13 +1849,23 @@ def migration_sync(top, work, env, scale=False):
             phone("waitText", text="Synced")
             if not proxy.recovered.is_set():
                 fail("the restarted browser did not recover the original receipt")
+            ok("the browser and both fresh instances recovered the original receipt and exact published edit")
+            remaining = member.json("GET", "/api/v1/workspaces")["workspaces"]
+            if len(remaining) != 1 or remaining[0]["id"] == ws:
+                fail("the revoked member did not retain exactly their own personal workspace")
+            member_id = remaining[0]["id"]
+            member_base = f"/api/v1/workspaces/{member_id}"
+            await_upgrade(member, "POST", f"{member_base}/sync/snapshot", {})
+            member_cursor = sync_entry(member, member_base, None)[1]
+            pushes_before = proxy.push_attempts
             with browser(str(destination / "member-profile"), str(destination / "revoked-chrome.log")) as removed:
                 removed("launch", origin=doc_url)
                 removed("waitAuthenticated")
-                assert_private_legacy_draft(removed, top, "Upgrade fixture", path,
-                                            fixture["member_draft"], "revoked-member-draft.md")
-            if sync_entry(owner, base, path)[1] != cursor:
-                fail("opening a revoked old profile attempted to post or alter the shared document")
+                restore_revoked_draft(removed, top, "Upgrade fixture", path, fixture["member_draft"].encode(), ws, remaining[0])
+            if (sync_entry(owner, base, path)[1] != cursor or sync_entry(member, member_base, None)[1] != member_cursor
+                    or proxy.push_attempts != pushes_before):
+                fail("reopening and continuing the revoked draft attempted to push or alter a published workspace")
+            member.json("POST", f"{base}/sync/snapshot", {}, want=404)
             check_public(Client(second), share, expected)
     backup_roundtrip(top, work, config, owner, base, path, expected, share, item["object_id"], cursor)
     ok("automatic original-library upgrade, 503 recovery, Redis isolation, private owner and revoked drafts, "
@@ -1875,12 +1937,31 @@ def prepared_scale(top, work, env):
     scale_browser(top, work, env, workspace, info["name"], manifest, entries)
 
 
+def await_scale_renames(proxy, client, workspace_api, paths):
+    deadline = time.monotonic() + 35
+    while True:
+        with proxy.delivery:
+            observed_pushes = proxy.push_requests.copy()
+        statuses = {path: client.request("GET", f"{workspace_api}/doc?path={path}")[0] for path in paths}
+        if all(status == 404 for status in statuses.values()):
+            return
+        with proxy.delivery:
+            if not proxy.delivery.wait_for(lambda: proxy.push_requests != observed_pushes,
+                                           timeout=max(0, deadline - time.monotonic())):
+                fail(f"the first reopened tab did not publish both offline renames: {statuses}")
+
+
 def scale_browser(top, work, env, workspace, workspace_name, manifest, corpus):
     port = free_port()
     base = f"/api/v1/workspaces/{workspace}"
     paths = ("note-00000.md", "note-09999.md")
     titles = ("Fixture note 00000", "Fixture note 09999")
     edits = ("Offline first tab", "Offline second tab")
+    renamed_stems = ("offline-first-tab", "offline-second-tab")
+    edited = {
+        path: corpus[path].replace((f"# {title}\r\n").encode(), (f"# {edit}\r\n").encode(), 1)
+        for path, title, edit in zip(paths, titles, edits)
+    }
     original_png = next(data for path, data in corpus.items() if path.endswith(".png"))
     original_video = next(data for path, data in corpus.items() if path.endswith(".mp4"))
     video_digest = hashlib.sha256(original_video).hexdigest()
@@ -1955,43 +2036,50 @@ def scale_browser(top, work, env, workspace, workspace_name, manifest, corpus):
                 phone("waitText", text="Offline · Saved locally")
             phone("close")
 
+            phone("launch", origin=urls[0], offline=True)
+            phone("waitLine", text=f"# {edits[0]}")
+            ok(f"offline cold restart retained the first tab's edit to {paths[0]}")
             root = Path(env["KOZO_STORAGE"].removeprefix("local://"))
             bytes_before = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
             requests_before = proxy.api_requests
             pushes_before = proxy.push_requests.copy()
             proxy.slow_api = (0.250, 128 * 1024)
             start = time.monotonic()
-            phone("launch", origin=urls[0])
-            phone("waitLine", text=f"# {edits[0]}")
+            phone("offline", enabled=False)
             phone("waitText", text="Synced")
-            phone("openTab", url=urls[1])
-            phone("waitLine", text=f"# {edits[1]}")
-            phone("waitText", text="Synced")
+            await_scale_renames(proxy, client, base, paths)
             converge_seconds = time.monotonic() - start
             proxy.slow_api = None
             bytes_after = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
+            requests = proxy.api_requests - requests_before
             _, published = all_sync_entries(client, base)
-            edited_bytes = 0
-            for path, title, edited in zip(paths, titles, edits):
-                current = published.get(original_ids[path])
-                if not current or current.get("path") != path:
-                    fail(f"the offline edit changed the document identity or position: {path}")
-                before = corpus[path]
-                # Apart from its new title, the heading keeps its original CRLF
-                # boundaries and the rest of the document keeps every byte.
-                exact = before.replace(
-                    ("# " + title + "\r\n\r\n").encode(),
-                    ("# " + edited + "\r\n\r\n").encode(),
-                    1,
-                )
-                if read_sync_body(client, current) != exact:
-                    fail(f"tab edit lost original unedited source or media: {path}")
-                edited_bytes += len(exact)
+            relocated = {}
+            for path, stem in zip(paths, renamed_stems):
+                identity = original_ids[path]
+                current = published.get(identity)
+                suffix = f"-{identity[:8]}" if re.fullmatch(r"[0-9a-f]{8}", identity[:8]) else ""
+                renamed = f"{stem}{suffix}.md"
+                if not current or current.get("path") != renamed:
+                    fail(f"original identity {identity} of {path} should be at {renamed}, "
+                         f"found {current and current.get('path')}")
+                relocated[path] = current["path"]
+                ok(f"automatic rename preserved stable identity {identity}: {path} → {current['path']}")
+            for path in paths:
+                body = read_sync_body(client, published[original_ids[path]])
+                if body != edited[path]:
+                    expected_hash = hashlib.sha256(edited[path]).hexdigest()
+                    fail(f"tab edit changed original source bytes: {path}; "
+                         f"expected {len(edited[path])} B SHA-256 {expected_hash}, "
+                         f"got {len(body)} B SHA-256 {hashlib.sha256(body).hexdigest()}")
+            phone("openTab", url=f"{origin}/w/{workspace}/{urllib.parse.quote(relocated[paths[1]])}")
+            phone("waitLine", text=f"# {edits[1]}")
+            phone("waitText", text="Synced")
+            edited_bytes = sum(map(len, edited.values()))
             push_counts = sorted((proxy.push_requests - pushes_before).values())
             added = bytes_after - bytes_before
-            ok(f"both offline tab edits reached the published view in {converge_seconds:.3f} s; "
+            ok(f"the first reopened tab published both offline edits in {converge_seconds:.3f} s; "
                "API requests simulated 250 ms RTT and 128 KiB/s per request; "
-               f"{proxy.api_requests - requests_before} browser API requests, push deliveries per batch {push_counts}; "
+               f"{requests} browser API requests, push deliveries per batch {push_counts}; "
                f"{added} B growth for {edited_bytes} B of edited Markdown ({added / edited_bytes:.2f}×)")
             scale_workspace_actions(phone, client, origin, workspace, workspace_name, corpus, manifest, offline_zip)
 
