@@ -66,6 +66,12 @@ export class Truth {
 
   text(id, path) { return this.of(id).paths.get(path)?.at(-1).text ?? null; }
 
+  /** A folder move copies each file before removing the original. */
+  copied(id, source, dest, op) {
+    return this.of(id).paths.get(dest)?.some(({ at, text }) =>
+      at >= op.from && at <= op.to && text !== null && this.versions(id, source, at, at).includes(text));
+  }
+
   /** The files that are there: documents, or what is in the trash. */
   files(id, trash = false) {
     return [...this.of(id).paths].filter(([path, versions]) => versions.at(-1).text !== null && path.startsWith('.trash/') === trash).map(([path]) => path).sort();

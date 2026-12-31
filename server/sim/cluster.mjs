@@ -411,6 +411,9 @@ class Users {
       const next = m.source.endsWith('/') ? m.dest + path.slice(m.source.length) : m.dest;
       // Of two at the same time the first may be the last to be answered.
       if (moves.some((x) => x !== m && x.from <= m.to && x.to >= m.from && (covers(x, path) || covers(x, next)))) return undefined;
+      // A delete can win the workspace lock after the folder move was requested.
+      // Only the files actually copied to the new folder take their links with them.
+      if (m.source.endsWith('/') && there.includes(null) && !this.truth.copied(share.ws.id, path, next, m)) continue;
       path = next;
     }
     return path;
