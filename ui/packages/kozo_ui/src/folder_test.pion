@@ -404,6 +404,61 @@ test "a document opened far down a list of 10,000 is brought into sight in the d
   t.dispose()
 }
 
+test "a cold offline Move finds the root folder before a page of documents" {
+  let server = kozo_core::MockServer::new()
+  let ws = "ws_personal"
+  let from = "note-1000.md"
+  let folder = "scale-archive"
+  let to = folder + "/" + from
+  let words = "# A note to keep\r\n\r\nMove the original without changing its words.\r\n"
+  for i in 1000..<1120 {
+    server.seed(ws, "note-\{i}.md", "# Note \{i}\n")
+  }
+  server.seed(ws, from, words)
+  server.publish(ws, [kozo_core::mock_row("folder_scale_archive", "folder", folder, "", "")])
+  let original = fixture_row(server, ws, from)
+
+  let warm = rig(server~, first=from)
+  warm.app.host_said("shell_ready", value="1")
+  for _ in 0..<40 {
+    if warm.app.sync.v.storage_status(ws).ready { break }
+    warm.t.frames(12)
+  }
+  debug_assert(warm.app.sync.v.storage_status(ws).ready && warm.app.open_path() == from, "the document and its workspace are ready offline")
+  warm.toggle_network(false)
+  let cold = warm.again("cold-move")
+  let t = cold.t
+  debug_assert(cold.app.offline.untracked() && cold.app.open_path() == from && cold.words() == words, "the cold editor reopened the original offline")
+
+  t.click(view::Role::Button, label="Document")
+  t.frames(30)
+  t.click(view::Role::Button, has="Move to folder")
+  t.frames(30)
+  debug_assert(cold.app.sheet.untracked() == SheetKind::Move, "the document menu opened the Move sheet")
+  let root = cold.app.tree.node("")
+  debug_assert(root.has_more && root.docs.length() <= kozo_core::folder_page, "the root has read only one page")
+  debug_assert(t.query(view::Role::Button, label="Folder scale-archive") is Some(_), "the root folder is visible in Move before loading another page")
+
+  t.click(view::Role::TextField, label="Filter folders…")
+  t.type_text(folder)
+  t.frames(20)
+  debug_assert(cold.app.move_folder_query.text() == folder, "the visible filter received the query")
+  lg::assert_apple_ui(t, label="kozo_cold_move_folder", allow_large_overlay=true)
+  t.click(view::Role::Button, label="Folder scale-archive")
+  t.frames(10)
+  t.click(view::Role::Button, label="Move")
+  t.frames(40)
+  debug_assert(cold.app.sheet.untracked() == SheetKind::NoSheet && cold.app.open_path() == to, "the open document followed the local move")
+  debug_assert(pane_identity(cold.app.left) == (original.id, original.generation) && cold.words() == words, "the move kept the stable identity and exact Markdown")
+
+  expect_move(server, ws, original.id, from, to)
+  cold.back()
+  let published = fixture_row(server, ws, to)
+  debug_assert(published.id == original.id && published.generation == original.generation && published.body == words &&
+    server.row(ws, from) is None, "reconnecting published that same object at the new path")
+  t.dispose()
+}
+
 test "folder picker pagination: 101 subfolders load page 2 and move both doc and folder into 101st folder" {
   let seed = fn(server : kozo_core::MockServer) {
     for i in 0..<101 {

@@ -96,41 +96,52 @@ fn Sync::local_docs(self : Sync, ws : String) -> Array[DocMeta] {
 }
 
 fn Sync::local_folder(self : Sync, ws : String, path : String, page : String, limit : Int) -> Unit {
+  let budget = if limit > 0 { limit } else { 100 }
   let paths : Array[String] = []
-  let children : Map[String, Bool] = Map::new()
   for key in self.stable_paths.keys() {
-    let (space, child) = split_inner(key)
-    if space == ws && folder_of(child) == path && child > page { children.set(child, false) }
+    if self.stable_paths.get(key) is Some(id) && self.docs.get(id) is Some(e) &&
+    e.ws == ws && folder_of(e.path) == path {
+      offer_folder_child(paths, page, budget, e.path, e.entry_kind == "folder")
+    }
   }
+  let children : Map[String, Bool] = Map::new()
   if self.legacy_projection(ws) {
     for key in self.legacy_folders.keys() {
       let (space, child) = split_inner(key)
-      if space == ws && folder_of(child) == path && child > page && !children.contains(child) { children.set(child, true) }
+      if space == ws && folder_of(child) == path { children.set(child, true) }
     }
     for key in self.legacy_paths.keys() {
       let (space, child) = split_inner(key)
-      if space == ws { add_legacy_child(children, child, path, page) }
+      if space == ws { add_legacy_child(children, child, path) }
     }
     for key in self.legacy_rows.keys() {
       if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((space, child, _)) && space == ws {
-        add_legacy_child(children, child, path, page)
+        add_legacy_child(children, child, path)
       }
     }
+    for child in children.keys() {
+      if self.stable_paths.contains(inner_key(ws, child)) { continue }
+      let folder = match self.find(ws, child) {
+        Some(e) => e.entry_kind == "folder"
+        None => children.get(child) == Some(true)
+      }
+      offer_folder_child(paths, page, budget, child, folder)
+    }
   }
-  paths.extend(children.keys())
-  paths.sort()
   let folders : Array[FolderMeta] = []
   let docs : Array[DocMeta] = []
-  let budget = if limit > 0 { limit } else { 100 }
-  let count = if paths.length() < budget { paths.length() } else { budget }
+  let more = paths.length() > budget
+  let count = if more { budget } else { paths.length() }
   for i in 0..<count {
-    match self.find(ws, paths[i]) {
+    let key = paths[i]
+    let child = key.slice(1, key.length())
+    match self.find(ws, child) {
       Some(e) if e.entry_kind == "folder" => folders.push(FolderMeta::{ path: e.path, name: base_of(e.path) })
       Some(e) => docs.push(e.meta())
-      None => if children.get(paths[i]) == Some(true) {
-        folders.push(FolderMeta::{ path: paths[i], name: base_of(paths[i]) })
+      None => if key.starts_with("0") {
+        folders.push(FolderMeta::{ path: child, name: base_of(child) })
       } else {
-        match self.legacy_source_at(ws, paths[i]) {
+        match self.legacy_source_at(ws, child) {
           Some(key) if self.legacy_rows.get(key) is Some(row) && self.legacy_head(row) is Some((_, path, head)) =>
           docs.push(DocMeta::{ path, title: shown_title(path, s(head, "title")), rev: s(head, "base_rev"), updated_at: row.updated })
           _ => ()
@@ -138,18 +149,33 @@ fn Sync::local_folder(self : Sync, ws : String, path : String, page : String, li
       }
     }
   }
-  let more = paths.length() > count
   let next = if more { paths[count - 1] } else { "" }
   self.out.push(SyncOut::Event(ApiEvent::FolderPage(ws, path, page, folders, docs, next, more)))
 }
 
-fn add_legacy_child(children : Map[String, Bool], file : String, folder : String, page : String) -> Unit {
+///| Retain one page plus a lookahead. The cursor is the sort key, including its rank even if the row is removed.
+fn offer_folder_child(paths : Array[String], after : String, budget : Int, child : String, folder : Bool) -> Unit {
+  let key = (if folder { "0" } else { "1" }) + child
+  let size = paths.length()
+  if key <= after || (size > budget && key >= paths[size - 1]) { return }
+  let mut lo = 0
+  let mut hi = size
+  while lo < hi {
+    let mid = lo + (hi - lo) / 2
+    if paths[mid] < key { lo = mid + 1 } else { hi = mid }
+  }
+  if lo < size && paths[lo] == key { return }
+  if size > budget { arr_remove(paths, size - 1) }
+  arr_insert(paths, lo, key)
+}
+
+fn add_legacy_child(children : Map[String, Bool], file : String, folder : String) -> Unit {
   let prefix = if folder == "" { "" } else { folder + "/" }
   if !file.starts_with(prefix) || file.length() <= prefix.length() { return }
   let rest = file.slice(prefix.length(), file.length())
   let slash = rest.index_of("/")
   let child = if slash < 0 { file } else { prefix + rest.slice(0, slash) }
-  if child > page && !children.contains(child) { children.set(child, slash >= 0) }
+  if !children.contains(child) { children.set(child, slash >= 0) }
 }
 
 fn Sync::local_open(self : Sync, ws : String, path : String, id : Int) -> Unit {
