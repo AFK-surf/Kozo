@@ -760,6 +760,7 @@ pub fn Sync::action(self : Sync, ws : String, id : String, choice : SyncAction) 
 fn batch_cancellable_workspace(r : WorkspaceReplica) -> Bool {
   if !retryable_workspace(r.reason) { return false }
   if r.reason == "local_transaction_failed" || r.reason == "incomplete_pull" ||
+  r.reason == "workspace_missing_from_list" || r.reason == "workspace_access_unconfirmed" ||
   r.reason.starts_with("invalid_pull") || r.reason.starts_with("invalid_snapshot") ||
   r.reason == "snapshot_identity_changed" || r.reason == "snapshot_inventory_changed" ||
   r.reason == "fragment_identity_changed" || r.reason == "invalid_commit_chain" ||

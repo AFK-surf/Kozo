@@ -98,7 +98,7 @@
   };
 
   // --- requests -----------------------------------------------------------------------------------------
-  // keepalive only while the page is going (a save sent on `pagehide`/hidden must outlive it), and only under the
+  // keepalive only while the page is unloading (`pagehide`/`beforeunload`, never merely hidden), and only under the
   // browser's 64 KiB cap counted in UTF-8 bytes (a Chinese character is 3): an ordinary write never carries it, so a
   // long document is never refused by that cap.
   let leaving = false;
@@ -925,6 +925,12 @@
 
   // --- words only in memory: written as the page is hidden or goes; leaving it while there are any is asked --------
   let unsaved = false;
+  let leavingTimer;
+  const clearLeaving = () => {
+    clearTimeout(leavingTimer);
+    leavingTimer = undefined;
+    leaving = false;
+  };
   const flushNow = (unloading) => {
     if (unloading) leaving = true;
     if (unsaved) {
@@ -934,13 +940,23 @@
   };
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushNow(false);
-    else leaving = false;
+    else clearLeaving();
   });
-  window.addEventListener('pagehide', () => flushNow(true));
-  window.addEventListener('pageshow', () => { leaving = false; });
+  window.addEventListener('pagehide', () => {
+    clearTimeout(leavingTimer);
+    leavingTimer = undefined;
+    flushNow(true);
+  });
+  window.addEventListener('pageshow', clearLeaving);
   window.addEventListener('beforeunload', (e) => {
     if (!unsaved) return;
     flushNow(true);
+    // Start the 3s reset countdown only after the event loop resumes (modal dialog dismissed),
+    // so lingering on the "Leave site?" prompt cannot expire keepalive before async flush runs.
+    clearTimeout(leavingTimer);
+    leavingTimer = setTimeout(() => {
+      leavingTimer = setTimeout(() => { leavingTimer = undefined; leaving = false; }, 3000);
+    }, 0);
     e.preventDefault();
     e.returnValue = '';
   });

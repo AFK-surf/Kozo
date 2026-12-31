@@ -52,9 +52,10 @@ globalThis.KozoDisk = (() => {
           clearTimeout(timeout);
           const db = request.result;
           const tx = request.transaction;
+          // Reject the caller if a large schema migration exceeds 30s without aborting the
+          // upgrade transaction itself, so migration can finish cleanly for the next open().
           timeout = setTimeout(() => {
             expired = true;
-            try { tx.abort(); } catch (_) {}
             reject(new Error('storage_open_timeout'));
           }, 30000);
           for (const name of ['docs', 'folders', 'session', 'meta', 'heads', 'access', 'objects', 'chunks', 'archives', 'shell']) {

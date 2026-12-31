@@ -1675,8 +1675,10 @@ test "sync next_wake_at respects store, readiness, local_only and pending batch 
   engine.ready = true
   assert(engine.next_wake_at() == 500L)
 
-  // Store failure or !keeps schedules a retry wake (now + pause_ms) so storage failures self-heal without 0ms spinning.
+  // !keeps without store failure does not spin/wake; store failure schedules retry wake (now + pause_ms).
   engine.keeps = false
+  assert(engine.next_wake_at() == 0L)
+  engine.sync_store_failed = true
   assert(engine.next_wake_at() == engine.now + pause_ms)
   engine.keeps = true
   engine.sync_store_failed = true
