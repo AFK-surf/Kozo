@@ -27,17 +27,20 @@ function fixture() {
   const activate = () => put(registration, Buffer.from(JSON.stringify({
     v: 1, _kozo_revision: 'rev_sample', entity: { v: 1, id, registration: 'sync_v1', namespace, format: 'head' },
   })));
-  const commit = ({ path = 'draft.md', text = first, trash = false, share = false, chunked = false, omitBody = false, publish = true, actor, key = 'write' } = {}) => {
+  const commit = ({ path = 'draft.md', text = first, trash = false, share = false, chunked = false, omitBody = false, publish = true, actor, key = 'write', parent = '', folders = {} } = {}) => {
     const cursor = { epoch: 'epoch_sample', seq: ++seq, commit_id: `commit-${seq}` };
-    const doc = { id: 'doc_1', kind: 'doc', name: path, parent: '', generation: 1, deleted_at: trash ? seq : null,
+    const doc = { id: 'doc_1', kind: 'doc', name: path, parent, generation: 1, deleted_at: trash ? seq : null,
       body_hash: sha(text), size: Buffer.byteLength(text) };
     const body = chunked ? page([['chunk/000', immutable('body', Buffer.from(text))]]) : `inline:${Buffer.from(text).toString('base64')}`;
     const rows = [['object/646f635f31', JSON.stringify(doc)]];
+    for (const [id, name] of Object.entries(folders)) {
+      rows.push([`object/${Buffer.from(id).toString('hex')}`, JSON.stringify({ id, kind: 'folder', name, parent: '', generation: 1, deleted_at: null })]);
+    }
     if (!omitBody) rows.push([`body/${doc.body_hash}`, body]);
     if (trash) rows.push(['trash/646f635f31', doc.id], ['trash-origin/646f635f31', path]);
     if (share) rows.push(['share/token', JSON.stringify({ token: 'token', target: { id: doc.id, generation: doc.generation } })]);
-    const parent = seq === 1 ? '' : `commit-${seq - 1}`;
-    const record = { cursor, parent, parent_ref: previous, records: page(rows), workspace: { id, members: [] } };
+    const before = seq === 1 ? '' : `commit-${seq - 1}`;
+    const record = { cursor, parent: before, parent_ref: previous, records: page(rows), workspace: { id, members: [] } };
     if (actor) {
       const receipt = immutable('receipts', Buffer.from(JSON.stringify({ cursor, key: { key }, decision: { status: 'committed' } })));
       const segment = (text) => Buffer.from(text).toString('hex');
@@ -45,7 +48,7 @@ function fixture() {
       record.receipts = page([[record.receipt_link, receipt]]);
     }
     const ref = immutable('commits', Buffer.from(JSON.stringify(record)));
-    const pointer = Buffer.from(JSON.stringify({ cursor, parent, ref }));
+    const pointer = Buffer.from(JSON.stringify({ cursor, parent: before, ref }));
     previous = ref;
     if (publish) {
       world.network.now = seq * 10;
@@ -116,6 +119,23 @@ test('the root is a folder that never moves', () => {
   const { truth, activate, commit } = fixture();
   commit();
   activate();
-  assert.deepEqual(truth.folders(id, '', 0, 99), [true]);
+  assert.deepEqual(truth.folders(id, '', 0, 99), ['']);
   assert.deepEqual(truth.folders(id, 'plans', 0, 99), [null]);
+});
+
+test('a place is known by the id of its folder', () => {
+  const { truth, activate, commit } = fixture();
+  commit({ parent: 'asked', folders: { asked: 'plans' } });
+  activate();
+  commit({ parent: 'asked', folders: { asked: 'moved', other: 'plans' } });
+  assert.deepEqual(truth.folders(id, 'plans', 0, 99), [null, 'asked', 'other']);
+  const at = (path, folder, from, to = 99) => truth.inFolder(id, path, folder, from, to);
+  assert(at('plans/draft.md', 'asked', 10, 15));
+  assert(at('moved/draft.md', 'asked', 21), 'its folder was moved before the request');
+  assert(!at('plans/draft.md', 'asked', 21), 'another folder has its old path');
+  assert(!at('moved/draft.md', 'other', 0), 'the wrong folder');
+  assert(!at('moved/draft.md', 'asked', 0, 15), 'only moved later');
+  assert(!at('nowhere/draft.md', 'asked', 0), 'no folder');
+  assert(at('draft.md', null, 0));
+  assert(!at('draft.md', 'asked', 0) && !at('moved/draft.md', null, 0), 'the root is one place');
 });

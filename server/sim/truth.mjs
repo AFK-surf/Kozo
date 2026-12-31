@@ -146,7 +146,7 @@ export class Truth {
         assets.set(asset.sha256, asset);
       }
     }
-    const files = new Map(), docs = new Map(), folders = new Set(), places = new Set(), trash = new Map();
+    const files = new Map(), docs = new Map(), folders = new Map(), places = new Set(), trash = new Map();
     for (const [key, id] of records) {
       if (!key.startsWith('trash/')) continue;
       const item = items.get(id);
@@ -159,7 +159,7 @@ export class Truth {
       const path = item.deleted_at === null ? livePath(items, item) : null;
       assert.equal(trash.has(item.id), item.deleted_at !== null, `inconsistent trash entry for ${item.id}`);
       if (item.kind === 'folder') {
-        if (path !== null) folders.add(path);
+        if (path !== null) folders.set(path, item.id);
         continue;
       }
       assert.equal(item.kind, 'doc', `unknown object kind for ${item.id}`);
@@ -206,19 +206,23 @@ export class Truth {
       const live = doc && doc.path !== null && doc.generation === share.target.generation;
       return [share.token, { id: share.target.id, path: live ? doc.path : null, text: live ? doc.text : null }];
     }));
-    for (const path of new Set([...ws.folders, ...folders])) {
-      remember(ws.folderHistory, path, folders.has(path) || null, now);
+    for (const path of new Set([...ws.folders, ...folders.keys()])) {
+      remember(ws.folderHistory, path, folders.get(path) ?? null, now);
     }
     for (const token of new Set([...ws.liveShares.keys(), ...shares.keys()])) {
       remember(ws.shares, token, shares.get(token) ?? null, now);
     }
     ws.published.set(commit.cursor.seq, { at: now, cursor: commit.cursor, parent: commit.parent });
-    Object.assign(ws, { ref: pointer.ref, commit, current: files, docs, folders, assets, trash, places, liveShares: shares });
+    Object.assign(ws, { ref: pointer.ref, commit, current: files, docs, folders: new Set(folders.keys()), assets, trash, places, liveShares: shares });
   }
 
   versions(id, path, from, to) { return valueAt(this.of(id).paths.get(path), from, to); }
-  /** The root is always there. */
-  folders(id, path, from, to) { return path === '' ? [true] : valueAt(this.of(id).folderHistory.get(path), from, to); }
+  /** The ids of the folders at a path. The root is always there and has none. */
+  folders(id, path, from, to) { return path === '' ? [''] : valueAt(this.of(id).folderHistory.get(path), from, to); }
+  /** What was at `path` then was in the folder with this id, or in the root without one, whatever the folder's name. */
+  inFolder(id, path, folder, from, to) {
+    return this.folders(id, path.slice(0, Math.max(0, path.lastIndexOf('/'))), from, to).includes(folder ?? '');
+  }
   shared(id, token, from, to) { return valueAt(this.of(id).shares.get(token), from, to); }
 
   trashed(id, objectId, from, to) { return valueAt(this.of(id).trashHistory.get(objectId), from, to); }

@@ -339,22 +339,21 @@ class Users {
       `${r.op.what} was confirmed but did not publish the returned bytes at ${path}`);
   }
 
-  /**
-   * What is new gets the name that was asked for, with a number if something had it meanwhile, in the folder that was
-   * asked for, wherever that was moved meanwhile.
-   */
+  /** What is created or restored is in the folder that was asked for by its id, wherever that was moved meanwhile. */
+  placed(ws, r, parent_id, got) {
+    this.problemIf(r.outcome && (!got || !this.truth.inFolder(ws.id, got, parent_id, r.from, r.to)),
+      `${r.op.what} was put at ${got}, not in ${parent_id ?? 'the root'}`);
+  }
+
+  /** What is new gets the name that was asked for, with a number if something had it meanwhile. */
   named(ws, r, path, got) {
-    if (!r.outcome || got === path) return;
-    const wrong = `${r.op.what} was put at ${got}, but`;
-    if (!got) return this.problem(`${wrong} it says nowhere`);
+    if (!r.outcome || !got) return;
     const dir = parentPath(got), name = path.slice(path.lastIndexOf('/') + 1), end = name.endsWith('.md') ? '.md' : '';
-    this.problemIf(dir !== parentPath(path) && !this.truth.folders(ws.id, parentPath(path), r.from, r.to).includes(null),
-      `${wrong} ${parentPath(path)} was never moved`);
     const other = got.slice(dir && dir.length + 1);
     if (other === name) return;
     const stem = `${name.slice(0, name.length - end.length)}-`, wanted = dir ? `${dir}/${name}` : name;
     this.problemIf(!other.startsWith(stem) || !/^([2-9]|[1-9]\d+)$/.test(other.slice(stem.length, other.length - end.length)) || !other.endsWith(end)
-      || this.truth[end ? 'versions' : 'folders'](ws.id, wanted, r.from, r.to).every((had) => had === null), `${wrong} ${wanted} was free`);
+      || this.truth[end ? 'versions' : 'folders'](ws.id, wanted, r.from, r.to).every((had) => had === null), `${r.op.what} was put at ${got}, but ${wanted} was free`);
   }
 
   async read(ws, account, path, options) {
@@ -425,15 +424,18 @@ end
     const kind = this.below(6), dir = folder ? folder.path : '';
     if (kind < 4) {
       const r = await this.change(ws, account, 'POST', '/docs', { folder: dir, title, content: text }, base, guard, options);
+      this.placed(ws, r, parent_id, r.json?.doc?.path);
       return this.wrote(ws, r, line, r.json?.doc?.path, text, r.json?.doc?.content);
     }
     if (kind < 5) {
       const r = await this.change(ws, account, 'POST', '/import/markdown', { folder: dir, name: `${title}.md`, content: text }, base, guard, options);
+      this.placed(ws, r, parent_id, r.json?.docs?.[0]);
       return this.wrote(ws, r, line, r.json?.docs?.[0], text, text); // the answer has no text
     }
     const path = `${dir ? `${dir}/` : ''}exact-${this.below(4)}.md`;
     const r = await this.change(ws, account, 'PUT', '/doc', { path, content: text }, base, guard, options);
     this.wrote(ws, r, line, r.json?.doc?.path, text, r.json?.doc?.content);
+    this.placed(ws, r, parent_id, r.json?.doc?.path);
     this.named(ws, r, path, r.json?.doc?.path);
   }
 
@@ -503,12 +505,11 @@ end
     }
     const origin = r.json.trash.find(({ name }) => name === doc.object_id)?.original_path;
     if (!origin) return;
-    const folder = parentPath(origin), parent = this.parent(base, folder);
+    const parent_id = this.parent(base, parentPath(origin)) ?? null;
     const back = await this.change(ws, account, 'POST', '/trash/restore', { name: doc.object_id }, base,
-      { ...target(doc), parent_id: parent ?? null }, { expect: [200, 404, 409] });
+      { ...target(doc), parent_id }, { expect: [200, 404, 409] });
     if (back.outcome) {
-      this.problemIf(parentPath(back.json.doc.path) !== (parent === undefined ? '' : folder),
-        `${doc.object_id} of ${origin} was restored to ${back.json.doc.path} at ${back.from}`);
+      this.placed(ws, back, parent_id, back.json.doc.path);
       this.problemIf(!this.truth.versions(ws.id, back.json.doc.path, back.from, back.to).includes(back.json.doc.content),
         `${back.op.what} was confirmed but its bytes were never restored`);
     }
@@ -520,11 +521,13 @@ end
     if (!folder || n === 0) {
       const path = this.pick(FOLDERS.filter(Boolean)), parent_id = this.parent(base, parentPath(path));
       if (parent_id === undefined) return;
+      const object_id = this.id('folder');
       const r = await this.change(ws, account, 'POST', '/folders', { path }, base,
-        { object_id: this.id('folder'), parent_id }, { expect: [200, 404, 409] });
+        { object_id, parent_id }, { expect: [200, 404, 409] });
       const got = r.json?.folder?.path;
+      this.placed(ws, r, parent_id, got);
       this.named(ws, r, path, got);
-      if (r.outcome) this.problemIf(!this.truth.folders(ws.id, got, r.from, r.to).includes(true), `${r.op.what} was confirmed but did not publish ${got}`);
+      if (r.outcome) this.problemIf(!this.truth.folders(ws.id, got, r.from, r.to).includes(object_id), `${r.op.what} was confirmed but did not publish ${got}`);
     } else if (n < 3) {
       const to = `moved-${this.next++}`;
       const r = await this.change(ws, account, 'POST', '/folders/move', { from: folder.path, to }, base,
