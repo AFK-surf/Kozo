@@ -1788,12 +1788,10 @@ def online_capture(top, work, env, root, archive, writers, can_link):
     return capture, points
 
 
-def online_restic(top, env, archive, repo, restic):
-    password = Path(top, "restic-password")
-    if not password.exists():
-        with password.open("x") as file:
-            file.write(uuid.uuid4().hex)
-        password.chmod(0o600)
+def online_restic(top, env, archive, repo, restic, password):
+    with password.open("x") as file:
+        file.write(uuid.uuid4().hex)
+    password.chmod(0o600)
     restic = [restic, "--repo", str(repo), "--password-file", str(password), "--no-cache"]
 
     def run(label, *args, cwd=top):
@@ -1847,15 +1845,20 @@ def verify_online_writer(client, data, ws, identity, media, share, point):
         fail(f"receipt replay altered the restored head in {ws}")
 
 
-def online_backup(top, work, env, scale):
+def online_backup(top, work, env, scale, can_link):
     top = Path(top)
     prefix = "scale" if scale else "small"
+    archive_name = "archive-hardlink" if can_link else "archive-copy"
+    label = f"{prefix}-{archive_name}"
+    scenario = top / label
+    home = scenario / "home"
+    home.mkdir(mode=0o700, parents=True)
     restic = Path(os.environ["KOZO_E2E_RESTIC"]).resolve(strict=True)
     fixture_path = Path(os.environ["KOZO_E2E_ONLINE_FIXTURE"]).resolve(strict=True)
     cross_device = Path(os.environ["KOZO_E2E_CROSS_DEVICE_DIR"]).resolve(strict=True)
-    clean = {key: env[key] for key in ("HOME", "PATH")}
+    clean = {"HOME": str(home), "PATH": env["PATH"]}
     fixture = json.loads((fixture_path / "fixture.json").read_text())
-    root = top / "live-source"
+    root = scenario / "live-source"
     shutil.copytree(fixture_path / "storage", root)
     password_file = root / ".kozo" / "password"
     password = password_file.read_text().strip() if scale else fixture["password"]
@@ -1871,16 +1874,17 @@ def online_backup(top, work, env, scale):
     else:
         corpus = {old_path: fixture["original"].encode(), fixture["asset"]: (fixture_path / "original.png").read_bytes()}
     original = corpus[old_path]
-    live_env = dict(clean if scale else env, KOZO_STORAGE=f"local://{root}",
+    live_env = dict({} if scale else env, **clean, KOZO_STORAGE=f"local://{root}",
                     KOZO_PASSWORD=password)
-    same = top / "same-device"
+    same = scenario / "same-device"
     same.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="kozo-online-", dir=cross_device) as cross_name:
         cross = Path(cross_name)
         if root.stat().st_dev != same.stat().st_dev or cross.stat().st_dev == root.stat().st_dev:
             fail("online backup requires one same-device and one separate-device archive parent")
-        captured = []
-        with serving(work, live_env, f"{prefix}-online-a") as a, serving(work, live_env, f"{prefix}-online-b") as b:
+        archive = (same if can_link else cross) / archive_name
+        repository = (cross if can_link else same) / "restic-repo"
+        with serving(work, live_env, f"{label}-online-a") as a, serving(work, live_env, f"{label}-online-b") as b:
             owner, writer_b = Client(a), Client(b)
             owner_id = owner.json("POST", "/auth/password", {"password": password})["user"]["id"]
             writer_b.cookies = owner.cookies.copy()
@@ -1918,44 +1922,42 @@ def online_backup(top, work, env, scale):
                                         "sync": sync_guard(cursor, nonce=uuid.uuid4().hex,
                                                            **content_guard(item, members))})["share"]["token"]
                 writers.append((ws, client, identity, media))
-            for parent, repository, can_link in ((same, cross / "restic-repo", True), (cross, same / "restic-repo", False)):
-                archive = parent / ("archive-hardlink" if can_link else "archive-copy")
-                capture, points = online_capture(top, work, live_env, root, archive, writers, can_link)
-                if offline_cli(work, clean, "verify-backup", str(archive)) != capture["backup"]:
-                    fail("Kozo verify-backup disagrees with the online archive manifest")
-                if (archive / "data" / old_source.relative_to(root) / old_path).read_bytes() != original:
-                    fail("online snapshot lost the already-converted workspace's frozen source")
-                if not scale:
-                    legacy = next(item for item in capture["workspaces"] if item["id"] == fixture["personal"])
-                    current = next(item for item in capture["workspaces"] if item["id"] == fixture["synced"])
-                    if legacy["status"] != "legacy" or current["cursor"] != fixture["synced_cursor"]:
-                        fail("capture did not keep the original untouched legacy and already-synchronized registrations")
-                run, snapshot_id = online_restic(top, clean, archive, repository, str(restic))
-                captured.append((archive, capture["backup"], points, run, snapshot_id))
+            capture, points = online_capture(top, work, live_env, root, archive, writers, can_link)
+            if offline_cli(work, clean, "verify-backup", str(archive)) != capture["backup"]:
+                fail("Kozo verify-backup disagrees with the online archive manifest")
+            if (archive / "data" / old_source.relative_to(root) / old_path).read_bytes() != original:
+                fail("online snapshot lost the already-converted workspace's frozen source")
+            if not scale:
+                legacy = next(item for item in capture["workspaces"] if item["id"] == fixture["personal"])
+                current = next(item for item in capture["workspaces"] if item["id"] == fixture["synced"])
+                if legacy["status"] != "legacy" or current["cursor"] != fixture["synced_cursor"]:
+                    fail("capture did not keep the original untouched legacy and already-synchronized registrations")
+            restic_run, snapshot_id = online_restic(
+                top, clean, archive, repository, str(restic), scenario / "restic-password",
+            )
         detached = root.with_name("detached-source")
         root.rename(detached)
         shutil.rmtree(detached)
-        for archive, _, _, _, _ in captured:
-            shutil.rmtree(archive)
-        if root.exists() or detached.exists() or any(archive.exists() for archive, *_ in captured):
+        shutil.rmtree(archive)
+        if root.exists() or detached.exists() or archive.exists():
             fail("the original source or intermediate archive remains accessible")
-        ok("stopped both live instances, physically moved and removed their fixture source and both staging copies")
-        for archive, approved, points, restic_run, snapshot_id in captured:
-            download = top / f"{archive.name}-download"
-            restic_run("restore", "restore", snapshot_id, "--target", str(download))
-            recovered_archive = download / archive.name
-            if offline_cli(work, clean, "verify-backup", str(recovered_archive)) != approved:
-                fail("restic restore did not return the exact approved Kozo manifest")
-            restored = top / f"{archive.name}-restored"
-            with restored_backup(work, clean, recovered_archive, restored, f"{prefix}-{archive.name}-recovered") as port:
-                client = Client(port)
-                if client.json("POST", "/auth/password", {"password": password})["user"]["id"] != owner_id:
-                    fail("restored instance did not preserve the original owner")
-                for ws, _, identity, media in writers:
-                    verify_online_writer(client, restored, ws, identity, media, shares[ws], points[ws])
-                verify_online_legacy(client, restored, fixture, corpus, original_ids, old_cursor, scale,
-                                     None if scale else member.cookies)
-            ok(f"{archive.name}: exact restic ID {snapshot_id} restored without the original storage")
+        ok(f"{archive.name}: stopped both live instances, moved and removed their source and intermediate archive")
+        download = scenario / "download"
+        restic_run("restore", "restore", snapshot_id, "--target", str(download))
+        recovered_archive = download / archive.name
+        if offline_cli(work, clean, "verify-backup", str(recovered_archive)) != capture["backup"]:
+            fail("restic restore did not return the exact approved Kozo manifest")
+        restored = scenario / "restored"
+        with restored_backup(work, clean, recovered_archive, restored, f"{label}-recovered") as port:
+            client = Client(port)
+            if client.json("POST", "/auth/password", {"password": password})["user"]["id"] != owner_id:
+                fail("restored instance did not preserve the original owner")
+            for ws, _, identity, media in writers:
+                verify_online_writer(client, restored, ws, identity, media, shares[ws], points[ws])
+            verify_online_legacy(client, restored, fixture, corpus, original_ids, old_cursor, scale,
+                                 None if scale else member.cookies)
+        ok(f"{archive.name}: exact restic ID {snapshot_id} restored without the original storage")
+    shutil.rmtree(scenario)
 
 
 def verify_online_legacy(client, restored, fixture, corpus, original_ids, old_cursor, scale, member_cookies):
@@ -2913,7 +2915,8 @@ def main():
                 migration_sync(top, work, base_env,
                                scale=storage == "sync-scale")
             elif storage in {"sync-online-backup", "sync-online-backup-scale"}:
-                online_backup(top, work, base_env, scale=storage.endswith("-scale"))
+                for can_link in (True, False):
+                    online_backup(top, work, base_env, scale=storage.endswith("-scale"), can_link=can_link)
             elif storage == "sync-concurrent":
                 concurrent_sync(top, work, {"HOME": home, "PATH": "/usr/bin:/bin"})
             elif storage == "sync-access":
