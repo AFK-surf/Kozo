@@ -106,6 +106,7 @@ struct AttachmentTarget {
   pane : Int
   doc_gen : Int
   block : Int
+  frozen_caret : Bool
   started_blank : Bool
   identity : Option[(String, Int)]
 }
@@ -295,6 +296,8 @@ pub struct App {
   creating_targets : Map[Int, (String, Int, Int)]
   ///| Signed out here, and the server does not know yet: told first thing, before anyone signs in.
   pub leaving : signals::Ref[Bool]
+  ///| Session expired (401) with local edits still committing to the device store; lock once kept.
+  lock_after_keep : signals::Ref[Bool]
   ///| A sign-in that waits for that.
   after_out : signals::Ref[Option[() -> Unit]]
   // forms
@@ -470,6 +473,7 @@ pub fn App::new(
     upload_seq: signals::ref_new(0),
     creating_targets: Map::new(),
     leaving: signals::ref_new(false),
+    lock_after_keep: signals::ref_new(false),
     after_out: signals::ref_new(None),
     properties_target: signals::ref_new(None),
     properties_title: ui::Field::new(),
@@ -743,13 +747,13 @@ pub fn App::swap_panes(self : App) -> Unit {
   let next_active = if self.active_pane.untracked() == 0 { 1 } else { 0 }
   self.active_pane.set(next_active)
   self.pane(next_active).doc_surface.focus()
-  self.tree.active = self.pane(next_active).open_path_untracked()
+  self.tree.active = self.workspace_path(self.pane(next_active))
   self.bump()
   self.keep_session()
 }
 
 ///| Freezes the current active document as the destination for an upcoming media upload batch and returns its unique request `uid`.
-pub fn App::begin_upload(self : App) -> Int {
+pub fn App::begin_upload(self : App, frozen_caret~ : Bool = true) -> Int {
   self.upload_seq.v = self.upload_seq.v + 1
   let uid = self.upload_seq.v
   // Keep upload_targets bounded (multi-file batches share one uid and are cleared on workspace switch / sign-out).
@@ -771,7 +775,7 @@ pub fn App::begin_upload(self : App) -> Int {
   }
   self.upload_targets.set(uid, AttachmentTarget::{
     ws: self.workspace.untracked(), pane: pane.index, doc_gen: pane.doc_gen.v, block: pane.doc.caret.block,
-    started_blank: pane.entry.v is None && pane.opening.v == "", identity,
+    frozen_caret, started_blank: pane.entry.v is None && pane.opening.v == "", identity,
   })
   uid
 }
@@ -807,6 +811,8 @@ pub fn App::leave_guest(self : App) -> Unit {
     self.notice.set("Save or copy your unsaved words before switching accounts.")
     return
   }
+  self.leaving.v = false
+  self.lock_after_keep.v = false
   self.guest.set(false)
   self.workspaces.set([])
   self.clear_desk()
@@ -1103,13 +1109,10 @@ fn App::keep_no_one(self : App, value : String) -> Unit {
 fn App::put_away(self : App) -> Unit {
   let old = self.sync.v
   old.lost()
-  if old.owner != "" {
-    self.drain_device_only(old)
-    old.lock()
-  }
   let next = kozo_core::Sync::new("")
   self.number_after_all(next)
   self.sync.v = next
+  self.lock_after_keep.v = false
   if old.owner != "" {
     self.books.set(old.owner, old)
     self.see_to_books()
@@ -1144,7 +1147,14 @@ fn App::see_to_books(self : App) -> Unit {
       Some(b) => {
         self.drain_device_only(b)
         if !b.unkept() {
+          if b.generation() != "" {
+            b.lock()
+            self.drain_device_only(b)
+          }
           self.books.remove(owner)
+        } else if !b.keeps && b.generation() != "" {
+          b.lock()
+          self.drain_device_only(b)
         }
       }
       None => ()
@@ -1156,6 +1166,13 @@ fn App::see_to_books(self : App) -> Unit {
 fn App::store_said(self : App, k : Int, l : kozo_core::LocalEvent) -> Unit {
   if self.sync.v.awaits(k) {
     self.sync.v.store_said(l)
+    if self.lock_after_keep.v && (!self.sync.v.unkept() || !self.sync.v.keeps) {
+      self.lock_after_keep.v = false
+      if self.sync.v.generation() != "" {
+        self.sync.v.lock()
+        self.drain_device_only(self.sync.v)
+      }
+    }
     return
   }
   for owner in self.books.keys() {
@@ -1169,9 +1186,12 @@ fn App::store_said(self : App, k : Int, l : kozo_core::LocalEvent) -> Unit {
 
 ///| Back to nothing: what is shown once no one is signed in.
 fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
+  let was = self.auth.get() == AuthState::SignedIn
+  if was {
+    self.capture()
+  }
   self.left.doc_gen.v = self.left.doc_gen.v + 1
   self.right.doc_gen.v = self.right.doc_gen.v + 1
-  let was = self.auth.get() == AuthState::SignedIn
   self.sign_out_after_sync.v = false
   self.move_target.v = None
   self.upload_targets.clear()
@@ -1195,9 +1215,6 @@ fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
     }
   }
   self.sync.v.lost()
-  if was && ended && self.sync.v.owner != "" {
-    self.sync.v.lock()
-  }
   self.auth.set(AuthState::SignedOut)
   self.user.set(None)
   self.scopes.set([])
@@ -1213,12 +1230,25 @@ fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
   self.show_trash.set(false)
   // Signed out by the server (the session could not be renewed) with words not yet sent: they stay where they are, on
   // the device too, and are sent once the same person signs in again. Anyone else finds nothing of them (`signed_in`).
-  if ended && was && self.sync.v.unsent() > 0 && self.workspace.get() != "" {
+  if ended && was && (self.sync.v.unsent() > 0 || self.sync.v.unkept()) && self.workspace.get() != "" {
+    self.drain_device_only(self.sync.v)
+    if self.sync.v.unkept() && self.sync.v.keeps {
+      self.lock_after_keep.v = true
+    } else if self.sync.v.owner != "" {
+      self.lock_after_keep.v = false
+      self.sync.v.lock()
+    }
     self.turn()
     return
   }
+  if was && ended && self.sync.v.owner != "" {
+    self.drain_device_only(self.sync.v)
+    if !self.sync.v.unkept() || !self.sync.v.keeps {
+      self.sync.v.lock()
+    }
+  }
   self.clear_desk()
-  if was && !ended {
+  if was && (!ended || self.sync.v.unkept()) {
     self.put_away()
   }
   self.turn()
@@ -1461,6 +1491,7 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
   self.palette.set(false)
   match kind {
     SheetKind::Members => {
+      if self.guest.untracked() { return }
       let ws = self.workspace.get()
       self.send(kozo_core::ApiCmd::GetWorkspace(ws))
       self.send(kozo_core::ApiCmd::ListMembers(ws))
@@ -1471,6 +1502,7 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
       }
     }
     SheetKind::Tokens => {
+      if self.guest.untracked() { return }
       self.token_name.set("")
       self.send(kozo_core::ApiCmd::ListTokens)
     }
@@ -2943,6 +2975,7 @@ pub fn App::export_doc_at(self : App, path : String, f : kozo_core::ExportFormat
   if path == "" {
     return
   }
+  self.capture()
   self.send(kozo_core::ApiCmd::Export(self.workspace.untracked(), path, f))
 }
 
@@ -3039,7 +3072,7 @@ fn App::cancel_search(self : App) -> Unit {
 }
 
 pub fn App::switch_workspace(self : App, id : String) -> Unit {
-  if id == self.workspace.get() {
+  if (self.auth.untracked() != AuthState::SignedIn && !self.guest.untracked()) || id == self.workspace.get() {
     return
   }
   // The initial workspace may arrive while the user is already browsing the sidebar or reviewing an account request.
@@ -3246,6 +3279,7 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     // (asked before they signed out)
     kozo_core::ApiEvent::SignedIn(_, _) if self.leaving.v || self.guest.untracked() => ()
     kozo_core::ApiEvent::SignedIn(u, scopes) => {
+      self.lock_after_keep.v = false
       if self.token_trying.v {
         self.token_trying.v = false
         self.token_field.set("")
@@ -3258,7 +3292,11 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       if first || another {
         self.offline.set(false)
         self.auth.set(AuthState::SignedIn)
-        self.sync.v.unlock()
+        if self.sync.v.generation() != "" {
+          self.book_open()
+        } else {
+          self.sync.v.unlock()
+        }
       } else if self.offline.get() {
         self.in_reach()
       }
@@ -3323,10 +3361,10 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       if self.sign_in_error.get() != "" && self.offline.get() {
         self.sign_in_error.set("")
       }
+      self.trying.set(false)
       self.forget(ev is kozo_core::ApiEvent::Unauthenticated)
       if self.token_trying.v {
         self.token_trying.v = false
-        self.trying.set(false)
         (self.use_token.v)("")
         self.sign_in_error.set("That token was not accepted.")
       }
@@ -3459,6 +3497,13 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
     kozo_core::ApiEvent::SyncTrashApplied(_, _, _) => ()
     kozo_core::ApiEvent::SyncDocOpened(e, n) => {
       if e.ws != self.workspace.untracked() || e.object_id == "" {
+        for pane in [self.left, self.right] {
+          if pane.opening.v != "" && pane.opening_n.v == n {
+            pane.opening.v = ""
+            pane.opening_n.v = 0
+            break
+          }
+        }
         return
       }
       for pane in [self.left, self.right] {
@@ -3598,6 +3643,8 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
         self.share_answered(true)
       } else if op == share_revoke_op {
         self.share_answered(false)
+      } else if op == "doc.create" {
+        self.creating_targets.clear()
       }
       // A native app's server that does not answer: said on the sign-in page, where its address can be changed.
       if self.choose_server && (op == "auth.providers" || op == "auth.me") && self.auth.get() != AuthState::SignedIn {
@@ -3695,7 +3742,8 @@ fn App::put_attachment(
         Some(e) if (target.pane == 0 || self.split.untracked()) &&
         pane.doc_gen.v == target.doc_gen && e.ws == ws &&
         e.object_id == object && e.generation == generation && !e.trashed => {
-          self.insert_attachment(pane, target.block, name, asset)
+          let at = if target.frozen_caret { target.block } else { pane.doc.caret.block }
+          self.insert_attachment(pane, at, name, asset)
           return
         }
         _ => ()

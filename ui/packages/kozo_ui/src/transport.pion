@@ -20,6 +20,7 @@ pub struct Transport {
   mut emit : Option[(kozo_core::ApiEvent) -> Unit]
   mut subscription : Option[kozo_core::SyncScope]
   mut scope_live : (kozo_core::SyncScope) -> Bool
+  mut book_scope_live : (kozo_core::SyncScope) -> Bool
   mut session_epoch : () -> Int
   ///| What the host itself says among the answers (`{ host, value }`: a native app signed in in its login page, an
   ///| invite link it was opened with). The web page says none.
@@ -28,7 +29,8 @@ pub struct Transport {
 
 fn Transport::remember(self : Transport, cmd : kozo_core::ApiCmd) -> Unit {
   let session_epoch = match cmd {
-    kozo_core::ApiCmd::Me | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(_)) =>
+    kozo_core::ApiCmd::Me | kozo_core::ApiCmd::Providers | kozo_core::ApiCmd::PasswordSignIn(_, _) | kozo_core::ApiCmd::SignOut |
+    kozo_core::ApiCmd::Local(kozo_core::LocalCmd::LoadSession(_)) =>
     Some((self.session_epoch)())
     _ => None
   }
@@ -60,10 +62,19 @@ fn command_scope(cmd : kozo_core::ApiCmd) -> Option[kozo_core::SyncScope] {
   }
 }
 
+fn Transport::local_allowed(self : Transport, frozen : kozo_core::SyncScope) -> Bool {
+  (self.scope_live)(frozen) || (self.book_scope_live)(frozen)
+}
+
 pub fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) -> Unit {
   match command_scope(cmd) {
-    Some(frozen) if !(self.scope_live)(frozen) => return
-    _ => ()
+    Some(frozen) =>
+    if cmd is kozo_core::ApiCmd::Local(_) {
+      if !self.local_allowed(frozen) { return }
+    } else if !(self.scope_live)(frozen) {
+      return
+    }
+    None => ()
   }
   self.emit = Some(emit)
   match cmd {
@@ -93,6 +104,13 @@ pub fn Transport::handle(self : Transport, cmd : kozo_core::ApiCmd, emit : (kozo
   }
 }
 
+fn Transport::local_partition_matches(self : Transport, frozen : kozo_core::SyncScope, answer : json::Json) -> Bool {
+  self.local_allowed(frozen) &&
+  answer.get_str("owner") == Some(frozen.owner) &&
+  answer.get_str("ws") == Some(frozen.ws) &&
+  answer.get_str("generation") == Some(frozen.generation)
+}
+
 fn Transport::partition_matches(self : Transport, frozen : kozo_core::SyncScope, answer : json::Json) -> Bool {
   (self.scope_live)(frozen) &&
   answer.get_str("owner") == Some(frozen.owner) &&
@@ -113,7 +131,7 @@ fn Transport::answer_matches(self : Transport, cmd : kozo_core::ApiCmd, answer :
 
 fn Transport::store_matches(self : Transport, local : kozo_core::LocalCmd, answer : json::Json) -> Bool {
   match local.request_scope() {
-    Some(frozen) => self.partition_matches(frozen, answer)
+    Some(frozen) => self.local_partition_matches(frozen, answer)
     None => true
   }
 }
@@ -187,9 +205,10 @@ fn Transport::poll_answers(self : Transport, said : String) -> Unit {
     // The device's own store: an answer, or what another page did to it.
     match a.get_i64("store") {
       Some(id) => {
-        match self.pending_command(id.to_int()) {
+        let key = id.to_int()
+        match self.pending_command(key) {
           Some(kozo_core::ApiCmd::Local(l)) if self.store_matches(l, a) => {
-            self.pending.remove(id.to_int())
+            self.pending.remove(key)
             match kozo_core::decode_store(l, a) {
               Some(ev) => emit(kozo_core::ApiEvent::Local(ev))
               None => ()
@@ -248,6 +267,12 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
   self.scope_live = fn(frozen : kozo_core::SyncScope) -> Bool {
     frozen.owner == app.sync.v.owner && frozen.generation == app.sync.v.generation()
   }
+  self.book_scope_live = fn(frozen : kozo_core::SyncScope) -> Bool {
+    match app.books.get(frozen.owner) {
+      Some(book) => book.generation() != "" && book.generation() == frozen.generation
+      None => false
+    }
+  }
   app.pick_media.v = fn() {
     if app.workspace.untracked() == "" || app.sync.v.generation() == "" {
       app.notice.set("Open a workspace before adding an attachment.")
@@ -281,18 +306,19 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
   }
   // Native and web drag/drop are initiated outside the editor. Give the host a
   // new frozen uid only when its target, path or authorization changes.
-  let last = signals::ref_new(("", "", "", 0, 0, "", 0))
+  let last = signals::ref_new(("", "", "", 0, 0, "", 0, 0))
   ignore(ui::on_before_frame(fn() {
     app.flush_media_requests()
     let pane = app.active_untracked()
     let ws = app.workspace.untracked()
     let generation = app.sync.v.generation()
     let object_generation = match pane.entry.v { Some(e) => e.generation; None => 0 }
-    let context = (app.sync.v.owner, generation, ws, pane.index, pane.doc_gen.v, pane.open_path_untracked(), object_generation)
+    let epoch = app.session_epoch.v
+    let context = (app.sync.v.owner, generation, ws, pane.index, pane.doc_gen.v, pane.open_path_untracked(), object_generation, epoch)
     if context == last.v {
       return
     }
-    let (old_owner, old_generation, _, _, _, _, _) = last.v
+    let (old_owner, old_generation, _, _, _, _, _, old_epoch) = last.v
     last.v = context
     match self.subscription {
       Some(frozen) if frozen.ws != ws || !(self.scope_live)(frozen) => {
@@ -301,20 +327,28 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
       }
       _ => ()
     }
-    if old_owner != app.sync.v.owner || old_generation != generation {
+    if old_owner != app.sync.v.owner || old_generation != generation || old_epoch != epoch {
       for id in self.pending.keys() {
         match self.pending.get(id) {
-          Some(request) =>
-          match command_scope(request.command) {
-            Some(frozen) if !(self.scope_live)(frozen) => self.pending.remove(id)
-            _ => ()
+          Some(request) => {
+            let stale_epoch = match request.session_epoch { Some(e) => e != epoch; None => false }
+            let stale_scope = match command_scope(request.command) {
+              Some(frozen) =>
+              if request.command is kozo_core::ApiCmd::Local(_) {
+                !self.local_allowed(frozen)
+              } else {
+                !(self.scope_live)(frozen)
+              }
+              None => false
+            }
+            if stale_epoch || stale_scope { self.pending.remove(id) }
           }
           None => ()
         }
       }
     }
     let shown = if ws != "" && generation != "" {
-      document_picker_context(app, app.begin_upload())
+      document_picker_context(app, app.begin_upload(frozen_caret=false))
     } else {
       ""
     }
@@ -324,5 +358,5 @@ pub fn Transport::bind_app(self : Transport, app : App) -> Unit {
 
 ///| A transport with nothing sent yet.
 pub fn Transport::new() -> Transport {
-  Transport::{ pending: Map::new(), next: 0, emit: None, subscription: None, scope_live: fn(_) { false }, session_epoch: fn() { 0 }, host_said: None }
+  Transport::{ pending: Map::new(), next: 0, emit: None, subscription: None, scope_live: fn(_) { false }, book_scope_live: fn(_) { false }, session_epoch: fn() { 0 }, host_said: None }
 }

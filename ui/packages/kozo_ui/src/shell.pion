@@ -102,7 +102,9 @@ fn try_later(
   if wake == 0L {
     return
   }
-  cancel_wake.v = ui::after(root, (wake - now).to_double(), fn() {
+  let raw_delay = (wake - now).to_double()
+  let delay = if raw_delay < 1000.0 { 1000.0 } else { raw_delay }
+  cancel_wake.v = ui::after(root, delay, fn() {
     if probe_at.v != 0L && probe_at.v <= wake {
       probe_at.v = 0L
     }
@@ -471,7 +473,7 @@ fn doc_bar_cut_pane(app : App, pane : Pane) -> Unit {
       app.notice.set("Couldn't write to the clipboard.")
       return
     }
-    if app.auth.untracked() == AuthState::SignedIn &&
+    if (app.auth.untracked() == AuthState::SignedIn || app.guest.untracked()) &&
     pane.doc_node.v is Some(_) &&
     pane.doc_gen.v == doc_gen &&
     pane.doc.version == doc_ver &&
@@ -500,7 +502,7 @@ fn doc_bar_paste_pane(app : App, pane : Pane, paste_seq : signals::Ref[Int]) -> 
           Some(got) => {
             ui::remove_before_frame(my_hook.v)
             if paste_seq.v == seq &&
-            app.auth.untracked() == AuthState::SignedIn &&
+            (app.auth.untracked() == AuthState::SignedIn || app.guest.untracked()) &&
             pane.doc_node.v is Some(_) &&
             pane.doc_gen.v == doc_gen &&
             pane.doc.version == doc_ver &&
@@ -1532,7 +1534,7 @@ fn document_button(group : view::View, root : view::View, app : App) -> Unit {
             lg::LiquidListRow::new(title="Rename…", icon=icon("pen"), disabled=!movable, on_press=fn() {
               app.document_menu_action(fn() { app.open_sheet(SheetKind::RenameDoc) })
             }),
-            lg::LiquidListRow::new(title="Document properties…", icon=icon("list"), disabled=!open, on_press=fn() {
+            lg::LiquidListRow::new(title="Document properties…", icon=icon("list"), disabled=!movable, on_press=fn() {
               app.document_menu_action(fn() { app.open_sheet(SheetKind::DocumentProperties) })
             }),
             lg::LiquidListRow::new(title="Export as Markdown", icon=icon("download"), value=".md", disabled=!open, on_press=fn() {
