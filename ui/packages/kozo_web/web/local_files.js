@@ -389,7 +389,9 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
   const textRead = scoped(async (c, signal) => {
     const { file, kind } = selected(c);
     if (kind !== 'markdown') throw fail('invalid_source');
-    return { text: await readBody(c, signal, file.stream(), file.size) };
+    const text = await readBody(c, signal, file.stream(), file.size);
+    selected(c, true);
+    return { text };
   });
 
   // Installed below with the archive operations.
@@ -561,7 +563,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
             await entry.getData(out.sink, { checkSignature: true, checkOverlappingEntry: true, signal });
             item = out.finish(hashOfOriginal);
           } catch (error) {
-            await out.discard();
+            await out.discard().catch(() => {});
             throw error;
           }
           staged.push(item);
@@ -603,13 +605,13 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
           duplicates.push(original.blob);
           if (restore && !prior.private) objects.put({ ...prior, private: true });
         } else objects.put({ key: originalKey, kind: 'zip', ...original, private: restore });
-        archives.put({ key, type: 'import', count: rows.length, original: prior || original, restore, workspace_version, parts: 0 });
+        archives.put({ key, type: 'import', count: rows.length, original: prior || original, restore, workspace_version, parts: 0, textBlob: textBlob.blob });
         const keepScratch = new Set(duplicates);
         for (const item of staged) if (!keepScratch.has(item.blob)) archives.delete(scratchKey(item.blob));
         return duplicates;
       });
       published = true;
-      for (const blob of redundant) await dropBlob(blob);
+      for (const blob of redundant) await dropBlob(blob).catch(() => {});
       picked.delete(c.source);
       return { manifest, remaining: rows.length, restore, workspace_version,
         ...(restore ? {} : { source: { sha256: original.hash, size: original.size, ext: 'zip' } }) };
@@ -617,8 +619,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       try { await reader?.close(); } finally {
         if (!published) {
           await textWriter.abort().catch(() => {});
-          await textPayload.discard();
-          for (const { blob } of staged) await dropBlob(blob);
+          await textPayload.discard().catch(() => {});
+          for (const { blob } of staged) await dropBlob(blob).catch(() => {});
         }
       }
     }
@@ -746,9 +748,9 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       }
       return { next_part: c.part + 1 };
     }).catch(async (error) => {
-      if (error.name === 'QuotaExceededError') {
-        const job = exports.get(key);
-        if (job?.page === c.page && job.generation === c.generation) await finishExport(job);
+      const job = exports.get(key);
+      if (job?.page === c.page && job.generation === c.generation && !job.saving) {
+        await finishExport(job).catch(() => {});
       }
       throw error;
     });

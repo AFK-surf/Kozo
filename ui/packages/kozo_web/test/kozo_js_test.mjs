@@ -656,6 +656,67 @@ function workerOf(fetched = (path) => network(path), windows = async () => []) {
   check('a candidate removed before publication cannot replace the complete pointer',
     [stale.error, shellDB.data.get('meta').get('offline-shell')?.value,
       shellDB.data.get('shell').has('kozo-shell-' + newer + ':/')], ['shell_incomplete', 'kozo-shell-' + newer, true]);
+
+  // Online-booted client falls back to verified shell font binaries (not CSS or JS/Wasm) when offline or on 503.
+  network = () => { throw new Error('offline'); };
+  check('online-booted tab falls back to verified /fonts/*.woff2 offline without serving mismatched CSS/Wasm',
+    [await workerOf().get('/fonts/a.woff2', { clientId: 'online-tab' }),
+      await workerOf().get('/fonts/kozo-fonts.css', { clientId: 'online-tab' }),
+      await workerOf().get('/kozo_web.wasm', { clientId: 'online-tab' })],
+    ['build:/fonts/a.woff2', 'no answer', 'no answer']);
+}
+
+// Scoped 401 expiry notifies both originating and sibling tabs with unauthenticated instead of wedging,
+// and small scoped sync writes inherit keepalive on pagehide.
+{
+  const idb = new FakeIndexedDB();
+  const Channel = channels();
+  const seenKeepalive = [];
+  const a = pageOf({
+    idb, Channel,
+    fetched: async (path, init) => {
+      seenKeepalive.push([path, !!init.keepalive]);
+      if (path === '/auth/refresh') return { status: 401, ok: false, text: async () => '{}' };
+      return { status: 401, ok: false, text: async () => '{"code":"unauthenticated"}' };
+    },
+  });
+  const b = pageOf({ idb, Channel });
+  await a.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{"id":"usr_1"}}' });
+  const ga = (await a.ask('unlock', { owner: lin })).generation;
+  await b.ask('unlock', { owner: lin });
+  a.fire('pagehide');
+  a.tell('kozo.request', JSON.stringify({
+    id: 50, method: 'POST', path: '/api/v1/workspaces/ws_1/sync/push', body: '{"ok":1}',
+    owner: lin, ws: 'ws_1', generation: ga, server_ws: 'ws_1',
+  }));
+  const ans = await a.until((x) => x.id === 50);
+  const tabAUnauth = await a.until((x) => x.unauthenticated === true);
+  const tabBUnauth = await b.until((x) => x.unauthenticated === true);
+  check('scoped 401 notifies both originating and sibling tabs and keeps small writes keepalive on pagehide',
+    [ans.status, tabAUnauth.unauthenticated, tabBUnauth.unauthenticated, seenKeepalive[0]],
+    [401, true, true, ['/api/v1/workspaces/ws_1/sync/push', true]]);
+}
+
+// Explicit logout in tab A must NOT broadcast unauthenticated (session expired) to sibling tab B.
+{
+  const idb = new FakeIndexedDB();
+  const Channel = channels();
+  const a = pageOf({
+    idb, Channel,
+    fetched: async () => ({ status: 204, ok: true, text: async () => '' }),
+  });
+  const b = pageOf({ idb, Channel });
+  await a.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{"id":"usr_1"}}' });
+  await a.ask('unlock', { owner: lin });
+  await b.ask('unlock', { owner: lin });
+  a.tell('kozo.request', JSON.stringify({ id: 51, method: 'POST', path: '/auth/logout', body: '' }));
+  const logoutAns = await a.until((x) => x.id === 51);
+  await new Promise((r) => setTimeout(r, 20));
+  const rawB = b.said('kozo.answers');
+  const bHeard = rawB ? JSON.parse(rawB) : [];
+  check('explicit logout does not broadcast unauthenticated to sibling tab',
+    [logoutAns.status, bHeard.some((x) => x.unauthenticated === true)],
+    [204, false]);
 }
 
 if (failed) process.exit(1);
