@@ -5,7 +5,8 @@ import { sha } from './world.mjs';
 
 const ROOT = 'kozo/';
 const REGISTRATION = /^kozo\/\.kozo\/workspaces\/([^/]+)\.json$/;
-const HEAD = /^kozo\/workspaces\/([^/]+)\/\.kozo\/sync\/([^/]+)\/head$/;
+// Kozo publishes by replacing `head`, or by adding the next of `slots` (`hint` then only tells where to look first).
+const HEAD = /^kozo\/workspaces\/([^/]+)\/\.kozo\/sync\/([^/]+)\/(?:head|hint|slots\/(\d+))$/;
 export const linesOf = (text) => text.match(/^line \d+$/gm) ?? [];
 export const sameCursor = (a, b) => a?.epoch === b?.epoch && a?.seq === b?.seq && a?.commit_id === b?.commit_id;
 
@@ -22,11 +23,15 @@ function immutable(objects, prefix, domain, ref) {
   return body;
 }
 
-function* rows(objects, prefix, root) {
+/** How many pages the longest way through an index has had. */
+export const index = { depth: 0 };
+
+function* rows(objects, prefix, root, level = 1) {
   if (!root) return;
+  index.depth = Math.max(index.depth, level);
   const page = JSON.parse(immutable(objects, prefix, 'pages', root));
   if (page.leaf) yield* page.rows;
-  else for (const [, child] of page.rows) yield* rows(objects, prefix, child);
+  else for (const [, child] of page.rows) yield* rows(objects, prefix, child, level + 1);
 }
 
 function lookup(objects, prefix, root, key) {
@@ -79,6 +84,7 @@ export class Truth {
   constructor(world) {
     Object.assign(this, { world, workspaces: new Map(), ever: new Map(), gone: new Set() });
     world.stored = (key, by) => this.stored(key, by);
+    world.read = (key, by) => this.legacy?.read(key, by);
   }
 
   of(id) {
@@ -90,6 +96,11 @@ export class Truth {
   }
 
   stored(key, by) {
+    try {
+      this.legacy?.stored(key, by);
+    } catch (error) {
+      this.world.problems.push(`${key} at ${this.world.network.now}: ${error.message}`);
+    }
     const registration = REGISTRATION.exec(key), head = HEAD.exec(key);
     if (!registration && !head) return;
     const id = (registration ?? head)[1], { objects } = this.world.store;
@@ -103,18 +114,38 @@ export class Truth {
         return;
       }
       if (head && head[2] !== location.namespace) return;
-      this.publish(id, location, by);
+      this.publish(id, location, by, head?.[3]);
     } catch (error) {
       this.world.problems.push(`${id} at ${this.world.network.now}: ${error.message}`);
     }
   }
 
-  publish(id, location, by) {
+  publish(id, location, by, slot) {
     const ws = this.of(id), { store: { objects }, network: { now } } = this.world;
-    assert.equal(location.format, 'head', 'simulated S3 uses conditional head writes');
+    assert.equal(location.format, this.world.publication, 'the workspace has another format than the server was told');
     const base = `${ROOT}workspaces/${id}`;
     const publication = `${base}/.kozo/sync/${location.namespace}`;
-    const pointer = JSON.parse(need(objects, `${publication}/head`));
+    const at = (name) => JSON.parse(need(objects, `${publication}/${name}`));
+    let pointer;
+    if (location.format === 'head') pointer = at('head');
+    else {
+      const seq = ws.commit?.cursor.seq ?? 0;
+      assert(!slot || Number(slot) > seq, `slot ${slot} was written after ${seq}`);
+      // An activation shows what its candidate has.
+      let tail = seq || 1;
+      for (let parent = seq ? undefined : ''; ; ++tail) {
+        // What the candidate went through is a chain too.
+        const slot = parent !== undefined && at(`slots/${tail}`);
+        if (slot) assert(slot.cursor.seq === tail && slot.parent === parent, `slot ${tail} does not follow the one before`);
+        if (!objects.has(`${publication}/slots/${tail + 1}`)) break;
+        if (slot) parent = slot.cursor.commit_id;
+      }
+      assert(tail <= seq + 1 || !ws.ref, `slot ${tail} was written after ${seq}`);
+      pointer = at(`slots/${tail}`);
+      assert.equal(pointer.cursor.seq, tail, 'a slot has another number');
+      const hint = objects.has(`${publication}/hint`) && at('hint');
+      if (hint) assert.deepEqual(hint, at(`slots/${hint.cursor.seq}`), 'the hint differs from its slot');
+    }
     if (pointer.ref === ws.ref) return;
     const prefix = `${publication}/payload/${pointer.cursor.epoch}`;
     const commit = JSON.parse(immutable(objects, prefix, 'commits', pointer.ref));
@@ -152,8 +183,9 @@ export class Truth {
       const item = items.get(id);
       assert(item?.deleted_at != null, `trash references absent or live object ${id}`);
       const origin = records.get(`trash-origin/${key.slice('trash/'.length)}`);
-      assert(origin, `missing original path of ${id}`);
-      trash.set(id, { name: id, original_path: origin, size: item.size });
+      // An earlier Kozo did not always keep it.
+      assert(origin || this.legacy?.workspaces.has(ws.id), `missing original path of ${id}`);
+      trash.set(id, { name: id, original_path: origin ?? null, size: item.size });
     }
     for (const item of items.values()) {
       const path = item.deleted_at === null ? livePath(items, item) : null;
@@ -189,6 +221,12 @@ export class Truth {
       remember(ws.trashHistory, id, trash.get(id) ?? null, now);
     }
 
+    const shares = new Map(tokens.map((share) => {
+      const doc = docs.get(share.target.id);
+      const live = doc && doc.path !== null && doc.generation === share.target.generation;
+      return [share.token, { id: share.target.id, path: live ? doc.path : null, text: live ? doc.text : null }];
+    }));
+    if (!ws.ref) this.world.problems.push(...this.legacy?.check(ws.id, location, { commit, items, files, folders: new Set(folders.keys()), assets, shares, trash }) ?? []);
     const active = ws.ops.filter((op) => op.from <= now && op.to >= now);
     for (const [path, old] of ws.current) {
       for (const line of linesOf(old.text)) {
@@ -201,11 +239,6 @@ export class Truth {
     for (const path of new Set([...ws.current.keys(), ...files.keys()])) {
       remember(ws.paths, path, files.get(path)?.text ?? null, now);
     }
-    const shares = new Map(tokens.map((share) => {
-      const doc = docs.get(share.target.id);
-      const live = doc && doc.path !== null && doc.generation === share.target.generation;
-      return [share.token, { id: share.target.id, path: live ? doc.path : null, text: live ? doc.text : null }];
-    }));
     for (const path of new Set([...ws.folders, ...folders.keys()])) {
       remember(ws.folderHistory, path, folders.get(path) ?? null, now);
     }

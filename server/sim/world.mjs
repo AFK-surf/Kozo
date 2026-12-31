@@ -145,6 +145,7 @@ export function objectStore(world) {
     if (method === 'DELETE') { objects.delete(key); world.stored?.(key, by); return [204]; }
     if (method !== 'GET' && method !== 'HEAD') { world.problems.push(`the object store does not know ${method} ${url}`); return wrong(501, 'NotImplemented'); }
     if (!have) return wrong(404, 'NoSuchKey');
+    if (method === 'GET') world.read?.(key, by);
     const range = /^range: *bytes=(\d+)-(\d+)/im.exec(head), meta = { 'Last-Modified': http(have.at), ETag: have.etag };
     if (!range) return [200, have.body, meta];
     const part = have.body.subarray(Number(range[1]), Number(range[2]) + 1);
