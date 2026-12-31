@@ -1767,9 +1767,13 @@ fn commands(app : App) -> Array[Command] {
   out.push(Command::{ path: false, title: "Rename document…", detail: "Document", icon: "pen", run: fn() { app.open_sheet(SheetKind::RenameDoc) } })
   out.push(Command::{ path: false, title: "Move to trash", detail: "Document", icon: "trash", run: fn() { app.trash_doc() } })
   out.push(Command::{ path: false, title: "New workspace", detail: "Workspace", icon: "folder-plus", run: fn() { app.open_sheet(SheetKind::NewWorkspace) } })
-  out.push(Command::{ path: false, title: "Members and invites", detail: "Workspace", icon: "users", run: fn() { app.open_sheet(SheetKind::Members) } })
-  out.push(Command::{ path: false, title: "API tokens", detail: "MCP and agents", icon: "terminal", run: fn() { app.open_sheet(SheetKind::Tokens) } })
-  out.push(Command::{ path: false, title: "Sign out", detail: "Account", icon: "user", run: fn() { app.sign_out() } })
+  if !app.guest.untracked() {
+    out.push(Command::{ path: false, title: "Members and invites", detail: "Workspace", icon: "users", run: fn() { app.open_sheet(SheetKind::Members) } })
+    out.push(Command::{ path: false, title: "API tokens", detail: "MCP and agents", icon: "terminal", run: fn() { app.open_sheet(SheetKind::Tokens) } })
+    out.push(Command::{ path: false, title: "Sign out", detail: "Account", icon: "user", run: fn() { app.sign_out() } })
+  } else {
+    out.push(Command::{ path: false, title: "Sign in", detail: "Account", icon: "user", run: fn() { app.leave_guest() } })
+  }
   out
 }
 

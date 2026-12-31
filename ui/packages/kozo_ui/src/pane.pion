@@ -631,36 +631,30 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
   let mut prev_pk = 0
   let has_watched_blocks = self.block_of.length() > 0
   let has_watched_prev = self.prev_kind_of.length() > 0
-  // Exact full document replacement (`load`/`swap_with`/`take_from`): clear stale maps in O(1)
-  // and build flat `word_counts` without 200-entry Map allocations.
+  // Exact full document replacement (`load`/`swap_with`/`take_from`): preserve mounted
+  // watched signals for surviving block IDs so `scrolls_window` rows never read orphaned
+  // signals, rekeying any surviving block whose shape changed and pruning vanished IDs.
   if full_replace {
-    self.block_of.clear()
-    self.prev_kind_of.clear()
     self.at_hint.clear()
-    self.rows_made.clear()
-    self.rekey_of.clear()
-    self.row_key_to_id.clear()
     moved = true
     rekeyed = true
   }
   self.word_counts.clear()
   for i in 0..<blen {
     let b = blocks[i]
-    if !full_replace {
-      if has_watched_blocks {
-        let (rk, sc) = self.sync_watched_block(b)
-        if rk {
-          rekeyed = true
-        }
-        if sc {
-          moved = true
-        }
+    if has_watched_blocks {
+      let (rk, sc) = self.sync_watched_block(b)
+      if rk {
+        rekeyed = true
       }
-      if has_watched_prev {
-        self.update_prev_kind_if_watched(b.id, prev_pk)
+      if sc {
+        moved = true
       }
-      prev_pk = block_prev_kind(b.block)
     }
+    if has_watched_prev {
+      self.update_prev_kind_if_watched(b.id, prev_pk)
+    }
+    prev_pk = block_prev_kind(b.block)
     let rk = self.row_key(b.id)
     ids.push(rk)
     if !moved && was[i] != rk {
@@ -671,32 +665,30 @@ fn Pane::refresh_blocks_inner(self : Pane) -> Unit {
     n += count
   }
   if moved {
-    if !full_replace {
-      self.at_hint.clear()
-      if self.block_of.length() > 0 || self.prev_kind_of.length() > 0 || self.rows_made.length() > 0 || self.rekey_of.length() > 0 {
-        let keep : Map[Int, Bool] = Map::new()
-        for b in blocks {
-          keep.set(b.id, true)
+    self.at_hint.clear()
+    if self.block_of.length() > 0 || self.prev_kind_of.length() > 0 || self.rows_made.length() > 0 || self.rekey_of.length() > 0 {
+      let keep : Map[Int, Bool] = Map::new()
+      for b in blocks {
+        keep.set(b.id, true)
+      }
+      for id in self.block_of.keys() {
+        if !keep.contains(id) {
+          self.block_of.remove(id)
         }
-        for id in self.block_of.keys() {
-          if !keep.contains(id) {
-            self.block_of.remove(id)
-          }
+      }
+      for id in self.prev_kind_of.keys() {
+        if !keep.contains(id) {
+          self.prev_kind_of.remove(id)
         }
-        for id in self.prev_kind_of.keys() {
-          if !keep.contains(id) {
-            self.prev_kind_of.remove(id)
-          }
+      }
+      for id in self.rows_made.keys() {
+        if !keep.contains(id) {
+          self.rows_made.remove(id)
         }
-        for id in self.rows_made.keys() {
-          if !keep.contains(id) {
-            self.rows_made.remove(id)
-          }
-        }
-        for id in self.rekey_of.keys() {
-          if !keep.contains(id) {
-            self.forget_row_key(id)
-          }
+      }
+      for id in self.rekey_of.keys() {
+        if !keep.contains(id) {
+          self.forget_row_key(id)
         }
       }
     }

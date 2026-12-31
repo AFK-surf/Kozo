@@ -518,3 +518,109 @@ test "auto-rename: a Move sheet opened during the title edit moves the original 
   lg::assert_apple_ui(r.t, label="kozo_auto_rename_move_sheet_closes")
   r.t.dispose()
 }
+
+test "lifecycle: full_replace preserves mounted block signals across swap_panes and remote merge" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "notes/alpha.md", "# Alpha Title\n\nParagraph A.\n")
+  server.seed("ws_personal", "notes/beta.md", "# Beta Title\n\nParagraph B.\n")
+  let r = rig(server~, first="notes/alpha.md")
+  r.app.open_split(path="notes/beta.md")
+  r.t.frames(12)
+  let left_id0 = r.app.left.doc.blocks[0].id
+  let left_sig0 = match r.app.left.block_signal(left_id0) { Some(s) => s; None => panic("left block 0 signal") }
+  debug_assert(left_sig0.untracked().text() == "Alpha Title", "initial left block 0")
+  r.app.swap_panes()
+  r.t.frames(8)
+  debug_assert(r.app.left.doc.blocks[0].text() == "Beta Title", "left doc swapped to beta")
+  let left_after_id0 = r.app.left.doc.blocks[0].id
+  debug_assert(left_after_id0 == left_id0, "both panes start with block id 0 so swap_panes exercises full_replace collision")
+  debug_assert(left_sig0.untracked().text() == "Beta Title", "previously mounted signal updated in-place instead of orphaned")
+  r.type_in(0, " Live")
+  r.t.frames(4)
+  debug_assert(left_sig0.untracked().text().contains("Live"), "typing updates the original mounted block signal after swap_panes")
+  r.t.dispose()
+}
+
+test "lifecycle: 401 forget persists uncaptured edits to device store before locking and guest mode stays isolated" {
+  let server = kozo_core::MockServer::new()
+  server.seed("ws_personal", "notes/draft.md", "# Draft\n\nBase.\n")
+  let r = rig(server~, first="notes/draft.md")
+  // Type without calling autosave/flush, then simulate 401 Unauthenticated.
+  r.type_in(1, " SURVIVED_401")
+  r.app.trying.set(true)
+  r.app.on_event(kozo_core::ApiEvent::Unauthenticated)
+  r.t.frames(12)
+  debug_assert(r.app.auth.untracked() == AuthState::SignedOut, "signed out on 401")
+  debug_assert(!r.app.trying.untracked(), "trying reset on Unauthenticated")
+  debug_assert(!r.app.sync.v.unkept(), "uncaptured edit was durably written to device store before locking")
+  debug_assert(r.app.sync.v.generation() == "", "sync locked once local commit settled")
+  r.t.dispose()
+  // Full reload (fresh Rig reading the same MockStore) still has the draft and syncs it!
+  expect_write(server, "ws_personal", "notes/draft.md", "SURVIVED_401", containing=true)
+  let r2 = rig(server~, page="reloaded-after-401", first="notes/draft.md")
+  r2.autosave()
+  r2.t.frames(25)
+  debug_assert(r2.app.auth.untracked() == AuthState::SignedIn, "reloaded app signed back in")
+  debug_assert(server.body("ws_personal", "notes/draft.md").contains("SURVIVED_401"), "401 draft survived full reload and synced")
+
+  // Guest mode: Tokens/Members sheets do not send network requests; SyncDocOpened with empty object_id clears opening.
+  r2.app.sign_out()
+  r2.t.frames(20)
+  debug_assert(r2.app.books.length() == 0, "retired book drained and locked cleanly after sign_out")
+  r2.app.enter_guest()
+  r2.t.frames(15)
+  let calls_before = server.calls.length()
+  r2.app.open_sheet(SheetKind::Tokens)
+  r2.app.open_sheet(SheetKind::Members)
+  r2.t.frames(10)
+  debug_assert(r2.app.sheet.untracked() == SheetKind::NoSheet, "guest mode blocked Tokens/Members sheets")
+  debug_assert(server.calls.length() == calls_before, "guest mode sent zero account network calls")
+  r2.app.left.opening.v = "ghost.md"
+  r2.app.left.opening_n.v = 999
+  let empty_entry = kozo_core::Sync::new("").make(r2.app.workspace.untracked(), "", "Ghost", "")
+  r2.app.on_event(kozo_core::ApiEvent::SyncDocOpened(empty_entry, 999))
+  debug_assert(r2.app.left.opening.v == "", "SyncDocOpened with empty object_id cleared pane.opening")
+  r2.t.dispose()
+}
+
+test "lifecycle: same-user re-sign-in while 401 commit is pending calls book_open and reloads workspaces" {
+  let server_relogin = kozo_core::MockServer::new()
+  server_relogin.seed("ws_personal", "notes/relogin.md", "# Relogin\n\nBase.\n")
+  let held : Array[(kozo_core::ApiCmd, (kozo_core::ApiEvent) -> Unit)] = []
+  let hold_local = signals::ref_new(false)
+  let worker = ui::Worker::inline(fn(cmd : kozo_core::ApiCmd, emit : (kozo_core::ApiEvent) -> Unit) {
+    if hold_local.v && cmd is kozo_core::ApiCmd::Local(_) {
+      held.push((cmd, emit))
+    } else {
+      for ev in server_relogin.handle(cmd, page="relogin") { emit(ev) }
+    }
+  })
+  let app = App::new(worker, origin="https://kozo.example")
+  app.open_first.v = "notes/relogin.md"
+  app.start()
+  let t = ui::Tester::tree(fn(root : view::View) { build_app(root, app) }, w=1440.0, h=900.0, theme=lg::ui_theme)
+  t.frames(35)
+  let saved_user = match app.user.untracked() { Some(u) => u; None => panic("signed-in user") }
+  // Hold device-store commits BEFORE typing to simulate an in-flight IndexedDB/SQLite commit during 401.
+  hold_local.v = true
+  focus_block(t, app, 1)
+  t.key(ui::key_code_end)
+  t.type_text(" IN_FLIGHT")
+  t.frames(2)
+  app.on_event(kozo_core::ApiEvent::Unauthenticated)
+  debug_assert(app.auth.untracked() == AuthState::SignedOut, "signed out on 401")
+  debug_assert(app.sync.v.generation() != "" && app.lock_after_keep.v, "sync stays unlocked with lock_after_keep while local commit is pending")
+  // Same user signs back in BEFORE the delayed Kept arrives.
+  app.on_event(kozo_core::ApiEvent::SignedIn(saved_user, []))
+  // Release delayed local commits (Kept arrives after SignedIn).
+  hold_local.v = false
+  for item in held {
+    let (cmd, emit) = item
+    for ev in server_relogin.handle(cmd, page="relogin") { emit(ev) }
+  }
+  t.frames(20)
+  debug_assert(app.auth.untracked() == AuthState::SignedIn, "signed back in")
+  debug_assert(!app.lock_after_keep.v && app.sync.v.generation() != "", "late Kept did not lock re-signed-in sync")
+  debug_assert(app.workspaces.untracked().length() > 0, "book_open ran and reloaded workspaces")
+  t.dispose()
+}
