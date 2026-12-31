@@ -101,12 +101,12 @@ const file = async (event) => {
   try {
     const response = await fetch(event.request);
     if ([502, 503, 504].includes(response.status) && isImmutableFont(pathname)) {
-      return (await fontFallback()) || response;
+      return (await fontFallback().catch(() => undefined)) || response;
     }
     return response;
   } catch (error) {
     if (isImmutableFont(pathname)) {
-      const fallback = await fontFallback();
+      const fallback = await fontFallback().catch(() => undefined);
       if (fallback) return fallback;
     }
     throw error;
@@ -144,16 +144,56 @@ const removeSet = (name) => transact(['meta', 'shell'], 'readwrite', async (meta
   const routes = await asked(shell.getAll(D.below('page:')));
   if (!routes.some((row) => row.name === name)) shell.delete(D.below(name + ':'));
 });
+const readBodyWithIdleTimeout = async (response, reset, signal) => {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const bytes = await response.arrayBuffer();
+    reset();
+    return bytes;
+  }
+  const reader = response.body.getReader();
+  const onAbort = () => { reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      reset();
+      const { value, done } = await reader.read();
+      signal?.throwIfAborted?.();
+      if (done) break;
+      if (value && value.byteLength) {
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    }
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+    try { reader.releaseLock(); } catch (_) {}
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out.buffer;
+};
 const fetchTimed = async (url, init, read, ms = 30000) => {
   if (typeof AbortController !== 'function') {
     const response = await fetch(url, init);
-    return read ? read(response) : response;
+    return read ? read(response, () => {}, undefined) : response;
   }
   const stop = new AbortController();
-  const timer = setTimeout(() => stop.abort(), ms);
+  let timer;
+  const reset = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => stop.abort(), ms);
+  };
+  reset();
   try {
     const response = await fetch(url, { ...init, signal: stop.signal });
-    return read ? await read(response) : response;
+    reset();
+    return read ? await read(response, reset, stop.signal) : response;
   } finally {
     clearTimeout(timer);
   }
@@ -172,9 +212,9 @@ const prepare = async (build) => {
     // Verify and durably write one file at a time. The pointer is the only
     // publication and is written after every static file has committed.
     for (const { path, sha256 } of files) {
-      const { bytes, type } = await fetchTimed(urlOf(path), init, async (response) => {
+      const { bytes, type } = await fetchTimed(urlOf(path), init, async (response, reset, signal) => {
         if (response.status !== 200) throw new Error('shell_unavailable');
-        return { bytes: await response.arrayBuffer(), type: response.headers.get('Content-Type') };
+        return { bytes: await readBodyWithIdleTimeout(response, reset, signal), type: response.headers.get('Content-Type') };
       });
       if (await digest(bytes) !== sha256) throw new Error('shell_integrity');
       await transact(['shell'], 'readwrite', (shell) => asked(shell.put({ key: shellKey(name, path), bytes, type })));

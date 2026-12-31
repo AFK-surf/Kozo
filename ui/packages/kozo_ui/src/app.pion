@@ -1170,7 +1170,6 @@ fn App::store_said(self : App, k : Int, l : kozo_core::LocalEvent) -> Unit {
       self.lock_after_keep.v = false
       if self.sync.v.generation() != "" {
         self.sync.v.lock()
-        self.drain_device_only(self.sync.v)
       }
     }
     return
@@ -1231,18 +1230,18 @@ fn App::forget(self : App, ended : Bool, told~ : Bool = false) -> Unit {
   // Signed out by the server (the session could not be renewed) with words not yet sent: they stay where they are, on
   // the device too, and are sent once the same person signs in again. Anyone else finds nothing of them (`signed_in`).
   if ended && was && (self.sync.v.unsent() > 0 || self.sync.v.unkept()) && self.workspace.get() != "" {
-    self.drain_device_only(self.sync.v)
+    self.turn()
     if self.sync.v.unkept() && self.sync.v.keeps {
       self.lock_after_keep.v = true
     } else if self.sync.v.owner != "" {
       self.lock_after_keep.v = false
       self.sync.v.lock()
+      self.turn()
     }
-    self.turn()
     return
   }
   if was && ended && self.sync.v.owner != "" {
-    self.drain_device_only(self.sync.v)
+    self.turn()
     if !self.sync.v.unkept() || !self.sync.v.keeps {
       self.sync.v.lock()
     }

@@ -719,6 +719,37 @@ function workerOf(fetched = (path) => network(path), windows = async () => []) {
     [204, false]);
 }
 
+// beforeunload keeps keepalive=true for immediate async scoped flush writes, then resets leaving=false if canceled.
+{
+  const idb = new FakeIndexedDB();
+  const seenKeepalive = [];
+  const a = pageOf({
+    idb,
+    fetched: async (path, init) => {
+      seenKeepalive.push([path, Boolean(init.keepalive)]);
+      return { status: 200, ok: true, text: async () => '{}' };
+    },
+  });
+  await a.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{"id":"usr_1"}}' });
+  const ga = (await a.ask('unlock', { owner: lin })).generation;
+  a.tell('kozo.unsaved', '1');
+  a.fire('beforeunload', { preventDefault() {}, returnValue: undefined });
+  a.tell('kozo.request', JSON.stringify({
+    id: 52, method: 'POST', path: '/api/v1/workspaces/ws_1/sync/push', body: '{"ok":2}',
+    owner: lin, ws: 'ws_1', generation: ga, server_ws: 'ws_1',
+  }));
+  const immediateAns = await a.until((x) => x.id === 52);
+  await new Promise((r) => setTimeout(r, 3300));
+  a.tell('kozo.request', JSON.stringify({
+    id: 53, method: 'POST', path: '/api/v1/workspaces/ws_1/sync/push', body: '{"ok":3}',
+    owner: lin, ws: 'ws_1', generation: ga, server_ws: 'ws_1',
+  }));
+  const laterAns = await a.until((x) => x.id === 53);
+  check('beforeunload preserves keepalive for immediate flush then resets leaving if canceled',
+    [immediateAns.status, seenKeepalive[0], laterAns.status, seenKeepalive[1]],
+    [200, ['/api/v1/workspaces/ws_1/sync/push', true], 200, ['/api/v1/workspaces/ws_1/sync/push', false]]);
+}
+
 if (failed) process.exit(1);
 console.log('kozo.js, sw.js: all passed');
 process.exit(0);

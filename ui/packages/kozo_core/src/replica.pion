@@ -2282,8 +2282,11 @@ pub fn Sync::next_wake_at(self : Sync) -> Int64 {
   if !self.ready || !self.online || self.unlocked == "" || self.owner.ends_with("/local") {
     return 0L
   }
-  if !self.keeps || self.sync_store_failed {
+  if self.sync_store_failed {
     return self.now + pause_ms
+  }
+  if !self.keeps {
+    return 0L
   }
   if self.replica_marks.keys().length() > 0 {
     return 0L
