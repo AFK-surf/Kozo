@@ -33,7 +33,9 @@ SHA1="$("$OSSL" x509 -in "$T/cert.pem" -noout -fingerprint -sha1 | sed 's/.*=//;
 "$OSSL" x509 -in "$T/other.pem" -outform DER -out "$T/other.der"
 
 profile() { # NAME [key=value overrides as JSON]
-  python3 - "$T" "$1" "$TEAM" "$BUNDLE" "${2:-{\}}" <<'PY'
+  local over="${2:-}"
+  [ -n "$over" ] || over='{}'
+  python3 - "$T" "$1" "$TEAM" "$BUNDLE" "$over" <<'PY'
 import datetime, json, plistlib, sys
 t, name, team, bundle, over = sys.argv[1:]
 over = json.loads(over)
