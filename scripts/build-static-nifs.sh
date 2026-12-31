@@ -4,7 +4,7 @@
 # given with --link-extra: no registration code) and OTP's standard_error made to start in order.
 #
 #   scripts/build-static-nifs.sh OUT_DIR
-#     OUT_DIR/libkozo_nifs.a             crypto + asn1rt_nif + directory lock, -DSTATIC_ERLANG_NIF
+#     OUT_DIR/libkozo_nifs.a             crypto + asn1rt_nif + directory lock + OpenBSD futex wrapper
 #     OUT_DIR/beams/standard_error.beam
 #   scripts/build-static-nifs.sh --localfs [OUT_DIR]
 #     Build only Kozo's shared directory lock for stock OTP and print the load_nif path
@@ -61,6 +61,10 @@ crypto=(crypto dh digest dss ec ecdh eddsa engine evp fips hash hmac info mac ma
   crypto_callback)
 pids=()
 objects=("$OUT/obj/asn1_erl_nif.o" "$OUT/obj/kozo_localfs_nif.o")
+if [[ "${KOZO_TARGET:-}" == openbsd-* ]]; then
+  objects+=("$OUT/obj/openbsd_futex.o")
+  "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/openbsd_futex.o" "$ROOT/server/native/openbsd_futex.c"
+fi
 for name in "${crypto[@]}"; do
   objects+=("$OUT/obj/crypto_$name.o")
   "$CC" ${target_flags[@]+"${target_flags[@]}"} "${cflags[@]}" -c -o "$OUT/obj/crypto_$name.o" "$SRC/lib/crypto/c_src/$name.c" &
