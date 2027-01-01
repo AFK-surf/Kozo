@@ -157,8 +157,22 @@ static const NSUInteger kHoldMost = 1u << 20, kHoldResume = 256u << 10;
 }
 
 - (NSData *)readAll {
+  return [self readAllUpTo:64u << 20];
+}
+
+- (NSData *)readAllUpTo:(NSUInteger)limit {
   NSMutableData *all = [NSMutableData new];
-  for (NSData *d; (d = [self read:64 * 1024]);) [all appendData:d];
+  for (;;) {
+    @autoreleasepool {
+      NSData *frame = [self read:64 * 1024];
+      if (!frame) break;
+      if (frame.length > limit - all.length) {
+        [self close];
+        return nil;
+      }
+      [all appendData:frame];
+    }
+  }
   return self.failed ? nil : all;
 }
 

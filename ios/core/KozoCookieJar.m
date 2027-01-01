@@ -152,11 +152,30 @@ static NSDate *http_date(NSString *v) {
     _generation++;
     [_cookies removeAllObjects];
     for (NSArray<NSString *> *c in cookies) {
-      if (c.count >= 3) [self set:c[0] value:c[1] path:c[2] expires:INT64_MAX];
+      if (c.count >= 3) [self set:c[0] value:c[1] path:c[2] expires:c.count >= 4 ? c[3].longLongValue : INT64_MAX];
     }
     after = _changed;
   }
   [self changedNow:after];
+}
+
++ (NSArray<NSArray<NSString *> *> *)loginCookies:(NSArray<NSHTTPCookie *> *)cookies forURL:(NSURL *)url now:(int64_t)now {
+  NSString *scheme = url.scheme.lowercaseString, *host = url.host.lowercaseString;
+  BOOL https = [scheme isEqualToString:@"https"];
+  if (!host.length || (!https && ![scheme isEqualToString:@"http"])) return @[];
+  NSMutableArray *rows = [NSMutableArray new];
+  for (NSHTTPCookie *cookie in cookies) {
+    BOOL access = [cookie.name isEqualToString:@"kozo_access"] && [cookie.path isEqualToString:@"/"];
+    BOOL refresh = [cookie.name isEqualToString:@"kozo_refresh"] && [cookie.path isEqualToString:@"/auth"];
+    if ((!access && !refresh) || (cookie.isSecure && !https)) continue;
+    NSString *domain = cookie.domain.lowercaseString;
+    if (![host isEqualToString:domain] &&
+        !([domain hasPrefix:@"."] && ([host hasSuffix:domain] || [host isEqualToString:[domain substringFromIndex:1]]))) continue;
+    NSDate *date = cookie.expiresDate;
+    int64_t expires = date ? (int64_t)(date.timeIntervalSince1970 * 1000.0) : INT64_MAX;
+    if (expires > now) [rows addObject:@[cookie.name, cookie.value, cookie.path, [@(expires) stringValue]]];
+  }
+  return rows;
 }
 
 - (NSString *)header:(NSString *)path now:(int64_t)now {

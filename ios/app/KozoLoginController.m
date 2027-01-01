@@ -1,4 +1,5 @@
 #import "KozoLoginController.h"
+#import "KozoCookieJar.h"
 
 #import <WebKit/WebKit.h>
 
@@ -13,8 +14,13 @@
   void (^_signedIn)(NSArray<NSArray<NSString *> *> *);
 }
 
+static BOOL web_scheme(NSURL *url) {
+  NSString *scheme = url.scheme.lowercaseString;
+  return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+}
+
 static NSString *origin_of(NSURL *u) {
-  if (!u.scheme.length || !u.host.length) return nil;
+  if (!web_scheme(u) || !u.host.length) return nil;
   NSString *host = [u.host containsString:@":"] ? [NSString stringWithFormat:@"[%@]", u.host] : u.host;
   return u.port ? [NSString stringWithFormat:@"%@://%@:%@", u.scheme.lowercaseString, host.lowercaseString, u.port]
                 : [NSString stringWithFormat:@"%@://%@", u.scheme.lowercaseString, host.lowercaseString];
@@ -40,12 +46,6 @@ static NSString *origin_of(NSURL *u) {
     if ([q.name isEqualToString:@"kozo_app"]) return [q.value isEqualToString:@"signed_in"];
   }
   return NO;
-}
-
-+ (BOOL)domain:(NSString *)domain matches:(NSString *)host {
-  NSString *d = domain.lowercaseString, *h = host.lowercaseString;
-  if ([d hasPrefix:@"."]) d = [d substringFromIndex:1];
-  return [h isEqualToString:d] || [h hasSuffix:[@"." stringByAppendingString:d]];
 }
 
 - (void)loadView {
@@ -76,6 +76,12 @@ static NSString *origin_of(NSURL *u) {
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+  BOOL aboutSubframe = action.targetFrame && !action.targetFrame.isMainFrame &&
+      [action.request.URL.scheme.lowercaseString isEqualToString:@"about"];
+  if (!web_scheme(action.request.URL) && !aboutSubframe) {
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
   if (!_done && action.targetFrame.isMainFrame != NO && [KozoLoginController isBack:action.request.URL origin:_origin]) {
     decisionHandler(WKNavigationActionPolicyCancel);
     [self back];
@@ -87,16 +93,10 @@ static NSString *origin_of(NSURL *u) {
 /// The app's page on its server after the sign-in: the session taken, and this screen closed.
 - (void)back {
   _done = YES;
-  NSString *host = _url.host;
   WKHTTPCookieStore *store = _web.configuration.websiteDataStore.httpCookieStore;
   [store getAllCookies:^(NSArray<NSHTTPCookie *> *all) {
-    NSMutableArray<NSArray<NSString *> *> *cookies = [NSMutableArray new];
-    for (NSHTTPCookie *c in all) {
-      if (![KozoLoginController domain:c.domain matches:host]) continue;
-      if (c.expiresDate && c.expiresDate.timeIntervalSinceNow <= 0) continue;  // (one the server ended: not taken)
-      // each at the path the server set it at: kozo_access at /, kozo_refresh at /auth alone
-      [cookies addObject:@[ c.name, c.value, c.path.length ? c.path : @"/" ]];
-    }
+    int64_t now = (int64_t)(NSDate.date.timeIntervalSince1970 * 1000.0);
+    NSArray *cookies = [KozoCookieJar loginCookies:all forURL:self->_url now:now];
     [self forget:^{
       if (cookies.count) self->_signedIn(cookies);
       [self.presentingViewController dismissViewControllerAnimated:YES completion:nil];

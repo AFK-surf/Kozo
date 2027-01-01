@@ -45,7 +45,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// One line, its \n, \r\n or \r let go of (as BufferedReader.readLine), nil at the end.
 - (nullable NSString *)readLine;
 /// The rest of it, nil where it broke off.
+/// Buffered replies are limited to 64 MiB. Use read: for streaming downloads.
 - (nullable NSData *)readAll;
+- (nullable NSData *)readAllUpTo:(NSUInteger)limit;
 @property(nonatomic, readonly) BOOL failed;
 - (void)close;
 @end

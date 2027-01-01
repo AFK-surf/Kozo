@@ -70,17 +70,20 @@ static void make_directory(NSString *path) {
   if (result != 0) reject(@"storage");
 }
 
-static NSString *mime_for(NSString *name) {
+const NSUInteger KozoMaxTextBytes = 64u << 20;
+
+NSString *KozoMediaType(NSString *name) {
   NSDictionary *types = @{@"jpg" : @"image/jpeg", @"jpeg" : @"image/jpeg", @"png" : @"image/png", @"gif" : @"image/gif",
       @"webp" : @"image/webp", @"avif" : @"image/avif", @"svg" : @"image/svg+xml", @"mp4" : @"video/mp4",
       @"m4v" : @"video/mp4", @"mov" : @"video/quicktime", @"webm" : @"video/webm", @"mp3" : @"audio/mpeg",
       @"m4a" : @"audio/mp4"};
-  return types[name.pathExtension.lowercaseString] ?: @"application/octet-stream";
+  return types[name.pathExtension.lowercaseString];
 }
 
 @implementation KozoReplica {
   NSString *_root, *_person, *_owner, *_generation, *_mediaSalt;
   KozoClient *_client;
+  NSObject *_originalsLock;
   NSMutableSet<NSString *> *_blocked;
   NSMutableDictionary<NSString *, NSDictionary *> *_picks, *_media;
   BOOL _restore, _wholeLocked;
@@ -91,6 +94,7 @@ static NSString *mime_for(NSString *name) {
   if ((self = [super init])) {
     _root = [root copy];
     _client = client;
+    _originalsLock = [NSObject new];
     _person = _owner = _generation = _mediaRoot = @"";
     _mediaSalt = NSUUID.UUID.UUIDString;
     _blocked = [NSMutableSet new];
@@ -99,6 +103,10 @@ static NSString *mime_for(NSString *name) {
     _restore = YES;
   }
   return self;
+}
+
+- (NSObject *)originalsLock {
+  return _originalsLock;
 }
 
 - (unsigned long long)epoch {
@@ -362,7 +370,7 @@ static NSString *mime_for(NSString *name) {
           NSInteger n = [in read:bytes maxLength:sizeof bytes];
           if (n < 0) reject(@"unreadable_original");
           return n ? [NSData dataWithBytes:bytes length:(NSUInteger)n] : nil;
-        } type:@""];
+        } type:@"" staging:nil];
       } @finally {
         [in close];
       }
@@ -441,8 +449,8 @@ static NSString *mime_for(NSString *name) {
       [self require:q];
       NSData *frame = pull();
       if (!frame.length) break;
-      count += frame.length;
-      if (size >= 0 && count > size) reject(@"size_mismatch");
+      if (frame.length > (unsigned long long)((size >= 0 ? size : LLONG_MAX) - count)) reject(@"size_mismatch");
+      count += (long long)frame.length;
       CC_SHA256_Update(&digest, frame.bytes, (CC_LONG)frame.length);
       write(frame);
     }
@@ -457,12 +465,12 @@ static NSString *mime_for(NSString *name) {
 }
 
 - (NSDictionary *)asset:(id)q ext:(NSString *)ext size:(long long)size expected:(NSString *)expected
-                    pull:(NSData *(^)(void))pull type:(NSString *)type {
-  NSString *dir = [self original:q hash:@"" ext:@""].stringByDeletingLastPathComponent;
+                    pull:(NSData *(^)(void))pull type:(NSString *)type staging:(NSString *)staging {
+  NSString *dir = staging ?: [self original:q hash:@"" ext:@""].stringByDeletingLastPathComponent;
   make_directory(dir);
   NSString *tmp = [dir stringByAppendingPathComponent:[@".stage-" stringByAppendingString:NSUUID.UUID.UUIDString]];
   int fd = open(tmp.fileSystemRepresentation, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-  if (fd < 0) reject(@"storage");
+  if (fd < 0) reject(errno == ENOSPC ? @"quota" : @"storage");
   @try {
     __block long long length = 0;
     NSString *hash = [self transfer:q pull:pull length:size hash:expected write:^(NSData *frame) {
@@ -479,13 +487,25 @@ static NSString *mime_for(NSString *name) {
     }];
     if (full_sync_fd(fd) != 0) reject(errno == ENOSPC ? @"quota" : @"storage");
     NSString *to = [self original:q hash:hash ext:ext];
-    if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) reject(@"storage");
-    int directory = open(dir.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-    if (directory < 0) reject(@"storage");
-    int synced = full_sync_fd(directory);
-    close(directory);
-    if (synced != 0) reject(@"storage");
-    return @{@"asset" : @{@"hash" : hash, @"ext" : ext, @"size" : @(length), @"mime" : type.length ? type : mime_for(to),
+    if (staging) {
+      to = [staging stringByAppendingPathComponent:to.lastPathComponent];
+      if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+        reject(errno == ENOSPC ? @"quota" : @"storage");
+      }
+    } else {
+      @synchronized(_originalsLock) {
+        if (rename(tmp.fileSystemRepresentation, to.fileSystemRepresentation) != 0) {
+          reject(errno == ENOSPC ? @"quota" : @"storage");
+        }
+        int directory = open(dir.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+        if (directory < 0) reject(@"storage");
+        int synced = full_sync_fd(directory);
+        int syncError = errno;
+        close(directory);
+        if (synced != 0) reject(syncError == ENOSPC ? @"quota" : @"storage");
+      }
+    }
+    return @{@"asset" : @{@"hash" : hash, @"ext" : ext, @"size" : @(length), @"mime" : type.length ? type : (KozoMediaType(to) ?: @"application/octet-stream"),
         @"width" : @0, @"height" : @0}};
   } @finally {
     close(fd);
@@ -507,20 +527,23 @@ static NSData *read_source(NSInputStream *s) {
     if (!self.mediaRoot.length) reject(@"media_unavailable");
     NSString *token = [KozoLocalStore name:[NSString stringWithFormat:@"%@:%@:%@", _mediaSalt, KozoStr(q, @"generation"), file]];
     @synchronized(self) {
-      if (!_media[token]) _media[token] = @{@"scope" : q, @"path" : file, @"mime" : mime_for(file)};
+      if (!_media[token]) _media[token] = @{@"scope" : q, @"path" : file, @"mime" : (KozoMediaType(file) ?: @"application/octet-stream")};
     }
     return @{@"url" : [NSString stringWithFormat:@"%@/_kozo_local_media/%@", self.mediaRoot, token]};
   }
   if ([op isEqualToString:@"asset_send"]) {
     NSString *upload = KozoStr(q, @"upload_id");
     NSString *file = [self original:q hash:hash_field(q, @"sha256") ext:asset_ext(q)];
-    if ([NSFileManager.defaultManager fileExistsAtPath:KozoPrivateZipMarker(file)]) reject(@"private_archive");
-    unsigned long long length = [NSFileManager.defaultManager attributesOfItemAtPath:file error:NULL].fileSize;
     long long offset = KozoNum(q, @"offset", -1), part = KozoNum(q, @"length", -1);
-    if (offset < 0 || part <= 0 || part > 1024 * 1024 || (unsigned long long)offset > length ||
-        (unsigned long long)part > length - (unsigned long long)offset || !matches(upload, @"^[0-9a-f]{32}$")) reject(@"invalid_part");
-    NSFileHandle *in = [NSFileHandle fileHandleForReadingAtPath:file];
-    if (!in) reject(@"missing_original");
+    NSFileHandle *in;
+    @synchronized(_originalsLock) {
+      if ([NSFileManager.defaultManager fileExistsAtPath:KozoPrivateZipMarker(file)]) reject(@"private_archive");
+      unsigned long long length = [NSFileManager.defaultManager attributesOfItemAtPath:file error:NULL].fileSize;
+      if (offset < 0 || part <= 0 || part > 1024 * 1024 || (unsigned long long)offset > length ||
+          (unsigned long long)part > length - (unsigned long long)offset || !matches(upload, @"^[0-9a-f]{32}$")) reject(@"invalid_part");
+      in = [NSFileHandle fileHandleForReadingAtPath:file];
+      if (!in) reject(@"missing_original");
+    }
     NSData *bytes;
     @try {
       [in seekToFileOffset:(unsigned long long)offset];
@@ -556,7 +579,7 @@ static NSData *read_source(NSInputStream *s) {
       };
       long long size = KozoNum(spec, @"size", -1);
       if (size < 0) reject(@"missing_size");
-      if (asset) return [self asset:q ext:ext size:size expected:hash pull:pull type:@""];
+      if (asset) return [self asset:q ext:ext size:size expected:hash pull:pull type:@"" staging:nil];
       return [self readText:q pull:pull size:size hash:hash];
     } @finally {
       [r close];
@@ -575,7 +598,7 @@ static NSData *read_source(NSInputStream *s) {
     if (asset) {
       NSString *ext = [pick[@"name"] pathExtension].lowercaseString;
       if (!matches(ext, @"^[a-z0-9]{1,10}$")) reject(@"invalid_extension");
-      result = [self asset:q ext:ext size:[s length] expected:@"" pull:pull type:pick[@"type"]];
+      result = [self asset:q ext:ext size:[s length] expected:@"" pull:pull type:pick[@"type"] staging:nil];
     } else {
       result = [self readText:q pull:pull size:[s length] hash:@""];
     }
@@ -587,8 +610,12 @@ static NSData *read_source(NSInputStream *s) {
 }
 
 - (NSDictionary *)readText:(id)q pull:(NSData *(^)(void))pull size:(long long)size hash:(NSString *)hash {
+  if (size > (long long)KozoMaxTextBytes) reject(@"text_too_large");
   NSMutableData *data = [NSMutableData new];
-  [self transfer:q pull:pull length:size hash:hash write:^(NSData *frame) { [data appendData:frame]; }];
+  [self transfer:q pull:pull length:size hash:hash write:^(NSData *frame) {
+    if (frame.length > KozoMaxTextBytes - data.length) reject(@"text_too_large");
+    [data appendData:frame];
+  }];
   NSString *text = KozoUTF8(data);
   if (!text) reject(@"invalid_utf8");
   return @{@"text" : text};
