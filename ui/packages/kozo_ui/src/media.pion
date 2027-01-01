@@ -452,12 +452,11 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
       })
       .on_wheel(fn(w : view::Wheel) -> Unit {
         let is_zoom_mod = (w.mods & (view::wheel_pinch | 2 | 8)) != 0
-        let is_trackpad_scroll = !is_zoom_mod && (w.mods & (view::wheel_fingers | view::wheel_momentum)) != 0
-        let is_web_2d_pan = !is_zoom_mod &&
-        (w.mods & view::wheel_notch) == 0 &&
-        app.lightbox_zoom.untracked() > 1.001 &&
-        w.dx.abs() > 0.01
-        if is_trackpad_scroll || is_web_2d_pan {
+        // Hardware-confirmed trackpad two-finger scroll (macOS native `wheel_fingers`/`wheel_momentum`):
+        // always pan in 2D when zoomed and never zoom. Plain browser wheel events (`mods == 0`) cannot
+        // reliably distinguish mouse wheel from vertical trackpad scroll, so they keep one consistent
+        // focal-zoom semantic (while drag pans when zoomed and `ctrl+wheel` pinches via `wheel_pinch`).
+        if !is_zoom_mod && (w.mods & (view::wheel_fingers | view::wheel_momentum)) != 0 {
           if app.lightbox_zoom.untracked() > 1.001 {
             let lay = signals::untracked(fn() { stage_layout(stage) })
             let cur = app.lightbox_pan.untracked()

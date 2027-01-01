@@ -311,11 +311,18 @@ test "article image lightbox: staged trackpad on_pinch and web ctrl+wheel pinch 
   debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.001, "trackpad scroll when zoomed keeps zoom constant")
   let pan_tp = app.lightbox_pan.get()
   debug_assert(pan_tp.0 < -15.0 && pan_tp.1 < -20.0, "trackpad scroll pans 2D: (\{pan_tp.0}, \{pan_tp.1})")
-  // Web 2D trackpad pan (dx != 0, no pinch/notch) when zoomed also pans without zooming.
-  let pan_web0 = app.lightbox_pan.get()
-  t.wheel_with(720.0, 450.0, -25.0, -15.0, 0)
+  // Plain browser wheel events (mods == 0) follow one consistent focal-zoom rule regardless of slight dx.
+  app.set_lightbox_zoom(2.0)
+  app.lightbox_pan.set((0.0, 0.0))
   t.frames(4)
-  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.001, "web 2D trackpad pan keeps zoom constant")
-  debug_assert(app.lightbox_pan.get().0 > pan_web0.0 + 20.0 && app.lightbox_pan.get().1 > pan_web0.1 + 10.0, "web 2D trackpad pan shifted image")
+  t.wheel_with(720.0, 450.0, 0.0, -40.0, 0)
+  t.frames(4)
+  let z_plain_v = app.lightbox_zoom.get()
+  app.set_lightbox_zoom(2.0)
+  app.lightbox_pan.set((0.0, 0.0))
+  t.frames(4)
+  t.wheel_with(720.0, 450.0, 3.0, -40.0, 0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - z_plain_v).abs() < 0.001, "plain wheel zoom is consistent with or without dx")
   t.dispose()
 }
