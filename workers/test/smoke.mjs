@@ -100,6 +100,7 @@ async function main() {
     quiet: !process.env.KOZO_SMOKE_VERBOSE,
     vars: {
       KOZO_PUBLIC_URL: 'http://localhost',
+      KOZO_STORAGE: 'r2://smoke-prefix',
       KOZO_GITHUB_CLIENT_ID: 'cid',
       KOZO_GITHUB_CLIENT_SECRET: 'csecret',
       KOZO_GITHUB_AUTHORIZE_URL: `${gh.url}/login/oauth/authorize`,
@@ -139,9 +140,7 @@ async function small() {
     const c = new Client(w.base);
     await c.json('POST', '/auth/password', { password: 'pw' });
     const ws = await createWorkspace(c, 'small');
-    const view = await snapshot(c, ws);
-    // Two writes to distinct documents from the same snapshot hold both places.
-    const held = ['a', 'b'].map(name => {
+    const holdWrite = (view, name) => {
       const payload = Buffer.from(JSON.stringify(newDocument(view, `${name}.md`, `# ${name}\n`)));
       let release;
       const rest = new Promise(r => { release = r; });
@@ -151,7 +150,10 @@ async function small() {
       const answer = c.request('PUT', `${ws}/doc`, { body,
         headers: { 'content-type': 'application/json', 'content-length': String(payload.length) } });
       return { answer, release: () => release() };
-    });
+    };
+    const view = await snapshot(c, ws);
+    // Two writes to distinct documents from the same snapshot hold both places.
+    const held = ['a', 'b'].map(name => holdWrite(view, name));
     await new Promise(r => setTimeout(r, 500));
     const t = Date.now();
     const third = await c.request('PUT', `${ws}/doc`, { body: newDocument(view, 'third.md', '# Third\n') });
@@ -160,7 +162,11 @@ async function small() {
     check(third.status === 503 && third.headers.get('retry-after') === '1' && thirdText.includes('"busy"'),
       `a third request at once: ${third.status} ${thirdText}`);
     for (const h of held) h.release();
-    for (const h of held) check((await h.answer).status === 200, 'a held write');
+    for (const h of held) {
+      const response = await h.answer;
+      check(response.status === 200, 'a held write');
+      await response.arrayBuffer();
+    }
     const never = await c.request('GET', `${ws}/doc?path=third.md`);
     check(never.status === 404, `the refused write ran: ${never.status}`);
     await never.arrayBuffer();
@@ -168,7 +174,7 @@ async function small() {
     const big = new Uint8Array(9 * MiB).fill(0x20);
     const stream = new ReadableStream({ start(ctl) { for (let i = 0; i < big.length; i += MiB) ctl.enqueue(big.subarray(i, i + MiB)); ctl.close(); } });
     const nolen = await c.request('POST', `${ws}/import/zip`, { body: stream, headers: { 'content-type': 'application/json' } })
-      .then(async r => r.status, () => 'connection closed');
+      .then(async r => { await r.arrayBuffer(); return r.status; }).catch(() => 'connection closed');
     check(nolen === 413 || nolen === 'connection closed', `9 MiB without a length: ${nolen}`);
     ok(`2 requests at once: a third 503 busy in ${ms} ms (retry-after), never run; a 9 MiB body without a length ${nolen}`);
     if (wrong) {
@@ -180,6 +186,44 @@ async function small() {
       check(w.lines.some(l => l.includes('the Redis index is unreachable')), 'no word of the refused Redis');
       ok(`a wrong Redis password: writes go on, search 503 (${JSON.parse(searchText).code}), the refusal reported`);
     }
+    const events = await c.request('GET', `${ws}/events`);
+    check(events.status === 200, 'first SSE stream');
+    const overflow = await c.request('GET', `${ws}/events`);
+    check(overflow.status === 503 && (await overflow.json()).code === 'busy', 'SSE reserve returns 503');
+    const eventWrite = holdWrite(await snapshot(c, ws), 'event-write');
+    try {
+      await until('the SSE response and held write occupy both slots', async () => {
+        const health = await c.request('GET', '/healthz');
+        const body = await health.text();
+        return health.status === 503 && body.includes('"busy"');
+      });
+      await events.body.cancel();
+    } finally {
+      eventWrite.release();
+      // Drain even on an assertion failure, before stopping the local Worker.
+      const response = await eventWrite.answer;
+      await response.arrayBuffer();
+      check(response.status === 200, 'write while SSE is open');
+    }
+    // The local proxy can deliver EOF on the next event write. The held
+    // write publishes one on completion, and a second write covers the race
+    // where it reaches the guest before the proxy has forwarded cancellation.
+    let wake = 0;
+    let lastWake = 0;
+    await until('SSE cancellation released its slot', async () => {
+      const stream = await c.request('GET', `${ws}/events`);
+      if (stream.status === 200) {
+        await stream.body.cancel();
+        return true;
+      }
+      check(stream.status === 503 && (await stream.json()).code === 'busy', 'expected SSE slot pressure');
+      if (Date.now() - lastWake >= 1000) {
+        lastWake = Date.now();
+        await c.json('PUT', `${ws}/doc`, newDocument(await snapshot(c, ws), `wake-${wake++}.md`, '# Wake\n'));
+      }
+      return false;
+    });
+    ok('streamed SSE occupies its slot, leaves room for RPC, and releases on cancellation');
   } finally {
     await w.stop();
   }
@@ -195,6 +239,9 @@ async function walk(w) {
   // HEAD answers what GET does, without the body (`/` is Workers Static Assets', the API Kozo's).
   const appHead = await anon.request('HEAD', '/');
   check(appHead.status === 200 && (await appHead.arrayBuffer()).byteLength === 0, `HEAD / ${appHead.status}`);
+  check(appHead.headers.get('referrer-policy') === 'no-referrer'
+    && appHead.headers.get('x-frame-options') === 'DENY'
+    && appHead.headers.get('content-security-policy') === "frame-ancestors 'none'", 'SPA security headers');
   const apiLength = (await (await anon.request('GET', '/api/v1/openapi.json')).arrayBuffer()).byteLength;
   const api = await anon.request('HEAD', '/api/v1/openapi.json');
   const apiHead = [api.status, api.headers.get('content-length'), (await api.arrayBuffer()).byteLength];
@@ -401,7 +448,7 @@ async function walk(w) {
   const original = await stageOriginal(c, wsb, await view(), 'asset', interrupted);
   for (const part of [1, 3]) {
     await (await fetch(`${base}/__test/r2slow?fail=${part}`, { method: 'POST' })).arrayBuffer();
-    const aborted = w.waitFor(/kozo:r2 aborted upload \.kozo\/\.uploads\//, 20_000);
+    const aborted = w.waitFor(/kozo:r2 aborted upload smoke-prefix\/\.kozo\/\.uploads\//, 20_000);
     const sealFailed = await c.request('POST', `${original.url}/seal`, { body: {} });
     check(sealFailed.status === 503, `R2 part ${part} failure: ${sealFailed.status} ${await sealFailed.text()}`);
     await aborted;

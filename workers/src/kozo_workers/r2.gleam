@@ -64,7 +64,7 @@ fn r2_put(key: String, data: BitArray) -> Result(Nil, R2Error)
 fn r2_delete(key: String) -> Result(Nil, R2Error)
 
 @external(erlang, "kozo_r2_ffi", "upload_open")
-fn upload_open() -> Result(Handle, R2Error)
+fn upload_open(tmp: String) -> Result(Handle, R2Error)
 
 @external(erlang, "kozo_r2_ffi", "upload_write")
 fn upload_write(handle: Handle, data: BitArray) -> Result(Nil, R2Error)
@@ -147,7 +147,10 @@ pub fn storage(cfg: Config) -> port.Storage {
     },
     open_temp_write: fn(dir) {
       use _ <- result.try(path.check(dir))
-      use handle <- result.map(upload_open() |> result.map_error(storage_error))
+      use handle <- result.map(
+        upload_open(key(cfg, ".kozo/.uploads"))
+        |> result.map_error(storage_error),
+      )
       WriteHandle(
         write: fn(data) {
           upload_write(handle, data) |> result.map_error(storage_error)

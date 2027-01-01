@@ -19,7 +19,7 @@
 %% of at most 64 KiB within the receiver's credit.
 -module(kozo_r2_ffi).
 -export([head/1, get/3, get_versioned/1, list/4, put/2, put_conditional/4, delete/1,
-         upload_open/0, upload_write/2, upload_commit/2, upload_abort/1]).
+         upload_open/1, upload_write/2, upload_commit/2, upload_abort/1]).
 
 -define(NAME, "kozo:r2/1").
 -define(CALL, 1).
@@ -137,14 +137,14 @@ delete(Key) ->
 %% As with the S3 storage, a process of its own holds the port, so the handle may be used
 %% from any one process at a time, and the exit of the process that opened it aborts the
 %% upload. {ok, Handle} | {error, Why}
-upload_open() ->
+upload_open(Tmp) ->
     Owner = self(),
     Ref = make_ref(),
     Pid = spawn(fun() ->
         case beamc_wasm_port:open(?NAME) of
             {ok, Port} ->
                 ok = command(Port, [<<?CALL, 0:32>>, beamc_wasm_frame:str(<<"upload">>),
-                                    beamc_wasm_frame:kv([])]),
+                                    beamc_wasm_frame:kv([{<<"tmp">>, Tmp}])]),
                 Owner ! {Ref, ok},
                 holder(Port, erlang:monitor(process, Owner));
             {error, Reason} ->

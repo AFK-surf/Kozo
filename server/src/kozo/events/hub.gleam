@@ -31,6 +31,7 @@ pub opaque type Message {
   )
   Gone(process.Down)
   Count(reply: Subject(Int))
+  Stop
 }
 
 type Subscriber {
@@ -39,6 +40,8 @@ type Subscriber {
 
 type State {
   State(
+    self: Hub,
+    on_idle: fn(Hub) -> Nil,
     /// The sequence number of the last event published.
     last: Int,
     subscribers: List(Subscriber),
@@ -47,12 +50,18 @@ type State {
 
 /// Start a hub, linked to the caller.
 pub fn start() -> Result(actor.Started(Hub), actor.StartError) {
+  start_with_idle(fn(_) { Nil })
+}
+
+pub fn start_with_idle(
+  on_idle: fn(Hub) -> Nil,
+) -> Result(actor.Started(Hub), actor.StartError) {
   actor.new_with_initialiser(1000, fn(self) {
     let selector =
       process.new_selector()
       |> process.select(self)
       |> process.select_monitors(Gone)
-    actor.initialised(State(last: 0, subscribers: []))
+    actor.initialised(State(Hub(self), on_idle, last: 0, subscribers: []))
     |> actor.selecting(selector)
     |> actor.returning(Hub(self))
     |> Ok
@@ -84,6 +93,14 @@ pub fn subscriber_count(hub: Hub) -> Int {
   process.call(hub.subject, 5000, Count)
 }
 
+pub fn stop(hub: Hub) -> Nil {
+  process.send(hub.subject, Stop)
+}
+
+pub fn owner(hub: Hub) -> Result(Pid, Nil) {
+  process.subject_owner(hub.subject)
+}
+
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
     Publish(event) -> {
@@ -108,8 +125,16 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
         State(..state, subscribers: [subscriber, ..state.subscribers]),
       )
     }
-    Gone(process.ProcessDown(pid:, ..)) -> actor.continue(drop(state, pid))
+    Gone(process.ProcessDown(pid:, ..)) -> {
+      let state = drop(state, pid)
+      case state.subscribers {
+        [] -> state.on_idle(state.self)
+        _ -> Nil
+      }
+      actor.continue(state)
+    }
     Gone(process.PortDown(..)) -> actor.continue(state)
+    Stop -> actor.stop()
     Count(reply) -> {
       process.send(reply, list.length(state.subscribers))
       actor.continue(state)

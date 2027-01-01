@@ -1,5 +1,5 @@
 -module(kozo_media_ffi).
--export([find/2, zip_range_directory/3, zip_fold_directory/6, zip_range_fold/6, portable_name/1, next_media_link/1]).
+-export([find/2, zip_range_directory/3, zip_fold_directory/6, zip_range_fold/6, portable_name/1, next_media_link/2]).
 
 %% Byte offset of the first Pattern in Bin.
 find(Bin, Pattern) ->
@@ -15,12 +15,12 @@ portable_name(Name) ->
 
 %% Split at a Markdown image opener outside code spans and escapes. The
 %% caller has already skipped fenced code and raw blocks.
-next_media_link(Bin) ->
-    next_media_link(Bin, 0).
+next_media_link(Bin, Spans) ->
+    next_media_link(Bin, Spans, 0).
 
-next_media_link(Bin, At) when At >= byte_size(Bin) ->
+next_media_link(Bin, _Spans, At) when At >= byte_size(Bin) ->
     {error, nil};
-next_media_link(Bin, At) ->
+next_media_link(Bin, Spans, At) ->
     Scope = {scope, {At, byte_size(Bin) - At}},
     case binary:match(Bin, [<<"![">>, <<"`">>, <<92>>], [Scope]) of
         {Start, 2} ->
@@ -28,13 +28,14 @@ next_media_link(Bin, At) ->
             {ok, {Prefix, Rest}};
         {Start, 1} ->
             case binary:at(Bin, Start) of
-                92 -> next_media_link(Bin, Start + 2);
+                92 -> next_media_link(Bin, Spans, Start + 2);
                 96 ->
-                    Stop = ticks_end(Bin, Start + 1),
-                    case closing_ticks(Bin, Stop, Stop - Start) of
-                        nomatch -> next_media_link(Bin, Stop);
-                        End -> next_media_link(Bin, End)
-                    end
+                    SuffixSize = byte_size(Bin) - Start,
+                    End = case Spans of
+                        #{SuffixSize := {Ticks, Code}} -> Start + 2 * Ticks + Code;
+                        _ -> ticks_end(Bin, Start + 1)
+                    end,
+                    next_media_link(Bin, Spans, End)
             end;
         nomatch -> {error, nil}
     end.
@@ -44,18 +45,6 @@ ticks_end(Bin, At) ->
     case binary:at(Bin, At) of
         96 -> ticks_end(Bin, At + 1);
         _ -> At
-    end.
-
-closing_ticks(Bin, At, _) when At >= byte_size(Bin) -> nomatch;
-closing_ticks(Bin, At, Size) ->
-    case binary:match(Bin, <<"`">>, [{scope, {At, byte_size(Bin) - At}}]) of
-        {Start, 1} ->
-            Stop = ticks_end(Bin, Start + 1),
-            case Stop - Start of
-                Size -> Stop;
-                _ -> closing_ticks(Bin, Stop, Size)
-            end;
-        nomatch -> nomatch
     end.
 
 %% --- reading a ZIP archive, bounded ---------------------------------------------

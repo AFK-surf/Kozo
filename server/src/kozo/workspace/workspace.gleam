@@ -1,6 +1,7 @@
 //// Workspace discovery uses the user's index. The published root alone
 //// authorizes writes, records receipts and decides current membership.
 
+import gleam/erlang/process
 import gleam/int
 import gleam/json.{type Json}
 import gleam/list
@@ -11,6 +12,9 @@ import kozo/auth/context.{type AuthContext, type Services}
 import kozo/auth/problem.{type Problem, Conflict, Forbidden, Invalid, Missing}
 import kozo/auth/tokens
 import kozo/auth/users
+import kozo/events/event
+import kozo/events/hubs
+import kozo/index/index
 import kozo/storage/port
 import kozo/store/control.{type Control, Put}
 import kozo/store/id
@@ -145,12 +149,7 @@ fn index_add(
 }
 
 fn check_name(name: String) -> Result(String, Problem) {
-  let name = string.trim(name)
-  case string.length(name) {
-    0 -> Error(Invalid("a workspace needs a name"))
-    n if n > 100 -> Error(Invalid("a workspace name has at most 100 characters"))
-    _ -> Ok(name)
-  }
+  model.workspace_name(name) |> result.map_error(Invalid)
 }
 
 /// The caller's workspaces with their role, in the order they joined.
@@ -329,7 +328,10 @@ fn mutate(
   ))
   use _ <- result.map(accepted(receipt))
   case applied {
-    Some(value) -> Applied(value)
+    Some(value) -> {
+      notify_change(ctx, ws_id)
+      Applied(value)
+    }
     None -> Published(receipt.cursor)
   }
 }
@@ -402,12 +404,37 @@ pub fn delete_at(
     ),
   ))
   use _ <- result.map(accepted(receipt))
+  after_delete(ctx, ws_id)
+}
+
+pub fn notify_change(ctx: AuthContext, ws_id: String) -> Nil {
+  hubs.publish(
+    ctx.services.events,
+    ws_id,
+    event.WorkspaceChanged("sync", "", 0),
+  )
+}
+
+/// Derived state and audit effects shared by workspace.delete and sync.push.
+pub fn after_delete(ctx: AuthContext, ws_id: String) -> Nil {
   control.audit(
     ctx.store,
-    tokens.event("workspace.delete", user.id, [
+    tokens.event("workspace.delete", actor(ctx), [
       #("workspace_id", json.string(ws_id)),
     ]),
   )
+  notify_change(ctx, ws_id)
+  case ctx.services.index {
+    Some(idx) -> {
+      let _ =
+        process.spawn_unlinked(fn() {
+          let _ = index.purge(idx, ws_id)
+          Nil
+        })
+      Nil
+    }
+    None -> Nil
+  }
 }
 
 fn actor(ctx: AuthContext) -> String {

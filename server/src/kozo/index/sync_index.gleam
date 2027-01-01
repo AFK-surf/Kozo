@@ -223,9 +223,7 @@ fn clear(
   case values {
     [] -> Ok(count)
     _ -> {
-      use _ <- result.try(
-        list.try_each(values, fn(path) { apply(work, drops([path])) }),
-      )
+      use _ <- result.try(apply(work, drops(values)))
       clear(work, key, drops, count + list.length(values))
     }
   }

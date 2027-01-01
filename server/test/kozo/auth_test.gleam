@@ -889,3 +889,14 @@ pub fn a_logged_out_family_fails_revalidation_on_existing_context_test() {
   let assert Ok(Some(_)) = session.sign_out(services.control, owner.refresh)
   let assert Error(problem.Unauthenticated(_)) = context.revalidate(ctx)
 }
+
+pub fn oauth_return_path_accepts_only_same_site_paths_test() {
+  list.each(
+    ["//other.example", "/\t/path", "/\r\nheader", "/a\\b", "/\u{7f}"],
+    fn(path) {
+      assert provider.safe_return(path) == "/"
+    },
+  )
+  let path = "/w/ws/doc?invite=abc"
+  assert provider.safe_return(path) == path
+}

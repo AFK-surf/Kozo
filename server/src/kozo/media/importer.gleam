@@ -424,10 +424,10 @@ fn prepare_zip(
   max_asset: Int,
   recovery: Bool,
 ) -> Result(Prep, Error) {
-  // The largest supported staged object also bounds unpacked bytes. The
-  // ZIP directory's shortest possible entry is 46 bytes; no business limit
-  // on the number of documents is carried over from the old in-memory API.
-  let limits = zip.Limits(source.size / 46, max_asset)
+  // Check both budgets before staging any extracted entries. The largest
+  // staged object also bounds unpacked bytes. Cap the number of entries
+  // separately because small entries still incur storage work per entry.
+  let limits = zip.Limits(int.min(source.size / 46, 10_000), max_asset)
   use archive <- result.try(
     zip.open_source(source, limits) |> result.map_error(zip_error),
   )

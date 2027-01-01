@@ -167,7 +167,7 @@ pub fn ctx(
   context.AuthContext(
     ..anon,
     user: Some(user),
-    via: context.WebSession(access.sid),
+    via: context.WebSession(access.sid, access.expires_at),
     token_scopes: context.all_scopes,
   )
 }

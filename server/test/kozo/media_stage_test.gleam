@@ -1,4 +1,6 @@
 import gleam/bit_array
+import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
@@ -6,9 +8,11 @@ import gleam/string
 import kozo/auth/problem
 import kozo/doc/path
 import kozo/http/transport
+import kozo/maintenance/temporary
 import kozo/media/archive
 import kozo/media/asset
 import kozo/media/importer
+import kozo/media/relink
 import kozo/media/sniff
 import kozo/media/stage
 import kozo/media/zip
@@ -570,7 +574,161 @@ fn stage_zip(scope: stage.Scope, id: String, bytes: BitArray) -> Nil {
   let plan =
     stage.Plan(stage.Zip, stage.digest(bytes), size, stage.Audience(2, None))
   let assert Ok(_) = stage.start(scope, id, plan, size, allow)
-  let assert Ok(_) = stage.put_part(scope, id, 0, reader(bytes), allow)
+  put_zip_parts(scope, id, bytes, 0, size)
   let assert Ok(_) = stage.seal(scope, id, allow)
   Nil
+}
+
+fn put_zip_parts(
+  scope: stage.Scope,
+  id: String,
+  bytes: BitArray,
+  offset: Int,
+  size: Int,
+) -> Nil {
+  case offset < size {
+    True -> {
+      let length = int.min(stage.part_bytes, size - offset)
+      let assert Ok(part) = bit_array.slice(bytes, offset, length)
+      let assert Ok(_) = stage.put_part(scope, id, offset, reader(part), allow)
+      put_zip_parts(scope, id, bytes, offset + length, size)
+    }
+    False -> Nil
+  }
+}
+
+pub fn import_checks_entry_count_and_unpack_budget_before_writing_test() {
+  let #(tree, storage) = mem_storage.new()
+  let assert Ok(scope) = stage.make(storage, "workspace", "author")
+  let files =
+    list.repeat(Nil, 10_001)
+    |> list.index_map(fn(_, n) { #(int.to_string(n) <> ".md", <<>>) })
+  let assert Ok(bytes) = transfer_test.fixture_zip(files)
+  stage_zip(scope, upload, bytes)
+  let before = mem_storage.writes(tree)
+  assert importer.prepare(scope, upload, "archive.zip", 8192, 10_000_000, allow)
+    == Error(importer.Archive(zip.TooLarge))
+  assert mem_storage.writes(tree) == before
+
+  let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let raw = string.repeat("A paragraph. ", 80)
+  let assert Ok(bytes) =
+    transfer_test.fixture_zip([
+      #("one.md", <<raw:utf8>>),
+      #("two.md", <<raw:utf8>>),
+    ])
+  stage_zip(scope, a, bytes)
+  let before = mem_storage.writes(tree)
+  assert importer.prepare(scope, a, "archive.zip", 8192, 1800, allow)
+    == Error(importer.Archive(zip.TooLarge))
+  assert mem_storage.writes(tree) == before
+}
+
+pub fn temporary_sweep_respects_expiry_and_seals_test() {
+  let #(_, storage) = mem_storage.new()
+  let assert Ok(scope) = stage.make(storage, "workspace", "author")
+  let expired = upload
+  let sealed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let fresh = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let actor = stage.directory <> "/actors/" <> stage.digest(<<"author">>)
+  let root = port.scoped(storage, "workspaces/workspace")
+  let exports = stage.export_storage(scope)
+  let raw = <<"# Note">>
+  let hash = stage.digest(raw)
+  let plan =
+    stage.Plan(
+      stage.Markdown,
+      hash,
+      bit_array.byte_size(raw),
+      stage.Audience(1, None),
+    )
+  let staged = fn(id) {
+    let assert Ok(_) = stage.start(scope, id, plan, 1000, allow)
+    let assert Ok(_) = stage.put_part(scope, id, 0, reader(raw), allow)
+    Nil
+  }
+  staged(expired)
+  staged(sealed)
+  let assert Ok(_) = stage.seal(scope, sealed, allow)
+  let assert Ok(_) = exports.mkdir_p("commit")
+  let assert Ok(_) = exports.write_atomic("commit/expired.zip", raw)
+  let assert Ok(old) = exports.stat("commit/expired.zip")
+  staged(fresh)
+  let assert Ok(_) = exports.write_atomic("commit/fresh.zip", raw)
+
+  assert temporary.sweep(storage, old.mtime_ms) == Ok(Nil)
+  assert temporary.sweep(storage, old.mtime_ms) == Ok(Nil)
+  assert stage.status(scope, expired) == Error(stage.Expired)
+  assert stage.start(scope, expired, plan, 1000, allow) == Error(stage.Expired)
+  assert stage.put_part(scope, expired, 0, reader(raw), allow)
+    == Error(stage.Expired)
+  assert stage.seal(scope, expired, allow) == Error(stage.Expired)
+  assert root.stat(actor <> "/uploads/" <> expired <> "/slots/0")
+    == Error(port.NotFound)
+  assert root.stat(actor <> "/uploads/" <> expired <> "/parts/" <> hash)
+    == Error(port.NotFound)
+  assert root.stat(actor <> "/uploads/" <> expired <> "/plan")
+    == Error(port.NotFound)
+  assert root.read_all(actor <> "/uploads/" <> expired <> "/seal")
+    == Ok(<<"!expired">>)
+  let assert Ok(stage.Status(seal: Some(_), ..)) = stage.status(scope, sealed)
+  let assert Ok(stage.Status(seal: None, ..)) = stage.status(scope, fresh)
+  assert exports.stat("commit/expired.zip") == Error(port.NotFound)
+  assert exports.read_all("commit/fresh.zip") == Ok(raw)
+}
+
+pub fn temporary_sweep_retries_a_failed_upload_and_keeps_sweeping_test() {
+  let #(_, storage) = mem_storage.new()
+  let assert Ok(scope) = stage.make(storage, "workspace", "author")
+  let raw = <<"# Note">>
+  let hash = stage.digest(raw)
+  let plan =
+    stage.Plan(
+      stage.Markdown,
+      hash,
+      bit_array.byte_size(raw),
+      stage.Audience(1, None),
+    )
+  let assert Ok(_) = stage.start(scope, upload, plan, 1000, allow)
+  let assert Ok(_) = stage.put_part(scope, upload, 0, reader(raw), allow)
+  let exports = stage.export_storage(scope)
+  let assert Ok(_) = exports.mkdir_p("commit")
+  let assert Ok(_) = exports.write_atomic("commit/expired.zip", raw)
+  let assert Ok(old) = exports.stat("commit/expired.zip")
+  let at =
+    "workspaces/workspace/"
+    <> stage.directory
+    <> "/actors/"
+    <> stage.digest(<<"author">>)
+    <> "/uploads/"
+    <> upload
+  let faulty =
+    port.Storage(..storage, delete: fn(key) {
+      case key == at <> "/slots/0" {
+        True -> Error(port.IoError("unavailable"))
+        False -> storage.delete(key)
+      }
+    })
+  assert temporary.sweep(faulty, old.mtime_ms) == Ok(Nil)
+  assert exports.stat("commit/expired.zip") == Error(port.NotFound)
+  let assert Ok(_) = storage.stat(at <> "/plan")
+  assert stage.status(scope, upload) == Error(stage.Expired)
+  assert temporary.sweep(storage, old.mtime_ms) == Ok(Nil)
+  assert storage.stat(at <> "/plan") == Error(port.NotFound)
+}
+
+pub fn relinking_long_markdown_preserves_code_and_unmatched_punctuation_test() {
+  let row = "`![quoted](pic.png)` [note ![alt](pic.png) \u{2022} "
+  let original = string.repeat(row, 2400)
+  let result =
+    relink.relink_verified(
+      original,
+      "",
+      dict.from_list([#("pic.png", "assets/fixture.png")]),
+    )
+  assert result
+    == string.repeat(
+      "`![quoted](pic.png)` [note ![alt](assets/fixture.png) \u{2022} ",
+      2400,
+    )
 }

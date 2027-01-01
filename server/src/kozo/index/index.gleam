@@ -472,13 +472,9 @@ pub fn search(
       |> result.map(Some)
       |> result.map_error(Invalid)
   })
-  use found <- result.map(find(
-    index,
-    ws,
-    tokenize.query_words(query),
-    folder,
-    limit,
-  ))
+  // Bound the size of the expression sent to either Redis search backend.
+  let words = query |> tokenize.query_words |> list.take(32)
+  use found <- result.map(find(index, ws, words, folder, limit))
   found
   |> list.map(fn(fields) {
     let at = dict.get(fields, "path") |> result.unwrap("")

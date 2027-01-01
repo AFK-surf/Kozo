@@ -1,8 +1,8 @@
 //// Server-sent events: the wire format, and the long-lived response that
 //// carries a hub's events to one client.  Each transport runs the stream
 //// (`kozo/http/mist_adapter`, `kozo_workers/ingress`): it subscribes its
-//// connection's process with `hub.subscribe`, sends `frame` per delivery and
-//// `keepalive` every `keepalive_ms`, until the client goes away.
+//// connection's process with the supplied subscription, sends `frame` per delivery and
+//// `keepalive` every `keepalive_ms`, until expiry or disconnect.
 
 import gleam/http/request.{type Request}
 import gleam/http/response
@@ -11,8 +11,8 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import kozo/events/event
-import kozo/events/hub.{type Delivery, type Hub}
-import kozo/http/transport.{type Reply}
+import kozo/events/hub.{type Delivery}
+import kozo/http/transport.{type Reply, type Subscribe}
 
 /// A comment line: keeps proxies from closing an idle stream, and tells the
 /// server when the client has gone.
@@ -50,13 +50,22 @@ pub fn last_event_id(req: Request(body)) -> Option(String) {
   }
 }
 
-/// The response that carries a hub's events to one client until it goes
-/// away.  The caller has already decided that this client may read the
+/// The response that carries a hub's events to one client until expiry.  The caller has already decided that this client may read the
 /// workspace; the transport runs the stream (`transport.Events`).
-pub fn stream(req: Request(body), hub: Hub, keepalive_ms: Int) -> Reply {
+pub fn stream(
+  req: Request(body),
+  subscribe: Subscribe,
+  keepalive_ms: Int,
+  expires_at_ms: Int,
+) -> Reply {
   response.new(200)
   |> response.set_header("content-type", "text/event-stream")
   |> response.set_header("cache-control", "no-cache, no-transform")
   |> response.set_header("x-accel-buffering", "no")
-  |> response.set_body(transport.Events(hub, last_event_id(req), keepalive_ms))
+  |> response.set_body(transport.Events(
+    subscribe,
+    last_event_id(req),
+    keepalive_ms,
+    expires_at_ms,
+  ))
 }

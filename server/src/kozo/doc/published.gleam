@@ -9,6 +9,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/problem.{type Problem}
+import kozo/auth/signing.{type Keyring}
 import kozo/doc/markdown
 import kozo/doc/path
 import kozo/doc/service
@@ -145,28 +146,36 @@ type Position {
   Position(parent: String, folder: String, after: Option(String))
 }
 
-/// Walk only enough indexed children to produce a page. The cursor carries
-/// the remaining ancestor positions and pins the traversal to this commit.
+/// Walk only enough indexed children to produce a page. A signed cursor
+/// pins one traversal position to the caller, directory and commit. Ancestor
+/// positions come from the published tree, so cursor size has no stack term.
 pub fn list_page(
   view: View,
+  keys: Keyring,
+  user_id: String,
   folder: String,
   recursive: Bool,
   limit: Int,
   cursor: Option(String),
 ) -> Result(service.Page, Problem) {
-  use parent <- result.try(folder_id(view, folder))
+  let scope =
+    json.object([
+      #("type", json.string("kozo.doc.list.v1")),
+      #("user", json.string(user_id)),
+      #("workspace", json.string(state.workspace(view).id)),
+      #("folder", json.string(folder)),
+      #("recursive", json.bool(recursive)),
+    ])
+    |> json.to_string
   let commit = state.cursor(view).commit_id
-  use positions <- result.try(case cursor {
-    None -> Ok([Position(parent, folder, None)])
-    Some(token) -> parse_positions(token, commit, folder, recursive)
+  use position <- result.try(case cursor {
+    None -> folder_id(view, folder) |> result.map(Position(_, folder, None))
+    Some(token) -> parse_position(keys, token, scope, commit)
   })
   use #(entries, rest) <- result.map(
-    walk(view, positions, recursive, limit, []),
+    walk(view, Some(position), folder, recursive, limit, []),
   )
-  let next = case rest {
-    [] -> None
-    _ -> Some(positions_token(commit, folder, recursive, rest))
-  }
+  let next = option.map(rest, position_token(keys, scope, commit, _))
   service.Page(
     folders: list.filter_map(entries, fn(entry) {
       case entry.is_dir {
@@ -187,14 +196,15 @@ pub fn list_page(
 
 fn walk(
   view: View,
-  positions: List(Position),
+  position: Option(Position),
+  root: String,
   recursive: Bool,
   remaining: Int,
   entries: List(Entry),
-) -> Result(#(List(Entry), List(Position)), Problem) {
-  case positions, remaining {
-    [], _ | _, 0 -> Ok(#(list.reverse(entries), positions))
-    [current, ..rest], _ -> {
+) -> Result(#(List(Entry), Option(Position)), Problem) {
+  case position, remaining {
+    None, _ | _, 0 -> Ok(#(list.reverse(entries), position))
+    Some(current), _ -> {
       let step = int.min(remaining, 100)
       use page <- result.try(state.children(
         view,
@@ -212,34 +222,47 @@ fn walk(
       let entries = list.fold(children, entries, add)
       let remaining = remaining - list.length(children)
       case list.drop(page.items, list.length(children)) {
-        [folder, ..tail] -> {
-          let parent = case tail != [] || page.next != None {
-            True -> [
-              Position(
-                ..current,
-                after: Some(state.child_key(current.parent, folder.name)),
-              ),
-              ..rest
-            ]
-            False -> rest
-          }
+        [folder, ..] -> {
           let sub =
             Position(folder.id, path.join(current.folder, folder.name), None)
           walk(
             view,
-            [sub, ..parent],
+            Some(sub),
+            root,
             recursive,
             remaining - 1,
             add(entries, folder),
           )
         }
         [] -> {
-          let next = case page.next {
-            Some(_) -> [Position(..current, after: page.next), ..rest]
-            None -> rest
-          }
-          walk(view, next, recursive, remaining, entries)
+          use next <- result.try(case page.next {
+            Some(_) -> Ok(Some(Position(..current, after: page.next)))
+            None -> next_ancestor(view, current, root)
+          })
+          walk(view, next, root, recursive, remaining, entries)
         }
+      }
+    }
+  }
+}
+
+/// Resume at the first ancestor with siblings still to list. Every step
+/// follows the pinned directory's parent and uses its child index.
+fn next_ancestor(
+  view: View,
+  current: Position,
+  root: String,
+) -> Result(Option(Position), Problem) {
+  case current.folder == root {
+    True -> Ok(None)
+    False -> {
+      use child <- result.try(state.object(view, current.parent))
+      let after = Some(state.child_key(child.parent, child.name))
+      let parent = Position(child.parent, path.split(current.folder).0, after)
+      use siblings <- result.try(state.children(view, parent.parent, after, 1))
+      case siblings.items {
+        [] -> next_ancestor(view, parent, root)
+        _ -> Ok(Some(parent))
       }
     }
   }
@@ -248,21 +271,25 @@ fn walk(
 /// The compatibility move response counts documents in the moved subtree.
 pub fn count_docs(view: View, folder: String) -> Result(Int, Problem) {
   use at <- result.try(state.path_of(view, folder))
-  count_pages(view, [Position(folder, at, None)], 0)
+  count_pages(view, Some(Position(folder, at, None)), at, 0)
 }
 
 fn count_pages(
   view: View,
-  positions: List(Position),
+  position: Option(Position),
+  root: String,
   count: Int,
 ) -> Result(Int, Problem) {
-  case positions {
-    [] -> Ok(count)
-    _ -> {
-      use #(entries, next) <- result.try(walk(view, positions, True, 100, []))
+  case position {
+    None -> Ok(count)
+    Some(_) -> {
+      use #(entries, next) <- result.try(
+        walk(view, position, root, True, 100, []),
+      )
       count_pages(
         view,
         next,
+        root,
         count + list.count(entries, fn(entry) { !entry.is_dir }),
       )
     }
@@ -278,66 +305,49 @@ fn entry_of(folder: String, object: model.Object) -> Entry {
   )
 }
 
-fn positions_token(
+fn position_token(
+  keys: Keyring,
+  scope: String,
   commit: String,
-  folder: String,
-  recursive: Bool,
-  positions: List(Position),
+  position: Position,
 ) -> String {
-  let text =
-    json.object([
-      #("commit", json.string(commit)),
-      #("folder", json.string(folder)),
-      #("recursive", json.bool(recursive)),
-      #(
-        "positions",
-        json.array(positions, fn(position) {
-          json.object([
-            #("parent", json.string(position.parent)),
-            #("folder", json.string(position.folder)),
-            #("after", json.nullable(position.after, json.string)),
-          ])
-        }),
-      ),
-    ])
-    |> json.to_string
-  bit_array.base64_url_encode(<<text:utf8>>, False)
+  json.object([
+    #("scope", json.string(scope)),
+    #("commit", json.string(commit)),
+    #("parent", json.string(position.parent)),
+    #("folder", json.string(position.folder)),
+    #("after", json.nullable(position.after, json.string)),
+  ])
+  |> json.to_string
+  |> signing.sign(keys, _)
 }
 
-fn parse_positions(
+fn parse_position(
+  keys: Keyring,
   token: String,
+  scope: String,
   commit: String,
-  folder: String,
-  recursive: Bool,
-) -> Result(List(Position), Problem) {
-  let position = {
+) -> Result(Position, Problem) {
+  let decoder = {
+    use scope <- decode.field("scope", decode.string)
+    use commit <- decode.field("commit", decode.string)
     use parent <- decode.field("parent", decode.string)
     use folder <- decode.field("folder", decode.string)
     use after <- decode.field("after", decode.optional(decode.string))
-    decode.success(Position(parent, folder, after))
-  }
-  let decoder = {
-    use commit <- decode.field("commit", decode.string)
-    use folder <- decode.field("folder", decode.string)
-    use recursive <- decode.field("recursive", decode.bool)
-    use positions <- decode.field("positions", decode.list(position))
-    decode.success(#(commit, folder, recursive, positions))
+    decode.success(#(scope, commit, Position(parent, folder, after)))
   }
   let invalid = problem.Invalid("Invalid synchronized directory cursor.")
-  use bytes <- result.try(
-    bit_array.base64_url_decode(token) |> result.replace_error(invalid),
-  )
   use text <- result.try(
-    bit_array.to_string(bytes) |> result.replace_error(invalid),
+    signing.verify(keys, token) |> result.replace_error(invalid),
   )
-  use #(at, scope, rec, positions) <- result.try(
+  use #(token_scope, at, position) <- result.try(
     json.parse(text, decoder) |> result.replace_error(invalid),
   )
-  case at == commit, scope == folder && rec == recursive {
-    False, _ ->
+  case token_scope == scope, at == commit {
+    False, _ -> Error(invalid)
+    True, False ->
       Error(problem.Conflict("The workspace changed; start a new listing."))
-    True, False -> Error(invalid)
-    True, True -> Ok(positions)
+    True, True -> Ok(position)
   }
 }
 

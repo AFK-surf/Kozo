@@ -15,9 +15,10 @@ import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import kozo/events/hub.{type Delivery, type Hub}
+import kozo/events/hub.{type Delivery}
 import kozo/events/sse
 import kozo/http/transport.{type In, type Reader, type Reply}
+import kozo/store/id
 
 /// A request of the host, as `beamc_wasm_ingress` gives it.
 pub type HostRequest
@@ -138,10 +139,10 @@ fn respond(host: HostRequest, out: Reply) -> Nil {
       use _ <- result.try(pieces(host, 0, size, read))
       finish(host)
     }
-    transport.Events(hub:, last_event_id:, keepalive_ms:) -> {
+    transport.Events(subscribe:, last_event_id:, keepalive_ms:, expires_at_ms:) -> {
       use _ <- result.try(stream_reply(host, out.status, out.headers))
-      events(host, hub, last_event_id, keepalive_ms)
-      Ok(Nil)
+      events(host, subscribe, last_event_id, keepalive_ms, expires_at_ms)
+      finish(host)
     }
   }
   Nil
@@ -174,31 +175,39 @@ type Message {
 /// process, and the hub drops the subscription when it sees it go.
 fn events(
   host: HostRequest,
-  hub: Hub,
+  subscribe: transport.Subscribe,
   seen: Option(String),
   keepalive_ms: Int,
+  expires_at_ms: Int,
 ) -> Nil {
   let inbox = process.new_subject()
-  hub.subscribe(
-    hub,
+  subscribe(
     process.self(),
     fn(d) { process.send(inbox, Deliver(d)) },
     seen,
   )
   process.send(inbox, Tick)
-  event_loop(host, inbox, keepalive_ms)
+  event_loop(host, inbox, keepalive_ms, expires_at_ms)
 }
 
-fn event_loop(host: HostRequest, inbox: Subject(Message), keepalive_ms: Int) {
-  let sent = case process.receive_forever(inbox) {
-    Deliver(delivery) -> send(host, <<sse.frame(delivery):utf8>>)
-    Tick -> {
-      process.send_after(inbox, keepalive_ms, Tick)
+fn event_loop(
+  host: HostRequest,
+  inbox: Subject(Message),
+  keepalive_ms: Int,
+  expires_at_ms: Int,
+) {
+  let message = process.receive_forever(inbox)
+  let remaining = expires_at_ms - id.now_ms()
+  let sent = case message, remaining > 0 {
+    _, False -> Error(Nil)
+    Deliver(delivery), True -> send(host, <<sse.frame(delivery):utf8>>)
+    Tick, True -> {
+      process.send_after(inbox, int.min(keepalive_ms, remaining), Tick)
       send(host, <<sse.keepalive:utf8>>)
     }
   }
   case sent {
-    Ok(_) -> event_loop(host, inbox, keepalive_ms)
+    Ok(_) -> event_loop(host, inbox, keepalive_ms, expires_at_ms)
     Error(_) -> Nil
   }
 }
