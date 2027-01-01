@@ -472,12 +472,8 @@ pub fn search(
       |> result.map(Some)
       |> result.map_error(Invalid)
   })
-  let words = tokenize.query_words(query)
   // Bound the size of the expression sent to either Redis search backend.
-  use _ <- result.try(case list.length(words) <= 32 {
-    True -> Ok(Nil)
-    False -> Error(Invalid("Search accepts at most 32 terms."))
-  })
+  let words = query |> tokenize.query_words |> list.take(32)
   use found <- result.map(find(index, ws, words, folder, limit))
   found
   |> list.map(fn(fields) {

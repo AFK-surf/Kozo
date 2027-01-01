@@ -667,10 +667,54 @@ pub fn temporary_sweep_respects_expiry_and_seals_test() {
     == Error(port.NotFound)
   assert root.stat(actor <> "/uploads/" <> expired <> "/parts/" <> hash)
     == Error(port.NotFound)
+  assert root.stat(actor <> "/uploads/" <> expired <> "/plan")
+    == Error(port.NotFound)
+  assert root.read_all(actor <> "/uploads/" <> expired <> "/seal")
+    == Ok(<<"!expired">>)
   let assert Ok(stage.Status(seal: Some(_), ..)) = stage.status(scope, sealed)
   let assert Ok(stage.Status(seal: None, ..)) = stage.status(scope, fresh)
   assert exports.stat("commit/expired.zip") == Error(port.NotFound)
   assert exports.read_all("commit/fresh.zip") == Ok(raw)
+}
+
+pub fn temporary_sweep_retries_a_failed_upload_and_keeps_sweeping_test() {
+  let #(_, storage) = mem_storage.new()
+  let assert Ok(scope) = stage.make(storage, "workspace", "author")
+  let raw = <<"# Note">>
+  let hash = stage.digest(raw)
+  let plan =
+    stage.Plan(
+      stage.Markdown,
+      hash,
+      bit_array.byte_size(raw),
+      stage.Audience(1, None),
+    )
+  let assert Ok(_) = stage.start(scope, upload, plan, 1000, allow)
+  let assert Ok(_) = stage.put_part(scope, upload, 0, reader(raw), allow)
+  let exports = stage.export_storage(scope)
+  let assert Ok(_) = exports.mkdir_p("commit")
+  let assert Ok(_) = exports.write_atomic("commit/expired.zip", raw)
+  let assert Ok(old) = exports.stat("commit/expired.zip")
+  let at =
+    "workspaces/workspace/"
+    <> stage.directory
+    <> "/actors/"
+    <> stage.digest(<<"author">>)
+    <> "/uploads/"
+    <> upload
+  let faulty =
+    port.Storage(..storage, delete: fn(key) {
+      case key == at <> "/slots/0" {
+        True -> Error(port.IoError("unavailable"))
+        False -> storage.delete(key)
+      }
+    })
+  assert temporary.sweep(faulty, old.mtime_ms) == Ok(Nil)
+  assert exports.stat("commit/expired.zip") == Error(port.NotFound)
+  let assert Ok(_) = storage.stat(at <> "/plan")
+  assert stage.status(scope, upload) == Error(stage.Expired)
+  assert temporary.sweep(storage, old.mtime_ms) == Ok(Nil)
+  assert storage.stat(at <> "/plan") == Error(port.NotFound)
 }
 
 pub fn relinking_long_markdown_preserves_code_and_unmatched_punctuation_test() {

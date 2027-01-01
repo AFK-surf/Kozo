@@ -551,12 +551,6 @@ pub fn search_and_listing_test() {
   assert status == 200 && paths(answer, "hits") == []
   let #(status, _) = api.rest(Get, "/search?q=%20", None)
   assert status == 400
-  let q =
-    support.seq(1, 33)
-    |> list.map(fn(n) { "term" <> int.to_string(n) })
-    |> string.join("%20")
-  let #(status, _) = api.rest(Get, "/search?q=" <> q, None)
-  assert status == 400
   let mcp = api.mcp("doc_search", [#("q", json.string("纸与字"))])
   assert string.contains(mcp, "notes/纸与墨.md")
     && !string.contains(mcp, "elsewhere")
@@ -576,6 +570,12 @@ pub fn search_and_listing_test() {
   assert list.contains(sent, "SEARCH.CREATE")
     && list.contains(sent, "FT.SEARCH")
   assert list.contains(sent, "SELECT")
+  let sentence = "清晨雨停之后我沿着河边散步看见远方山间云雾逐渐散开阳光照亮小镇街道"
+  assert list.length(tokenize.query_words(sentence)) == 32
+  create(api, api.ws_id, "", "Morning", sentence)
+  wait_hits(api, "清晨", ["morning.md"], 100)
+  let #(status, answer) = api.rest(Get, "/search?q=" <> sentence <> "旁", None)
+  assert status == 200 && paths(answer, "hits") == ["morning.md"]
 }
 
 pub fn redis_without_search_still_lists_test() {

@@ -16,20 +16,13 @@ const ttl_ms = 86_400_000
 const interval_ms = 3_600_000
 
 pub fn start(root: Storage) -> Nil {
-  let _ = process.spawn(fn() { periodically(root) })
+  let _ = process.spawn_unlinked(fn() { periodically(root) })
   Nil
 }
 
 fn periodically(root: Storage) -> Nil {
   process.sleep(interval_ms)
-  case sweep(root, id.now_ms() - ttl_ms) {
-    Ok(_) -> Nil
-    Error(reason) ->
-      logging.log(
-        logging.Warning,
-        "temporary media cleanup: " <> string.inspect(reason),
-      )
-  }
+  warn("workspaces", sweep(root, id.now_ms() - ttl_ms))
   periodically(root)
 }
 
@@ -39,7 +32,8 @@ pub fn sweep(root: Storage, before_ms: Int) -> Result(Nil, StorageError) {
   directories(root, "workspaces", fn(workspace) {
     let storage = port.scoped(root, workspace)
     directories(storage, stage.directory <> "/actors", fn(actor) {
-      use _ <- result.try(
+      warn(
+        actor <> "/uploads",
         directories(storage, actor <> "/uploads", fn(upload) {
           let name = path.split(upload).1
           case string.length(name) == 32 && asset.is_hash(name <> name) {
@@ -50,16 +44,17 @@ pub fn sweep(root: Storage, before_ms: Int) -> Result(Nil, StorageError) {
       )
       directories(storage, actor <> "/exports", fn(commit) {
         use exports <- result.try(entries(storage, commit))
-        list.try_each(exports, fn(file) {
+        list.each(exports, fn(file) {
           case
             !file.is_dir
             && old(file.mtime_ms, before_ms)
             && string.ends_with(file.path, ".zip")
           {
-            True -> delete(storage, file.path)
-            False -> Ok(Nil)
+            True -> warn(file.path, delete(storage, file.path))
+            False -> Nil
           }
         })
+        Ok(Nil)
       })
     })
   })
@@ -78,25 +73,24 @@ fn clear_upload(
           use expired <- result.try(stage.expire_unsealed(storage, upload))
           case expired {
             False -> Ok(Nil)
-            True ->
-              list.try_each(["slots", "parts", "original"], fn(leaf) {
-                let at = upload <> "/" <> leaf
-                case leaf {
-                  "original" -> delete(storage, at)
-                  _ -> {
-                    use files <- result.try(entries(storage, at))
-                    use _ <- result.try(
-                      list.try_each(files, fn(file) {
-                        case file.is_dir {
-                          True -> Ok(Nil)
-                          False -> delete(storage, file.path)
-                        }
-                      }),
-                    )
-                    Ok(Nil)
-                  }
-                }
-              })
+            True -> {
+              use _ <- result.try(
+                list.try_each(["slots", "parts"], fn(leaf) {
+                  let at = upload <> "/" <> leaf
+                  use files <- result.try(entries(storage, at))
+                  list.try_each(files, fn(file) {
+                    case file.is_dir {
+                      True -> Ok(Nil)
+                      False -> delete(storage, file.path)
+                    }
+                  })
+                }),
+              )
+              use _ <- result.try(delete(storage, upload <> "/original"))
+              // Keep the seal marker, and retain the plan only while cleanup
+              // needs to retry.
+              delete(storage, upload <> "/plan")
+            }
           }
         }
       }
@@ -125,12 +119,24 @@ fn directories(
   visit: fn(String) -> Result(Nil, StorageError),
 ) -> Result(Nil, StorageError) {
   use children <- result.try(entries(storage, at))
-  list.try_each(children, fn(child) {
+  list.each(children, fn(child) {
     case child.is_dir {
-      True -> visit(child.path)
-      False -> Ok(Nil)
+      True -> warn(child.path, visit(child.path))
+      False -> Nil
     }
   })
+  Ok(Nil)
+}
+
+fn warn(at: String, outcome: Result(Nil, StorageError)) -> Nil {
+  case outcome {
+    Ok(_) -> Nil
+    Error(reason) ->
+      logging.log(
+        logging.Warning,
+        "temporary media cleanup at " <> at <> ": " <> string.inspect(reason),
+      )
+  }
 }
 
 fn delete(storage: Storage, at: String) -> Result(Nil, StorageError) {

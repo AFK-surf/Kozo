@@ -968,3 +968,26 @@ pub fn long_inline_text_keeps_markdown_and_escaped_html_semantics_test() {
   assert html.inline(string.repeat(row, 2300), "")
     == string.repeat(expected, 2300)
 }
+
+pub fn single_marks_skip_long_runs_of_matching_pairs_test() {
+  list.each([#("* ", "**"), #("_ ", "__")], fn(marks) {
+    let source = string.repeat(marks.0, 1000) <> string.repeat(marks.1, 25_000)
+    assert html.inline(source, "") == source
+  })
+}
+
+pub fn inline_links_stop_nesting_at_sixteen_test() {
+  let depth = 40
+  let source =
+    string.repeat("[", depth) <> "ink" <> string.repeat("](#ink)", depth)
+  let rendered = html.inline(source, "")
+  assert list.length(string.split(rendered, "<a href=")) == 17
+  assert string.starts_with(rendered, string.repeat("[", depth - 16) <> "<a ")
+}
+
+pub fn literal_runs_keep_unicode_word_boundaries_and_escape_html_test() {
+  let text = string.repeat("paper and ink ", 40_000)
+  assert html.inline(text <> "字_em_ <余>", "") == text <> "字_em_ &lt;余&gt;"
+  assert html.inline("余\u{600}*literal*  \n_em_", "")
+    == "余\u{600}*literal*<br>\n<em>em</em>"
+}

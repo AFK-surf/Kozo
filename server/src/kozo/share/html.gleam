@@ -55,6 +55,7 @@ type Inline {
     depth: Int,
     code: Dict(Int, #(Int, Int)),
     autolinks: Dict(Int, Int),
+    marks: Dict(String, Int),
   )
 }
 
@@ -90,7 +91,7 @@ fn render(text: String, mode: Mode, depth: Int) -> String {
         True -> autolink_ends(text)
         False -> dict.new()
       }
-      walk(text, "", Inline(mode, depth, code, autolinks), [])
+      walk(text, "", Inline(mode, depth, code, autolinks, dict.new()), [])
       |> list.reverse
       |> string.concat
     }
@@ -217,13 +218,28 @@ fn line_break(mode: Mode) -> String {
   }
 }
 
-/// Emit the first grapheme as it is and go on.
+@external(erlang, "kozo_inline_ffi", "plain_prefix")
+fn plain_prefix(text: String) -> Int
+
+/// Emit the whole literal run. Consume at least one grapheme when a
+/// Markdown action failed, then stop before the next possible action.
 fn literal(rest: String, inline: Inline, acc: List(String)) -> List(String) {
   case string.pop_grapheme(rest) {
-    Ok(#(c, tail)) -> walk(tail, c, inline, [out(c, inline.mode), ..acc])
+    Ok(#(c, tail)) -> {
+      let size = plain_prefix(tail)
+      let #(text, tail) = around(rest, 0, string.code_unit_size(c) + size, 0)
+      let prev = case tail {
+        "_" <> _ -> string.last(text) |> result.unwrap("")
+        _ -> ""
+      }
+      walk(tail, prev, inline, [out(text, inline.mode), ..acc])
+    }
     Error(_) -> acc
   }
 }
+
+@external(erlang, "kozo_inline_ffi", "mark_offset")
+fn mark_offset(text: String, mark: String) -> Result(Int, Nil)
 
 fn span(
   after: String,
@@ -235,12 +251,24 @@ fn span(
   acc: List(String),
 ) -> List(String) {
   let mode = inline.mode
-  let found = case string.length(mark) {
-    1 -> split_single(after, mark, [])
-    _ -> string.split_once(after, mark)
+  let size = string.code_unit_size(after)
+  // Suffix sizes are positions independent of where the current walk
+  // started. Zero records that no closer exists anywhere to the right.
+  let #(close, inline) = case dict.get(inline.marks, mark) {
+    Ok(close) if close == 0 || close <= size -> #(close, inline)
+    _ -> {
+      let close = case mark_offset(after, mark) {
+        Ok(offset) -> size - offset
+        Error(_) -> 0
+      }
+      #(close, Inline(..inline, marks: dict.insert(inline.marks, mark, close)))
+    }
   }
-  case found {
-    Ok(#(inner, tail)) -> {
+  case close {
+    0 -> walk(after, mark, inline, [mark, ..acc])
+    _ -> {
+      let #(inner, tail) =
+        around(after, 0, size - close, string.code_unit_size(mark))
       let ok =
         inner != ""
         && string.trim(inner) == inner
@@ -252,28 +280,9 @@ fn span(
             wrap(tag, render(inner, mode, inline.depth + 1), mode),
             ..acc
           ])
-        False -> walk(after, mark, inline, [out(mark, mode), ..acc])
+        False -> walk(after, mark, inline, [mark, ..acc])
       }
     }
-    Error(_) -> walk(after, mark, inline, [out(mark, mode), ..acc])
-  }
-}
-
-fn split_single(
-  text: String,
-  mark: String,
-  before: List(String),
-) -> Result(#(String, String), Nil) {
-  use #(head, tail) <- result.try(string.split_once(text, mark))
-  case string.starts_with(tail, mark) {
-    True ->
-      split_single(string.drop_start(tail, 1), mark, [
-        mark,
-        mark,
-        head,
-        ..before
-      ])
-    False -> Ok(#(string.concat(list.reverse([head, ..before])), tail))
   }
 }
 
@@ -301,10 +310,10 @@ fn code_span(
 
 /// After `[`: the label up to its `]`, then `(destination "title")`.
 fn link_parts(after: String) -> Result(#(String, String, String), Nil) {
-  use #(label, rest) <- result.try(closing(after, "[", "]", 0, []))
+  use #(label, rest) <- result.try(closing(after, after, "[", "]", 0))
   case rest {
     "(" <> rest -> {
-      use #(inside, tail) <- result.map(closing(rest, "(", ")", 0, []))
+      use #(inside, tail) <- result.map(closing(rest, rest, "(", ")", 0))
       let dest = case string.split_once(string.trim(inside), " ") {
         Ok(#(dest, _title)) -> dest
         Error(_) -> string.trim(inside)
@@ -323,30 +332,39 @@ fn link_parts(after: String) -> Result(#(String, String, String), Nil) {
 
 /// The text up to the `close` that matches, and what follows it.
 fn closing(
+  source: String,
   text: String,
   open: String,
   close: String,
   depth: Int,
-  before: List(String),
 ) -> Result(#(String, String), Nil) {
   use _ <- result.try(case depth >= 16 {
     True -> Error(Nil)
     False -> Ok(Nil)
   })
+  let #(_, text) = around(text, delimiter_prefix(text, open, close), 0, 0)
   use #(c, rest) <- result.try(string.pop_grapheme(text))
   case c == close, c == open, c {
-    True, _, _ if depth == 0 -> Ok(#(string.concat(list.reverse(before)), rest))
-    True, _, _ -> closing(rest, open, close, depth - 1, [c, ..before])
-    _, True, _ -> closing(rest, open, close, depth + 1, [c, ..before])
+    True, _, _ if depth == 0 ->
+      Ok(around(
+        source,
+        0,
+        string.code_unit_size(source) - string.code_unit_size(text),
+        1,
+      ))
+    True, _, _ -> closing(source, rest, open, close, depth - 1)
+    _, True, _ -> closing(source, rest, open, close, depth + 1)
     _, _, "\\" ->
       case string.pop_grapheme(rest) {
-        Ok(#(escaped, rest)) ->
-          closing(rest, open, close, depth, [escaped, c, ..before])
+        Ok(#(_, rest)) -> closing(source, rest, open, close, depth)
         Error(_) -> Error(Nil)
       }
-    _, _, _ -> closing(rest, open, close, depth, [c, ..before])
+    _, _, _ -> closing(source, rest, open, close, depth)
   }
 }
+
+@external(erlang, "kozo_inline_ffi", "delimiter_prefix")
+fn delimiter_prefix(text: String, open: String, close: String) -> Int
 
 /// A destination a reader may be sent to: http(s), mailto, or a fragment.
 /// Everything else (`javascript:`, `data:`, relative paths into nowhere) is

@@ -1,6 +1,59 @@
 %% Shared bounded look-ahead for SSR and import link rewriting.
 -module(kozo_inline_ffi).
--export([code_spans/2, autolink_ends/1, link_delimiter/1, around/4]).
+-export([code_spans/2, autolink_ends/1, link_delimiter/1, around/4,
+         plain_prefix/1, delimiter_prefix/3, mark_offset/2]).
+
+%% Stop at the next possible Markdown action, keeping the intervening
+%% bytes in a single binary slice.
+plain_prefix(Bin) ->
+    prefix(Bin, [<<"\\">>, <<"`">>, <<"![">>, <<"[">>, <<"<">>,
+                 <<"*">>, <<"_">>, <<"~~">>, <<"  \n">>]).
+
+delimiter_prefix(Bin, Open, Close) ->
+    prefix(Bin, [Open, Close, <<"\\">>]).
+
+prefix(Bin, Tokens) ->
+    case binary:match(Bin, Tokens) of
+        {At, _} when At > 0 ->
+            %% A Unicode prepend character can attach to ASCII punctuation.
+            %% On that boundary, consume any grapheme that spans the match.
+            case binary:at(Bin, At - 1) >= 128 of
+                true -> grapheme_boundary(Bin, At, byte_size(Bin));
+                false -> At
+            end;
+        {0, _} -> 0;
+        nomatch -> byte_size(Bin)
+    end.
+
+grapheme_boundary(Bin, At, Size) when At =< 0 -> Size - byte_size(Bin);
+grapheme_boundary(Bin, At, Size) ->
+    [_ | Rest] = string:next_grapheme(Bin),
+    case Rest of
+        <<_/binary>> ->
+            grapheme_boundary(Rest, At - (byte_size(Bin) - byte_size(Rest)), Size);
+        [] -> Size
+    end.
+
+%% A single mark skips pairs, so the last byte of an odd run closes it.
+%% The caller remembers the answer until it advances past that mark.
+mark_offset(Bin, Mark) when byte_size(Mark) =:= 1 ->
+    single_offset(Bin, Mark, 0);
+mark_offset(Bin, Mark) ->
+    case binary:match(Bin, Mark) of
+        {At, _} -> {ok, At};
+        nomatch -> {error, nil}
+    end.
+
+single_offset(Bin, Mark, Offset) ->
+    case binary:match(Bin, Mark) of
+        {At, 1} ->
+            case Bin of
+                <<_:At/binary, Mark:1/binary, Mark:1/binary, Rest/binary>> ->
+                    single_offset(Rest, Mark, Offset + At + 2);
+                _ -> {ok, Offset + At}
+            end;
+        nomatch -> {error, nil}
+    end.
 
 %% Map each valid opener's suffix size to its fence and content byte lengths.
 %% Build right to left, so finding a closing fence never scans the input again.
@@ -61,24 +114,26 @@ media_openers(N, End, Size, Spans, Seen) ->
 %% need an entry, and invalid prefixes cost a fixed comparison.
 autolink_ends(Bin) ->
     Tokens = [<<C>> || C <- [60, 62, 127 | lists:seq(0, 32)]],
-    Matches = lists:reverse(binary:matches(Bin, Tokens)),
-    autolinks(Matches, Bin, none, #{}).
+    autolinks(Bin, Tokens, #{}).
 
-autolinks([], _Bin, _End, Ends) -> Ends;
-autolinks([{At, 1} | Rest], Bin, End, Ends) ->
-    case binary:at(Bin, At) of
-        62 -> autolinks(Rest, Bin, At, Ends);
-        60 ->
-            Next = case End =/= none andalso url_prefix(Bin, At + 1, End) of
-                true -> Ends#{byte_size(Bin) - At - 1 => End - At - 1};
-                false -> Ends
+autolinks(Bin, Tokens, Ends) ->
+    case binary:match(Bin, <<"<">>) of
+        {At, 1} ->
+            <<_:At/binary, $<, Rest/binary>> = Bin,
+            Next = case url_prefix(Rest) andalso binary:match(Rest, Tokens) of
+                {Length, 1} ->
+                    case binary:at(Rest, Length) of
+                        $> -> Ends#{byte_size(Rest) => Length};
+                        _ -> Ends
+                    end;
+                _ -> Ends
             end,
-            autolinks(Rest, Bin, End, Next);
-        _ -> autolinks(Rest, Bin, none, Ends)
+            autolinks(Rest, Tokens, Next);
+        nomatch -> Ends
     end.
 
-url_prefix(Bin, Start, End) ->
-    Prefix = ascii_lower(binary:part(Bin, Start, min(8, End - Start))),
+url_prefix(Bin) ->
+    Prefix = ascii_lower(binary:part(Bin, 0, min(8, byte_size(Bin)))),
     case Prefix of
         <<"https://", _/binary>> -> true;
         <<"http://", _/binary>> -> true;

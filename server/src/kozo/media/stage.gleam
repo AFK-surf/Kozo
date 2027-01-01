@@ -178,6 +178,7 @@ pub fn seal(
 ) -> Result(Status, Error) {
   use at <- result.try(upload_path(scope, id))
   let storage = scope.storage
+  use _ <- result.try(check_expired(storage, at))
   use plan <- result.try(read_plan(storage, at))
   use _ <- result.try(check_audience(plan, authorize))
   use status <- result.try(inspect(storage, at, plan))
@@ -562,9 +563,13 @@ pub fn expire_unsealed(
 }
 
 fn read_plan(storage: Storage, at: String) -> Result(Plan, Error) {
-  use bytes <- result.try(
-    read_record(storage, at <> "/plan") |> result.map_error(missing),
-  )
+  use bytes <- result.try(case read_record(storage, at <> "/plan") {
+    Error(port.NotFound) -> {
+      use _ <- result.try(check_expired(storage, at))
+      Error(Missing)
+    }
+    outcome -> result.map_error(outcome, missing)
+  })
   let decoder = {
     use name <- decode.field("kind", decode.string)
     use hash <- decode.field("sha256", decode.string)
