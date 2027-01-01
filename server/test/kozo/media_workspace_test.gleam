@@ -1,6 +1,9 @@
 import gleam/bit_array
+import gleam/bytes_tree
 import gleam/erlang/process
 import gleam/http
+import gleam/http/request
+import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
@@ -671,6 +674,39 @@ fn http_call(
   headers: List(#(String, String)),
   body: BitArray,
 ) -> #(Int, List(#(String, String)), BitArray)
+
+pub fn a_short_chunked_response_does_not_corrupt_the_next_request_test() {
+  let inbox = process.new_subject()
+  let assert Ok(_) =
+    mist.new(
+      mist_adapter.handler(fn(req) {
+        case request.path_segments(req) {
+          ["range"] ->
+            response.new(206)
+            |> response.set_header("content-range", "bytes 24-33/100")
+            |> response.set_body(
+              transport.Pieces(10, fn(_, _) { Ok(<<"0123456789">>) }),
+            )
+          _ ->
+            response.new(200)
+            |> response.set_body(
+              transport.Bytes(bytes_tree.from_string("next response")),
+            )
+        }
+      }),
+    )
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.after_start(fn(port, _, _) { process.send(inbox, port) })
+    |> mist.start
+  let assert Ok(port) = process.receive(inbox, 2000)
+  let base = "http://127.0.0.1:" <> int.to_string(port)
+  let assert #(206, headers, <<"0123456789">>) =
+    http_call(http.Get, base <> "/range", [#("range", "bytes=24-33")], <<>>)
+  let assert #(200, _, <<"next response">>) =
+    http_call(http.Get, base <> "/next", [], <<>>)
+  assert list.key_find(headers, "connection") == Ok("close")
+}
 
 pub fn media_upload_and_download_use_the_workspace_routes_over_http_test() {
   let #(tree, root) = mem_storage.new()
