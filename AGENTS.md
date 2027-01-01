@@ -28,7 +28,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
 
 4. **Agent-First Mechanical Parity (`ops.gleam`)**:
    - Every user-facing capability MUST be declared once in `server/src/kozo/ops.gleam`, which projects REST (`/api/v1/*`), OpenAPI 3.1 (`/api/v1/openapi.json`), and MCP Streamable HTTP (`/mcp` tools).
-   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, sign-in provider web flow (`/auth/{provider}`, `/auth/{provider}/callback`), `POST /auth/password`, `/auth/refresh`, `/auth/logout`, `/s/<token>` public share, raw media byte streaming, `/healthz`, `/api/v1/openapi.json`, and `/mcp`).
+   - CI enforces a route audit test: no business route may exist outside `ops.gleam` (allowed exceptions: static assets, sign-in provider web flow (`/auth/{provider}`, `/auth/{provider}/callback`), `POST /auth/password`, `/auth/refresh`, `/auth/logout`, `/s/<token>` public share, raw media byte streaming, signed raw file transfer (`PUT /api/v1/mcp/upload`), `/healthz`, `/api/v1/openapi.json`, and `/mcp`).
    - `Op.policy` (`Public` or `Authenticated(scope)`) is enforced by `ops.execute` for every transport; workspace roles (`owner` > `admin` > `member`) are checked inside the operation (`kozo/workspace/access`), and a workspace the caller is not in answers 404.
    - Web UI calls only registered ops + SSE (`/api/v1/workspaces/:ws/events`).
 

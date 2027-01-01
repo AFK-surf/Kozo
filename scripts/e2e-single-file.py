@@ -410,8 +410,19 @@ class Client:
                                           "params": {"name": name, "arguments": arguments}}, bearer=bearer)
         result = answer.get("result", {})
         if not result or bool(result.get("isError")) != want_error:
-            fail(f"MCP {name}: {answer}")
+            fail(f"MCP {name} returned an unexpected result")
         return result.get("structuredContent") or result
+
+
+def put_upload(ticket, content, *, port=None, want=200):
+    """Use a fresh client without cookies or a PAT. Never log a signed URL."""
+    url = urllib.parse.urlsplit(ticket["url"])
+    if ticket["method"] != "PUT" or url.scheme != "http" or url.hostname != "127.0.0.1" or not url.port:
+        fail("MCP did not return a loopback PUT URL")
+    status, _, data = Client(port or url.port).request("PUT", url.path + "?" + url.query, content)
+    if status != want:
+        fail(f"MCP upload: HTTP {status}, want {want}")
+    return json.loads(data) if status == 200 else None
 
 
 def png(width, height):
@@ -623,7 +634,7 @@ def walk(port, label, image_side=700):
     if read_sync_body(c, sync_entry(c, base, "notes/live.md")[0]) != b"live\n":
         fail(f"{label} event did not lead to the durable edit")
     ok(f"{label} events: keepalive, then workspace.changed and durable catch-up")
-    secret = issue_token(c, "agent", ["read"])
+    secret = issue_token(c, "agent", ["read", "write"])
 
     folder = path.rsplit("/", 1)[0] if "/" in path else ""
     listed = c.tool("doc_list", {"workspace_id": ws, "folder": folder, "recursive": False}, secret)
@@ -632,8 +643,28 @@ def walk(port, label, image_side=700):
     got = c.tool("doc_get", {"workspace_id": ws, "path": path}, secret)
     if got["doc"]["content"].encode() != content.encode():
         fail(f"{label} MCP doc_get: {got}")
-    ok(f"{label} PAT + MCP doc_list / doc_get")
-    return c, base, {path: content.encode(), "notes/live.md": b"live\n", image_path: image}
+    picture = png(37, 21)
+    _, cursor, members = sync_entry(c, base, None)
+    photo = c.tool("asset_upload", {"workspace_id": ws, "sync": sync_guard(cursor, members_rev=members)}, secret)
+    put_upload(photo, b"not an image", want=400)
+    media = put_upload(photo, picture)
+    if put_upload(photo, picture) != media or media["markdown"] != f"![]({media['path']})":
+        fail(f"{label} repeated image PUT changed the result")
+    status, _, fetched = c.request("GET", f"{base}/assets/{media['hash']}", bearer=secret)
+    if status != 200 or fetched != picture:
+        fail(f"{label} uploaded image bytes differ")
+    raw = f"笔记。\r\n{media['markdown']}\r\n".encode()
+    _, cursor, members = sync_entry(c, base, None)
+    ticket = c.tool("doc_write_upload", {"workspace_id": ws, "path": "upload.md",
+                    "sync": sync_guard(cursor, object_id=uuid.uuid4().hex, parent_id=None, members_rev=members)}, secret)
+    receipt = put_upload(ticket, raw)
+    if receipt["status"] != "committed" or put_upload(ticket, raw) != receipt:
+        fail(f"{label} MCP upload did not replay the original receipt")
+    if read_sync_body(c, sync_entry(c, base, "upload.md")[0]) != raw:
+        fail(f"{label} MCP upload changed the Markdown bytes")
+    ok(f"{label} PAT + MCP doc_list / doc_get / raw upload and retry")
+    return c, base, {"upload.md": raw, path: content.encode(), "notes/live.md": b"live\n",
+                     image_path: image, media["path"]: picture}
 
 
 def password_walk(port, label, storage_dir):
@@ -1184,11 +1215,15 @@ def replay_sync(top, work, env, local=False, reauth=False):
                 sync = dict(preconditions, idempotency_key=uuid.uuid4().hex, cursor=cursor)
                 return agent.tool(tool, dict(args, workspace_id=ws, sync=sync), pat)
 
+            def write(path, content, cursor, **preconditions):
+                ticket = mcp("doc_write_upload", {"path": path}, cursor, **preconditions)
+                return put_upload(ticket, content)
+
             _, cursor, members = sync_entry(agent, base, None)
             mcp("folder_create", {"path": "archive"}, cursor,
                 object_id=uuid.uuid4().hex, parent_id=None, members_rev=members)
             archive, cursor, members = sync_entry(agent, base, "archive")
-            mcp("doc_write", {"path": original_path, "content": original.decode()}, cursor,
+            write(original_path, original, cursor,
                 object_id=uuid.uuid4().hex, parent_id=None, members_rev=members)
             before, cursor, members = sync_entry(agent, base, original_path)
             share = mcp("share_create", {"path": original_path}, cursor,
@@ -1197,7 +1232,7 @@ def replay_sync(top, work, env, local=False, reauth=False):
                         nonce=uuid.uuid4().hex)["share"]["token"]
             if local and not reauth:
                 _, cursor, members = sync_entry(agent, base, None)
-                mcp("doc_write", {"path": second_conflict_path, "content": second_base + "\r\n"}, cursor,
+                write(second_conflict_path, (second_base + "\r\n").encode(), cursor,
                     object_id=uuid.uuid4().hex, parent_id=None, members_rev=members)
             if read_sync_body(agent, before) != original:
                 fail("the original Markdown bytes changed during fixture setup")
@@ -1246,7 +1281,7 @@ def replay_sync(top, work, env, local=False, reauth=False):
                 location_rev=before["location_rev"], parent_id=archive["object_id"],
                 members_rev=members, share_rev=before["share_rev"])
             _, cursor, members = sync_entry(agent, base, None)
-            mcp("doc_write", {"path": original_path, "content": original.decode()}, cursor,
+            write(original_path, original, cursor,
                 object_id=uuid.uuid4().hex, parent_id=None, members_rev=members)
             moved, _, _ = sync_entry(agent, base, moved_path)
             reused, _, _ = sync_entry(agent, base, original_path)
@@ -1343,7 +1378,7 @@ def replay_sync(top, work, env, local=False, reauth=False):
                 remote_bytes = moved_body.replace(changed.encode(), published.encode(), 1)
                 for path, content in ((moved_path, remote_bytes), (second_conflict_path, second_published)):
                     current, cursor, members = sync_entry(agent, base, path)
-                    mcp("doc_write", {"path": path, "content": content.decode()}, cursor,
+                    write(path, content, cursor,
                         object_id=current["object_id"], generation=current["generation"],
                         content_rev=current["content_rev"], share_rev=current["share_rev"], members_rev=members)
                 phone("offline", enabled=False)
@@ -2584,12 +2619,15 @@ def concurrent_sync(top, work, env):
         inputs = [request("one"), request("two")]
         together = threading.Barrier(3, timeout=20)
 
-        def writer(port, args):
+        tickets = [reader.tool("doc_write_upload", {k: v for k, v in args.items() if k != "content"}, pat)
+                   for args in inputs]
+
+        def writer(port, index):
             together.wait()
-            return Client(port).tool("doc_write", args, pat)
+            return put_upload(tickets[index], inputs[index]["content"].encode(), port=port)
 
         with ThreadPoolExecutor(max_workers=3) as pool:
-            calls = [pool.submit(writer, *arg) for arg in ((a, inputs[0]), (b, inputs[1]), (b, inputs[0]))]
+            calls = [pool.submit(writer, *arg) for arg in ((a, 0), (b, 1), (b, 0))]
             results = [future.result() for future in calls]
         if results[0] != results[2]:
             fail("the same MCP idempotency key returned different results on replicas")
@@ -2663,7 +2701,10 @@ def access_sync(top, work, env):
                        item["content_rev"], ["inline", "Keep privately after removal.\n"], [members, item["share_rev"]]]]]
         frozen = {"replica_id": uuid.uuid4().hex, "batch_id": 1, "digest": batch_digest(operations), "cursor": cursor,
                   "consumed": 0, "operations": operations}
+        ticket = member.tool("sync_push_upload", dict(workspace_id=ws, **{
+            k: v for k, v in frozen.items() if k != "operations"}), None)
         owner.json("DELETE", f"{base}/members/{subject}", {"sync": guard()})
+        put_upload(ticket, json.dumps(operations).encode(), port=b, want=404)
         member.json("POST", f"{base}/sync/push", frozen, want=404)
         member.json("POST", f"{base}/sync/snapshot", {}, want=404)
         content = member.request("GET", item["body"]["url"])

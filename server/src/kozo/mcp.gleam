@@ -60,7 +60,7 @@ fn call(
   case method {
     "initialize" -> Ok(initialize(params))
     "ping" -> Ok(json.object([]))
-    "tools/list" -> Ok(json.object([#("tools", json.array(ops.all(), tool))]))
+    "tools/list" -> Ok(json.object([#("tools", json.array(ops.tools(), tool))]))
     "tools/call" -> call_tool(params, ctx)
     _ -> Error(#(-32_601, "method not found: " <> method))
   }

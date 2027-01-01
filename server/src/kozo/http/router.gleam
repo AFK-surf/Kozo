@@ -29,6 +29,7 @@ import kozo/auth/problem as auth_problem
 import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/tokens
+import kozo/auth/upload
 import kozo/auth/users
 import kozo/doc/published
 import kozo/events/hubs
@@ -56,6 +57,7 @@ pub type Infra {
   Healthz
   OpenApi
   Mcp
+  McpUpload
   /// `GET /auth/{provider}` and its callback, for every sign-in provider.
   SignIn
   SignInCallback
@@ -90,6 +92,7 @@ pub fn infra_routes() -> List(#(Method, String, Infra)) {
     #(Get, "/healthz", Healthz),
     #(Get, "/api/v1/openapi.json", OpenApi),
     #(Post, "/mcp", Mcp),
+    #(Put, upload.path, McpUpload),
     #(Get, "/auth/{provider}", SignIn),
     #(Get, "/auth/{provider}/callback", SignInCallback),
     #(Post, "/auth/password", PasswordSignIn),
@@ -637,11 +640,24 @@ fn dispatch(req: In, services: Services) -> Reply {
       shared(req, services, share.Asset(arg(args, "token"), arg(args, "hash")))
     InfraRoute(Healthz, _) -> text(200, "ok")
     InfraRoute(OpenApi, _) -> respond(200, openapi.document())
+    InfraRoute(McpUpload, _) -> {
+      let token = list.key_find(query(req), "ticket") |> result.unwrap("")
+      let length =
+        request.get_header(req, "content-length")
+        |> result.try(int.parse)
+        |> option.from_result
+      case ops.submit_upload(services, token, req.body, length) {
+        Ok(answer) -> respond(200, answer)
+        Error(failure) -> op_error(failure)
+      }
+    }
     InfraRoute(Mcp, _) -> {
       use ctx <- authenticated(req, services)
       use body <- string_body(req, services.max_op_body_bytes)
       case mcp.handle(body, ctx) {
-        #(status, Some(answer)) -> respond(status, answer)
+        #(status, Some(answer)) ->
+          respond(status, answer)
+          |> response.set_header("cache-control", "no-store")
         #(status, None) -> empty(status)
       }
     }

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { Client } from "../workers/test/harness.mjs";
+import { Client, mcpUpload } from "../workers/test/harness.mjs";
 import { verifyUpgrade } from "../workers/test/upgrade.mjs";
 
 const password = "isolated r2 sync";
@@ -19,14 +19,6 @@ const route = (object, bearer) => ({ headers: { "x-kozo-test-continent": object 
 
 function insist(condition, message) {
   if (!condition) throw new Error(message);
-}
-
-async function mcp(object, name, args, bearer) {
-  const envelope = await client.json("POST", "/mcp", {
-    jsonrpc: "2.0", id: name, method: "tools/call", params: { name, arguments: args },
-  }, 200, route(object, bearer));
-  insist(envelope.result && !envelope.result.isError, `${name} failed: ${JSON.stringify(envelope)}`);
-  return envelope.result.structuredContent;
 }
 
 async function verify() {
@@ -43,11 +35,11 @@ async function verify() {
   const empty = await snapshot("NA");
 
   async function add(object, name) {
-    await mcp(object, "doc_write", {
-      workspace_id: workspace.id, path: `${name}.md`, content: `${name}.\r\n`,
+    await mcpUpload(client, "doc_write_upload", {
+      workspace_id: workspace.id, path: `${name}.md`,
       sync: { idempotency_key: randomUUID(), object_id: randomUUID(), parent_id: null,
         members_rev: empty.members_rev, cursor: empty.snapshot },
-    }, secret);
+    }, `${name}.\r\n`, secret, object, object === "NA" ? "EU" : "NA");
   }
 
   await Promise.all([add("NA", "paper"), add("EU", "ink")]);
@@ -135,11 +127,11 @@ async function verifyBrowser(profile) {
   const original = oldText + untouched;
   const expected = Buffer.from(newText + untouched);
   const objectId = randomUUID();
-  await mcp(browserObject, "doc_write", {
-    workspace_id: workspace.id, path, content: original,
+  await mcpUpload(client, "doc_write_upload", {
+    workspace_id: workspace.id, path,
     sync: { idempotency_key: randomUUID(), object_id: objectId, parent_id: null,
       members_rev: empty.members_rev, cursor: empty.snapshot },
-  }, secret);
+  }, original, secret, browserObject, readerObject);
 
   const before = await snapshot(readerObject);
   async function body(view) {

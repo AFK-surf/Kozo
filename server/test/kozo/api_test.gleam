@@ -7,6 +7,7 @@ import gleam/dynamic/decode
 import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/http
+import gleam/http/request as http_request
 import gleam/int
 import gleam/json
 import gleam/list
@@ -14,7 +15,10 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context
+import kozo/auth/session
+import kozo/auth/signing
 import kozo/auth/tokens
+import kozo/auth/upload
 import kozo/doc/service
 import kozo/http/mist_adapter
 import kozo/http/router
@@ -1034,11 +1038,12 @@ fn import_export_and_mcp() {
     mcp("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
   list.each(
     [
-      "doc_list", "doc_get", "doc_create", "doc_write", "doc_edit", "doc_update",
-      "doc_move", "doc_delete", "doc_search", "doc_trash_list",
-      "doc_trash_restore", "doc_trash_purge", "asset_list", "asset_info",
-      "asset_delete", "share_create", "share_list", "share_revoke", "export_doc",
-      "export_workspace", "import_markdown", "import_zip",
+      "doc_list", "doc_get", "doc_create_upload", "doc_write_upload", "doc_edit",
+      "doc_update", "doc_move", "doc_delete", "doc_search", "doc_trash_list",
+      "doc_trash_restore", "doc_trash_purge", "asset_list", "asset_upload",
+      "asset_info", "asset_delete", "share_create", "share_list", "share_revoke",
+      "export_doc", "export_workspace", "import_markdown_upload", "import_zip",
+      "sync_push_upload", "sync_cancel",
     ],
     fn(name) {
       assert string.contains(tools, "\"name\":\"" <> name <> "\"") as name
@@ -1085,22 +1090,284 @@ fn import_export_and_mcp() {
     call(api, api.reader, http.Get, "/doc?path=loose-note.md", [])
   assert field(body, ["doc", "content"]) == "tight\n"
 
-  let #(_, answer) =
-    tool_call("doc_write", [
+  list.each(
+    ["doc_write", "doc_create", "import_markdown", "sync_push"],
+    fn(name) {
+      assert !string.contains(tools, "\"name\":\"" <> name <> "\"")
+      let #(_, refused) = tool_call(name, [])
+      assert string.contains(refused, "unknown tool")
+    },
+  )
+  let upload = fn(name, arguments) {
+    let #(_, reply) = tool_call(name, arguments)
+    assert field(reply, ["result", "structuredContent", "method"]) == "PUT"
+    let url = field(reply, ["result", "structuredContent", "url"])
+    assert string.starts_with(
+      url,
+      "https://kozo.test/api/v1/mcp/upload?ticket=",
+    )
+    // The test site uses an ephemeral loopback port.
+    api.base <> string.drop_start(url, string.length("https://kozo.test"))
+  }
+  let put = fn(url, bytes) {
+    let #(status, _, body) = http_call(http.Put, url, [], bytes)
+    let assert Ok(text) = bit_array.to_string(body)
+    #(status, text)
+  }
+  let png = fx.decode(fx.png_37x21)
+  let base = snapshot(api)
+  let image =
+    upload("asset_upload", [#("sync", json.object(guard(base, "mcp-image")))])
+  assert put(image, <<"not an image">>).0 == 400
+  let #(status, media) = put(image, png)
+  assert status == 200 as media
+  assert put(image, png) == #(200, media)
+  assert put(image, <<png:bits, 0>>).0 == 409
+  let assert Ok(cursor) =
+    json.parse(media, decode.at(["cursor"], head.cursor_decoder()))
+  assert cursor == snapshot(api).cursor && cursor.seq == base.cursor.seq + 1
+  let hash = service.rev_of(png)
+  let path = asset.path_of(hash, "png")
+  assert field(media, ["path"]) == path
+  assert field(media, ["markdown"]) == "![](" <> path <> ")"
+  let #(status, _, image_bytes) =
+    http_call(
+      http.Get,
+      api.base <> "/api/v1/workspaces/" <> api.ws <> "/assets/" <> hash,
+      [#("authorization", "Bearer " <> api.reader)],
+      <<>>,
+    )
+  assert status == 200 && image_bytes == png
+  let stale =
+    upload("doc_write_upload", [
       #("path", s("loose-note.md")),
-      #("content", s("x")),
       #("sync", json.object(existing_object(before, "mcp-stale", "doc_loose"))),
     ])
-  assert string.contains(answer, "\"isError\":true")
-  assert field(answer, ["result", "structuredContent", "code"])
-    == "document content changed"
+  let #(status, answer) = put(stale, <<"x">>)
+  assert status == 409
+  assert field(answer, ["code"]) == "document content changed"
   let #(_, answer) =
-    tool_call("doc_write", [
-      #("path", s("loose-note.md")),
-      #("content", s("x")),
-    ])
+    tool_call("doc_write_upload", [#("path", s("loose-note.md"))])
   assert field(answer, ["result", "structuredContent", "code"])
     == "sync_precondition_required"
+
+  let before = snapshot(api)
+  let url =
+    upload("doc_write_upload", [
+      #("path", s("paper.md")),
+      #("sync", new_object(before, "doc_upload", None)),
+    ])
+  let bytes = <<
+    "# 纸\r\n\r\n周六出发。\r\n":utf8,
+    field(media, ["markdown"]):utf8,
+    "\r\n",
+  >>
+  let #(status, _) = put(url, <<255>>)
+  assert status == 400
+  assert snapshot(api).cursor == before.cursor
+  let #(status, answer) = put(url <> "&path=elsewhere.md", bytes)
+  assert status == 200
+  assert field(answer, ["status"]) == "committed"
+  assert !string.contains(answer, "周六")
+  assert put(url, bytes) == #(200, answer)
+  assert put(url, <<"changed">>).0 == 409
+  assert snapshot(api).cursor.seq == before.cursor.seq + 1
+  let #(status, body) =
+    call(api, api.reader, http.Get, "/doc?path=paper.md", [])
+  assert status == 200
+  assert bit_array.from_string(field(body, ["doc", "content"])) == bytes
+}
+
+pub fn mcp_signed_uploads_test_() {
+  socket_test(mcp_signed_uploads)
+}
+
+fn mcp_signed_uploads() {
+  let services = support.services()
+  let api = start_with(services)
+  let second = support.services_on(services.storage, "http://127.0.0.1:9")
+  let pair = support.sign_in(services, 1, "lin")
+  let cookie = #("cookie", "kozo_access=" <> pair.access)
+  let bearer = fn(pat) { #("authorization", "Bearer " <> pat) }
+  let pat = bearer(api.token)
+  let s = json.string
+  let tool = fn(auth: #(String, String), name, metadata) {
+    let reply =
+      sim.request(http.Post, "/mcp")
+      |> sim.header(auth.0, auth.1)
+      |> sim.json_body(
+        json.object([
+          #("jsonrpc", s("2.0")),
+          #("id", json.int(3)),
+          #("method", s("tools/call")),
+          #(
+            "params",
+            json.object([
+              #("name", s(name)),
+              #(
+                "arguments",
+                json.object([#("workspace_id", s(api.ws)), ..metadata]),
+              ),
+            ]),
+          ),
+        ]),
+      )
+      |> router.handle(services)
+    sim.read_body(reply)
+  }
+  let value = fn(reply, key) {
+    field(reply, ["result", "structuredContent", key])
+  }
+  let issue = fn(auth, name, metadata) {
+    let reply = tool(auth, name, metadata)
+    let assert Ok(expires) =
+      json.parse(
+        reply,
+        decode.at(["result", "structuredContent", "expires_at_ms"], decode.int),
+      )
+    assert expires > id.now_ms() && expires <= id.now_ms() + 300_000
+    let url = value(reply, "url")
+    string.drop_start(url, string.length(services.public_url))
+  }
+  let put = fn(path, bytes) {
+    let reply =
+      sim.request(http.Put, path)
+      |> sim.bit_array_body(bytes)
+      |> router.handle(second)
+    #(reply.status, sim.read_body(reply))
+  }
+  let initial = snapshot(api)
+  let image =
+    issue(pat, "asset_upload", [
+      #("sync", json.object(guard(initial, "limited"))),
+    ])
+  let limited = context.Services(..second, max_asset_bytes: 8)
+  let too_large =
+    sim.request(http.Put, image)
+    |> sim.bit_array_body(fx.decode(fx.png_37x21))
+    |> router.handle(limited)
+  assert too_large.status == 413
+  let create = [
+    #("title", s("My Title")),
+    #("sync", new_object(initial, "doc_title", None)),
+  ]
+  list.each(
+    ["doc_create_upload", "doc_write_upload", "import_markdown_upload"],
+    fn(name) {
+      let refused = tool(pat, name, [#("content", json.null()), ..create])
+      assert value(refused, "code") == "invalid_argument"
+    },
+  )
+  let create_tool = "doc_create_upload"
+  assert value(tool(bearer(api.reader), create_tool, create), "code")
+    == "forbidden"
+  assert value(tool(bearer(api.outsider), create_tool, create), "code")
+    == "not_found"
+  let oversized = [
+    #("tags", json.array([string.repeat("a", 8000)], s)),
+    ..create
+  ]
+  assert value(tool(pat, create_tool, oversized), "code") == "invalid_argument"
+  let url = issue(cookie, create_tool, create)
+  assert put(url <> "x", <<"bad">>).0 == 401
+  assert put("/api/v1/mcp/upload?ticket=" <> pair.access, <<"bad">>).0 == 401
+  let expired =
+    signing.sign(
+      services.keys,
+      "mcp-upload-v1:{\"expires\":1,\"user\":\"u\",\"credential\":\"session:s\",\"operation\":\"doc.create\",\"args\":{}}",
+    )
+  assert result.is_error(upload.verify(services, expired))
+  let limited = context.Services(..second, max_op_body_bytes: 3)
+  let over_limit =
+    sim.request(http.Put, url)
+    |> sim.string_body("four")
+    |> router.handle(limited)
+  assert over_limit.status == 413
+  assert put(url, <<>>).0 == 200
+  let #(_, doc) = call(api, api.reader, http.Get, "/doc?path=my-title.md", [])
+  assert field(doc, ["doc", "content"]) == "# My Title\n"
+  let assert Ok(_) = session.sign_out(services.control, pair.refresh)
+  assert put(url, <<>>).0 == 401
+
+  let imported =
+    issue(pat, "import_markdown_upload", [
+      #("name", s("File Import.md")),
+      #("sync", new_object(snapshot(api), "doc_file", None)),
+    ])
+  assert put(imported, <<"# 中文\r\n":utf8>>).0 == 200
+  let #(_, doc) =
+    call(api, api.reader, http.Get, "/doc?path=file-import.md", [])
+  assert field(doc, ["doc", "content"]) == "# 中文\r\n"
+
+  let before = snapshot(api)
+  let operations = [
+    sync_model.Operation(
+      "op_upload",
+      [],
+      sync_model.CreateDocument(
+        "doc_batch",
+        sync_model.Target("", 0),
+        "batch.md",
+        sync_model.Inline(<<"batch text">>),
+        sync_model.Audience(before.members, 0),
+      ),
+    ),
+  ]
+  let batch = fn(replica) {
+    [
+      #("replica_id", s(replica)),
+      #("batch_id", json.int(1)),
+      #("consumed", json.int(0)),
+      #("cursor", head.cursor_json(before.cursor)),
+      #("digest", s(digest.digest(operations))),
+    ]
+  }
+  list.each(["sync_push_upload", "sync_cancel"], fn(name) {
+    list.each(
+      [
+        #("operations", json.preprocessed_array([])),
+        #("cancel", json.bool(False)),
+      ],
+      fn(extra) {
+        assert value(tool(pat, name, [extra, ..batch("reject")]), "code")
+          == "invalid_argument"
+      },
+    )
+  })
+  let url = issue(pat, "sync_push_upload", batch("publish"))
+  assert put(url, <<"{">>).0 == 400
+  assert put(url, <<"[]">>).0 == 400
+  let #(status, receipt) = put(url, digest.encode(operations))
+  assert status == 200 && field(receipt, ["status"]) == "committed"
+  assert !string.contains(receipt, "batch text")
+  assert put(url, digest.encode(operations)) == #(200, receipt)
+  assert snapshot(api).cursor.seq == before.cursor.seq + 1
+  assert value(tool(pat, "sync_cancel", batch("cancel")), "status")
+    == "cancelled"
+
+  let revoke =
+    issue(pat, create_tool, [
+      #("title", s("Unpublished")),
+      #("sync", new_object(snapshot(api), "doc_revoked", None)),
+    ])
+  let fresh = support.ctx(services, support.sign_in(services, 1, "lin"))
+  let before = snapshot(api)
+  let stream =
+    issue(pat, "asset_upload", [#("sync", json.object(guard(before, "stream")))])
+  let finish = fn(_) {
+    let assert Ok(_) =
+      tokens.revoke(fresh, model.token_id(id.sha256_hex(api.token)))
+    Ok(transport.Done)
+  }
+  let denied =
+    sim.request(http.Put, stream)
+    |> http_request.set_body(fn(_) {
+      Ok(transport.Chunk(fx.decode(fx.png_37x21), finish))
+    })
+    |> router.handle(second)
+  assert denied.status == 401
+  assert snapshot(api).cursor == before.cursor
+  assert put(revoke, <<"forbidden">>).0 == 401
 }
 
 pub fn first_sync_access_authorizes_upgrade_and_owner_alone_reads_issues_test_() {

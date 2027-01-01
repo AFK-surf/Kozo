@@ -23,6 +23,7 @@ import kozo/auth/problem.{type Problem}
 import kozo/auth/provider
 import kozo/auth/signing
 import kozo/auth/tokens
+import kozo/auth/upload
 import kozo/auth/users
 import kozo/doc/markdown
 import kozo/doc/path as doc_path
@@ -30,6 +31,7 @@ import kozo/doc/published
 import kozo/doc/service
 import kozo/events/event
 import kozo/events/hubs
+import kozo/http/transport
 import kozo/index/index
 import kozo/index/reconcile
 import kozo/maintenance/upgrade
@@ -580,7 +582,7 @@ fn stages() -> List(Op) {
       name: "stage.start",
       method: Post,
       path: ws_path("/stages"),
-      summary: "Reserve an upload for the authenticated author and audience.",
+      summary: "Reserve a multipart device upload. For an image or video use asset_upload.",
       policy: write,
       params: [
         ws_param,
@@ -645,7 +647,7 @@ fn stages() -> List(Op) {
       name: "stage.status",
       method: Get,
       path: ws_path("/stages/{upload_id}"),
-      summary: "Read how much of the author's upload is durably staged.",
+      summary: "Read progress for a multipart device upload.",
       policy: write,
       params: [ws_param, upload],
       returns: stage_schema(),
@@ -663,7 +665,7 @@ fn stages() -> List(Op) {
       name: "stage.seal",
       method: Post,
       path: ws_path("/stages/{upload_id}/seal"),
-      summary: "Verify the original SHA-256 and seal the staged bytes.",
+      summary: "Verify and seal a multipart device upload.",
       policy: write,
       params: [ws_param, upload],
       returns: stage_schema(),
@@ -1535,12 +1537,21 @@ fn write_op(
     policy:,
     params: [sync_param(), ..params],
     returns:,
-    run: fn(ctx, args) {
-      use ws_id <- arg(str(args, "workspace_id"))
-      use view <- with(access.resolve(ctx, ws_id, model.Member))
-      synced_write(ctx, ws_id, view, name, args)
-    },
+    run: run_write(name, FullAnswer),
   )
+}
+
+type WriteAnswer {
+  FullAnswer
+  ReceiptOnly
+}
+
+fn run_write(name: String, answer: WriteAnswer) {
+  fn(ctx, args) {
+    use ws_id <- arg(str(args, "workspace_id"))
+    use view <- with(access.resolve(ctx, ws_id, model.Member))
+    synced_write(ctx, ws_id, view, name, args, answer)
+  }
 }
 
 fn sync_fields(args: Args) -> Result(Option(Args), Failure) {
@@ -1557,6 +1568,10 @@ fn sync_write_preconditions(args: Args) -> Result(SyncWrite, Failure) {
     sync_fields(args) |> result.try(sync_need(_, "sync")),
   )
   use key <- result.try(guard_string(fields, "idempotency_key"))
+  use _ <- result.try(case engine.bounded_token(key) {
+    True -> Ok(Nil)
+    False -> Error(InvalidArgument("Invalid sync idempotency key."))
+  })
   use base <- result.map(
     decode_arg(fields, "cursor", head.cursor_decoder(), "a commit cursor")
     |> result.try(sync_need(_, "sync.cursor")),
@@ -1668,15 +1683,44 @@ fn synced_write(
   current: state.View,
   operation: String,
   args: Args,
+  answer: WriteAnswer,
 ) -> Result(Json, Failure) {
   use guard <- arg(sync_write_preconditions(args))
-  use actor <- with(context.sync_actor(ctx))
-  let root = ctx.services.storage
   let history = fn() {
     state.checked_view(current, guard.base)
     |> result.map_error(from_problem)
   }
   use commands <- arg(sync_commands(operation, args, guard.fields, history))
+  use #(receipt, outcomes) <- arg(commit_write(
+    ctx,
+    ws_id,
+    current,
+    guard,
+    commands,
+  ))
+  case answer {
+    ReceiptOnly -> Ok(wire.receipt_json(receipt))
+    FullAnswer -> {
+      use actor <- with(context.sync_actor(ctx))
+      let published_at = fn() {
+        state.current(ctx.services.storage, ws_id, actor, model.Member)
+        |> result.try(state.checked_view(_, receipt.cursor))
+        |> result.map_error(from_problem)
+      }
+      sync_write_answer(ctx, ws_id, operation, args, outcomes, published_at)
+    }
+  }
+}
+
+fn commit_write(
+  ctx: AuthContext,
+  ws_id: String,
+  current: state.View,
+  guard: SyncWrite,
+  commands: List(sync_model.Command),
+) -> Result(#(sync_model.Receipt, List(sync_model.Outcome)), Failure) {
+  use actor <- with(context.sync_actor(ctx))
+  let root = ctx.services.storage
   let operations =
     list.index_map(commands, fn(command, n) {
       sync_model.Operation(
@@ -1708,12 +1752,7 @@ fn synced_write(
           )
         False -> Nil
       }
-      let published_at = fn() {
-        state.current(root, ws_id, actor, model.Member)
-        |> result.try(state.checked_view(_, receipt.cursor))
-        |> result.map_error(from_problem)
-      }
-      sync_write_answer(ctx, ws_id, operation, args, outcomes, published_at)
+      Ok(#(receipt, outcomes))
     }
     sync_model.Rejected(reason) -> {
       let code = case reason {
@@ -3154,11 +3193,12 @@ fn documents() -> List(Op) {
       ],
       returns: object_schema([#("purged", type_schema(Int))]),
     ),
+    asset_upload(),
     Op(
       name: "asset.list",
       method: Get,
       path: ws_path("/assets"),
-      summary: "The published images and videos. Stage an original, then publish its reference. Fetch bytes with `GET .../assets/{hash}` (Range supported).",
+      summary: "The published images and videos. Use asset_upload to add media. Fetch bytes with `GET .../assets/{hash}` (Range supported).",
       policy: read,
       params: [ws_param, view_page_limit, view_page_cursor],
       returns: page_array_schema(
@@ -3527,6 +3567,297 @@ fn invite_schema() -> Json {
   ])
 }
 
+/// REST and device sync retain their JSON bodies. MCP projects just the
+/// metadata of whole-file operations, with a separate bodyless cancellation.
+pub fn tools() -> List(Op) {
+  use op <- list.flat_map(all())
+  case op.name {
+    "doc.create" -> [
+      upload_tool(
+        op,
+        "Create Markdown by title. Empty file uses the title as a heading. "
+          <> create_hint,
+      ),
+    ]
+    "import.markdown" -> [
+      upload_tool(op, "Import Markdown by filename. " <> create_hint),
+    ]
+    "doc.write" -> [
+      upload_tool(
+        op,
+        "Write Markdown at a path. "
+          <> sync_hint
+          <> " New file: fresh object_id and parent_id (null for root). Overwrite: copy the entry's object_id, generation, content_rev and share_rev (also location_rev for auto_rename).",
+      ),
+    ]
+    "sync.push" -> [
+      upload_tool(
+        op,
+        "Publish a replica batch. Upload the frozen operations JSON array matching digest.",
+      ),
+      cancel_tool(op),
+    ]
+    _ -> [op]
+  }
+}
+
+const sync_hint =
+  "In sync set idempotency_key, cursor (sync_snapshot's snapshot) and members_rev."
+
+const put_hint =
+  " Use curl -sS --fail-with-body --upload-file FILE \"$url\" without auth. Retry transient failures unchanged. On 409 review a fresh snapshot and request a new URL."
+
+const create_hint =
+  "In sync set idempotency_key, fresh object_id, parent_id (null for root), and copy sync_snapshot's snapshot as cursor and members_rev."
+
+fn metadata_params(op: Op) -> List(Param) {
+  list.filter(op.params, fn(p) {
+    p.name != "content" && p.name != "operations" && p.name != "cancel"
+  })
+}
+
+fn metadata_only(params: List(Param), args: Args) -> Result(Nil, Failure) {
+  case
+    list.all(dict.keys(args), fn(key) {
+      list.any(params, fn(p) { p.name == key })
+    })
+  {
+    False ->
+      Error(InvalidArgument(
+        "Send only the listed metadata. Upload the file separately.",
+      ))
+    True -> Ok(Nil)
+  }
+}
+
+fn cancel_tool(op: Op) -> Op {
+  let params = metadata_params(op)
+  Op(
+    ..op,
+    name: "sync.cancel",
+    params:,
+    summary: "Cancel the original replica batch using its digest.",
+    run: fn(ctx, args) {
+      use _ <- arg(metadata_only(params, args))
+      op.run(ctx, dict.insert(args, "cancel", dynamic.bool(True)))
+    },
+  )
+}
+
+fn upload_schema() -> Json {
+  object_schema([
+    #("url", type_schema(Str)),
+    #("method", type_schema(Str)),
+    #("expires_at_ms", type_schema(Int)),
+  ])
+}
+
+const asset_operation = "asset.upload"
+
+fn asset_upload() -> Op {
+  let params = [
+    ws_param,
+    Param(
+      "sync",
+      Body,
+      Schema(
+        object_schema([
+          #("idempotency_key", type_schema(Str)),
+          #("cursor", cursor_schema()),
+          #("members_rev", type_schema(Int)),
+        ]),
+      ),
+      True,
+      sync_hint,
+    ),
+  ]
+  Op(
+    name: asset_operation,
+    method: Post,
+    path: ws_path("/assets"),
+    summary: "Upload an image or video. PUT the raw file to publish and receive path and markdown. "
+      <> sync_hint
+      <> put_hint,
+    policy: Authenticated(model.ScopeWrite),
+    params:,
+    returns: upload_schema(),
+    run: issue_upload(asset_operation, params),
+  )
+}
+
+fn upload_tool(op: Op, summary: String) -> Op {
+  let params = metadata_params(op)
+  let media = case op.name {
+    "sync.push" -> ""
+    _ -> " For images use asset_upload."
+  }
+  Op(
+    ..op,
+    name: op.name <> ".upload",
+    params:,
+    summary: summary <> " PUT raw UTF-8 to commit." <> put_hint <> media,
+    returns: upload_schema(),
+    run: issue_upload(op.name, params),
+  )
+}
+
+fn issue_upload(name: String, params: List(Param)) {
+  fn(ctx, args) {
+    use _ <- arg(metadata_only(params, args))
+    use ws_id <- arg(str(args, "workspace_id"))
+    use view <- with(access.resolve(ctx, ws_id, model.Member))
+    use _ <- arg(check_upload(name, args, view))
+    upload.issue(ctx, name, args) |> result.map_error(from_problem)
+  }
+}
+
+/// Validate the write metadata with the normal command builder before
+/// requesting any bytes. Only the PUT can call the publication engine.
+fn check_upload(
+  name: String,
+  args: Args,
+  view: state.View,
+) -> Result(Nil, Failure) {
+  case name {
+    "asset.upload" -> {
+      use guard <- arg(sync_write_preconditions(args))
+      use audience <- arg(guarded_audience(guard.fields, True))
+      use _ <- with(state.checked_view(view, guard.base))
+      state.check_audience(view, audience.members_rev, None)
+      |> result.map_error(from_problem)
+    }
+    "sync.push" -> {
+      use _ <- arg(required(opt_int(args, "consumed"), "consumed"))
+      use query <- with(wire.query(args))
+      engine.validate(query) |> result.map_error(from_problem)
+    }
+    _ -> {
+      use guard <- arg(sync_write_preconditions(args))
+      let history = fn() {
+        state.checked_view(view, guard.base) |> result.map_error(from_problem)
+      }
+      use _ <- arg(sync_commands(
+        name,
+        dict.insert(args, "content", dynamic.string("")),
+        guard.fields,
+        history,
+      ))
+      Ok(Nil)
+    }
+  }
+}
+
+/// The signed metadata is the entire argument set except the one file.
+/// Request headers, path and query parameters cannot supply overrides.
+pub fn submit_upload(
+  services: context.Services,
+  token: String,
+  reader: transport.Reader,
+  length: Option(Int),
+) -> Result(Json, Failure) {
+  use ticket <- with(upload.verify(services, token))
+  use #(ctx, name, args) <- with(upload.redeem(services, ticket))
+  let invalid = InvalidArgument("Unknown upload operation.")
+  use op <- arg(
+    list.find(all(), fn(op) { op.name == name })
+    |> result.replace_error(invalid),
+  )
+  let limit = case name {
+    "asset.upload" -> services.max_asset_bytes
+    "sync.push" -> services.max_op_body_bytes
+    _ -> int.min(services.max_op_body_bytes, service.max_doc_bytes())
+  }
+  let run = fn(ctx, args) {
+    use _ <- arg(case length {
+      Some(size) if size > limit -> Error(stage_failure(stage.TooLarge(limit)))
+      _ -> Ok(Nil)
+    })
+    case name {
+      "asset.upload" -> publish_asset(ctx, args, ticket, reader)
+      _ -> {
+        use bytes <- arg(
+          transport.read_all(reader, limit)
+          |> result.replace_error(stage_failure(stage.TooLarge(limit))),
+        )
+        use _ <- with(upload.current(ticket))
+        finish_text_upload(op, ctx, args, bytes)
+      }
+    }
+  }
+  execute(Op(..op, run:), ctx, args)
+}
+
+fn finish_text_upload(
+  op: Op,
+  ctx: AuthContext,
+  args: Args,
+  bytes: BitArray,
+) -> Result(Json, Failure) {
+  case op.name {
+    "sync.push" -> {
+      use operations <- arg(
+        json.parse_bits(bytes, decode.dynamic)
+        |> result.replace_error(InvalidArgument(
+          "Expected a JSON operations array.",
+        )),
+      )
+      op.run(ctx, dict.insert(args, "operations", operations))
+    }
+    "doc.create" | "doc.write" | "import.markdown" -> {
+      use body <- arg(
+        bit_array.to_string(bytes)
+        |> result.replace_error(InvalidArgument("Expected UTF-8 Markdown.")),
+      )
+      run_write(op.name, ReceiptOnly)(
+        ctx,
+        dict.insert(args, "content", dynamic.string(body)),
+      )
+    }
+    _ -> Error(InvalidArgument("Unknown upload operation."))
+  }
+}
+
+fn publish_asset(
+  ctx: AuthContext,
+  args: Args,
+  ticket: upload.Ticket,
+  reader: transport.Reader,
+) -> Result(Json, Failure) {
+  use ws_id <- arg(str(args, "workspace_id"))
+  use guard <- arg(sync_write_preconditions(args))
+  use audience <- arg(guarded_audience(guard.fields, True))
+  use #(scope, authorize) <- arg(stage_scope(ctx, ws_id))
+  // Stage IDs are 16 bytes of hex, scoped to this user and workspace.
+  let stage_id =
+    string.slice(id.sha256_hex("asset.upload:" <> guard.key), 0, 32)
+  let staged =
+    stage.put_asset(
+      scope,
+      stage_id,
+      stage.Audience(audience.members_rev, None),
+      ctx.services.max_asset_bytes,
+      reader,
+      fn(audience) {
+        use _ <- result.try(upload.current(ticket))
+        authorize(audience)
+      },
+    )
+  use found <- arg(stage_result(ctx, ws_id, staged))
+  use view <- with(access.resolve(ctx, ws_id, model.Member))
+  use _ <- with(upload.current(ticket))
+  use #(receipt, _) <- arg(
+    commit_write(ctx, ws_id, view, guard, [
+      sync_model.PublishAsset(stage_id, found.hash, found.ext, None, audience),
+    ]),
+  )
+  Ok(
+    json.object([
+      #("cursor", head.cursor_json(receipt.cursor)),
+      ..asset.json_fields(found)
+    ]),
+  )
+}
+
 /// MCP clients commonly restrict tool names to `[A-Za-z0-9_-]`, so the dots
 /// of the operation name become underscores.
 pub fn tool_name(op: Op) -> String {
@@ -3534,7 +3865,7 @@ pub fn tool_name(op: Op) -> String {
 }
 
 pub fn find_tool(name: String) -> Result(Op, Nil) {
-  list.find(all(), fn(op) { tool_name(op) == name })
+  list.find(tools(), fn(op) { tool_name(op) == name })
 }
 
 pub fn type_schema(t: Type) -> Json {

@@ -27,14 +27,21 @@ pub fn authenticate(
   ctx: AuthContext,
   secret: String,
 ) -> Result(#(User, Token), Problem) {
+  by_hash(ctx, id.sha256_hex(secret))
+}
+
+/// Look up an already authenticated reference from a signed upload ticket.
+pub fn by_hash(
+  ctx: AuthContext,
+  hash: String,
+) -> Result(#(User, Token), Problem) {
   let unknown = problem.Unauthenticated("unknown, expired or revoked token")
-  let hash = id.sha256_hex(secret)
   use found <- result.try(
     control.read(ctx.store, model.token_path(hash), model.token_decoder())
     |> result.map_error(problem.storage_problem),
   )
   case found {
-    Some(t) if !t.revoked -> {
+    Some(t) if !t.revoked && t.hash == hash -> {
       case t.expires_at == 0 || t.expires_at > id.now_ms() {
         True ->
           users.current(ctx.store, t.user_id) |> result.map(fn(u) { #(u, t) })

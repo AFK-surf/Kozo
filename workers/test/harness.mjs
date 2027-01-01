@@ -64,7 +64,8 @@ export async function startWorker({ vars = {}, quiet = true, dir = WORKERS, pers
   const lines = [];
   const waiters = [];
   const feed = chunk => {
-    for (const line of chunk.toString().split('\n')) {
+    for (const raw of chunk.toString().split('\n')) {
+      const line = raw.replace(/ticket=[^\s]+/g, 'ticket=[redacted]');
       if (!line.trim()) continue;
       lines.push(line);
       if (!quiet) console.log('  [worker]', line);
@@ -204,6 +205,30 @@ export function targetOf(view, path) {
     view.entries.find(item => item.path === path) ?? {};
   if (!object_id) throw new Error(`document absent from snapshot: ${path}`);
   return { object_id, generation, content_rev, location_rev, share_rev, tree_rev };
+}
+
+// Bind the configured public origin to this isolated Wrangler instance.
+// A new client sends neither bearer nor cookies and never prints the ticket.
+export async function mcpUpload(client, name, args, body, bearer, from, to, retry = false) {
+  const route = continent => ({ 'x-kozo-test-continent': continent });
+  const envelope = await client.json('POST', '/mcp', {
+    jsonrpc: '2.0', id: name, method: 'tools/call', params: { name, arguments: args },
+  }, 200, { bearer, headers: route(from) });
+  const ticket = envelope.result?.structuredContent;
+  if (ticket?.method !== 'PUT' || !ticket.url) throw new Error(`${name} did not return a PUT URL`);
+  const url = new URL(ticket.url);
+  const put = async (bytes, expected = 200) => {
+    const response = await new Client(client.base).request('PUT', url.pathname + url.search,
+      { headers: route(to), body: bytes });
+    if (response.status !== expected) throw new Error(`${name} PUT failed with HTTP ${response.status}`);
+    return response.json();
+  };
+  if (retry && name === 'asset_upload') await put('invalid image', 400);
+  const answer = await put(body);
+  if (retry && JSON.stringify(await put(body)) !== JSON.stringify(answer)) {
+    throw new Error(`${name} PUT retry changed the receipt`);
+  }
+  return answer;
 }
 
 export async function startStage(client, workspace, view, kind, bytes, options) {
