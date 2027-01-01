@@ -84,7 +84,7 @@ public final class Json {
     public static Object parse(String s) {
         Parser p = new Parser(s);
         p.ws();
-        Object v = p.value();
+        Object v = p.value(0);
         p.ws();
         if (p.i != s.length()) throw new IllegalArgumentException("trailing characters at " + p.i);
         return v;
@@ -124,11 +124,13 @@ public final class Json {
             return new IllegalArgumentException(what + " at " + i);
         }
 
-        Object value() {
+        Object value(int depth) {
             if (i >= s.length()) throw bad("end of text");
             char c = s.charAt(i);
-            if (c == '{') return obj();
-            if (c == '[') return arr();
+            if (c == '{' || c == '[') {
+                if (depth >= 128) throw new IllegalArgumentException("JSON nesting too deep");
+                return c == '{' ? obj(depth + 1) : arr(depth + 1);
+            }
             if (c == '"') return string();
             if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
             if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
@@ -136,7 +138,7 @@ public final class Json {
             return number();
         }
 
-        Map<String, Object> obj() {
+        Map<String, Object> obj(int depth) {
             Map<String, Object> m = new LinkedHashMap<>();
             i++;
             ws();
@@ -149,7 +151,7 @@ public final class Json {
                 if (i >= s.length() || s.charAt(i) != ':') throw bad("':'");
                 i++;
                 ws();
-                m.put(k, value());
+                m.put(k, value(depth));
                 ws();
                 if (i >= s.length()) throw bad("end of object");
                 char c = s.charAt(i++);
@@ -158,14 +160,14 @@ public final class Json {
             }
         }
 
-        List<Object> arr() {
+        List<Object> arr(int depth) {
             List<Object> l = new ArrayList<>();
             i++;
             ws();
             if (i < s.length() && s.charAt(i) == ']') { i++; return l; }
             for (;;) {
                 ws();
-                l.add(value());
+                l.add(value(depth));
                 ws();
                 if (i >= s.length()) throw bad("end of array");
                 char c = s.charAt(i++);

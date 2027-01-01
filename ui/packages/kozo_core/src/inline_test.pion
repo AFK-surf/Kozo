@@ -85,3 +85,55 @@ test "inline_spans fast path and delimiter edge cases" {
   debug_assert(shape("trailing \\") == "trailing \\/", "trailing backslash")
   debug_assert(shape("single ~tilde~") == "single ~tilde~/", "single tilde stays plain")
 }
+
+test "inline long unmatched delimiters remain plain" {
+  for input in [("*a ", 17000), ("_a ", 17000), ("~~a ", 13000), ("[[[", 17000), ("`", 51000)] {
+    let (part, count) = input
+    let builder = StringBuilder::new()
+    for _ in 0..<count {
+      builder.write_string(part)
+    }
+    let text = builder.to_string()
+    let spans = inline_spans(text)
+    debug_assert(spans.length() == 1 && spans[0].from == 0 && spans[0].to == text.length(), "one span")
+    let span = spans[0]
+    debug_assert(!span.mark && !span.bold && !span.italic && !span.strike && !span.link && !span.code, "plain text")
+  }
+}
+
+test "inline suffix searches retain valid inner delimiters" {
+  let ticks = StringBuilder::new()
+  for _ in 0..<40 {
+    ticks.write_string("`")
+  }
+  ticks.write_string(" enough plain text to index the remaining ticks `x`")
+  let text = ticks.to_string()
+  let spans = inline_spans(text)
+  debug_assert(spans.length() == 4 && spans[2].code && text.slice(spans[2].from, spans[2].to) == "x", "shorter tick run closes")
+  let nested = "[[kept](url)"
+  debug_assert(shape(nested) == "[/|[/m|kept/l|](url)/m", "unclosed outer bracket keeps the inner link")
+}
+
+test "inline deep links stop styling delimiters after sixteen levels" {
+  let builder = StringBuilder::new()
+  for _ in 0..<200 {
+    builder.write_string("[")
+  }
+  builder.write_string("label")
+  for _ in 0..<200 {
+    builder.write_string("](url)")
+  }
+  let text = builder.to_string()
+  let spans = inline_spans(text)
+  let mut at = 0
+  let mut text_spans = 0
+  for span in spans {
+    debug_assert(span.from == at && span.to > span.from, "contiguous spans")
+    at = span.to
+    if !span.mark {
+      text_spans += 1
+      debug_assert(span.from == 16 && span.to == text.length() - 16 * 6 && span.link, "depth limit leaves literal text")
+    }
+  }
+  debug_assert(at == text.length() && text_spans == 1, "entire text is covered")
+}

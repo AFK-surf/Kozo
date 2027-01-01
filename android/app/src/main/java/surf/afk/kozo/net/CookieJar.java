@@ -14,6 +14,25 @@ import java.util.Map;
  * {@code kozo_refresh} (Path=/auth). Saved by the app in its private storage as {@link #save()} writes it.
  */
 public final class CookieJar {
+    /** The two Kozo session cookies visible at their server-defined paths after WebView sign-in. */
+    public static List<String[]> loginCookies(String root, String auth) {
+        List<String[]> cookies = new ArrayList<>(2);
+        loginCookie(cookies, root, "kozo_access", "/");
+        loginCookie(cookies, auth, "kozo_refresh", "/auth");
+        return cookies;
+    }
+
+    private static void loginCookie(List<String[]> cookies, String header, String name, String path) {
+        if (header == null) return;
+        for (String pair : header.split(";")) {
+            int eq = pair.indexOf('=');
+            if (eq < 0 || !pair.substring(0, eq).trim().equals(name)) continue;
+            String value = pair.substring(eq + 1).trim();
+            if (!value.isEmpty()) cookies.add(new String[] {name, value, path});
+            return;
+        }
+    }
+
     static final class Cookie {
         final String name, value, path;
         /** Unix ms; {@link Long#MAX_VALUE}: until the session ends (kept across starts, as a browser restoring tabs). */

@@ -5,6 +5,7 @@
 
     <uses-feature android:glEsVersion="0x00030000" android:required="true" />
 
+    <!-- Cleartext supports the loopback MediaProxy and private/local servers allowed by ServerUrl. -->
     <application
         android:label="Kozo"
         android:icon="@mipmap/ic_launcher"

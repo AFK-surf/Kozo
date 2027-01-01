@@ -26,6 +26,7 @@ final class ReplicaFiles {
     static final String MEDIA = "_kozo_local_media/";
     static final int PART_BYTES = 1024 * 1024;
     private final File root;
+    final Object originalPublication = new Object();
     private final KozoClient client;
     private final ReplicaAccess access;
     private final ReplicaArchive archives = new ReplicaArchive(this);
@@ -307,21 +308,43 @@ final class ReplicaFiles {
     File copy(Scope scope, InputStream in, long size, String expected, String ext) throws IOException {
         File directory = original(scope, "", "").getParentFile();
         mkdir(directory);
-        File temporary = File.createTempFile(".stage-", ".part", directory);
+        StagedOriginal staged = stageOriginal(scope, directory, in, size, expected, ext);
+        try {
+            synchronized (originalPublication) {
+                require(scope);
+                publishOriginal(staged);
+                forceDirectory(directory);
+            }
+            return staged.original();
+        } finally {
+            Files.deleteIfExists(staged.temporary().toPath());
+        }
+    }
+
+    record StagedOriginal(File temporary, File original) {}
+
+    StagedOriginal stageOriginal(Scope scope, File dir, InputStream in, long size, String expected, String ext) throws IOException {
+        File temporary = File.createTempFile(".stage-", ".part", dir);
         try {
             String hash;
             try (FileOutputStream out = new FileOutputStream(temporary)) {
                 hash = stream(scope, in, out, size, expected);
                 out.getFD().sync();
             }
-            require(scope);
-            File file = original(scope, hash, ext);
-            Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            forceDirectory(directory);
-            return file;
-        } finally {
-            Files.deleteIfExists(temporary.toPath());
+            return new StagedOriginal(temporary, original(scope, hash, ext));
+        } catch (IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(temporary.toPath());
+            } catch (IOException cleanup) {
+                e.addSuppressed(cleanup);
+            }
+            throw e;
         }
+    }
+
+    static void publishOriginal(StagedOriginal staged) throws IOException {
+        Files.move(staged.temporary().toPath(), staged.original().toPath(),
+                StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
     }
 
     String stream(Scope scope, InputStream in, java.io.OutputStream out, long expectedSize, String expectedHash) throws IOException {
@@ -457,10 +480,13 @@ final class ReplicaFiles {
     }
 
     static Json.Raw metadata(File file, String type) {
-        String name = file.getName();
+        return metadata(file.getName(), file.length(), type);
+    }
+
+    static Json.Raw metadata(String name, long size, String type) {
         int dot = name.indexOf('.');
         return new Json.Raw(Json.object("hash", name.substring(0, dot), "ext", name.substring(dot + 1),
-                "size", file.length(), "mime", type, "width", 0, "height", 0));
+                "size", size, "mime", type, "width", 0, "height", 0));
     }
 
     static String success(Object q, Object... fields) {
