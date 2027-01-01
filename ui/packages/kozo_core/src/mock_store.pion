@@ -26,11 +26,14 @@ pub struct MockStore {
   ///| What the other pages are told of commits (kozo.js's BroadcastChannel): the page that wrote, and what. A test
   ///| hands them on.
   pub told : Array[(String, LocalEvent)]
+  pub saved_assets : Array[(String, String)]
+  pub copied_assets : Array[String]
 }
 
 pub fn MockStore::new() -> MockStore {
   MockStore::{ docs: Map::new(), tombstones: Map::new(), sessions: Map::new(),
-    asset_sources: Map::new(), kept_assets: Map::new(), seq: 0, uuid: 0, broken: false, told: [] }
+    asset_sources: Map::new(), kept_assets: Map::new(), seq: 0, uuid: 0, broken: false, told: [],
+    saved_assets: [], copied_assets: [] }
 }
 
 ///| A record as kept, by key.
@@ -68,7 +71,7 @@ pub fn MockStore::handle(self : MockStore, page : String, cmd : LocalCmd) -> Arr
       let response = match op {
         "sha256" => mock_hash_reply(args)
         "guest_list" => "{\"ok\":true" + args + ",\"guests\":[]}"
-        "asset_stage" | "asset_open" => self.asset_reply(op, args)
+        "asset_stage" | "asset_open" | "asset_save" | "asset_copy" => self.asset_reply(op, args)
         "storage" => "{\"ok\":true" + args + "}"
         "unlock" => "{\"ok\":true,\"generation\":\"mock-generation\"}"
         "lock" => "{\"ok\":true}"
@@ -226,6 +229,19 @@ fn MockStore::asset_reply(self : MockStore, op : String, args : String) -> Strin
       Some(asset) => "{\"ok\":true" + reply_scope + ",\"url\":\{q(asset.url)}}"
       None => failed
     }
+  }
+  if op == "asset_save" {
+    let key = prefix + s(request, "hash") + "." + s(request, "ext")
+    if !self.kept_assets.contains(key) || !self.asset_sources.contains(key) { return "{\"ok\":false" + reply_scope + ",\"error\":\"missing_asset\"}" }
+    let name = s(request, "name")
+    self.saved_assets.push((key, name))
+    return "{\"ok\":true" + reply_scope + ",\"name\":\{q(name)}}"
+  }
+  if op == "asset_copy" {
+    let key = prefix + s(request, "hash") + "." + s(request, "ext")
+    if !self.kept_assets.contains(key) || !self.asset_sources.contains(key) { return "{\"ok\":false" + reply_scope + ",\"error\":\"missing_asset\"}" }
+    self.copied_assets.push(key)
+    return "{\"ok\":true" + reply_scope + "}"
   }
   let located = match obj(request, "remote") {
     Some(remote) => {

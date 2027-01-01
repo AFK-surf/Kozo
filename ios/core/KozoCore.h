@@ -32,6 +32,8 @@ NS_ASSUME_NONNULL_BEGIN
 @optional
 /// Delivers a staged local file through the system picker.
 - (void)saveFile:(NSString *)path name:(NSString *)name type:(NSString *)type done:(void (^)(BOOL ok))done;
+/// Copies a staged local image file to the system pasteboard (`done(YES)` once copied).
+- (void)copyImage:(NSString *)path type:(NSString *)type done:(void (^)(BOOL ok))done;
 @required
 /// The server's sign-in page at `url` in a login screen, back with its cookies (signedIn:).
 - (void)openLogin:(NSString *)url;

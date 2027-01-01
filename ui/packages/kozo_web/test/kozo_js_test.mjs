@@ -12,7 +12,7 @@ const src = ['vendor/sha256.js', 'vendor/zip-core.min.js', 'local_disk.js', 'loc
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
-const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore, onBlock } = {}) => {
+const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore, onBlock, clipboard, ClipboardItem } = {}) => {
   const H = {};
   const listeners = {};
   const on = (n, f) => { (listeners[n] = listeners[n] || []).push(f); };
@@ -67,6 +67,8 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
   };
   if (idb) ctx.indexedDB = idb;
   if (Channel) ctx.BroadcastChannel = Channel;
+  if (clipboard) ctx.navigator = { clipboard };
+  if (ClipboardItem) ctx.ClipboardItem = ClipboardItem;
   ctx.window.document = ctx.document;
   vm.createContext(ctx);
   vm.runInContext(src, ctx);
@@ -752,6 +754,67 @@ function workerOf(fetched = (path) => network(path), windows = async () => []) {
   check('beforeunload preserves keepalive for immediate flush then resets leaving if canceled',
     [immediateAns.status, seenKeepalive[0], laterAns.status, seenKeepalive[1]],
     [200, ['/api/v1/workspaces/ws_1/sync/push', true], 200, ['/api/v1/workspaces/ws_1/sync/push', false]]);
+}
+
+// asset_save and asset_copy deliver exact bytes, preserve Safari/Chrome user activation via sync clipboard.write, and enforce scope/missing checks.
+{
+  const idb = new FakeIndexedDB();
+  let syncWriteCalls = 0;
+  const writtenItems = [];
+  class FakeClipboardItem {
+    constructor(items) { this.items = items; }
+  }
+  const clipboard = {
+    write(items) {
+      syncWriteCalls += 1;
+      return Promise.all(items.map(async (it) => {
+        const blob = await it.items['image/png'];
+        writtenItems.push({ type: blob.type, bytes: new Uint8Array(await blob.arrayBuffer()) });
+      }));
+    },
+  };
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+  const p = pageOf({ idb, clipboard, ClipboardItem: FakeClipboardItem });
+  await p.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{"id":"usr_1"}}' });
+  const gen = (await p.ask('unlock', { owner: lin })).generation;
+  const scope = { owner: lin, ws: 'ws_1', generation: gen };
+  const hash = createHash('sha256').update(pngBytes).digest('hex');
+  const blobId = 'blob-png-1';
+  const objKey = JSON.stringify([lin, 'ws_1', hash, 'png']);
+  const chunkKey = `${blobId}:${'0'.padStart(12, '0')}`;
+  idb.data.get('chunks').set(chunkKey, { key: chunkKey, bytes: new Blob([pngBytes]) });
+  idb.data.get('objects').set(objKey, {
+    key: objKey, hash, ext: 'png', size: pngBytes.length, mime: 'image/png', kind: 'asset', blob: blobId,
+  });
+
+  // 1. Download via asset_save delivers exact bytes with sanitized filename.
+  const saveRes = await p.ask('asset_save', { ...scope, hash, ext: 'png', name: '../晨光/书桌:1.png' });
+  const dl = p.downloads.at(-1);
+  const dlBytes = dl ? [...new Uint8Array(await dl.arrayBuffer())] : [];
+  check('asset_save delivers exact original bytes and sanitizes download filename',
+    [saveRes.ok, saveRes.name, dl?.name, dlBytes],
+    [true, '晨光-书桌-1.png', '晨光-书桌-1.png', [...pngBytes]]);
+
+  // 2. Copy via asset_copy invokes navigator.clipboard.write synchronously before tell() returns.
+  const beforeCalls = syncWriteCalls;
+  const copyId = 9001;
+  p.tell('kozo.store', JSON.stringify({ id: copyId, op: 'asset_copy', ...scope, hash, ext: 'png' }));
+  const calledSynchronously = syncWriteCalls === beforeCalls + 1;
+  const copyRes = await p.until((a) => a.store === copyId);
+  check('asset_copy invokes clipboard.write synchronously in user gesture and writes exact PNG bytes',
+    [calledSynchronously, copyRes.ok, writtenItems.length, writtenItems[0]?.type, [...(writtenItems[0]?.bytes || [])]],
+    [true, true, 1, 'image/png', [...pngBytes]]);
+
+  // 3. Missing asset and unavailable clipboard return clean errors.
+  const missingHash = 'f'.repeat(64);
+  const missingSave = await p.ask('asset_save', { ...scope, hash: missingHash, ext: 'png', name: 'missing.png' });
+  const missingCopy = await p.ask('asset_copy', { ...scope, hash: missingHash, ext: 'png' });
+  const noClip = pageOf({ idb });
+  const gen2 = (await noClip.ask('unlock', { owner: lin })).generation;
+  const unavailCopy = await noClip.ask('asset_copy', { owner: lin, ws: 'ws_1', generation: gen2, hash, ext: 'png' });
+  check('asset_save and asset_copy fail cleanly on missing asset or missing clipboard API',
+    [missingSave.ok, missingSave.error, missingCopy.ok, missingCopy.error, unavailCopy.ok, unavailCopy.error],
+    [false, 'missing_asset', false, 'missing_asset', false, 'clipboard_unavailable']);
 }
 
 if (failed) process.exit(1);

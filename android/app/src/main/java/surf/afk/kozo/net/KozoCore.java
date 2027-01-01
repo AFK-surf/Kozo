@@ -46,6 +46,10 @@ public final class KozoCore {
             done.accept(false);
         }
 
+        default void copyImage(String name, String type, Source source, Consumer<Boolean> done) {
+            done.accept(false);
+        }
+
         /** The server's sign-in page at {@code url} in a login screen, back with its cookies ({@link #signedIn}). */
         void openLogin(String url);
     }
@@ -360,7 +364,11 @@ public final class KozoCore {
                         break;
                     case "zip_save":
                     case "text_save":
+                    case "asset_save":
                         pool.execute(() -> saveReplicaFile(f, question, epoch));
+                        return;
+                    case "asset_copy":
+                        pool.execute(() -> copyReplicaAsset(f, question, epoch));
                         return;
                     case "asset_stage":
                     case "asset_send":
@@ -417,13 +425,41 @@ public final class KozoCore {
             }, ok -> {
                 export.file().delete();
                 if (epoch == access.epoch() && access.allows(scope.owner, scope.ws, scope.generation)) {
-                    answer(ok ? ReplicaFiles.success(request) : ReplicaFiles.reply(request, false, "error", "not_saved"));
+                    answer(ok ? ReplicaFiles.success(request, "name", export.name())
+                            : ReplicaFiles.reply(request, false, "error", "not_saved"));
                 }
             });
         } catch (ReplicaArchive.Missing e) {
             if (epoch == access.epoch()) {
                 answer(ReplicaFiles.reply(request, false, "error", "missing_entries", "missing", new Json.Raw(Json.encode(e.paths))));
             }
+        } catch (IOException | RuntimeException e) {
+            if (epoch == access.epoch()) answer(ReplicaFiles.failure(request, e));
+        }
+    }
+
+    private void copyReplicaAsset(ReplicaFiles files, Object request, long epoch) {
+        ReplicaFiles.Scope scope = new ReplicaFiles.Scope(request);
+        try {
+            ReplicaArchive.Export export = files.export(request);
+            platform.copyImage(export.name(), export.mime(), new Source() {
+                @Override public InputStream open() throws IOException {
+                    files.require(scope);
+                    return new java.io.FilterInputStream(new java.io.FileInputStream(export.file())) {
+                        @Override public int read(byte[] b, int offset, int length) throws IOException {
+                            files.require(scope);
+                            return super.read(b, offset, length);
+                        }
+                    };
+                }
+                @Override public long length() { return export.file().length(); }
+            }, ok -> {
+                export.file().delete();
+                if (epoch == access.epoch() && access.allows(scope.owner, scope.ws, scope.generation)) {
+                    answer(ok ? ReplicaFiles.success(request)
+                            : ReplicaFiles.reply(request, false, "error", "clipboard_unavailable"));
+                }
+            });
         } catch (IOException | RuntimeException e) {
             if (epoch == access.epoch()) answer(ReplicaFiles.failure(request, e));
         }

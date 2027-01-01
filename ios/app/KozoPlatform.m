@@ -296,6 +296,30 @@ static NSString *mime_of(NSString *name) {
   });
 }
 
+- (void)copyImage:(NSString *)path type:(NSString *)type done:(void (^)(BOOL ok))done {
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data.length) {
+      done(NO);
+      return;
+    }
+    UTType *ut = type.length ? [UTType typeWithMIMEType:type] : nil;
+    if (!ut) ut = [UTType typeWithFilenameExtension:path.pathExtension];
+    NSString *uti = ut.identifier ?: UTTypePNG.identifier;
+    UIImage *img = [UIImage imageWithData:data];
+    dispatch_async(dispatch_get_main_queue(), ^{
+      NSMutableDictionary<NSString *, id> *item = [NSMutableDictionary new];
+      item[uti] = data;
+      if (img) {
+        NSData *png = UIImagePNGRepresentation(img);
+        if (png.length && !item[UTTypePNG.identifier]) item[UTTypePNG.identifier] = png;
+      }
+      [UIPasteboard.generalPasteboard setItems:@[item]];
+      done(YES);
+    });
+  });
+}
+
 - (void)save:(NSString *)name type:(NSString *)type data:(NSData *)data done:(void (^)(BOOL))done {
   dispatch_async(dispatch_get_main_queue(), ^{
     [self->_save end:NO];

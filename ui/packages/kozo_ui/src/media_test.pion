@@ -1,0 +1,155 @@
+import "kozo_core"
+import "lg"
+import "ui"
+import "view"
+
+let test_img_hash1 : String = "2c5ddedf710b100b2d0fb7b08a1910a0e7aadc30d0e5e0065b3e8852abad7ebe"
+let test_img_hash2 : String = "4f6aaedf710b100b2d0fb7b08a1910a0e7aadc30d0e5e0065b3e8852abad7ebe"
+
+fn image_doc_app(
+  w~ : Double = 1440.0,
+  h~ : Double = 900.0,
+  theme~ : kozo_core::PaperTheme = kozo_core::PaperTheme::Light,
+) -> (ui::Tester, App, kozo_core::MockServer) {
+  let src1 = "assets/2c/" + test_img_hash1 + ".jpg"
+  let src2 = "assets/4f/" + test_img_hash2 + ".png"
+  let md = "# Photo Notes\n\n![Morning desk](\{src1})\n\nMiddle paragraph.\n\n![Paper study](\{src2})\n"
+  let seed = fn(server : kozo_core::MockServer) {
+    server.seed("ws_personal", "notes/photos.md", md)
+    server.seed_asset("ws_personal", test_img_hash1, "jpg", 56429L, "file:///fixture/desk.jpg", width=1600, height=1000)
+    server.seed_asset("ws_personal", test_img_hash2, "png", 24000L, "file:///fixture/paper.png", width=1200, height=900)
+  }
+  let (app, server) = mock_app(open="notes/photos.md", seed~)
+  app.host_said("shell_ready", value="1")
+  app.theme.set(theme)
+  let t = ui::Tester::tree(fn(root : view::View) -> Unit { build_app(root, app) }, w~, h~, theme=lg::ui_theme)
+  t.frames(25)
+  (t, app, server)
+}
+
+test "article image: click opens lightbox, zoom/pan/step/copy/download/close work end-to-end" {
+  let (t, app, server) = image_doc_app()
+  debug_assert(app.lightbox.get() is None, "lightbox closed initially")
+  // Hovering over the article image reveals the top-right action pill; leaving unmounts it.
+  let (ix, iy, iw, ih) = t.get(view::Role::Button, label="View image: Morning desk").rect
+  debug_assert(iw > 100.0 && ih > 80.0, "image rendered at non-zero size")
+  debug_assert(t.query(view::Role::Button, label="Download image") is None, "hover pill unmounted when pointer is outside image")
+  t.move_to(ix + iw / 2.0, iy + ih / 2.0)
+  t.frames(6)
+  debug_assert(t.query(view::Role::Button, label="View full size") is Some(_), "hover pill shows expand button")
+  debug_assert(t.query(view::Role::Button, label="Copy image") is Some(_), "hover pill shows copy button")
+  debug_assert(t.query(view::Role::Button, label="Download image") is Some(_), "hover pill shows download button")
+  lg::assert_apple_ui(t, label="kozo_image_hover_pill_light")
+
+  // Copy & Download from the hover pill dispatch asset_copy and asset_save.
+  t.click(view::Role::Button, label="Copy image")
+  t.frames(6)
+  debug_assert(server.store.copied_assets.length() == 1, "hover copy dispatched asset_copy")
+  debug_assert(app.notice.get() == "Image copied.", "copy toast: \{app.notice.get()}")
+  t.click(view::Role::Button, label="Download image")
+  t.frames(6)
+  debug_assert(server.store.saved_assets.length() == 1, "hover download dispatched asset_save")
+  debug_assert(server.store.saved_assets[0].1 == "Morning desk.jpg", "download name: \{server.store.saved_assets[0].1}")
+  debug_assert(app.notice.get() == "Saved Morning desk.jpg.", "save toast: \{app.notice.get()}")
+
+  // Moving pointer away unmounts the hover pill (0 hidden clickable buttons).
+  t.move_to(10.0, 10.0)
+  t.frames(6)
+  debug_assert(t.query(view::Role::Button, label="Download image") is None, "hover pill unmounted after pointer leaves")
+
+  // Clicking the image itself opens the full-screen lightbox.
+  t.tap(ix + iw / 2.0, iy + ih / 2.0)
+  t.frames(8)
+  match app.lightbox.get() {
+    Some(lb) => {
+      debug_assert(lb.images.length() == 2 && lb.index == 0, "lightbox opened on first of 2 images")
+      debug_assert(lb.current().alt == "Morning desk", lb.current().alt)
+    }
+    None => debug_assert(false, "clicking image should open lightbox")
+  }
+  lg::assert_apple_ui(t, label="kozo_image_lightbox_desktop_light")
+
+  // Zoom in via button and keyboard, reset via 0, wheel zoom, step to next image via Right arrow.
+  t.click(view::Role::Button, label="Zoom in")
+  t.frames(4)
+  debug_assert(app.lightbox_zoom.get() > 1.2, "zoomed in: \{app.lightbox_zoom.get()}")
+  t.key(ui::key_of_char('+'))
+  t.frames(4)
+  debug_assert(app.lightbox_zoom.get() > 1.5, "zoomed in further: \{app.lightbox_zoom.get()}")
+  t.key(ui::key_of_char('-'))
+  t.frames(4)
+  t.key(ui::key_of_char('0'))
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.01, "zoom reset to 1.0")
+  t.wheel(720.0, 450.0, -40.0)
+  t.frames(4)
+  debug_assert(app.lightbox_zoom.get() > 1.05, "wheel zoomed in")
+  t.key(ui::key_code_right)
+  t.frames(6)
+  match app.lightbox.get() {
+    Some(lb) => {
+      debug_assert(lb.index == 1 && lb.current().alt == "Paper study", "stepped to second image")
+      debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.01, "stepping resets zoom to 1.0")
+    }
+    None => debug_assert(false, "lightbox should stay open on step")
+  }
+
+  // ⌘C and ⌘S inside lightbox copy and download the current (second) image.
+  t.key(ui::key_of_char('c'), mods=ui::mod_cmd)
+  t.frames(6)
+  debug_assert(server.store.copied_assets.length() == 2, "cmd+c copied second image")
+  t.key(ui::key_of_char('s'), mods=ui::mod_cmd)
+  t.frames(6)
+  debug_assert(server.store.saved_assets.length() == 2 && server.store.saved_assets[1].1 == "Paper study.png", "cmd+s downloaded second image")
+
+  // Esc closes the lightbox cleanly.
+  t.key(ui::key_escape)
+  t.frames(6)
+  debug_assert(app.lightbox.get() is None, "Esc closed lightbox")
+  t.dispose()
+}
+
+test "article image: right-click context menu offers View full size, Copy, Download, and Select image" {
+  let (t, app, server) = image_doc_app()
+  let (ix, iy, iw, ih) = t.get(view::Role::Button, label="View image: Morning desk").rect
+  t.right_click(ix + iw / 2.0, iy + ih / 2.0)
+  t.frames(8)
+  debug_assert(app.image_menu.get() is Some(_), "right-click opened image context menu")
+  debug_assert(t.query(view::Role::MenuItem, label="Select image") is Some(_), "context menu offers Select image")
+  lg::assert_apple_ui(t, label="kozo_image_context_menu_light")
+
+  // Clicking Select image closes the menu and selects the image atom in the editor.
+  t.click(view::Role::MenuItem, label="Select image")
+  t.frames(6)
+  debug_assert(app.image_menu.get() is None, "menu closed after Select image")
+  debug_assert(app.doc.has_selection(), "image atom selected")
+  debug_assert(app.doc.selected_markdown().contains(test_img_hash1), "selected markdown contains image")
+
+  // Right-click again -> Copy image from menu.
+  t.right_click(ix + iw / 2.0, iy + ih / 2.0)
+  t.frames(8)
+  t.click(view::Role::MenuItem, has="Copy image")
+  t.frames(6)
+  debug_assert(app.image_menu.get() is None, "menu closed after Copy image")
+  debug_assert(server.store.copied_assets.length() == 1, "menu copied image")
+  t.dispose()
+}
+
+test "article image lightbox: dark mode and phone (390x844) pass Apple UI audits" {
+  let (td, appd, _) = image_doc_app(theme=kozo_core::PaperTheme::Dark)
+  let id1 = appd.doc.blocks[1].id
+  appd.open_image_lightbox(appd.left, id1)
+  td.frames(8)
+  lg::assert_apple_ui(td, label="kozo_image_lightbox_desktop_dark")
+  td.dispose()
+
+  let (tp, appp, _) = image_doc_app(w=390.0, h=844.0, theme=kozo_core::PaperTheme::Light)
+  let idp = appp.doc.blocks[1].id
+  appp.open_image_lightbox(appp.left, idp)
+  tp.frames(8)
+  debug_assert(tp.query(view::Role::Button, label="Close image viewer") is Some(_), "phone lightbox shows close button")
+  debug_assert(tp.query(view::Role::Button, label="Download image") is Some(_), "phone lightbox shows download button")
+  debug_assert(tp.query(view::Role::Button, label="Copy image") is Some(_), "phone lightbox shows copy button")
+  lg::assert_apple_ui(tp, label="kozo_image_lightbox_phone")
+  tp.dispose()
+}

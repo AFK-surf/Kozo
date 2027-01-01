@@ -63,6 +63,11 @@
             android:authorities="${applicationId}.shared"
             android:exported="false"
             android:grantUriPermissions="true" />
+        <provider
+            android:name=".ClipboardImageProvider"
+            android:authorities="${applicationId}.clipboard"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <uses-library android:name="androidx.window.extensions" android:required="false" />
         <uses-library android:name="androidx.window.sidecar" android:required="false" />

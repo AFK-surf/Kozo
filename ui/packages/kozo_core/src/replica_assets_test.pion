@@ -320,3 +320,90 @@ test "sync asset repair uses the durable pinned cursor after restart and an empt
   assert(engine.next_asset_repair(replica) is None)
   assert(!replica.asset_repairs_pending)
 }
+
+test "asset download name preserves extension and sanitizes captions" {
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let src = replica_asset_path(hash, "png")
+  assert(asset_download_name(src, "晨光里的书桌") == "晨光里的书桌.png")
+  assert(asset_download_name(src, "") == "image-01234567.png")
+  assert(asset_download_name(src, "   ") == "image-01234567.png")
+  assert(asset_download_name(src, "desk.PNG") == "desk.png")
+  assert(asset_download_name(src, "../a/b:c*d?e\"f<g>h|i..") == "a-b-c-d-e-f-g-h-i.png")
+  assert(asset_download_name("assets/not-a-hash.png", "Desk") == "")
+}
+
+test "sync local asset save and copy dispatch host commands and handle replies" {
+  let owner = inventory_owner()
+  let store = MockStore::new()
+  let engine = Sync::new(owner)
+  engine.unlocked = "mock-generation"
+  let r = new_replica("w", "w", "Workspace")
+  engine.replicas.set(r.id, r)
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let src = replica_asset_path(hash, "png")
+  let key = "\{owner}/w/\{hash}.png"
+  store.seed_asset(owner, "w", hash, "png", 9L, "file:///fixture/desk.png", width=800, height=600)
+  store.kept_assets.set(key, true)
+  assert(!engine.save_local_asset("w", "bad/src.png", "bad.png"))
+  assert(!engine.copy_local_asset("w", "bad/src.png"))
+  assert(engine.save_local_asset("w", src, "Desk.png"))
+  assert(engine.copy_local_asset("w", src))
+  let mut saved = ""
+  let mut copied_ok = false
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(cmd)) => {
+        for ev in store.handle("same-window", cmd) {
+          engine.store_said(ev)
+        }
+      }
+      _ => ()
+    }
+  }
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Event(ApiEvent::AssetSaved(name)) => saved = name
+      SyncOut::Event(ApiEvent::AssetCopied(ok, _)) => copied_ok = ok
+      _ => ()
+    }
+  }
+  assert(saved == "Desk.png")
+  assert(copied_ok)
+  assert(store.saved_assets.length() == 1 && store.saved_assets[0] == (key, "Desk.png"))
+  assert(store.copied_assets.length() == 1 && store.copied_assets[0] == key)
+
+  // Cancelled save emits neither AssetSaved nor Failed; failed copy emits AssetCopied(false, msg).
+  assert(engine.save_local_asset("w", src, "Cancel.png"))
+  let mut save_n = 0
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(n, "asset_save", _))) => save_n = n
+      _ => ()
+    }
+  }
+  assert(save_n > 0)
+  test_host_reply(engine, save_n, "asset_save", "{\"ok\":false,\"owner\":\{q(owner)},\"ws\":\"w\",\"generation\":\"mock-generation\",\"error\":\"not_saved\"}")
+  for out in engine.take_out() {
+    assert(!(out is SyncOut::Event(ApiEvent::AssetSaved(_))))
+    assert(!(out is SyncOut::Event(ApiEvent::Failed(_, _))))
+  }
+
+  assert(engine.copy_local_asset("w", src))
+  let mut copy_n = 0
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Send(ApiCmd::Local(LocalCmd::Host(n, "asset_copy", _))) => copy_n = n
+      _ => ()
+    }
+  }
+  assert(copy_n > 0)
+  test_host_reply(engine, copy_n, "asset_copy", "{\"ok\":false,\"owner\":\{q(owner)},\"ws\":\"w\",\"generation\":\"mock-generation\",\"error\":\"clipboard_unavailable\"}")
+  let mut got_copy_err = false
+  for out in engine.take_out() {
+    match out {
+      SyncOut::Event(ApiEvent::AssetCopied(false, msg)) => got_copy_err = msg != ""
+      _ => ()
+    }
+  }
+  assert(got_copy_err)
+}

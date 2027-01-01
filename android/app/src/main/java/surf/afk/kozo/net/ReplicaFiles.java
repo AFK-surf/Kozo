@@ -411,7 +411,9 @@ final class ReplicaFiles {
     ReplicaArchive.Export export(Object request) throws IOException {
         Scope scope = new Scope(request);
         require(scope);
-        if (Json.str(request, "op").equals("text_save")) return archives.text(request, scope);
+        String op = Json.str(request, "op");
+        if (op.equals("text_save")) return archives.text(request, scope);
+        if (op.equals("asset_save") || op.equals("asset_copy")) return archives.assetExport(request, scope);
         return archives.zip(request, scope);
     }
 
@@ -473,6 +475,12 @@ final class ReplicaFiles {
 
     static String mime(String name) {
         String lower = name.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".avif")) return "image/avif";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
         if (lower.endsWith(".mp3")) return "audio/mpeg";
         if (lower.endsWith(".m4a")) return "audio/mp4";
         String type = java.net.URLConnection.guessContentTypeFromName(name);

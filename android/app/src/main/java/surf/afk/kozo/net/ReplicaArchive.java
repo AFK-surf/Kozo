@@ -430,6 +430,21 @@ public final class ReplicaArchive {
         return new Export(file, name.isEmpty() ? "Kozo.md" : name, "text/markdown");
     }
 
+    Export assetExport(Object q, ReplicaFiles.Scope scope) throws IOException {
+        String hash = ReplicaFiles.hash(q, "hash");
+        String ext = ReplicaFiles.ext(q, "ext");
+        if (ext.equals("zip")) throw new IOException("reserved_archive_path");
+        File src = files.original(scope, hash, ext);
+        if (!src.isFile()) throw new IOException("missing_original");
+        if (privateZipMarker(src).isFile()) throw new IOException("reserved_archive_path");
+        File dir = create(scope, "export:" + UUID.randomUUID());
+        File dst = new File(dir, hash + "." + ext);
+        Files.copy(src.toPath(), dst.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        String rawName = Json.str(q, "name").replace('/', '-').replace('\\', '-').replace(':', '-').trim();
+        String name = rawName.isEmpty() ? ("image-" + hash.substring(0, 8) + "." + ext) : rawName;
+        return new Export(dst, name, ReplicaFiles.mime(src.getName()));
+    }
+
     private File local(ReplicaFiles.Scope scope, Object asset) throws IOException {
         return files.original(scope, ReplicaFiles.hash(asset, "hash"), ReplicaFiles.ext(asset, "ext"));
     }

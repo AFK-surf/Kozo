@@ -533,6 +533,48 @@ fn shots() -> Array[Shot] {
     app.notice.set("")
     app.open_doc_actions("notes/reading-list.md")
   }))
+  // Article image hover pill, context menu, and full-screen lightbox (desktop fit, zoomed, phone).
+  let open_first_image = fn(app : kozo_ui::App) {
+    for eb in app.doc.blocks {
+      if eb.block is kozo_core::Block::Image(_, _) {
+        app.open_image_lightbox(app.left, eb.id)
+        break
+      }
+    }
+  }
+  out.push(shot(
+    "image-hover-light",
+    1440.0,
+    900.0,
+    light,
+    serif,
+    script="wait 400\nwheel 1000\nwait 700\nmove 720 420\nwait 350",
+  ))
+  out.push(shot(
+    "image-menu-light",
+    1440.0,
+    900.0,
+    light,
+    serif,
+    script="wait 100\nwheel 1000\nwait 700",
+    later=fn(app) {
+      for eb in app.doc.blocks {
+        match eb.block {
+          kozo_core::Block::Image(alt, src) => {
+            app.open_image_menu(app.left, eb.id, src, alt, 760.0, 440.0)
+            break
+          }
+          _ => ()
+        }
+      }
+    },
+  ))
+  out.push(shot("image-lightbox-light", 1440.0, 900.0, light, serif, later=open_first_image))
+  out.push(shot("image-lightbox-zoomed", 1440.0, 900.0, light, serif, later=fn(app) {
+    open_first_image(app)
+    app.set_lightbox_zoom(2.0)
+  }))
+  out.push(shot("image-lightbox-phone", 390.0, 844.0, light, serif, later=open_first_image))
   out
 }
 

@@ -886,6 +886,98 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     a.click();
     a.remove();
   };
+  const safeAssetName = (name, hash, ext) => {
+    const raw = typeof name === 'string' ? name.replace(/[\\/:*?"<>|\x00-\x1f\x7f]/gu, '-').trim() : '';
+    const cleaned = raw.replace(/^[.-]+|[.-]+$/g, '');
+    if (!cleaned) return 'image-' + hash.slice(0, 8) + '.' + ext;
+    return cleaned.toLowerCase().endsWith('.' + ext) ? cleaned : cleaned + '.' + ext;
+  };
+  const readAssetBlob = async (c, signal) => {
+    if (!digestOK(c.hash) || !extensionOK(c.ext)) throw fail('invalid_source');
+    const row = await find(c);
+    if (row.private || row.ext === 'zip') throw fail('reserved_archive_path');
+    const blocks = [];
+    for (let index = 0; index * blockSize < row.size; index++) {
+      signal.throwIfAborted();
+      await verify(c);
+      blocks.push(await D.block(row.blob, index));
+    }
+    await verify(c);
+    signal.throwIfAborted();
+    const blob = new Blob(blocks, { type: row.mime || mimeOf(row.ext) });
+    if (blob.size !== row.size) throw fail('length_mismatch');
+    return { row, blob };
+  };
+  const canvasToPng = (source, width, height) => new Promise((resolve, reject) => {
+    if (!width || !height) { reject(fail('image_copy_failed')); return; }
+    const canvas = typeof document !== 'undefined' && document.createElement ? document.createElement('canvas') : null;
+    if (canvas) {
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) { reject(fail('image_copy_failed')); return; }
+      ctx.drawImage(source, 0, 0, width, height);
+      canvas.toBlob((out) => (out ? resolve(out) : reject(fail('image_copy_failed'))), 'image/png');
+      return;
+    }
+    if (typeof OffscreenCanvas === 'function') {
+      const off = new OffscreenCanvas(width, height);
+      const ctx = off.getContext('2d');
+      if (!ctx) { reject(fail('image_copy_failed')); return; }
+      ctx.drawImage(source, 0, 0, width, height);
+      off.convertToBlob({ type: 'image/png' }).then(resolve, () => reject(fail('image_copy_failed')));
+      return;
+    }
+    reject(fail('image_copy_failed'));
+  });
+  const blobToPng = async (blob) => {
+    if (blob.type === 'image/png') return blob;
+    if (blob.type !== 'image/svg+xml' && typeof createImageBitmap === 'function') {
+      const bitmap = await createImageBitmap(blob);
+      try {
+        return await canvasToPng(bitmap, bitmap.width, bitmap.height);
+      } finally {
+        bitmap.close?.();
+      }
+    }
+    if (typeof Image === 'function' && typeof URL?.createObjectURL === 'function') {
+      const url = URL.createObjectURL(blob);
+      try {
+        const img = await new Promise((resolve, reject) => {
+          const el = new Image();
+          el.onload = () => resolve(el);
+          el.onerror = () => reject(fail('image_copy_failed'));
+          el.src = url;
+        });
+        return await canvasToPng(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    }
+    throw fail('image_copy_failed');
+  };
+  const assetSave = scoped(async (c, signal) => {
+    const { row, blob } = await readAssetBlob(c, signal);
+    const name = safeAssetName(c.name, row.hash, row.ext);
+    deliver(c, blob, name);
+    return { name };
+  });
+  const assetCopy = (c) => {
+    if (!c.ws) throw fail('locked');
+    if (!digestOK(c.hash) || !extensionOK(c.ext)) throw fail('invalid_source');
+    const clipboard = globalThis.navigator?.clipboard;
+    const Item = globalThis.ClipboardItem;
+    if (!clipboard?.write || typeof Item !== 'function') throw fail('clipboard_unavailable');
+    // Call clipboard.write synchronously inside the user gesture before any await so Safari & Chrome
+    // keep transient activation while IndexedDB reads and PNG conversion complete.
+    const pngPromise = withScope(c, async (scopedC, signal) => {
+      const { blob } = await readAssetBlob(scopedC, signal);
+      return blobToPng(blob);
+    });
+    const writePromise = clipboard.write([new Item({ 'image/png': pngPromise })]);
+    pngPromise.catch(() => {});
+    return Promise.all([pngPromise, writePromise]).then(() => ({}));
+  };
   const textSave = scoped(async (c) => {
     if (typeof c.text !== 'string') throw fail('invalid_text');
     deliver(c, new Blob([c.text], { type: 'text/markdown;charset=utf-8' }), c.name || 'Kozo.md');
@@ -894,7 +986,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
 
   return {
     pick, revoke, cleanInterruptedStages,
-    ops: { asset_stage: assetStage, asset_open: assetOpen, asset_send: assetSend, body_fetch: bodyFetch,
+    ops: { asset_stage: assetStage, asset_open: assetOpen, asset_send: assetSend, asset_save: assetSave,
+      asset_copy: assetCopy, body_fetch: bodyFetch,
       text_read: textRead, text_save: textSave, zip_stage: zipStage, zip_page: zipPage, zip_begin: zipBegin,
       zip_add: zipAdd, zip_discard: zipDiscard, zip_save: zipSave },
   };

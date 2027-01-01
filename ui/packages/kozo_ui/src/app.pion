@@ -81,6 +81,42 @@ struct FilteredRows {
   at : Map[String, Int]
 }
 
+///| One image entry in the full-screen article image lightbox.
+#derive(Eq)
+pub struct LightboxImage {
+  pub block_id : Int
+  pub src : String
+  pub alt : String
+}
+
+///| Open full-screen image lightbox state, bound to one pane's document generation.
+#derive(Eq)
+pub struct ImageLightbox {
+  pub ws : String
+  pub pane : Int
+  pub doc_gen : Int
+  pub images : Array[LightboxImage]
+  pub index : Int
+}
+
+pub fn ImageLightbox::current(self : ImageLightbox) -> LightboxImage {
+  let i = if self.index < 0 { 0 } else if self.index >= self.images.length() { self.images.length() - 1 } else { self.index }
+  self.images[i]
+}
+
+///| Open contextual menu state for an article image (right-click or context-menu key).
+#derive(Eq)
+pub struct ImageMenuTarget {
+  pub ws : String
+  pub pane : Int
+  pub doc_gen : Int
+  pub block_id : Int
+  pub src : String
+  pub alt : String
+  pub x : Double
+  pub y : Double
+}
+
 ///| Whether anyone is signed in: not yet known (the first `auth.me` is out), no (the sign-in page), yes.
 #derive(Eq)
 pub enum AuthState {
@@ -163,6 +199,14 @@ pub struct App {
   doc_menu_target : signals::Ref[Option[(String, String, Int)]]
   ///| Anchored contextual menu for a sidebar document or folder row (`…` button / context click).
   pub row_menu : signals::Signal[RowMenu]
+  ///| Full-screen article image lightbox (`None` when closed).
+  pub lightbox : signals::Signal[Option[ImageLightbox]]
+  ///| Current zoom scale in the image lightbox (`0.5`..`5.0`, `1.0` = fit to viewport).
+  pub lightbox_zoom : signals::Signal[Double]
+  ///| Current pan offset `(x, y)` in logical points when zoomed in inside the lightbox.
+  pub lightbox_pan : signals::Signal[(Double, Double)]
+  ///| Right-click / context menu target for an article image (`None` when closed).
+  pub image_menu : signals::Signal[Option[ImageMenuTarget]]
   pub sheet : signals::Signal[SheetKind]
   ///| Monotonic generation bumped on every sheet open/switch/close so stale async responses cannot hijack a later sheet.
   pub sheet_gen : signals::Signal[Int]
@@ -387,6 +431,10 @@ pub fn App::new(
     doc_menu: signals::signal(false),
     doc_menu_target: signals::ref_new(None),
     row_menu: signals::signal(RowMenu::Closed),
+    lightbox: signals::signal(None),
+    lightbox_zoom: signals::signal(1.0),
+    lightbox_pan: signals::signal((0.0, 0.0)),
+    image_menu: signals::signal(None),
     sheet: signals::signal(SheetKind::NoSheet),
     sheet_gen: signals::signal(0),
     action_seq: signals::ref_new(0),
@@ -1283,6 +1331,14 @@ fn App::clear_desk(self : App) -> Unit {
 
 ///| One pane's page empty, with no document.
 fn App::close_pane_doc(self : App, pane : Pane) -> Unit {
+  match self.lightbox.untracked() {
+    Some(lb) if lb.pane == pane.index => self.close_image_lightbox()
+    _ => ()
+  }
+  match self.image_menu.untracked() {
+    Some(m) if m.pane == pane.index => self.close_image_menu()
+    _ => ()
+  }
   match pane.entry.v {
     Some(e) => self.sync.v.show(e, false)
     None => ()
@@ -1404,8 +1460,159 @@ pub fn App::close_overlays(self : App, keep_sheet~ : Bool = false, keep_drawer~ 
   self.set_sharing(false)
   self.set_document_menu(false)
   self.close_row_menu()
+  self.close_image_menu()
+  self.close_image_lightbox()
   self.folder_ws.v = ""
   if !keep_sheet { self.set_sheet(SheetKind::NoSheet) }
+}
+
+pub fn App::open_image_lightbox(self : App, pane : Pane, block_id : Int) -> Unit {
+  let ws = self.workspace.untracked()
+  if ws == "" {
+    return
+  }
+  let images : Array[LightboxImage] = []
+  let mut found = -1
+  let mut asked_host = false
+  for eb in pane.doc.blocks {
+    match eb.block {
+      kozo_core::Block::Image(alt, src) => {
+        let valid = kozo_core::asset_download_name(src, "") != ""
+        let url = self.sync.v.local_asset_url(ws, src)
+        if valid || url != "" {
+          if url == "" {
+            asked_host = true
+          }
+          if eb.id == block_id {
+            found = images.length()
+          }
+          images.push(LightboxImage::{ block_id: eb.id, src, alt })
+        }
+      }
+      _ => ()
+    }
+  }
+  if found < 0 || images.is_empty() {
+    return
+  }
+  if asked_host {
+    self.turn()
+  }
+  self.close_image_menu()
+  self.lightbox_zoom.set(1.0)
+  self.lightbox_pan.set((0.0, 0.0))
+  self.lightbox.set(Some(ImageLightbox::{
+    ws,
+    pane: pane.index,
+    doc_gen: pane.doc_gen.v,
+    images,
+    index: found,
+  }))
+}
+
+pub fn App::close_image_lightbox(self : App) -> Unit {
+  if self.lightbox.untracked() is Some(_) {
+    self.lightbox.set(None)
+    self.lightbox_zoom.set(1.0)
+    self.lightbox_pan.set((0.0, 0.0))
+  }
+}
+
+pub fn App::step_image_lightbox(self : App, delta : Int) -> Unit {
+  match self.lightbox.untracked() {
+    Some(lb) if lb.images.length() > 1 => {
+      let next = lb.index + delta
+      if next >= 0 && next < lb.images.length() && next != lb.index {
+        self.close_image_menu()
+        self.lightbox_zoom.set(1.0)
+        self.lightbox_pan.set((0.0, 0.0))
+        self.lightbox.set(Some(ImageLightbox::{ ..lb, index: next }))
+      }
+    }
+    _ => ()
+  }
+}
+
+pub fn App::set_lightbox_zoom(self : App, zoom : Double) -> Unit {
+  let clamped = if zoom < 0.5 { 0.5 } else if zoom > 5.0 { 5.0 } else { zoom }
+  self.lightbox_zoom.set(clamped)
+  if clamped <= 1.001 {
+    self.lightbox_pan.set((0.0, 0.0))
+  }
+}
+
+pub fn App::zoom_lightbox_by(self : App, factor : Double) -> Unit {
+  self.set_lightbox_zoom(self.lightbox_zoom.untracked() * factor)
+}
+
+pub fn App::reset_lightbox_view(self : App) -> Unit {
+  self.lightbox_zoom.set(1.0)
+  self.lightbox_pan.set((0.0, 0.0))
+}
+
+pub fn App::open_image_menu(
+  self : App,
+  pane : Pane,
+  block_id : Int,
+  src : String,
+  alt : String,
+  x : Double,
+  y : Double,
+) -> Unit {
+  let ws = self.workspace.untracked()
+  if ws == "" || (kozo_core::asset_download_name(src, "") == "" && self.sync.v.local_asset_url(ws, src) == "") {
+    return
+  }
+  self.close_row_menu()
+  self.image_menu.set(Some(ImageMenuTarget::{
+    ws,
+    pane: pane.index,
+    doc_gen: pane.doc_gen.v,
+    block_id,
+    src,
+    alt,
+    x,
+    y,
+  }))
+}
+
+pub fn App::close_image_menu(self : App) -> Unit {
+  if self.image_menu.untracked() is Some(_) {
+    self.image_menu.set(None)
+  }
+}
+
+pub fn App::copy_article_image(self : App, src : String) -> Unit {
+  let ws = self.workspace.untracked()
+  if ws == "" || !self.sync.v.copy_local_asset(ws, src) {
+    self.notice.set("This image is not available on this device yet.")
+    return
+  }
+  self.turn()
+}
+
+pub fn App::download_article_image(self : App, src : String, alt : String) -> Unit {
+  let ws = self.workspace.untracked()
+  let name = kozo_core::asset_download_name(src, alt)
+  if ws == "" || name == "" || !self.sync.v.save_local_asset(ws, src, name) {
+    self.notice.set("This image is not available on this device yet.")
+    return
+  }
+  self.turn()
+}
+
+pub fn App::select_article_image(self : App, pane : Pane, block_id : Int) -> Unit {
+  self.close_image_menu()
+  if pane.index_of(block_id) < 0 {
+    return
+  }
+  if self.split.untracked() && self.active_pane.untracked() != pane.index {
+    self.active_pane.set(pane.index)
+    self.sync_tree_active()
+  }
+  let key = pane.key(block_id)
+  pane.select(ui::DocSelection::range(ui::DocPos::new(key, 0), ui::DocPos::new(key, 1)))
+  pane.doc_surface.focus()
 }
 
 ///| Captures a frozen move/rename target for `path` (whether open in a pane or chosen from the sidebar tree).
@@ -1912,6 +2119,8 @@ pub fn App::any_overlay(self : App) -> Bool {
   self.sharing.get() ||
   self.doc_menu.get() ||
   self.row_menu.get() != RowMenu::Closed ||
+  self.lightbox.get() is Some(_) ||
+  self.image_menu.get() is Some(_) ||
   self.sheet.get() != SheetKind::NoSheet
 }
 
@@ -3626,6 +3835,9 @@ fn App::take_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
       self.notice.set(if warnings.length() > 0 { "Imported \{what}. \{warnings[0]}" } else { "Imported \{what}." })
     }
     kozo_core::ApiEvent::Exported(name) => self.notice.set("Exported \{name}.")
+    kozo_core::ApiEvent::AssetSaved(name) => self.notice.set("Saved \{name}.")
+    kozo_core::ApiEvent::AssetCopied(ok, message) =>
+    self.notice.set(if ok { "Image copied." } else if message != "" { message } else { "Could not copy image." })
     kozo_core::ApiEvent::SharePending(ws, id, generation) =>
     if ws == self.workspace.untracked() {
       for pane in [self.left, self.right] {
