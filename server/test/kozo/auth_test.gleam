@@ -2,6 +2,7 @@
 //// PATs (hash-only storage, scopes, revocation) through the router.
 
 import gleam/bit_array
+import gleam/dict
 import gleam/dynamic/decode
 import gleam/http.{Delete, Get, Post}
 import gleam/http/request
@@ -19,6 +20,7 @@ import kozo/auth/provider
 import kozo/auth/session
 import kozo/auth/signing
 import kozo/auth/tokens
+import kozo/auth/upload
 import kozo/auth/users
 import kozo/http/router
 import kozo/http/transport
@@ -888,6 +890,25 @@ pub fn a_logged_out_family_fails_revalidation_on_existing_context_test() {
   assert context.revalidate(ctx) == Ok(Nil)
   let assert Ok(Some(_)) = session.sign_out(services.control, owner.refresh)
   let assert Error(problem.Unauthenticated(_)) = context.revalidate(ctx)
+}
+
+pub fn upload_ticket_redeem_requires_a_current_session_test() {
+  let services = support.services()
+  let pair = support.sign_in(services, 1, "lin")
+  let ctx = support.ctx(services, pair)
+  let assert Ok(issued) = upload.issue(ctx, "doc.create", dict.new())
+  let url_field = {
+    use url <- decode.field("url", decode.string)
+    decode.success(url)
+  }
+  let assert Ok(url) = json.parse(json.to_string(issued), url_field)
+  let assert Ok(#(_, token)) = string.split_once(url, "?ticket=")
+  let assert Ok(ticket) = upload.verify(services, token)
+  let assert Ok(_) = upload.redeem(services, ticket)
+
+  let assert Ok(Some(_)) = session.sign_out(services.control, pair.refresh)
+  let assert Ok(ticket) = upload.verify(services, token)
+  let assert Error(problem.Unauthenticated(_)) = upload.redeem(services, ticket)
 }
 
 pub fn oauth_return_path_accepts_only_same_site_paths_test() {

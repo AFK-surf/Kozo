@@ -3,6 +3,7 @@
 //// pieces, each read from storage only once the previous one is sent, and an
 //// event stream runs in the process that owns the socket.
 
+import gleam/bit_array
 import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -134,13 +135,8 @@ fn pieces(
       self
     },
     fn(self, offset, connection) {
-      let length = int.min(piece_bytes, size - offset)
-      case
-        read(offset, length)
-        |> result.try(fn(bytes) {
-          mist.send_chunk(connection, bytes) |> result.replace_error(Nil)
-        })
-      {
+      let length = int.clamp(size - offset, min: 0, max: piece_bytes)
+      case send_piece(read, offset, length, mist.send_chunk(connection, _)) {
         Ok(_) if offset + length < size -> {
           process.send(self, offset + length)
           mist.ChunkContinue(self)
@@ -151,6 +147,23 @@ fn pieces(
       }
     },
   )
+}
+
+/// Even an empty download must run its guarded read. Mist writes the
+/// terminating chunk on ChunkStop, so only data goes to the sender here.
+@internal
+pub fn send_piece(
+  read: fn(Int, Int) -> Result(BitArray, Nil),
+  offset: Int,
+  length: Int,
+  send: fn(BitArray) -> Result(Nil, Nil),
+) -> Result(Nil, Nil) {
+  use bytes <- result.try(read(offset, length))
+  case length, bit_array.byte_size(bytes) {
+    0, 0 -> Ok(Nil)
+    expected, actual if expected == actual -> send(bytes)
+    _, _ -> Error(Nil)
+  }
 }
 
 type Message {
