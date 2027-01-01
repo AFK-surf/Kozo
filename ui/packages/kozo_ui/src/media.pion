@@ -105,3 +105,580 @@ pub fn video_read(app : App, url : String) -> (Double, Int, (Bytes, Double, Bool
 fn audio_media(src : String) -> Bool {
   kozo_core::playable_mime(src).starts_with("audio/")
 }
+
+// --- article image frame, hover toolbar, context menu, and full-screen lightbox --------
+
+fn image_frame(
+  frame : view::View,
+  f : view::View,
+  app : App,
+  pane : Pane,
+  b : signals::Signal[kozo_core::EditBlock],
+) -> Unit {
+  let id = b.untracked().id
+  let img_src = fn() -> String { media_src(b.get().block) }
+  let img_alt = fn() -> String { media_alt(b.get().block) }
+  let has_image = fn() -> Bool { media_url(app, img_src()) != "" }
+  f.box(fn(img : view::View) -> Unit {
+    img
+    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .image_covers(false)
+    .image(fn() {
+      let url = media_url(app, img_src())
+      if url == "" { None } else { Some((url, "", 2400)) }
+    })
+    .cursor(fn() { if has_image() { Some(view::Cursor::Hand) } else { None } })
+    .presses(has_image)
+    .says(fn() {
+      if !has_image() {
+        return None
+      }
+      let alt = kozo_core::trim(img_alt())
+      let label = if alt != "" { "View image: \{alt}" } else { "View image" }
+      Some(view::said(view::Role::Button, label~))
+    })
+    .on_press(fn() { app.open_image_lightbox(pane, id) })
+    .on_menu(fn(m : view::Menu) -> Unit {
+      if has_image() {
+        app.open_image_menu(pane, id, img_src(), img_alt(), m.wx, m.wy)
+      }
+    })
+  })
+  f.show(
+    fn() {
+      let wide_enough = match frame.laid_size_told() {
+        Some((w, _)) => w <= 0.0 || w >= 168.0
+        None => true
+      }
+      has_image() && app.lightbox.get() is None && app.image_menu.get() is None && wide_enough && frame.pointer_within()
+    },
+    fn(bar_slot : view::View) -> Unit {
+      bar_slot
+      .over(true, edges=(None, Some(12.0), Some(12.0), None))
+      .points(false)
+      lg::provide_dark_by(bar_slot, fn() { Some(paper_of(app.theme.get()).dark) })
+      ignore(lg::BarPillGroup(bar_slot, label="Image actions", children=fn(g : view::View) -> Unit {
+        lg::provide_dark_by(g, fn() { Some(paper_of(app.theme.get()).dark) })
+        lightbox_icon_btn(g, "arrow-up-right", fn() { "View full size" }, fn() {
+          app.open_image_lightbox(pane, id)
+        })
+        lightbox_icon_btn(g, "copy", fn() { "Copy image" }, fn() {
+          app.copy_article_image(img_src())
+        })
+        lightbox_icon_btn(g, "download", fn() { "Download image" }, fn() {
+          app.download_article_image(img_src(), img_alt())
+        })
+      }))
+    },
+    at_once=true,
+  )
+}
+
+fn lightbox_icon_btn(
+  group : view::View,
+  icon_name : String,
+  label : () -> String,
+  on_press : () -> Unit,
+  disabled~ : () -> Bool = fn() { false },
+) -> Unit {
+  ignore(lg::Button(
+    group,
+    label_by=label,
+    on_press~,
+    flat=true,
+    ghost=true,
+    height=lg::button_h,
+    pad_x=7.0,
+    disabled_by=disabled,
+    children=fn(c : view::View) -> Unit {
+      ignore(icons::icon_node(c, icon_name, size=15.0, ink=fn() {
+        let base = lg::colors_in(c).content
+        if disabled() { lg::alpha(base, 0.36) } else { base }
+      }))
+    },
+  ))
+}
+
+fn clamp_double(v : Double, lo : Double, hi : Double) -> Double {
+  if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn lightbox_stage_rect(
+  vw : Double,
+  vh : Double,
+  natural : Option[(Int, Int)],
+  zoom : Double,
+  pan : (Double, Double),
+  has_bottom : Bool,
+) -> (Double, Double, Double, Double, Double, Double) {
+  let pad_x = if vw < 600.0 { 20.0 } else { 48.0 }
+  let pad_top = 68.0
+  let pad_bot = if has_bottom { 72.0 } else { 44.0 }
+  let avail_w = if vw > pad_x * 2.0 + 80.0 { vw - pad_x * 2.0 } else { 80.0 }
+  let avail_h = if vh > pad_top + pad_bot + 80.0 { vh - pad_top - pad_bot } else { 80.0 }
+  let (safe_aspect, cap_w, cap_h) = match natural {
+    Some((iw, ih)) if iw > 0 && ih > 0 => {
+      let nw = iw.to_double()
+      let nh = ih.to_double()
+      (nw / nh, if avail_w < nw { avail_w } else { nw }, if avail_h < nh { avail_h } else { nh })
+    }
+    _ => (16.0 / 9.0, avail_w, avail_h)
+  }
+  let (fit_w, fit_h) = if cap_w / cap_h > safe_aspect {
+    (cap_h * safe_aspect, cap_h)
+  } else {
+    (cap_w, cap_w / safe_aspect)
+  }
+  let draw_w = fit_w * zoom
+  let draw_h = fit_h * zoom
+  let max_px = if draw_w > avail_w { (draw_w - avail_w) / 2.0 } else { 0.0 }
+  let max_py = if draw_h > avail_h { (draw_h - avail_h) / 2.0 } else { 0.0 }
+  let px = clamp_double(pan.0, -max_px, max_px)
+  let py = clamp_double(pan.1, -max_py, max_py)
+  let cx = vw / 2.0
+  let cy = pad_top + avail_h / 2.0
+  let img_x = cx - draw_w / 2.0 + px
+  let img_y = cy - draw_h / 2.0 + py
+  (img_x, img_y, draw_w, draw_h, max_px, max_py)
+}
+
+fn build_image_lightbox(slot : view::View, app : App) -> Unit {
+  lg::provide_dark_by(slot, fn() { Some(true) })
+  slot.box(fn(bg : view::View) -> Unit {
+    bg
+    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .ground(0x0E0D0CFFL)
+    .says(Some(view::said(view::Role::Dialog, label="Image viewer")))
+    let current = fn() -> Option[(ImageLightbox, LightboxImage)] {
+      match app.lightbox.get() {
+        Some(lb) if !lb.images.is_empty() => Some((lb, lb.current()))
+        _ => None
+      }
+    }
+    let stage_rect = fn(stage : view::View) -> (Double, Double, Double, Double, Double, Double) {
+      let vw = stage.window_w()
+      let vh = stage.window_h()
+      let (natural, has_bottom) = match current() {
+        Some((lb, cur)) => {
+          let multi_mobile = vw < 600.0 && lb.images.length() > 1
+          (app.media_size(cur.src), kozo_core::trim(cur.alt) != "" || multi_mobile)
+        }
+        None => (None, false)
+      }
+      lightbox_stage_rect(vw, vh, natural, app.lightbox_zoom.get(), app.lightbox_pan.get(), has_bottom)
+    }
+    // Full-viewport GPU image stage: zero-relayout zoom & pan via `View::image_in`, full-res decode (`max_px=0`).
+    bg.box(fn(stage : view::View) -> Unit {
+      stage
+      .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+      .as_ground()
+      .clips(true)
+      .image_covers(false)
+      .image(fn() {
+        match current() {
+          Some((_, cur)) => {
+            let url = media_url(app, cur.src)
+            if url == "" { None } else { Some((url, "", 0)) }
+          }
+          None => None
+        }
+      })
+      .image_in(fn() {
+        let (x, y, w, h, _, _) = stage_rect(stage)
+        Some(((x, y, w, h), 0L))
+      })
+      .cursor(fn() {
+        if app.lightbox_zoom.get() > 1.001 {
+          Some(view::Cursor::Grab)
+        } else {
+          None
+        }
+      })
+      .on_wheel(fn(w : view::Wheel) -> Unit {
+        let clamped_dy = clamp_double(w.dy, -120.0, 120.0)
+        let step = clamp_double(-clamped_dy * 0.0025, -0.25, 0.25)
+        if step.abs() > 0.0001 {
+          let factor = if step >= 0.0 { 1.0 + step } else { 1.0 / (1.0 - step) }
+          app.zoom_lightbox_by(factor)
+        }
+      })
+      .on_menu(fn(m : view::Menu) -> Unit {
+        match app.lightbox.untracked() {
+          Some(lb) if !lb.images.is_empty() => {
+            let cur = lb.current()
+            app.open_image_menu(app.pane(lb.pane), cur.block_id, cur.src, cur.alt, m.wx, m.wy)
+          }
+          _ => ()
+        }
+      })
+      let down_xy = signals::ref_new((0.0, 0.0))
+      let down_pan = signals::ref_new((0.0, 0.0))
+      let down_in_image = signals::ref_new(false)
+      let dragged = signals::ref_new(false)
+      let last_tap_ms = signals::ref_new(-10000.0)
+      ignore(stage.on_drag(fn(d : view::Drag) -> Unit {
+        match d.kind {
+          view::DragIs::Down => {
+            down_xy.v = (d.x, d.y)
+            dragged.v = false
+            let (ix, iy, iw, ih, max_px, max_py) = signals::untracked(fn() { stage_rect(stage) })
+            let cur_pan = app.lightbox_pan.untracked()
+            let clamped_pan = (clamp_double(cur_pan.0, -max_px, max_px), clamp_double(cur_pan.1, -max_py, max_py))
+            down_pan.v = clamped_pan
+            if clamped_pan != cur_pan {
+              app.lightbox_pan.set(clamped_pan)
+            }
+            down_in_image.v = d.x >= ix && d.x <= ix + iw && d.y >= iy && d.y <= iy + ih
+          }
+          view::DragIs::Moved => {
+            let dx = d.x - down_xy.v.0
+            let dy = d.y - down_xy.v.1
+            if dx.abs() > 3.0 || dy.abs() > 3.0 {
+              dragged.v = true
+            }
+            if down_in_image.v && app.lightbox_zoom.untracked() > 1.001 {
+              let (_, _, _, _, max_px, max_py) = signals::untracked(fn() { stage_rect(stage) })
+              let nx = clamp_double(down_pan.v.0 + dx, -max_px, max_px)
+              let ny = clamp_double(down_pan.v.1 + dy, -max_py, max_py)
+              app.lightbox_pan.set((nx, ny))
+            }
+          }
+          view::DragIs::Up =>
+          if !dragged.v {
+            if !down_in_image.v {
+              app.close_image_lightbox()
+            } else {
+              let now = ui::clock_now()
+              if now - last_tap_ms.v <= view::double_press_ms {
+                if app.lightbox_zoom.untracked() > 1.05 {
+                  app.reset_lightbox_view()
+                } else {
+                  app.lightbox_pan.set((0.0, 0.0))
+                  app.set_lightbox_zoom(2.0)
+                }
+                last_tap_ms.v = -10000.0
+              } else {
+                last_tap_ms.v = now
+              }
+            }
+          }
+          view::DragIs::Off => ()
+        }
+      }))
+    })
+    // Top floating Liquid Glass controls: left = multi-image nav (desktop) or zoom (phone); right = actions + close.
+    bg.box(fn(top : view::View) -> Unit {
+      top
+      .over(true, edges=(Some(16.0), Some(14.0), Some(16.0), None))
+      .row(true)
+      .align_items(view::Along::Middle)
+      .justify(view::Lies::Between)
+      .gap(10.0)
+      .points(false)
+      // Top-left slot
+      top.box(fn(left : view::View) -> Unit {
+        left.row(true).align_items(view::Along::Middle).points(false)
+        left.show(
+          fn() {
+            let narrow = left.window_w() < 600.0
+            let multi = match app.lightbox.get() {
+              Some(lb) => lb.images.length() > 1
+              None => false
+            }
+            narrow || multi
+          },
+          fn(slot_l : view::View) -> Unit {
+            slot_l.points(false)
+            slot_l.pick(
+              fn() { slot_l.window_w() < 600.0 },
+              fn(v : view::View, narrow : Bool) -> Unit {
+                v.points(false)
+                if narrow {
+                  build_lightbox_zoom_pill(v, app)
+                } else {
+                  build_lightbox_nav_pill(v, app)
+                }
+              },
+              at_once=true,
+            )
+          },
+          at_once=true,
+        )
+      })
+      // Top-right actions pill
+      top.box(fn(right : view::View) -> Unit {
+        right.row(true).align_items(view::Along::Middle).points(false)
+        right.pick(
+          fn() { right.window_w() < 600.0 },
+          fn(v : view::View, narrow : Bool) -> Unit {
+            v.points(false)
+            ignore(lg::BarPillGroup(v, label="Image actions", children=fn(g : view::View) -> Unit {
+              if !narrow {
+                build_lightbox_zoom_buttons(g, app)
+              }
+              lightbox_icon_btn(g, "square", fn() { "Select image" }, fn() {
+                match app.lightbox.untracked() {
+                  Some(lb) if !lb.images.is_empty() => {
+                    let pane = app.pane(lb.pane)
+                    if lb.ws == app.workspace.untracked() && pane.doc_gen.v == lb.doc_gen {
+                      app.select_article_image(pane, lb.current().block_id)
+                    } else {
+                      app.close_image_lightbox()
+                    }
+                  }
+                  _ => ()
+                }
+              })
+              lightbox_icon_btn(g, "copy", fn() { "Copy image" }, fn() {
+                match app.lightbox.untracked() {
+                  Some(lb) if !lb.images.is_empty() => app.copy_article_image(lb.current().src)
+                  _ => ()
+                }
+              })
+              lightbox_icon_btn(g, "download", fn() { "Download image" }, fn() {
+                match app.lightbox.untracked() {
+                  Some(lb) if !lb.images.is_empty() => {
+                    let cur = lb.current()
+                    app.download_article_image(cur.src, cur.alt)
+                  }
+                  _ => ()
+                }
+              })
+              lightbox_icon_btn(g, "close", fn() { "Close image viewer" }, fn() {
+                app.close_image_lightbox()
+              })
+            }))
+          },
+          at_once=true,
+        )
+      })
+    })
+    // Bottom caption (and mobile multi-image navigation when applicable).
+    bg.show(
+      fn() {
+        match current() {
+          Some((lb, cur)) => kozo_core::trim(cur.alt) != "" || (bg.window_w() < 600.0 && lb.images.length() > 1)
+          None => false
+        }
+      },
+      fn(bot : view::View) -> Unit {
+        bot
+        .over(true, edges=(Some(20.0), None, Some(20.0), Some(18.0)))
+        .align_items(view::Along::Middle)
+        .gap(8.0)
+        .points(false)
+        bot.show(
+          fn() {
+            match app.lightbox.get() {
+              Some(lb) => bot.window_w() < 600.0 && lb.images.length() > 1
+              None => false
+            }
+          },
+          fn(nav_slot : view::View) -> Unit {
+            nav_slot.points(false)
+            build_lightbox_nav_pill(nav_slot, app)
+          },
+          at_once=true,
+        )
+        bot.show(
+          fn() {
+            match current() {
+              Some((_, cur)) => kozo_core::trim(cur.alt) != ""
+              None => false
+            }
+          },
+          fn(cap_slot : view::View) -> Unit {
+            cap_slot
+            .points(false)
+            .padding((14.0, 6.0, 14.0, 6.0))
+            .radius(lg::button_h / 2.0)
+            .ground(0x1C1B19D8L)
+            .max_width(560.0)
+            cap_slot.box(fn(w : view::View) -> Unit {
+              w
+              .points(false)
+              .words(
+                fn() {
+                  match current() {
+                    Some((_, cur)) => kozo_core::trim(cur.alt)
+                    None => ""
+                  }
+                },
+                look=lg::words_at(13.0, weight=500, wrap=false),
+              )
+              .allow_ellipsis(true)
+              .ink(0xF4F1EAEBL)
+            })
+          },
+          at_once=true,
+        )
+      },
+      at_once=true,
+    )
+  })
+}
+
+fn build_lightbox_zoom_buttons(g : view::View, app : App) -> Unit {
+  lightbox_icon_btn(
+    g,
+    "minus",
+    fn() { "Zoom out" },
+    fn() { app.zoom_lightbox_by(0.8) },
+    disabled=fn() { app.lightbox_zoom.get() <= 0.501 },
+  )
+  ignore(lg::Button(
+    g,
+    label_by=fn() {
+      let pct = (app.lightbox_zoom.get() * 100.0 + 0.5).floor().to_int()
+      "\{pct}%"
+    },
+    a11y_label=fn() {
+      let pct = (app.lightbox_zoom.get() * 100.0 + 0.5).floor().to_int()
+      "Reset zoom (\{pct}%)"
+    },
+    on_press=fn() { app.reset_lightbox_view() },
+    flat=true,
+    ghost=true,
+    height=lg::button_h,
+    pad_x=8.0,
+  ))
+  lightbox_icon_btn(
+    g,
+    "plus",
+    fn() { "Zoom in" },
+    fn() { app.zoom_lightbox_by(1.25) },
+    disabled=fn() { app.lightbox_zoom.get() >= 4.999 },
+  )
+}
+
+fn build_lightbox_zoom_pill(slot : view::View, app : App) -> Unit {
+  ignore(lg::BarPillGroup(slot, label="Zoom", children=fn(g : view::View) -> Unit {
+    build_lightbox_zoom_buttons(g, app)
+  }))
+}
+
+fn build_lightbox_nav_pill(slot : view::View, app : App) -> Unit {
+  ignore(lg::BarPillGroup(slot, label="Image navigation", children=fn(g : view::View) -> Unit {
+    lightbox_icon_btn(
+      g,
+      "chevron-left",
+      fn() { "Previous image" },
+      fn() { app.step_image_lightbox(-1) },
+      disabled=fn() {
+        match app.lightbox.get() {
+          Some(lb) => lb.index <= 0
+          None => true
+        }
+      },
+    )
+    g.box(fn(cnt : view::View) -> Unit {
+      cnt.padding((4.0, 0.0, 4.0, 0.0)).points(false)
+      cnt.box(fn(w : view::View) -> Unit {
+        w
+        .points(false)
+        .words(
+          fn() {
+            match app.lightbox.get() {
+              Some(lb) => "\{lb.index + 1} / \{lb.images.length()}"
+              None => ""
+            }
+          },
+          look=view::WordsLook::of(12.5, weight=500, wrap=false, tabular=Some(true)),
+        )
+        .ink(fn() { lg::alpha(lg::colors_in(w).content, 0.85) })
+      })
+    })
+    lightbox_icon_btn(
+      g,
+      "chevron-right",
+      fn() { "Next image" },
+      fn() { app.step_image_lightbox(1) },
+      disabled=fn() {
+        match app.lightbox.get() {
+          Some(lb) => lb.index + 1 >= lb.images.length()
+          None => true
+        }
+      },
+    )
+  }))
+}
+
+fn build_image_context_menu(slot : view::View, app : App) -> Unit {
+  slot.box(fn(scrim : view::View) -> Unit {
+    scrim
+    .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+    .as_ground()
+    .on_press(fn() { app.close_image_menu() })
+    .on_menu(fn(_m : view::Menu) -> Unit { app.close_image_menu() })
+  })
+  slot.box(fn(anchor : view::View) -> Unit {
+    anchor
+    .over(true, edges=(Some(0.0), Some(0.0), None, None))
+    .offset(fn() {
+      match app.image_menu.get() {
+        Some(m) => {
+          let max_x = if slot.window_w() > 240.0 { slot.window_w() - 232.0 } else { 12.0 }
+          let max_y = if slot.window_h() > 220.0 { slot.window_h() - 212.0 } else { 12.0 }
+          (clamp_double(m.x, 12.0, max_x), clamp_double(m.y, 12.0, max_y))
+        }
+        None => (12.0, 12.0)
+      }
+    })
+    let menu_entries = fn() -> Array[lg::LiquidMenuEntry] {
+      match app.image_menu.get() {
+        Some(m) => {
+          let in_lightbox = app.lightbox.get() is Some(_)
+          let entries : Array[lg::LiquidMenuEntry] = []
+          if !in_lightbox {
+            entries.push(lg::LiquidMenuEntry::item(
+              label="View full size",
+              icon=icon("arrow-up-right", size=15.0),
+              on_select=fn() {
+                app.close_image_menu()
+                app.open_image_lightbox(app.pane(m.pane), m.block_id)
+              },
+            ))
+          }
+          entries.push(lg::LiquidMenuEntry::item(
+            label="Copy image",
+            shortcut=if in_lightbox { "⌘C" } else { "" },
+            icon=icon("copy", size=15.0),
+            on_select=fn() {
+              app.close_image_menu()
+              app.copy_article_image(m.src)
+            },
+          ))
+          entries.push(lg::LiquidMenuEntry::item(
+            label="Download image",
+            shortcut=if in_lightbox { "⌘S" } else { "" },
+            icon=icon("download", size=15.0),
+            on_select=fn() {
+              app.close_image_menu()
+              app.download_article_image(m.src, m.alt)
+            },
+          ))
+          if !in_lightbox {
+            entries.push(lg::LiquidMenuEntry::separator())
+            entries.push(lg::LiquidMenuEntry::item(
+              label="Select image",
+              icon=icon("square", size=15.0),
+              on_select=fn() {
+                app.select_article_image(app.pane(m.pane), m.block_id)
+              },
+            ))
+          }
+          entries
+        }
+        None => []
+      }
+    }
+    ignore(lg::liquid_menu_panel_node(
+      anchor,
+      menu_entries,
+      fn() { app.close_image_menu() },
+      menu_label=fn() { "Image actions" },
+      min_width=208.0,
+      max_width=232.0,
+    ))
+  })
+}

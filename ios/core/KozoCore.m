@@ -303,8 +303,11 @@ static const NSUInteger kMediaPiece = 256u << 10;
   dispatch_async(_storing, ^{
     id q = KozoJsonParse(arg);
     NSString *op = KozoStr(q, @"op");
-    if (replica && ([op isEqualToString:@"zip_save"] || [op isEqualToString:@"text_save"])) {
+    if (replica && ([op isEqualToString:@"zip_save"] || [op isEqualToString:@"text_save"] ||
+                    [op isEqualToString:@"asset_save"])) {
       [self->_pool addOperationWithBlock:^{ [self saveReplica:q epoch:epoch]; }];
+    } else if (replica && [op isEqualToString:@"asset_copy"]) {
+      [self->_pool addOperationWithBlock:^{ [self copyReplicaAsset:q epoch:epoch]; }];
     } else if (replica && ([op isEqualToString:@"asset_send"] || [op isEqualToString:@"body_fetch"] ||
                            [op isEqualToString:@"asset_stage"])) {
       [self->_pool addOperationWithBlock:^{ runParsed(q); }];
@@ -338,7 +341,34 @@ static const NSUInteger kMediaPiece = 256u << 10;
     }
     [_platform saveFile:out[@"path"] name:out[@"name"] type:out[@"type"] done:^(BOOL ok) {
       [NSFileManager.defaultManager removeItemAtPath:out[@"path"] error:NULL];
-      result(ok, ok ? @{} : @{@"error" : @"not_saved"});
+      result(ok, ok ? @{@"name" : out[@"name"] ?: @""} : @{@"error" : @"not_saved"});
+    }];
+  } @catch (NSException *e) {
+    result(NO, @{@"error" : e.reason ?: @"storage"});
+  }
+}
+
+- (void)copyReplicaAsset:(NSDictionary *)q epoch:(unsigned long long)epoch {
+  if (epoch != _replica.epoch) return;
+  NSDictionary *fields = @{@"store" : @(KozoNum(q, @"id", 0)), @"owner" : KozoStr(q, @"owner"), @"ws" : KozoStr(q, @"ws"),
+                            @"generation" : KozoStr(q, @"generation")};
+  void (^result)(BOOL, NSDictionary *) = ^(BOOL ok, NSDictionary *extra) {
+    if (epoch != self->_replica.epoch || ![self->_replica allows:q]) return;
+    NSMutableDictionary *r = [fields mutableCopy];
+    r[@"ok"] = @(ok);
+    [r addEntriesFromDictionary:extra];
+    [self answer:KozoJsonString(r)];
+  };
+  @try {
+    NSDictionary *out = [_replica prepareExport:q];
+    if (![_platform respondsToSelector:@selector(copyImage:type:done:)] || ![_replica allows:q]) {
+      [NSFileManager.defaultManager removeItemAtPath:out[@"path"] error:NULL];
+      result(NO, @{@"error" : @"clipboard_unavailable"});
+      return;
+    }
+    [_platform copyImage:out[@"path"] type:out[@"type"] done:^(BOOL ok) {
+      [NSFileManager.defaultManager removeItemAtPath:out[@"path"] error:NULL];
+      result(ok, ok ? @{} : @{@"error" : @"clipboard_unavailable"});
     }];
   } @catch (NSException *e) {
     result(NO, @{@"error" : e.reason ?: @"storage"});

@@ -946,6 +946,105 @@ pub fn Sync::local_asset_url(self : Sync, ws : String, src : String) -> String {
   known
 }
 
+fn asset_parts(src : String) -> Option[(String, String)] {
+  let hash = asset_hash(src)
+  let name = base_of(src)
+  if !is_digest(hash) || name.length() <= 65 { return None }
+  let ext = name.slice(65, name.length())
+  if !valid_asset_path_parts(hash, ext) || src != replica_asset_path(hash, ext) { return None }
+  Some((hash, ext))
+}
+
+///| Clean filename for downloading an article image, preserving its original extension.
+pub fn asset_download_name(src : String, alt : String) -> String {
+  let (hash, ext) = match asset_parts(src) {
+    Some(pair) => pair
+    None => return ""
+  }
+  let raw = trim(alt)
+  let sb = StringBuilder::new()
+  let mut i = 0
+  let mut chars = 0
+  let mut last_dash = false
+  while i < raw.length() && chars < 64 {
+    let b = raw.code_unit_at(i)
+    if b < 0x80 {
+      let bad = b < 32 || b == 127 || b == 47 || b == 92 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124
+      if bad {
+        if !last_dash && chars > 0 {
+          sb.write_byte(45.to_byte())
+          last_dash = true
+          chars += 1
+        }
+      } else {
+        sb.write_byte(b.to_byte())
+        last_dash = false
+        chars += 1
+      }
+      i += 1
+    } else {
+      let step = if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+      if i + step <= raw.length() {
+        for j in 0..<step {
+          sb.write_byte(raw.code_unit_at(i + j).to_byte())
+        }
+        last_dash = false
+        chars += 1
+      }
+      i += step
+    }
+  }
+  let mut stem = trim(sb.to_string())
+  while stem.starts_with(".") || stem.starts_with("-") {
+    stem = trim(stem.slice(1, stem.length()))
+  }
+  while stem.ends_with(".") || stem.ends_with("-") {
+    stem = trim(stem.slice(0, stem.length() - 1))
+  }
+  let dot_ext = "." + ext
+  if stem != "" && ascii_lower(stem).ends_with(dot_ext) {
+    stem = trim(stem.slice(0, stem.length() - dot_ext.length()))
+  }
+  if stem == "" {
+    "image-" + hash.slice(0, 8) + dot_ext
+  } else {
+    stem + dot_ext
+  }
+}
+
+pub fn Sync::save_local_asset(self : Sync, ws : String, src : String, name : String) -> Bool {
+  if self.unlocked == "" || ws == "" || (self.replicas.get(ws) is Some(r) && r.access_ended()) {
+    return false
+  }
+  let (hash, ext) = match asset_parts(src) {
+    Some(pair) => pair
+    None => return false
+  }
+  let file_name = if trim(name) == "" { asset_download_name(src, "") } else { name }
+  self.host(
+    "asset_save",
+    self.scope_args(ws) + ",\"hash\":\{q(hash)},\"ext\":\{q(ext)},\"name\":\{q(file_name)}",
+    SyncHostWait::SaveAsset(ws, file_name),
+  )
+  true
+}
+
+pub fn Sync::copy_local_asset(self : Sync, ws : String, src : String) -> Bool {
+  if self.unlocked == "" || ws == "" || (self.replicas.get(ws) is Some(r) && r.access_ended()) {
+    return false
+  }
+  let (hash, ext) = match asset_parts(src) {
+    Some(pair) => pair
+    None => return false
+  }
+  self.host(
+    "asset_copy",
+    self.scope_args(ws) + ",\"hash\":\{q(hash)},\"ext\":\{q(ext)}",
+    SyncHostWait::CopyAsset(ws),
+  )
+  true
+}
+
 ///| Reserve an identity for the picker. Only the archive's atomic commit
 ///| creates the visible workspace.
 pub fn Sync::ensure_upload_target(self : Sync, e : Entry) -> Option[(String, Int)] {

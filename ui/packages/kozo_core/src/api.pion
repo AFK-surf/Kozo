@@ -409,6 +409,10 @@ pub enum ApiEvent {
   Imported(Array[String], Array[String])
   ///| The file name it was saved as.
   Exported(String)
+  ///| A local image/attachment saved by the host (`name`).
+  AssetSaved(String)
+  ///| Result of copying a local image to the system clipboard (`ok`, error message).
+  AssetCopied(Bool, String)
   ///| Workspace, its public links.
   Shares(String, Array[Share])
   SyncShares(String, Array[BoundShare])

@@ -414,6 +414,8 @@ enum SyncHostWait {
   GuestList
   GuestClaim(String)
   SaveText(String)
+  SaveAsset(String, String)
+  CopyAsset(String)
   Untracked
 }
 
@@ -1365,6 +1367,33 @@ fn Sync::sync_host_reply(self : Sync, id : Int, op : String, v : json::Json) -> 
     Some(SyncHostWait::SaveText(ws)) if op == "text_save" && self.host_scope(ws, v) =>
     if ok { self.out.push(SyncOut::Event(ApiEvent::Exported("Markdown"))) }
     else { self.out.push(SyncOut::Say("The Markdown export could not be saved.")) }
+    Some(SyncHostWait::SaveAsset(ws, name)) if op == "asset_save" && self.host_scope(ws, v) =>
+    if ok {
+      self.out.push(SyncOut::Event(ApiEvent::AssetSaved(name)))
+    } else {
+      let err = s(v, "error")
+      if err != "not_saved" && err != "cancelled" {
+        self.out.push(SyncOut::Say(if err == "missing_asset" || err == "missing_original" {
+          "This image is not available on this device yet."
+        } else {
+          "The image could not be downloaded."
+        }))
+      }
+    }
+    Some(SyncHostWait::CopyAsset(ws)) if op == "asset_copy" && self.host_scope(ws, v) =>
+    if ok {
+      self.out.push(SyncOut::Event(ApiEvent::AssetCopied(true, "")))
+    } else {
+      let err = s(v, "error")
+      let msg = if err == "missing_asset" || err == "missing_original" {
+        "This image is not available on this device yet."
+      } else if err == "clipboard_unavailable" {
+        "Image clipboard is unavailable on this device."
+      } else {
+        "Could not copy image to clipboard."
+      }
+      self.out.push(SyncOut::Event(ApiEvent::AssetCopied(false, msg)))
+    }
     _ => ()
   }
   self.drive_replicas()

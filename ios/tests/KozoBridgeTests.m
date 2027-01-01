@@ -375,8 +375,8 @@ static void send_json(KZReq *r, int status, NSString *json, NSArray *headers) {
 
 @interface KZPlatform : NSObject <KozoPlatform>
 @property(atomic) int wakes, picks, pickImports;
-@property(atomic, copy) NSString *lastPickWs, *lastPickImportWs, *origin, *token, *cookies, *loginUrl, *savedName;
-@property(atomic, strong) NSData *saved;
+@property(atomic, copy) NSString *lastPickWs, *lastPickImportWs, *origin, *token, *cookies, *loginUrl, *savedName, *copiedType;
+@property(atomic, strong) NSData *saved, *copied;
 @property(atomic, strong) NSMutableArray *media;  // [rid, data, total, more]
 @end
 @implementation KZPlatform
@@ -410,6 +410,16 @@ static void send_json(KZReq *r, int status, NSString *json, NSArray *headers) {
   self.savedName = name;
   self.saved = data;
   done(YES);
+}
+- (void)saveFile:(NSString *)path name:(NSString *)name type:(NSString *)type done:(void (^)(BOOL))done {
+  self.savedName = name;
+  self.saved = [NSData dataWithContentsOfFile:path];
+  done(self.saved != nil);
+}
+- (void)copyImage:(NSString *)path type:(NSString *)type done:(void (^)(BOOL))done {
+  self.copiedType = type;
+  self.copied = [NSData dataWithContentsOfFile:path];
+  done(self.copied != nil);
 }
 - (void)openLogin:(NSString *)url {
   self.loginUrl = url;
@@ -1906,6 +1916,57 @@ int main(void) {
       NSArray *docs = KozoList(opened, @"docs");
       CHECK(KozoBool(opened, @"ok") && docs.count == 1 && KozoNum(docs[0], @"seq", 0) == 7 &&
             [KozoStr(docs[0], @"body") isEqualToString:@"# Recovered"], @"recovered from .tmp: %@", opened);
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+    });
+
+    test(@"replica asset_save and asset_copy export verified image bytes without mutating original", ^{
+      NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      KZPlatform *p = [KZPlatform new];
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:p origin:stub.origin token:@"" cookies:@""];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      [core setStore:store];
+      [core setReplica:replica];
+      NSString *owner = [[KozoPaths encode:stub.origin] stringByAppendingString:@"/local"];
+      id unlock = KozoJsonParse([replica answer:@{@"id" : @1, @"op" : @"unlock", @"owner" : owner, @"ws" : @""} store:store]);
+      NSString *gen = KozoStr(unlock, @"generation");
+      const uint8_t rawBytes[] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4};
+      NSData *png = [NSData dataWithBytes:rawBytes length:sizeof rawBytes];
+      NSMutableDictionary *q = [@{@"owner" : owner, @"ws" : @"local_1", @"generation" : gen} mutableCopy];
+      KZSource *src = [KZSource new];
+      src.data = png;
+      src.n = (long long)png.length;
+      id selected = KozoJsonParse([replica picked:q kind:@"asset" name:@"desk.png" type:@"image/png" source:src]);
+      q[@"source"] = KozoStr(KozoJsonParse(KozoStr(selected, @"value")), @"source");
+      q[@"op"] = @"asset_stage";
+      id asset = KozoJsonParse([replica answer:q store:store])[@"asset"];
+      NSString *hash = KozoStr(asset, @"hash");
+
+      [core tell:@"kozo.store" arg:KozoJsonString(@{
+        @"id" : @21, @"op" : @"asset_save", @"owner" : owner, @"ws" : @"local_1", @"generation" : gen,
+        @"hash" : hash, @"ext" : @"png", @"name" : @"Desk Photo.png",
+      })];
+      NSString *saveAns = await_answer(core, @"\"store\":21");
+      CHECK([saveAns containsString:@"\"ok\":true"] && [p.savedName isEqualToString:@"Desk Photo.png"] && [p.saved isEqualToData:png],
+            @"asset_save failed: %@ name=%@", saveAns, p.savedName);
+
+      [core tell:@"kozo.store" arg:KozoJsonString(@{
+        @"id" : @22, @"op" : @"asset_copy", @"owner" : owner, @"ws" : @"local_1", @"generation" : gen,
+        @"hash" : hash, @"ext" : @"png",
+      })];
+      NSString *copyAns = await_answer(core, @"\"store\":22");
+      CHECK([copyAns containsString:@"\"ok\":true"] && [p.copiedType isEqualToString:@"image/png"] && [p.copied isEqualToData:png],
+            @"asset_copy failed: %@ type=%@", copyAns, p.copiedType);
+
+      // Original file remains intact after temp export cleanup.
+      [core tell:@"kozo.store" arg:KozoJsonString(@{
+        @"id" : @23, @"op" : @"asset_copy", @"owner" : owner, @"ws" : @"local_1", @"generation" : gen,
+        @"hash" : hash, @"ext" : @"png",
+      })];
+      NSString *copyAgain = await_answer(core, @"\"store\":23");
+      CHECK([copyAgain containsString:@"\"ok\":true"] && [p.copied isEqualToData:png], @"original preserved across copies");
+
+      [core close];
       [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
     });
 

@@ -237,8 +237,8 @@ public final class BridgeTest {
         final AtomicInteger picks = new AtomicInteger();
         final AtomicInteger pickImports = new AtomicInteger();
         volatile String lastPickWs = "", lastPickImportWs = "";
-        volatile String origin = "", token = "", cookies = "", loginUrl = "", savedName = "";
-        volatile byte[] saved;
+        volatile String origin = "", token = "", cookies = "", loginUrl = "", savedName = "", copiedType = "";
+        volatile byte[] saved, copied;
 
         @Override public void wake() { wakes.incrementAndGet(); }
         @Override public void keepOrigin(String o) { origin = o; }
@@ -247,6 +247,24 @@ public final class BridgeTest {
         @Override public void pick(String ws) { picks.incrementAndGet(); lastPickWs = ws; }
         @Override public void pickImport(String ws) { pickImports.incrementAndGet(); lastPickImportWs = ws; }
         @Override public void save(String name, String type, byte[] data, Consumer<Boolean> done) { savedName = name; saved = data; done.accept(true); }
+        @Override public void saveFile(String name, String type, KozoCore.Source source, Consumer<Boolean> done) {
+            try (InputStream in = source.open()) {
+                savedName = name;
+                saved = in.readAllBytes();
+                done.accept(true);
+            } catch (IOException e) {
+                done.accept(false);
+            }
+        }
+        @Override public void copyImage(String name, String type, KozoCore.Source source, Consumer<Boolean> done) {
+            try (InputStream in = source.open()) {
+                copiedType = type;
+                copied = in.readAllBytes();
+                done.accept(true);
+            } catch (IOException e) {
+                done.accept(false);
+            }
+        }
         @Override public void openLogin(String url) { loginUrl = url; }
     }
 
@@ -1119,6 +1137,54 @@ public final class BridgeTest {
                     }, (k, v) -> {});
                     check(seen.size() == 1, "recovered from .tmp");
                 } finally {
+                    remove(root);
+                }
+            });
+
+            test("replica asset_save and asset_copy export verified image bytes without mutating original", () -> {
+                java.io.File root = java.nio.file.Files.createTempDirectory("kozo-asset-ops").toFile();
+                FakePlatform p = new FakePlatform();
+                KozoCore core = new KozoCore(p, stub.origin, "", "");
+                core.setStore(arg -> Json.object("ok", true));
+                core.setReplicaRoot(root);
+                try {
+                    String owner = Paths.encode(stub.origin) + "/local";
+                    core.tell("kozo.store", Json.object("id", 1L, "op", "unlock", "owner", owner, "ws", ""));
+                    String unlockRaw = await(core, "\"store\":1");
+                    String gen = Json.str(((List<?>) Json.parse(unlockRaw)).get(0), "generation");
+                    byte[] png = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4};
+                    Map<String, Object> q = new java.util.LinkedHashMap<>();
+                    q.put("owner", owner);
+                    q.put("ws", "local_1");
+                    q.put("generation", gen);
+                    ReplicaFiles files = core.replicaFiles();
+                    Object pick = Json.parse(files.picked(Json.encode(q), "asset", "desk.png", "image/png", new KozoCore.Source() {
+                        @Override public InputStream open() { return new java.io.ByteArrayInputStream(png); }
+                        @Override public long length() { return png.length; }
+                    }));
+                    q.put("source", Json.str(Json.parse(Json.str(pick, "value")), "source"));
+                    q.put("op", "asset_stage");
+                    Object asset = ((Map<?, ?>) Json.parse(files.answer(q, arg -> Json.object("ok", true)))).get("asset");
+                    String hash = Json.str(asset, "hash");
+
+                    core.tell("kozo.store", Json.object("id", 21L, "op", "asset_save", "owner", owner, "ws", "local_1",
+                            "generation", gen, "hash", hash, "ext", "png", "name", "Desk Photo.png"));
+                    String saveAns = await(core, "\"store\":21");
+                    check(saveAns.contains("\"ok\":true") && "Desk Photo.png".equals(p.savedName) && Arrays.equals(p.saved, png),
+                            "asset_save failed: " + saveAns);
+
+                    core.tell("kozo.store", Json.object("id", 22L, "op", "asset_copy", "owner", owner, "ws", "local_1",
+                            "generation", gen, "hash", hash, "ext", "png"));
+                    String copyAns = await(core, "\"store\":22");
+                    check(copyAns.contains("\"ok\":true") && "image/png".equals(p.copiedType) && Arrays.equals(p.copied, png),
+                            "asset_copy failed: " + copyAns);
+
+                    core.tell("kozo.store", Json.object("id", 23L, "op", "asset_copy", "owner", owner, "ws", "local_1",
+                            "generation", gen, "hash", hash, "ext", "png"));
+                    String copyAgain = await(core, "\"store\":23");
+                    check(copyAgain.contains("\"ok\":true") && Arrays.equals(p.copied, png), "original preserved across copies");
+                } finally {
+                    core.close();
                     remove(root);
                 }
             });

@@ -627,13 +627,31 @@ static long long page_bound(NSDictionary *q, NSString *key) {
 
 - (NSDictionary *)prepareExport:(NSDictionary *)q {
   [self require:q];
-  if ([KozoStr(q, @"op") isEqualToString:@"text_save"]) {
+  NSString *op = KozoStr(q, @"op");
+  if ([op isEqualToString:@"text_save"]) {
     NSString *temp = [@"export:" stringByAppendingString:NSUUID.UUID.UUIDString.lowercaseString];
     NSString *dir = [self folder:q manifest:temp type:@"export" create:YES];
     NSString *path = [dir stringByAppendingPathComponent:@"document.md"];
     if (![KozoStr(q, @"text") writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:NULL]) fail(@"storage");
     NSString *name = KozoStr(q, @"name");
     return @{@"path" : path, @"name" : name.length ? name : @"Kozo.md", @"type" : @"text/markdown"};
+  }
+  if ([op isEqualToString:@"asset_save"] || [op isEqualToString:@"asset_copy"]) {
+    NSString *hash = KozoStr(q, @"hash");
+    NSString *ext = KozoStr(q, @"ext");
+    if ([hash rangeOfString:@"^[0-9a-f]{64}$" options:NSRegularExpressionSearch].location == NSNotFound ||
+        [ext rangeOfString:@"^[a-z0-9]{1,10}$" options:NSRegularExpressionSearch].location == NSNotFound) fail(@"invalid_source");
+    NSString *src = [self original:q hash:hash ext:ext];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:src]) fail(@"missing_original");
+    if ([fm fileExistsAtPath:KozoPrivateZipMarker(src)] || [ext isEqualToString:@"zip"]) fail(@"reserved_archive_path");
+    NSString *temp = [@"export:" stringByAppendingString:NSUUID.UUID.UUIDString.lowercaseString];
+    NSString *dir = [self folder:q manifest:temp type:@"export" create:YES];
+    NSString *rawName = KozoStr(q, @"name");
+    NSString *name = rawName.length ? [KozoCore fileName:rawName] : [NSString stringWithFormat:@"image-%@.%@", [hash substringToIndex:8], ext];
+    NSString *dst = [dir stringByAppendingPathComponent:name];
+    if (![fm copyItemAtPath:src toPath:dst error:NULL]) fail(@"storage");
+    return @{@"path" : dst, @"name" : name, @"type" : (KozoMediaType(src) ?: @"application/octet-stream")};
   }
   NSString *dir = [self folder:q manifest:KozoStr(q, @"manifest") type:@"export" create:NO];
   NSString *name = read_value([dir stringByAppendingPathComponent:@"name"]);
