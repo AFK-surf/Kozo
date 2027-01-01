@@ -110,6 +110,20 @@ test "article image: click opens lightbox, zoom/pan/step/copy/download/close wor
   t.key(ui::key_escape)
   t.frames(6)
   debug_assert(app.lightbox.get() is None, "Esc closed lightbox")
+
+  // Focused editor behind an open lightbox must not be mutated by Backspace, Enter, or ⌘Z.
+  app.doc.set_caret(2, 5)
+  app.settle()
+  t.frames(4)
+  let before_md = app.doc.to_markdown()
+  app.open_image_lightbox(app.left, app.doc.blocks[1].id)
+  t.frames(4)
+  t.key(ui::key_code_backspace)
+  t.key(ui::key_enter)
+  t.key(ui::key_of_char('z'), mods=ui::mod_cmd)
+  t.frames(4)
+  debug_assert(app.doc.to_markdown() == before_md, "lightbox blocks editing keys from mutating underlying doc")
+  app.close_image_lightbox()
   t.dispose()
 }
 

@@ -985,7 +985,18 @@ fn lightbox_key(app : App, code : Int, mods : Int) -> Bool {
       return true
     }
   }
-  false
+  // Allow browser-level navigation/reload/devtools shortcuts while blocking all editing keys
+  // (Backspace, Enter, ⌘V, ⌘Z, etc.) from mutating the document behind the opaque lightbox.
+  if (cmd && !alt && (
+    code == ui::key_of_char('r') ||
+    code == ui::key_of_char('w') ||
+    code == ui::key_of_char('t') ||
+    code == ui::key_of_char('l') ||
+    code == ui::key_of_char('q')
+  )) || code == ui::key_code_f5 || code == ui::key_code_f12 {
+    return false
+  }
+  true
 }
 
 fn app_key(app : App, k : view::Key) -> Bool {
