@@ -51,8 +51,6 @@ pub enum SheetKind {
   ///| Quick rename a document (filename only, same folder).
   RenameDoc
   DocumentProperties
-  ///| What can be done to the document `doc_target` (from the sidebar `…` button).
-  DocActions
   ///| The token just issued: its secret, once.
   TokenIssued
   ///| The invite link just made, once.
@@ -65,10 +63,16 @@ pub enum SheetKind {
   MoveFolder
   ///| Delete the folder `folder_target`, its documents to the trash.
   DeleteFolder
-  ///| What can be done to the folder `folder_target`.
-  FolderActions
   ///| Signing out with words the server does not have.
   LeaveUnsent
+}
+
+///| Which sidebar row's anchored `…` actions menu is open (desktop Liquid Glass menu / mobile solid menu).
+#derive(Eq)
+pub enum RowMenu {
+  Closed
+  Doc(String)
+  Folder(String)
 }
 
 ///| Filtered drawer rows when the sidebar search query is non-empty (at most ~500 entries).
@@ -157,6 +161,8 @@ pub struct App {
   ///| The open document's menu (move, rename, export, trash).
   pub doc_menu : signals::Signal[Bool]
   doc_menu_target : signals::Ref[Option[(String, String, Int)]]
+  ///| Anchored contextual menu for a sidebar document or folder row (`…` button / context click).
+  pub row_menu : signals::Signal[RowMenu]
   pub sheet : signals::Signal[SheetKind]
   ///| Monotonic generation bumped on every sheet open/switch/close so stale async responses cannot hijack a later sheet.
   pub sheet_gen : signals::Signal[Int]
@@ -168,7 +174,7 @@ pub struct App {
   picker_create_ctx : signals::Ref[Option[(Int, String, Int, Bool)]]
   ///| Workspace frozen when a folder sheet opened.
   folder_ws : signals::Ref[String]
-  ///| Document path targeted by `DocActions`, `Move`, or `RenameDoc`.
+  ///| Document path targeted by `RowMenu::Doc`, `Move`, or `RenameDoc`.
   pub doc_target : signals::Signal[String]
   // the server's
   pub auth : signals::Signal[AuthState]
@@ -380,6 +386,7 @@ pub fn App::new(
     shares_verified: signals::signal(false),
     doc_menu: signals::signal(false),
     doc_menu_target: signals::ref_new(None),
+    row_menu: signals::signal(RowMenu::Closed),
     sheet: signals::signal(SheetKind::NoSheet),
     sheet_gen: signals::signal(0),
     action_seq: signals::ref_new(0),
@@ -1332,6 +1339,9 @@ pub fn App::set_sheet(self : App, kind : SheetKind) -> Unit {
     self.history_object.v = ("", "", 0)
     self.move_new_folder_open.set(false)
   }
+  if kind != SheetKind::NoSheet && self.row_menu.untracked() != RowMenu::Closed {
+    self.row_menu.set(RowMenu::Closed)
+  }
   self.sheet.set(kind)
 }
 
@@ -1376,7 +1386,7 @@ pub fn App::folder_action_matches(self : App) -> Bool {
   self.check_target(ws, self.folder_target.untracked(), self.sheet_object.v)
 }
 
-///| Whether the frozen target of `DocActions` still belongs to the active workspace.
+///| Whether the frozen target of `RowMenu::Doc` still belongs to the active workspace.
 pub fn App::doc_action_ws_matches(self : App) -> Bool {
   match self.move_target.v {
     Some((ws, _, path, _)) => ws == self.workspace.untracked() && self.check_target(ws, path, self.sheet_object.v)
@@ -1393,6 +1403,7 @@ pub fn App::close_overlays(self : App, keep_sheet~ : Bool = false, keep_drawer~ 
   self.typography.set(false)
   self.set_sharing(false)
   self.set_document_menu(false)
+  self.close_row_menu()
   self.folder_ws.v = ""
   if !keep_sheet { self.set_sheet(SheetKind::NoSheet) }
 }
@@ -1468,17 +1479,37 @@ pub fn App::open_rename_doc(self : App, path : String) -> Unit {
   self.set_sheet(SheetKind::RenameDoc)
 }
 
-///| Opens the actions sheet for any document row in the sidebar, freezing its workspace and entry target.
+///| Opens the anchored actions menu beside a document row in the sidebar, freezing its workspace and entry target.
 pub fn App::open_doc_actions(self : App, path : String) -> Unit {
   if path == "" {
     return
   }
-  if self.window_w.untracked() < sidebar_min_w {
-    self.drawer.set(false)
+  self.ws_menu.set(false)
+  self.palette.set(false)
+  self.set_document_menu(false)
+  self.freeze_doc_target(path)
+  self.row_menu.set(RowMenu::Doc(path))
+}
+
+///| Opens the anchored actions menu beside a folder row in the sidebar, freezing its workspace and entry target.
+pub fn App::open_folder_actions(self : App, folder : String) -> Unit {
+  if folder == "" {
+    return
   }
   self.ws_menu.set(false)
-  self.freeze_doc_target(path)
-  self.set_sheet(SheetKind::DocActions)
+  self.palette.set(false)
+  self.set_document_menu(false)
+  self.folder_ws.v = self.workspace.untracked()
+  self.folder_target.set(folder)
+  self.sheet_object.v = self.sync.v.target_at(self.folder_ws.v, folder)
+  self.row_menu.set(RowMenu::Folder(folder))
+}
+
+///| Closes the sidebar row actions menu without clearing the frozen target (menu item `on_select` runs right after `on_close`).
+pub fn App::close_row_menu(self : App) -> Unit {
+  if self.row_menu.untracked() != RowMenu::Closed {
+    self.row_menu.set(RowMenu::Closed)
+  }
 }
 
 ///| Opens a sheet, asking for what it shows.
@@ -1561,7 +1592,7 @@ pub fn App::open_sheet(self : App, kind : SheetKind) -> Unit {
       }
     }
     SheetKind::WorkspaceAssets | SheetKind::ClaimDrafts | SheetKind::RestoreBackup => ()
-    SheetKind::NoSheet | SheetKind::DocActions | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::RenameFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder | SheetKind::FolderActions | SheetKind::LeaveUnsent => ()
+    SheetKind::NoSheet | SheetKind::TokenIssued | SheetKind::InviteLink | SheetKind::NewFolder | SheetKind::RenameFolder | SheetKind::MoveFolder | SheetKind::DeleteFolder | SheetKind::LeaveUnsent => ()
   }
   self.set_sheet(kind)
 }
@@ -1880,6 +1911,7 @@ pub fn App::any_overlay(self : App) -> Bool {
   self.typography.get() ||
   self.sharing.get() ||
   self.doc_menu.get() ||
+  self.row_menu.get() != RowMenu::Closed ||
   self.sheet.get() != SheetKind::NoSheet
 }
 
@@ -3235,16 +3267,29 @@ fn App::take_local_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
 }
 
 fn App::refresh_workspace_projection(self : App, ws : String, refresh_trash~ : Bool) -> Unit {
-  match self.sheet_object.v {
-    Some((id, generation)) if self.sync.v.target_path(ws, id, generation) is None =>
-    match self.sheet.untracked() {
-      SheetKind::DeleteFolder if self.folder_ws.v == ws => {
-        self.set_sheet(SheetKind::NoSheet)
-        self.drawer.set(true)
+  match self.row_menu.untracked() {
+    RowMenu::Doc(path) | RowMenu::Folder(path) => {
+      let still_at_path = match self.sheet_object.v {
+        Some((id, generation)) => self.sync.v.target_path(ws, id, generation) == Some(path)
+        None => false
       }
-      SheetKind::Move | SheetKind::RenameDoc | SheetKind::DocActions |
-      SheetKind::MoveFolder | SheetKind::RenameFolder => self.set_sheet(SheetKind::NoSheet)
-      _ => ()
+      if !still_at_path {
+        self.close_row_menu()
+      }
+    }
+    RowMenu::Closed => ()
+  }
+  match self.sheet_object.v {
+    Some((id, generation)) if self.sync.v.target_path(ws, id, generation) is None => {
+      match self.sheet.untracked() {
+        SheetKind::DeleteFolder if self.folder_ws.v == ws => {
+          self.set_sheet(SheetKind::NoSheet)
+          self.drawer.set(true)
+        }
+        SheetKind::Move | SheetKind::RenameDoc |
+        SheetKind::MoveFolder | SheetKind::RenameFolder => self.set_sheet(SheetKind::NoSheet)
+        _ => ()
+      }
     }
     _ => ()
   }
