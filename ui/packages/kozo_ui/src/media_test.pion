@@ -177,3 +177,152 @@ test "article image lightbox: dark mode and phone (390x844) pass Apple UI audits
   debug_assert(appp.doc.has_selection() && appp.doc.selected_markdown().contains(test_img_hash1), "phone Select image selects image atom")
   tp.dispose()
 }
+
+test "article image lightbox: two-finger touch pinch zooms, pans, hands off cleanly, and never closes on release" {
+  let (t, app, _) = image_doc_app(w=390.0, h=844.0, theme=kozo_core::PaperTheme::Light)
+  let id1 = app.doc.blocks[1].id
+  app.open_image_lightbox(app.left, id1)
+  t.frames(8)
+  debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.01, "starts at 1x")
+
+  // Two fingers land on the image (dist0 = 100pt, mid0 = (195, 420)).
+  t.touch_raw(0, 101, 145.0, 420.0, 100.0)
+  t.touch_raw(0, 102, 245.0, 420.0, 108.0)
+  // Spread fingers to 200pt apart -> 2.0x zoom.
+  t.touch_raw(1, 101, 95.0, 420.0, 124.0)
+  t.touch_raw(1, 102, 295.0, 420.0, 132.0)
+  t.frames(4)
+  debug_assert(app.lightbox.get() is Some(_), "lightbox stays open during pinch")
+  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.02, "two-finger pinch zoomed to 2x: \{app.lightbox_zoom.get()}")
+
+  // Simultaneous two-finger pan: shift both fingers right by +40pt while keeping 200pt spread.
+  let pan_before = app.lightbox_pan.get()
+  t.touch_raw(1, 101, 135.0, 420.0, 148.0)
+  t.touch_raw(1, 102, 335.0, 420.0, 156.0)
+  t.frames(4)
+  let pan_after = app.lightbox_pan.get()
+  debug_assert(pan_after.0 > pan_before.0 + 30.0, "two-finger pan shifted right: \{pan_before.0} -> \{pan_after.0}")
+
+  // Lift first finger while keeping second finger down, then continue panning with the remaining finger.
+  t.touch_raw(2, 101, 135.0, 420.0, 172.0)
+  t.touch_raw(1, 102, 295.0, 420.0, 188.0)
+  t.frames(4)
+  let pan_handoff = app.lightbox_pan.get()
+  debug_assert(pan_handoff.0 < pan_after.0 - 25.0, "single-finger handoff panned smoothly left: \{pan_after.0} -> \{pan_handoff.0}")
+  // Lift remaining finger: lightbox must stay open (no accidental backdrop close).
+  t.touch_raw(2, 102, 295.0, 420.0, 204.0)
+  t.frames(6)
+  debug_assert(app.lightbox.get() is Some(_), "lifting pinch fingers must not close lightbox")
+  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.02, "zoom preserved after pinch release")
+  lg::assert_apple_ui(t, label="kozo_image_lightbox_phone_pinch_zoomed")
+
+  // Second pinch starting in the dark letterbox outside the image still pinches back to 1.0x cleanly.
+  t.touch_raw(0, 201, 95.0, 140.0, 300.0)
+  t.touch_raw(0, 202, 295.0, 140.0, 308.0)
+  t.touch_raw(1, 201, 145.0, 140.0, 324.0)
+  t.touch_raw(1, 202, 245.0, 140.0, 332.0)
+  t.touch_raw(2, 201, 145.0, 140.0, 348.0)
+  t.touch_raw(2, 202, 245.0, 140.0, 356.0)
+  t.frames(6)
+  debug_assert(app.lightbox.get() is Some(_), "pinch from letterbox does not close lightbox")
+  debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.02, "pinched back to 1x: \{app.lightbox_zoom.get()}")
+
+  // Touch cancel (phase 3) clears gesture cleanly and keeps lightbox open.
+  t.touch_raw(0, 301, 140.0, 420.0, 400.0)
+  t.touch_raw(0, 302, 240.0, 420.0, 408.0)
+  t.touch_raw(1, 301, 110.0, 420.0, 424.0)
+  t.touch_raw(3, 301, 110.0, 420.0, 440.0)
+  t.frames(4)
+  debug_assert(app.lightbox.get() is Some(_), "touch cancel keeps lightbox open")
+
+  // At 5x max zoom, sequential two-finger panning (one pointer event at a time) must NOT ratchet zoom down.
+  app.set_lightbox_zoom(5.0)
+  app.lightbox_pan.set((0.0, 0.0))
+  t.frames(4)
+  t.touch_raw(0, 401, 100.0, 420.0, 500.0)
+  t.touch_raw(0, 402, 200.0, 420.0, 508.0) // dist0 = 100
+  t.touch_raw(1, 402, 220.0, 420.0, 524.0) // right finger leads -> temporary dist = 120 (clamped to 5x)
+  t.touch_raw(1, 401, 120.0, 420.0, 532.0) // left finger follows -> dist returns to 100
+  t.touch_raw(1, 402, 240.0, 420.0, 548.0)
+  t.touch_raw(1, 401, 140.0, 420.0, 556.0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 5.0).abs() < 0.001, "two-finger pan at 5x kept zoom exact: \{app.lightbox_zoom.get()}")
+  debug_assert(app.lightbox_pan.get().0 > 35.0, "two-finger pan at 5x moved image right: \{app.lightbox_pan.get().0}")
+  // Pinching inward from 5x reduces zoom smoothly.
+  t.touch_raw(1, 401, 150.0, 420.0, 572.0)
+  t.touch_raw(1, 402, 230.0, 420.0, 580.0) // dist = 80 -> 4.0x
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 4.0).abs() < 0.02, "pinching inward from 5x zoomed to 4x: \{app.lightbox_zoom.get()}")
+  t.touch_raw(2, 401, 150.0, 420.0, 596.0)
+  t.touch_raw(2, 402, 230.0, 420.0, 604.0)
+  t.frames(4)
+  t.dispose()
+}
+
+test "article image lightbox: staged trackpad on_pinch and web ctrl+wheel pinch anchor at focal point" {
+  let (t, app, _) = image_doc_app(w=1440.0, h=900.0, theme=kozo_core::PaperTheme::Light)
+  let id1 = app.doc.blocks[1].id
+  app.open_image_lightbox(app.left, id1)
+  t.frames(8)
+
+  // Staged trackpad pinch (macOS native magnifyWithEvent) at an off-center focal point (920, 450).
+  t.pinch_begin(920.0, 450.0)
+  t.pinch_to(920.0, 450.0, 1.0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.02, "on_pinch zoomed to 2x: \{app.lightbox_zoom.get()}")
+  let anchored_pan = app.lightbox_pan.get()
+  debug_assert(anchored_pan.0 < -100.0, "off-center pinch anchored right side under cursor: \{anchored_pan.0}")
+  // Moving the pinch center pans simultaneously.
+  t.pinch_to(960.0, 450.0, 0.0)
+  t.frames(4)
+  debug_assert(app.lightbox_pan.get().0 > anchored_pan.0 + 30.0, "pinch center motion panned image")
+  t.pinch_end(960.0, 450.0)
+  t.frames(4)
+  debug_assert(app.lightbox.get() is Some(_) && (app.lightbox_zoom.get() - 2.0).abs() < 0.02, "pinch_end preserves zoom")
+
+  // Cancelling a staged pinch leaves lightbox open and state clean.
+  t.pinch_begin(720.0, 450.0)
+  t.pinch_to(720.0, 450.0, 0.25)
+  t.pinch_cancel()
+  t.frames(4)
+  debug_assert(app.lightbox.get() is Some(_), "pinch_cancel keeps lightbox open")
+
+  // Reset and verify Web trackpad pinch (ctrl+wheel with wheel_mod_pinch) is symmetric and focal-anchored.
+  app.reset_lightbox_view()
+  t.frames(4)
+  let pinch_mods = ui::wheel_mod_ctrl | ui::wheel_mod_pinch
+  t.wheel_with(920.0, 450.0, 0.0, -20.0, pinch_mods)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 1.2).abs() < 0.02, "ctrl+wheel pinch zoomed to 1.2x: \{app.lightbox_zoom.get()}")
+  debug_assert(app.lightbox_pan.get().0 < -10.0, "ctrl+wheel pinch anchored toward focal point: \{app.lightbox_pan.get().0}")
+  t.wheel_with(920.0, 450.0, 0.0, 20.0, pinch_mods)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.02, "opposite ctrl+wheel pinch returned to 1x: \{app.lightbox_zoom.get()}")
+
+  // Trackpad two-finger scroll (wheel_fingers phase 1) pans when zoomed without changing zoom, and stays idle at 1x.
+  t.wheel_phase(720.0, 450.0, 24.0, 1, dx=18.0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.001, "trackpad scroll at 1x does not zoom")
+  app.set_lightbox_zoom(2.0)
+  app.lightbox_pan.set((0.0, 0.0))
+  t.frames(4)
+  t.wheel_phase(720.0, 450.0, 24.0, 1, dx=18.0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.001, "trackpad scroll when zoomed keeps zoom constant")
+  let pan_tp = app.lightbox_pan.get()
+  debug_assert(pan_tp.0 < -15.0 && pan_tp.1 < -20.0, "trackpad scroll pans 2D: (\{pan_tp.0}, \{pan_tp.1})")
+  // Plain browser wheel events (mods == 0) follow one consistent focal-zoom rule regardless of slight dx.
+  app.set_lightbox_zoom(2.0)
+  app.lightbox_pan.set((0.0, 0.0))
+  t.frames(4)
+  t.wheel_with(720.0, 450.0, 0.0, -40.0, 0)
+  t.frames(4)
+  let z_plain_v = app.lightbox_zoom.get()
+  app.set_lightbox_zoom(2.0)
+  app.lightbox_pan.set((0.0, 0.0))
+  t.frames(4)
+  t.wheel_with(720.0, 450.0, 3.0, -40.0, 0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - z_plain_v).abs() < 0.001, "plain wheel zoom is consistent with or without dx")
+  t.dispose()
+}
