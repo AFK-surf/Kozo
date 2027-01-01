@@ -677,16 +677,22 @@ fn http_call(
 
 pub fn a_short_chunked_response_does_not_corrupt_the_next_request_test() {
   let inbox = process.new_subject()
+  let owner_alive_at_read = process.new_subject()
   let assert Ok(_) =
     mist.new(
       mist_adapter.handler(fn(req) {
         case request.path_segments(req) {
-          ["range"] ->
+          ["range"] -> {
+            let owner = process.self()
             response.new(206)
             |> response.set_header("content-range", "bytes 24-33/100")
             |> response.set_body(
-              transport.Pieces(10, fn(_, _) { Ok(<<"0123456789">>) }),
+              transport.Pieces(10, fn(_, _) {
+                process.send(owner_alive_at_read, process.is_alive(owner))
+                Ok(<<"0123456789">>)
+              }),
             )
+          }
           _ ->
             response.new(200)
             |> response.set_body(
@@ -705,6 +711,7 @@ pub fn a_short_chunked_response_does_not_corrupt_the_next_request_test() {
     http_call(http.Get, base <> "/range", [#("range", "bytes=24-33")], <<>>)
   let assert #(200, _, <<"next response">>) =
     http_call(http.Get, base <> "/next", [], <<>>)
+  assert process.receive(owner_alive_at_read, 2000) == Ok(False)
   assert list.key_find(headers, "connection") == Ok("close")
 }
 
