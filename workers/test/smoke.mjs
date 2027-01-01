@@ -94,6 +94,31 @@ async function until(what, ok, ms = 10_000) {
   }
 }
 
+function waitForWrites(client, count) {
+  return until(`${count} pending document PUT(s)`, async () => {
+    const { pending } = await client.json('GET', '/__test/pending-writes');
+    return pending === count;
+  });
+}
+
+async function withHeldWrites(held, checkPressure) {
+  const replies = Promise.allSettled(held.map(async ({ answer }) => {
+    const response = await answer;
+    const text = await response.text();
+    check(response.status === 200, `held PUT /doc: ${response.status} ${text.slice(0, 200)}`);
+  }));
+  try {
+    await checkPressure();
+  } finally {
+    for (const write of held) write.release();
+    // Drain all the replies even if the pressure check failed.
+    await replies;
+  }
+  for (const reply of await replies) {
+    if (reply.status === 'rejected') throw reply.reason;
+  }
+}
+
 async function main() {
   const gh = await fakeGitHub();
   const w = await startWorker({
@@ -154,19 +179,16 @@ async function small() {
     const view = await snapshot(c, ws);
     // Two writes to distinct documents from the same snapshot hold both places.
     const held = ['a', 'b'].map(name => holdWrite(view, name));
-    await new Promise(r => setTimeout(r, 500));
-    const t = Date.now();
-    const third = await c.request('PUT', `${ws}/doc`, { body: newDocument(view, 'third.md', '# Third\n') });
-    const thirdText = await third.text();
-    const ms = Date.now() - t;
-    check(third.status === 503 && third.headers.get('retry-after') === '1' && thirdText.includes('"busy"'),
-      `a third request at once: ${third.status} ${thirdText}`);
-    for (const h of held) h.release();
-    for (const h of held) {
-      const response = await h.answer;
-      check(response.status === 200, 'a held write');
-      await response.arrayBuffer();
-    }
+    let ms;
+    await withHeldWrites(held, async () => {
+      await waitForWrites(c, 2);
+      const t = Date.now();
+      const third = await c.request('PUT', `${ws}/doc`, { body: newDocument(view, 'third.md', '# Third\n') });
+      const thirdText = await third.text();
+      ms = Date.now() - t;
+      check(third.status === 503 && third.headers.get('retry-after') === '1' && thirdText.includes('"busy"'),
+        `a third request at once: ${third.status} ${thirdText}`);
+    });
     const never = await c.request('GET', `${ws}/doc?path=third.md`);
     check(never.status === 404, `the refused write ran: ${never.status}`);
     await never.arrayBuffer();
@@ -191,20 +213,12 @@ async function small() {
     const overflow = await c.request('GET', `${ws}/events`);
     check(overflow.status === 503 && (await overflow.json()).code === 'busy', 'SSE reserve returns 503');
     const eventWrite = holdWrite(await snapshot(c, ws), 'event-write');
-    try {
-      await until('the SSE response and held write occupy both slots', async () => {
-        const health = await c.request('GET', '/healthz');
-        const body = await health.text();
-        return health.status === 503 && body.includes('"busy"');
-      });
+    await withHeldWrites([eventWrite], async () => {
+      await waitForWrites(c, 1);
+      const health = await c.json('GET', '/healthz', undefined, 503);
+      check(health.code === 'busy', `healthz with SSE and a held write: ${JSON.stringify(health)}`);
       await events.body.cancel();
-    } finally {
-      eventWrite.release();
-      // Drain even on an assertion failure, before stopping the local Worker.
-      const response = await eventWrite.answer;
-      await response.arrayBuffer();
-      check(response.status === 200, 'write while SSE is open');
-    }
+    });
     // The local proxy can deliver EOF on the next event write. The held
     // write publishes one on completion, and a second write covers the race
     // where it reaches the guest before the proxy has forwarded cancellation.
@@ -608,9 +622,12 @@ async function walk(w) {
   });
   const waiting = c.request('PUT', `${wsb}/doc`, { body: halfSent,
     headers: { 'content-type': 'application/json', 'content-length': String(payload.length) } });
-  await new Promise(r => setTimeout(r, 500));
-  await anon.request('POST', '/__test/reset').then(r => r.arrayBuffer()).catch(() => undefined);
-  release();
+  try {
+    await waitForWrites(c, 1);
+    await anon.request('POST', '/__test/reset').then(r => r.arrayBuffer()).catch(() => undefined);
+  } finally {
+    release();
+  }
   const cutOff = await waiting;
   const cutText = await cutOff.text();
   check(cutOff.status === 503 && cutOff.headers.get('retry-after') === '1' && cutText.includes('"restarted"'),

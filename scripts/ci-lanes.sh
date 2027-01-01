@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The three CI lanes, in parallel on one runner, fail-fast:
+# CI lanes run in parallel on one runner and fail fast:
 #
-#   server: gleam format, build, test (index_test also on a real Redis); the single-file executable (beamc, static crypto NIFs,
-#           the ui lane's web build embedded); its smoke + end-to-end walk alone in an empty dir
+#   server: gleam format, build, test (index_test also on a real Redis)
+#   native: the single-file executable (beamc, static crypto NIFs, the ui lane's web build embedded);
+#           its smoke + end-to-end walk alone in an empty dir. Enabled whenever server is enabled.
 #   workers: the Workers build (scripts/build-workers.sh: Gleam export of workers/, beamc to
 #           wasm32), its end-to-end smoke test in real workerd (scripts/smoke-workers.sh) and
 #           the release package deployed as it ships (scripts/package-workers.sh --check)
@@ -14,7 +15,7 @@
 # parent waits for whichever finishes first and on a failure kills the other's process tree.
 #
 #   bash scripts/ci-lanes.sh                      # all; needs gleam, rebar3, OTP 29 and node on PATH
-#   bash scripts/ci-lanes.sh server|workers|ui    # one
+#   bash scripts/ci-lanes.sh server|workers|ui    # one group of checks
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,10 +25,6 @@ step() { echo "[${SECONDS}s] $*"; "$@"; }
 
 server_lane() {
   cd "$ROOT"
-  step scripts/fetch-beamc.sh &
-  local beamc=$!
-  step scripts/fetch-otp-src.sh &
-  local otp_src=$!
   # A real Redis for index_test (KOZO_TEST_REDIS_URL): every index test runs on it, behind
   # a proxy that injects faults (server/test/kozo_redis_mock.erl).
   step real_redis kozo-ci-redis 6390 > "$LANE_DIR/redis.log" 2>&1 &
@@ -41,11 +38,14 @@ server_lane() {
   export KOZO_TEST_REDIS_URL="redis://127.0.0.1:6390" KOZO_TEST_REDIS_REQUIRED=1
   step gleam test
   stop_redis kozo-ci-redis
-  wait "$beamc"
-  wait "$otp_src"
+}
+
+native_lane() {
   cd "$ROOT"
-  # With both lanes, let build-server-beamc.sh run gleam export, static NIFs and
-  # release inputs right away, waiting for the ui lane's web build only before beamc --embed.
+  step scripts/fetch-otp-src.sh
+  # Gleam's export writes build/prod and erlang-shipment while tests use build/dev.
+  # Gleam locks the shared packages directory when resolving and downloading dependencies.
+  # Wait for the UI lane's web build only when the native build is ready to embed it.
   if [ -n "${KOZO_LANE_WEB:-}" ]; then
     export KOZO_WEB_DIR="$KOZO_LANE_WEB"
     export KOZO_WEB_READY_FILE="$KOZO_LANE_WEB.ready"
@@ -84,7 +84,6 @@ stop_redis() {
 
 workers_lane() {
   cd "$ROOT"
-  step scripts/fetch-beamc.sh
   # wasm-ld links the reactor: the runner's LLVM has it, else lld from apt.
   if ! command -v wasm-ld > /dev/null && ! compgen -c wasm-ld- > /dev/null; then
     step sudo apt-get install -y -qq lld > /dev/null
@@ -232,7 +231,7 @@ run_lanes() {
   return "$fail"
 }
 
-export -f server_lane workers_lane ui_lane real_redis stop_redis
+export -f server_lane native_lane workers_lane ui_lane real_redis stop_redis
 only="${1:-}"
 case "$only" in
   "" | server | workers | ui) ;;
@@ -244,4 +243,8 @@ if [ -n "$only" ]; then
   declare "$only=true"
 fi
 if [ "$server" = true ] && [ "$ui" = true ]; then export KOZO_LANE_WEB="$LANE_DIR/web"; fi
-run_lanes server server_lane "$server" workers workers_lane "$workers" ui ui_lane "$ui"
+# Install beamc once before the native and Workers builds can use the same toolchain directory.
+if [ "$server" = true ] || [ "$workers" = true ]; then
+  step "$ROOT/scripts/fetch-beamc.sh"
+fi
+run_lanes server server_lane "$server" native native_lane "$server" workers workers_lane "$workers" ui ui_lane "$ui"
