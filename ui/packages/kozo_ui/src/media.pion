@@ -145,7 +145,13 @@ fn image_frame(
     })
   })
   f.show(
-    fn() { has_image() && app.lightbox.get() is None && app.image_menu.get() is None && frame.pointer_within() },
+    fn() {
+      let wide_enough = match frame.laid_size_told() {
+        Some((w, _)) => w <= 0.0 || w >= 168.0
+        None => true
+      }
+      has_image() && app.lightbox.get() is None && app.image_menu.get() is None && wide_enough && frame.pointer_within()
+    },
     fn(bar_slot : view::View) -> Unit {
       bar_slot
       .over(true, edges=(None, Some(12.0), Some(12.0), None))
@@ -200,7 +206,7 @@ fn clamp_double(v : Double, lo : Double, hi : Double) -> Double {
 fn lightbox_stage_rect(
   vw : Double,
   vh : Double,
-  aspect : Double,
+  natural : Option[(Int, Int)],
   zoom : Double,
   pan : (Double, Double),
   has_bottom : Bool,
@@ -210,11 +216,18 @@ fn lightbox_stage_rect(
   let pad_bot = if has_bottom { 72.0 } else { 44.0 }
   let avail_w = if vw > pad_x * 2.0 + 80.0 { vw - pad_x * 2.0 } else { 80.0 }
   let avail_h = if vh > pad_top + pad_bot + 80.0 { vh - pad_top - pad_bot } else { 80.0 }
-  let safe_aspect = if aspect > 0.01 { aspect } else { 16.0 / 9.0 }
-  let (fit_w, fit_h) = if avail_w / avail_h > safe_aspect {
-    (avail_h * safe_aspect, avail_h)
+  let (safe_aspect, cap_w, cap_h) = match natural {
+    Some((iw, ih)) if iw > 0 && ih > 0 => {
+      let nw = iw.to_double()
+      let nh = ih.to_double()
+      (nw / nh, if avail_w < nw { avail_w } else { nw }, if avail_h < nh { avail_h } else { nh })
+    }
+    _ => (16.0 / 9.0, avail_w, avail_h)
+  }
+  let (fit_w, fit_h) = if cap_w / cap_h > safe_aspect {
+    (cap_h * safe_aspect, cap_h)
   } else {
-    (avail_w, avail_w / safe_aspect)
+    (cap_w, cap_w / safe_aspect)
   }
   let draw_w = fit_w * zoom
   let draw_h = fit_h * zoom
@@ -234,7 +247,7 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
   slot.box(fn(bg : view::View) -> Unit {
     bg
     .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
-    .ground(0x0E0D0CF5L)
+    .ground(0x0E0D0CFFL)
     .says(Some(view::said(view::Role::Dialog, label="Image viewer")))
     let current = fn() -> Option[(ImageLightbox, LightboxImage)] {
       match app.lightbox.get() {
@@ -245,18 +258,14 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
     let stage_rect = fn(stage : view::View) -> (Double, Double, Double, Double, Double, Double) {
       let vw = stage.window_w()
       let vh = stage.window_h()
-      let (aspect, has_bottom) = match current() {
+      let (natural, has_bottom) = match current() {
         Some((lb, cur)) => {
-          let asp = match app.media_size(cur.src) {
-            Some((iw, ih)) if iw > 0 && ih > 0 => iw.to_double() / ih.to_double()
-            _ => 16.0 / 9.0
-          }
           let multi_mobile = vw < 600.0 && lb.images.length() > 1
-          (asp, kozo_core::trim(cur.alt) != "" || multi_mobile)
+          (app.media_size(cur.src), kozo_core::trim(cur.alt) != "" || multi_mobile)
         }
-        None => (16.0 / 9.0, false)
+        None => (None, false)
       }
-      lightbox_stage_rect(vw, vh, aspect, app.lightbox_zoom.get(), app.lightbox_pan.get(), has_bottom)
+      lightbox_stage_rect(vw, vh, natural, app.lightbox_zoom.get(), app.lightbox_pan.get(), has_bottom)
     }
     // Full-viewport GPU image stage: zero-relayout zoom & pan via `View::image_in`, full-res decode (`max_px=0`).
     bg.box(fn(stage : view::View) -> Unit {
@@ -286,10 +295,11 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
         }
       })
       .on_wheel(fn(w : view::Wheel) -> Unit {
-        if w.dy < 0.0 {
-          app.zoom_lightbox_by(1.12)
-        } else if w.dy > 0.0 {
-          app.zoom_lightbox_by(1.0 / 1.12)
+        let clamped_dy = clamp_double(w.dy, -120.0, 120.0)
+        let step = clamp_double(-clamped_dy * 0.0025, -0.25, 0.25)
+        if step.abs() > 0.0001 {
+          let factor = if step >= 0.0 { 1.0 + step } else { 1.0 / (1.0 - step) }
+          app.zoom_lightbox_by(factor)
         }
       })
       .on_menu(fn(m : view::Menu) -> Unit {
@@ -310,9 +320,14 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
         match d.kind {
           view::DragIs::Down => {
             down_xy.v = (d.x, d.y)
-            down_pan.v = app.lightbox_pan.untracked()
             dragged.v = false
-            let (ix, iy, iw, ih, _, _) = signals::untracked(fn() { stage_rect(stage) })
+            let (ix, iy, iw, ih, max_px, max_py) = signals::untracked(fn() { stage_rect(stage) })
+            let cur_pan = app.lightbox_pan.untracked()
+            let clamped_pan = (clamp_double(cur_pan.0, -max_px, max_px), clamp_double(cur_pan.1, -max_py, max_py))
+            down_pan.v = clamped_pan
+            if clamped_pan != cur_pan {
+              app.lightbox_pan.set(clamped_pan)
+            }
             down_in_image.v = d.x >= ix && d.x <= ix + iw && d.y >= iy && d.y <= iy + ih
           }
           view::DragIs::Moved => {
@@ -401,6 +416,19 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
               if !narrow {
                 build_lightbox_zoom_buttons(g, app)
               }
+              lightbox_icon_btn(g, "square", fn() { "Select image" }, fn() {
+                match app.lightbox.untracked() {
+                  Some(lb) if !lb.images.is_empty() => {
+                    let pane = app.pane(lb.pane)
+                    if lb.ws == app.workspace.untracked() && pane.doc_gen.v == lb.doc_gen {
+                      app.select_article_image(pane, lb.current().block_id)
+                    } else {
+                      app.close_image_lightbox()
+                    }
+                  }
+                  _ => ()
+                }
+              })
               lightbox_icon_btn(g, "copy", fn() { "Copy image" }, fn() {
                 match app.lightbox.untracked() {
                   Some(lb) if !lb.images.is_empty() => app.copy_article_image(lb.current().src)
@@ -613,7 +641,7 @@ fn build_image_context_menu(slot : view::View, app : App) -> Unit {
           }
           entries.push(lg::LiquidMenuEntry::item(
             label="Copy image",
-            shortcut="⌘C",
+            shortcut=if in_lightbox { "⌘C" } else { "" },
             icon=icon("copy", size=15.0),
             on_select=fn() {
               app.close_image_menu()
@@ -622,7 +650,7 @@ fn build_image_context_menu(slot : view::View, app : App) -> Unit {
           ))
           entries.push(lg::LiquidMenuEntry::item(
             label="Download image",
-            shortcut="⌘S",
+            shortcut=if in_lightbox { "⌘S" } else { "" },
             icon=icon("download", size=15.0),
             on_select=fn() {
               app.close_image_menu()

@@ -306,14 +306,14 @@ static NSString *mime_of(NSString *name) {
     UTType *ut = type.length ? [UTType typeWithMIMEType:type] : nil;
     if (!ut) ut = [UTType typeWithFilenameExtension:path.pathExtension];
     NSString *uti = ut.identifier ?: UTTypePNG.identifier;
-    UIImage *img = [UIImage imageWithData:data];
+    NSMutableDictionary<NSString *, id> *item = [NSMutableDictionary new];
+    item[uti] = data;
+    if (![uti isEqualToString:UTTypePNG.identifier]) {
+      UIImage *img = [UIImage imageWithData:data];
+      NSData *png = img ? UIImagePNGRepresentation(img) : nil;
+      if (png.length) item[UTTypePNG.identifier] = png;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
-      NSMutableDictionary<NSString *, id> *item = [NSMutableDictionary new];
-      item[uti] = data;
-      if (img) {
-        NSData *png = UIImagePNGRepresentation(img);
-        if (png.length && !item[UTTypePNG.identifier]) item[UTTypePNG.identifier] = png;
-      }
       [UIPasteboard.generalPasteboard setItems:@[item]];
       done(YES);
     });

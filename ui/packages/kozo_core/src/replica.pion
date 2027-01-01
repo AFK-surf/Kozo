@@ -1388,7 +1388,7 @@ fn Sync::sync_host_reply(self : Sync, id : Int, op : String, v : json::Json) -> 
       let msg = if err == "missing_asset" || err == "missing_original" {
         "This image is not available on this device yet."
       } else if err == "clipboard_unavailable" {
-        "Image clipboard is unavailable in this browser."
+        "Image clipboard is unavailable on this device."
       } else {
         "Could not copy image to clipboard."
       }

@@ -985,7 +985,7 @@ fn lightbox_key(app : App, code : Int, mods : Int) -> Bool {
       return true
     }
   }
-  true
+  false
 }
 
 fn app_key(app : App, k : view::Key) -> Bool {

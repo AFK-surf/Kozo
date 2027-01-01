@@ -1521,6 +1521,11 @@ pub fn App::close_image_lightbox(self : App) -> Unit {
 pub fn App::step_image_lightbox(self : App, delta : Int) -> Unit {
   match self.lightbox.untracked() {
     Some(lb) if lb.images.length() > 1 => {
+      let pane = self.pane(lb.pane)
+      if lb.ws != self.workspace.untracked() || pane.doc_gen.v != lb.doc_gen {
+        self.close_image_lightbox()
+        return
+      }
       let next = lb.index + delta
       if next >= 0 && next < lb.images.length() && next != lb.index {
         self.close_image_menu()
@@ -1603,6 +1608,7 @@ pub fn App::download_article_image(self : App, src : String, alt : String) -> Un
 
 pub fn App::select_article_image(self : App, pane : Pane, block_id : Int) -> Unit {
   self.close_image_menu()
+  self.close_image_lightbox()
   if pane.index_of(block_id) < 0 {
     return
   }

@@ -1153,13 +1153,13 @@ public final class BridgeTest {
                     String unlockRaw = await(core, "\"store\":1");
                     String gen = Json.str(((List<?>) Json.parse(unlockRaw)).get(0), "generation");
                     byte[] png = new byte[]{(byte) 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4};
-                    Map<String, Object> q = new LinkedHashMap<>();
+                    Map<String, Object> q = new java.util.LinkedHashMap<>();
                     q.put("owner", owner);
                     q.put("ws", "local_1");
                     q.put("generation", gen);
                     ReplicaFiles files = core.replicaFiles();
                     Object pick = Json.parse(files.picked(Json.encode(q), "asset", "desk.png", "image/png", new KozoCore.Source() {
-                        @Override public InputStream open() { return new ByteArrayInputStream(png); }
+                        @Override public InputStream open() { return new java.io.ByteArrayInputStream(png); }
                         @Override public long length() { return png.length; }
                     }));
                     q.put("source", Json.str(Json.parse(Json.str(pick, "value")), "source"));

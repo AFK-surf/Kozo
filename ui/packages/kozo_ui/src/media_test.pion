@@ -81,9 +81,13 @@ test "article image: click opens lightbox, zoom/pan/step/copy/download/close wor
   t.key(ui::key_of_char('0'))
   t.frames(4)
   debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.01, "zoom reset to 1.0")
+  // Fine trackpad wheel tick zooms gently (proportional to dy), not jumping by a fixed 12%.
+  t.wheel(720.0, 450.0, -2.0)
+  t.frames(4)
+  debug_assert(app.lightbox_zoom.get() > 1.001 && app.lightbox_zoom.get() < 1.02, "fine wheel zoom: \{app.lightbox_zoom.get()}")
   t.wheel(720.0, 450.0, -40.0)
   t.frames(4)
-  debug_assert(app.lightbox_zoom.get() > 1.05, "wheel zoomed in")
+  debug_assert(app.lightbox_zoom.get() > 1.08, "standard wheel zoomed in: \{app.lightbox_zoom.get()}")
   t.key(ui::key_code_right)
   t.frames(6)
   match app.lightbox.get() {
@@ -150,6 +154,12 @@ test "article image lightbox: dark mode and phone (390x844) pass Apple UI audits
   debug_assert(tp.query(view::Role::Button, label="Close image viewer") is Some(_), "phone lightbox shows close button")
   debug_assert(tp.query(view::Role::Button, label="Download image") is Some(_), "phone lightbox shows download button")
   debug_assert(tp.query(view::Role::Button, label="Copy image") is Some(_), "phone lightbox shows copy button")
+  debug_assert(tp.query(view::Role::Button, label="Select image") is Some(_), "phone lightbox offers touch Select image")
   lg::assert_apple_ui(tp, label="kozo_image_lightbox_phone")
+  // Tapping Select image from phone lightbox closes lightbox and selects the image atom in the editor.
+  tp.click(view::Role::Button, label="Select image")
+  tp.frames(6)
+  debug_assert(appp.lightbox.get() is None, "phone Select image closes lightbox")
+  debug_assert(appp.doc.has_selection() && appp.doc.selected_markdown().contains(test_img_hash1), "phone Select image selects image atom")
   tp.dispose()
 }
