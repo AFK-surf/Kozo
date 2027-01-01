@@ -22,6 +22,7 @@
 #include <sqlite3.h>
 #import "KozoMediaProxy.h"
 #import "KozoServerUrl.h"
+#include "../vendor/minizip/zip.h"
 
 static int passed, failed;
 
@@ -697,6 +698,82 @@ static void stores(void) {
   [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
 }
 
+static void store_recovery(void) {
+  test(@"store: quarantines a corrupt SQLite database and all sidecars, then reopens", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    CHECK([fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:NULL], @"store directory");
+    @try {
+      NSString *base = @"copy.sqlite3";
+      NSArray *suffixes = @[@"", @"-journal", @"-wal", @"-shm"];
+      for (NSString *suffix in suffixes) {
+        NSString *path = [root stringByAppendingPathComponent:[base stringByAppendingString:suffix]];
+        CHECK([[@"unreadable database file" stringByAppendingString:suffix] writeToFile:path atomically:YES
+                       encoding:NSUTF8StringEncoding error:NULL], @"corrupt fixture %@", suffix);
+      }
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      NSString *key = [LIN stringByAppendingString:@"/ws_1/recovered.md"];
+      id response = ask(store, @"get", @{@"key" : key});
+      CHECK(!KozoBool(response, @"ok") && [KozoStr(response, @"error") isEqualToString:@"storage"], @"first read reports damage: %@", response);
+      NSArray *files = [fm contentsOfDirectoryAtPath:root error:NULL];
+      NSString *quarantine = nil;
+      for (NSString *file in files) {
+        if ([file hasPrefix:@"copy.sqlite3.corrupt-"] && [file componentsSeparatedByString:@"-"].count == 2) quarantine = file;
+      }
+      CHECK(files.count == 4 && quarantine.length, @"one quarantine group: %@", files);
+      for (NSString *suffix in suffixes) {
+        NSString *path = [root stringByAppendingPathComponent:[quarantine stringByAppendingString:suffix]];
+        CHECK([fm fileExistsAtPath:path], @"quarantined sidecar: %@", suffix);
+        // SQLite can rebuild its transient WAL index while attempting recovery.
+        if (![suffix isEqualToString:@"-shm"]) {
+          NSString *bytes = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:NULL];
+          CHECK([bytes isEqualToString:[@"unreadable database file" stringByAppendingString:suffix]], @"preserved bytes: %@", suffix);
+        }
+      }
+      CHECK(KozoBool(commit(store, doc(key, 0, YES, @"new draft"), @""), @"ok"), @"reopened for writes");
+      CHECK([body_of_doc(store, key) isEqualToString:@"new draft"], @"reopened for reads");
+    } @finally {
+      [fm removeItemAtPath:root error:NULL];
+    }
+  });
+
+  test(@"core: store routing uses parsed op and drains consecutive CAS commits in order", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    KozoCore *core = [[KozoCore alloc] initWithPlatform:[KZPlatform new] origin:@"https://kozo.example" token:@"" cookies:@""];
+    KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+    KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+    [core setStore:store];
+    [core setReplica:replica];
+    [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+    NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]), @"generation");
+    NSOperationQueue *pool = [core valueForKey:@"pool"];
+    CHECK(generation.length && pool, @"verified account and network pool");
+    // No network operation can run while the pool is suspended.
+    pool.suspended = YES;
+    @try {
+      NSString *key = [LIN stringByAppendingString:@"/ws_1/fifo.md"];
+      NSArray *bodies = @[@"zip_save", @"asset_stage", @"final draft"];
+      for (NSUInteger index = 0; index < bodies.count; index++) {
+        [core tell:@"kozo.store" arg:KozoJsonString(@{@"id" : @(index + 1), @"op" : @"commit",
+            @"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation,
+            @"put" : @[KozoJsonParse(doc(key, (long long)index, YES, bodies[index]))], @"del" : @[]})];
+      }
+      [core drainStore];
+      NSArray *answers = KozoJsonParse([core said:@"kozo.answers"]);
+      CHECK(answers.count == bodies.count, @"all commits answered through the store queue: %@", answers);
+      for (NSUInteger index = 0; index < answers.count; index++) {
+        CHECK(KozoBool(answers[index], @"ok") && KozoNum(answers[index], @"store", 0) == (long long)index + 1,
+              @"CAS commit %lu acknowledged in order: %@", (unsigned long)index, answers[index]);
+      }
+      CHECK([body_of_doc(store, key) isEqualToString:bodies.lastObject], @"last draft is durable after draining");
+    } @finally {
+      pool.suspended = NO;
+      [core close];
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+    }
+  });
+}
+
 static void full_disk(void) {
   NSString *volume = NSProcessInfo.processInfo.environment[@"KOZO_TEST_FULL_DISK"];
   if (!volume.length) return;
@@ -724,6 +801,95 @@ static void full_disk(void) {
     } @finally {
       [fh closeFile];
       [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
+    }
+  });
+}
+
+static KZSource *archive_fixture(NSString *root, NSArray<NSArray<NSString *> *> *entries) {
+  NSString *path = [root stringByAppendingPathComponent:@"fixture.zip"];
+  zipFile zip = zipOpen64(path.fileSystemRepresentation, APPEND_STATUS_CREATE);
+  CHECK(zip, @"create ZIP fixture");
+  @try {
+    for (NSArray<NSString *> *row in entries) {
+      CHECK(zipOpenNewFileInZip64(zip, row[0].UTF8String, NULL, NULL, 0, NULL, 0, NULL, 0, 0, 0) == ZIP_OK, @"add fixture entry");
+      NSData *bytes = [row[1] dataUsingEncoding:NSUTF8StringEncoding];
+      if (bytes.length) CHECK(zipWriteInFileInZip(zip, bytes.bytes, (uInt)bytes.length) == ZIP_OK, @"write fixture entry");
+      CHECK(zipCloseFileInZip(zip) == ZIP_OK, @"close fixture entry");
+    }
+  } @finally {
+    zipClose(zip, NULL);
+  }
+  KZSource *source = [KZSource new];
+  source.data = [NSData dataWithContentsOfFile:path];
+  source.n = (long long)source.data.length;
+  CHECK(source.n > 0, @"read ZIP fixture");
+  return source;
+}
+
+static id replica_pick_operation(KozoReplica *replica, KozoLocalStore *store, NSDictionary *scope,
+                                 NSString *op, NSString *kind, NSString *name, KZSource *source) {
+  id picked = KozoJsonParse([replica picked:scope kind:kind name:name type:@"" source:source]);
+  NSMutableDictionary *request = [scope mutableCopy];
+  request[@"source"] = KozoStr(KozoJsonParse(KozoStr(picked, @"value")), @"source");
+  request[@"op"] = op;
+  return KozoJsonParse([replica answer:request store:store]);
+}
+
+static NSSet *original_files(NSString *dir) {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSMutableSet *files = [NSMutableSet new];
+  for (NSString *relative in [fm enumeratorAtPath:dir]) {
+    BOOL directory = NO;
+    if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:relative] isDirectory:&directory] && !directory) {
+      [files addObject:relative];
+    }
+  }
+  return files;
+}
+
+static void archive_limits(void) {
+  test(@"replica: ZIP manifest and entry limits, media extensions, and rollback of new originals", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    CHECK([fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:NULL], @"test root");
+    @try {
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:[KZPlatform new] origin:@"https://kozo.example" token:@"" cookies:@""];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]), @"generation");
+      NSDictionary *scope = @{@"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation};
+      KZSource *html = archive_fixture(root, @[@[@"existing.png", @"same original"], @[@"draft.md", @"new draft"], @[@"extra.html", @"text"]]);
+      CHECK(KozoBool(replica_pick_operation(replica, store, scope, @"asset_stage", @"asset", @"existing.png",
+                                           [KZSource bytes:@"same original"]), @"ok"), @"seed deduplicated media");
+      CHECK(KozoBool(replica_pick_operation(replica, store, scope, @"asset_stage", @"asset", @"prior.zip", html), @"ok"),
+            @"seed deduplicated ZIP");
+      NSString *originals = [root stringByAppendingPathComponent:@"originals"];
+      NSSet *before = original_files(originals);
+      CHECK(before.count == 2, @"two existing objects: %@", before);
+      for (KZSource *source in @[html, archive_fixture(root, @[@[@"draft.md", @"fresh bytes"], @[@"extra.exe", @"text"]])]) {
+        id refused = replica_pick_operation(replica, store, scope, @"zip_stage", @"zip", @"unsupported.zip", source);
+        CHECK([KozoStr(refused, @"error") isEqualToString:@"unsupported_archive_entry"], @"media whitelist: %@", refused);
+        CHECK([original_files(originals) isEqualToSet:before], @"only the pre-existing ZIP and media remain");
+      }
+
+      NSString *oversized = [@"{\"format\":\"kozo-local-backup\",\"version\":1}" stringByPaddingToLength:4097
+                                                withString:@" " startingAtIndex:0];
+      KZSource *backup = archive_fixture(root, @[@[@"kozo-backup/manifest.json", oversized]]);
+      NSMutableDictionary *restore = [scope mutableCopy];
+      restore[@"restore"] = @YES;
+      id invalid = replica_pick_operation(replica, store, restore, @"zip_stage", @"zip", @"backup.zip", backup);
+      CHECK([KozoStr(invalid, @"error") isEqualToString:@"invalid_backup"], @"manifest rejected before buffering: %@", invalid);
+      CHECK([original_files(originals) isEqualToSet:before], @"new backup ZIP and privacy marker removed");
+
+      NSMutableArray *entries = [NSMutableArray new];
+      for (int i = 0; i <= 10000; i++) [entries addObject:@[[NSString stringWithFormat:@"folder-%d/", i], @""]];
+      id tooMany = replica_pick_operation(replica, store, scope, @"zip_stage", @"zip", @"many.zip", archive_fixture(root, entries));
+      CHECK([KozoStr(tooMany, @"error") isEqualToString:@"too_many_archive_entries"], @"directories count toward the limit: %@", tooMany);
+      CHECK([original_files(originals) isEqualToSet:before], @"entry limit leaves no staged files");
+      [core close];
+    } @finally {
+      [fm removeItemAtPath:root error:NULL];
     }
   });
 }
@@ -971,6 +1137,14 @@ static void replica_files(void) {
   });
 }
 
+static NSHTTPCookie *login_cookie(NSString *name, NSString *value, NSString *domain, NSString *path, BOOL secure, NSDate *expires) {
+  NSMutableDictionary *properties = [@{NSHTTPCookieName : name, NSHTTPCookieValue : value,
+      NSHTTPCookieDomain : domain, NSHTTPCookiePath : path} mutableCopy];
+  if (secure) properties[NSHTTPCookieSecure] = @"TRUE";
+  if (expires) properties[NSHTTPCookieExpires] = expires;
+  return [NSHTTPCookie cookieWithProperties:properties];
+}
+
 static KozoClient *signed_in_client(KZStub *stub, KZCreds *c, KozoCookieJar *jar) {
   KozoClient *k = [[KozoClient alloc] initWithJar:jar ?: [KozoCookieJar new] credentials:c];
   [k setOrigin:stub.origin];
@@ -1056,10 +1230,58 @@ int main(void) {
     });
 
     stores();
+    store_recovery();
     replica_files();
+    archive_limits();
     full_disk();
 
     KZStub *stub = [KZStub new];
+
+    test(@"client: bounded readAll rejects overflow and leaves streaming downloads available", ^{
+      NSString *url = [stub.origin stringByAppendingString:@"/api/v1/workspaces/ws_1/assets/7a3f.png"];
+      NSDictionary *headers = @{@"Authorization" : @"Bearer kozo_pat_good"};
+      KozoStream *overflow = [KozoClient openURL:url headers:headers error:NULL];
+      CHECK(overflow.status == 200 && [overflow readAllUpTo:999] == nil, @"overflow returns no partial response");
+      CHECK([overflow read:1] == nil, @"overflow closes the stream");
+      KozoStream *exact = [KozoClient openURL:url headers:headers error:NULL];
+      CHECK([exact readAllUpTo:1000].length == 1000, @"exactly the limit is accepted");
+      [exact close];
+      KozoStream *streamed = [KozoClient openURL:url headers:headers error:NULL];
+      NSUInteger count = 0;
+      for (NSData *frame; (frame = [streamed read:99]);) count += frame.length;
+      CHECK(count == 1000, @"streaming: %lu bytes", (unsigned long)count);
+      [streamed close];
+    });
+
+    test(@"CookieJar: login harvest scopes names, paths and Secure, and persists expiry", ^{
+      NSDate *expires = [NSDate dateWithTimeIntervalSince1970:(int64_t)NSDate.date.timeIntervalSince1970 + 3600];
+      NSHTTPCookie *access = login_cookie(@"kozo_access", @"access", @"kozo.example.com", @"/", NO, expires);
+      int64_t expiryMs = (int64_t)(access.expiresDate.timeIntervalSince1970 * 1000.0), now = expiryMs - 1000;
+      NSArray *all = @[
+        access,
+        login_cookie(@"sso", @"sso", @".example.com", @"/", NO, nil),
+        login_cookie(@"kozo_access", @"wrong-path", @"kozo.example.com", @"/auth", NO, nil),
+        login_cookie(@"kozo_access", @"other-domain", @"another.example.com", @"/", NO, nil),
+        login_cookie(@"kozo_refresh", @"refresh", @".example.com", @"/auth", YES, nil),
+        login_cookie(@"kozo_refresh", @"expired", @"kozo.example.com", @"/auth", NO,
+                     [expires dateByAddingTimeInterval:-2])
+      ];
+      NSURL *http = [NSURL URLWithString:@"http://kozo.example.com"];
+      NSURL *https = [NSURL URLWithString:@"https://kozo.example.com"];
+      KozoCookieJar *jar = [KozoCookieJar new];
+      [jar replaceAll:[KozoCookieJar loginCookies:all forURL:http now:now]];
+      CHECK([[jar header:@"/auth/refresh" now:now] isEqualToString:@"kozo_access=access"],
+            @"HTTP only takes the matching, unexpired non-Secure access cookie");
+      CHECK([jar header:@"/" now:expiryMs].length == 0, @"access expires at the original deadline");
+      [jar replaceAll:[KozoCookieJar loginCookies:all forURL:https now:now]];
+      NSString *saved = jar.save;
+      KozoCookieJar *restored = [KozoCookieJar new];
+      [restored load:saved now:now];
+      CHECK([[restored header:@"/auth/refresh" now:now] isEqualToString:@"kozo_refresh=refresh; kozo_access=access"],
+            @"HTTPS takes both authenticated paths");
+      CHECK([[restored header:@"/auth/refresh" now:expiryMs] isEqualToString:@"kozo_refresh=refresh"],
+            @"absolute expiry survives persistence and the session cookie stays available");
+    });
 
     test(@"password sign-in: its cookies kept, kozo_refresh sent only to /auth", ^{
       KZCreds *c = [KZCreds new];

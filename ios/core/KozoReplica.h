@@ -3,6 +3,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+extern const NSUInteger KozoMaxTextBytes;
+/// MIME type of a supported media extension, or nil.
+NSString * _Nullable KozoMediaType(NSString *path);
+
 /// Foundation host for authorized replica files and the window's unlock state.
 @interface KozoReplica : NSObject
 - (instancetype)initWithRoot:(NSString *)root client:(KozoClient *)client;

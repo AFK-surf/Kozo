@@ -300,26 +300,18 @@ static const NSUInteger kMediaPiece = 256u << 10;
       }
     }
   };
-  BOOL isSave = replica && ([arg containsString:@"\"zip_save\""] || [arg containsString:@"\"text_save\""]);
-  BOOL isNetOp = [arg containsString:@"\"asset_send\""] || [arg containsString:@"\"body_fetch\""] ||
-      [arg containsString:@"\"asset_stage\""];
-  if (isSave || isNetOp) {
-    [_pool addOperationWithBlock:^{
-      id q = KozoJsonParse(arg);
-      NSString *op = KozoStr(q, @"op");
-      if (replica && ([op isEqualToString:@"zip_save"] || [op isEqualToString:@"text_save"])) {
-        [self saveReplica:q epoch:epoch];
-      } else if ([op isEqualToString:@"asset_send"] || [op isEqualToString:@"body_fetch"] || [op isEqualToString:@"asset_stage"]) {
-        runParsed(q);
-      } else {
-        dispatch_async(self->_storing, ^{ runParsed(q); });
-      }
-    }];
-  } else {
-    dispatch_async(_storing, ^{
-      runParsed(KozoJsonParse(arg));
-    });
-  }
+  dispatch_async(_storing, ^{
+    id q = KozoJsonParse(arg);
+    NSString *op = KozoStr(q, @"op");
+    if (replica && ([op isEqualToString:@"zip_save"] || [op isEqualToString:@"text_save"])) {
+      [self->_pool addOperationWithBlock:^{ [self saveReplica:q epoch:epoch]; }];
+    } else if (replica && ([op isEqualToString:@"asset_send"] || [op isEqualToString:@"body_fetch"] ||
+                           [op isEqualToString:@"asset_stage"])) {
+      [self->_pool addOperationWithBlock:^{ runParsed(q); }];
+    } else {
+      runParsed(q);
+    }
+  });
 }
 
 - (void)saveReplica:(NSDictionary *)q epoch:(unsigned long long)epoch {

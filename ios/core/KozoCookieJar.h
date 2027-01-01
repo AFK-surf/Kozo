@@ -15,7 +15,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)take:(nullable NSString *)setCookie requestPath:(NSString *)requestPath now:(int64_t)now generation:(uint64_t)generation;
 /// A cookie the app was handed another way (the login screen's), at a path, until the session ends.
 - (void)put:(NSString *)name value:(NSString *)value path:(NSString *)path;
-/// Atomically replaces all cookies, advancing generation and notifying once.
+/// Atomically replaces all cookies, advancing generation and notifying once. Rows carry name, value, path and optional Unix ms expiry.
 - (void)replaceAll:(NSArray<NSArray<NSString *> *> *)cookies;
 /// The Cookie header for a request to `path` ("" none): longer paths first, as RFC 6265 5.4.
 - (NSString *)header:(NSString *)path now:(int64_t)now;
@@ -25,6 +25,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Puts back what `save` wrote, dropping what has expired since.
 - (void)load:(nullable NSString *)saved now:(int64_t)now;
 
+/// Filters WebKit login cookies for this origin and prepares rows for replaceAll:.
++ (NSArray<NSArray<NSString *> *> *)loginCookies:(NSArray<NSHTTPCookie *> *)cookies forURL:(NSURL *)url now:(int64_t)now;
 /// RFC 6265 5.1.4: the request path is the cookie's, or under it.
 + (BOOL)path:(NSString *)requestPath matches:(NSString *)cookiePath;
 /// RFC 6265 5.1.4: the directory of the request's path.

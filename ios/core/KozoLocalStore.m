@@ -46,8 +46,20 @@
 // SQLite reports failure by exception within this file so a single rollback covers every step.
 static void check_sql(sqlite3 *db, int code) {
   if (code == SQLITE_OK || code == SQLITE_DONE || code == SQLITE_ROW) return;
-  NSString *reason = db ? @(sqlite3_errmsg(db)) : @"SQLite unavailable";
-  @throw [NSException exceptionWithName:(code == SQLITE_FULL ? @"quota" : @"storage") reason:reason userInfo:nil];
+  NSString *reason = db ? @(sqlite3_errmsg(db)) : @(sqlite3_errstr(code));
+  int primary = code & 0xff;
+  @throw [NSException exceptionWithName:(primary == SQLITE_FULL ? @"quota" : @"storage") reason:reason
+                                userInfo:@{@"sqlite_code" : @(primary)}];
+}
+
+static BOOL sqlite_corruption(int code) {
+  return code == SQLITE_CORRUPT || code == SQLITE_NOTADB;
+}
+
+static void close_database(sqlite3 *db, BOOL preserveWAL) {
+  if (!db) return;
+  if (preserveWAL) sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, NULL);
+  sqlite3_close(db);
 }
 
 typedef void (^ReadRow)(sqlite3_stmt *);
@@ -121,6 +133,63 @@ static BOOL sync_key(NSString *owner, NSString *key) {
   if (_db) sqlite3_close(_db);
 }
 
+- (NSString *)databasePath {
+  return [_root stringByAppendingPathComponent:@"copy.sqlite3"];
+}
+
+// SQLite may unlink the rollback journal during recovery or close. Keep its inode
+// until the result is known so it can join the rest of a corrupt database.
+- (NSString *)pinJournal {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *journal = [self.databasePath stringByAppendingString:@"-journal"];
+  if (![fm fileExistsAtPath:journal]) return nil;
+  NSString *pin = [journal stringByAppendingFormat:@".opening-%@", NSUUID.UUID.UUIDString];
+  return [fm linkItemAtPath:journal toPath:pin error:NULL] ? pin : nil;
+}
+
+- (void)releaseJournal:(NSString *)pin preserve:(BOOL)preserve {
+  if (!pin) return;
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *journal = [self.databasePath stringByAppendingString:@"-journal"];
+  if (preserve && ![fm fileExistsAtPath:journal]) {
+    [fm moveItemAtPath:pin toPath:journal error:NULL];
+  } else {
+    [fm removeItemAtPath:pin error:NULL];
+  }
+}
+
+- (NSString *)quarantineDatabase {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *path = self.databasePath;
+  // Move the main file last so an incomplete quarantine cannot open a fresh DB alongside old sidecars.
+  NSArray<NSString *> *suffixes = @[@"-journal", @"-wal", @"-shm", @""];
+  long long stamp = (long long)(NSDate.date.timeIntervalSince1970 * 1000.0);
+  NSString *destination;
+  BOOL occupied;
+  do {
+    destination = [path stringByAppendingFormat:@".corrupt-%lld", stamp++];
+    occupied = NO;
+    for (NSString *suffix in suffixes) {
+      if ([fm fileExistsAtPath:[destination stringByAppendingString:suffix]]) occupied = YES;
+    }
+  } while (occupied);
+
+  NSMutableArray<NSString *> *moved = [NSMutableArray new];
+  for (NSString *suffix in suffixes) {
+    NSString *file = [path stringByAppendingString:suffix];
+    if (![fm fileExistsAtPath:file]) continue;
+    NSError *error;
+    if (![fm moveItemAtPath:file toPath:[destination stringByAppendingString:suffix] error:&error]) {
+      for (NSString *prior in moved.reverseObjectEnumerator) {
+        [fm moveItemAtPath:[destination stringByAppendingString:prior] toPath:[path stringByAppendingString:prior] error:NULL];
+      }
+      return error.localizedDescription;
+    }
+    [moved addObject:suffix];
+  }
+  return nil;
+}
+
 - (void)openDatabase {
   if (_db) return;
   if (!_root) invalid(@"no store");
@@ -129,9 +198,12 @@ static BOOL sync_key(NSString *owner, NSString *key) {
     invalid(error.localizedDescription);
   }
   sqlite3 *db = NULL;
-  NSString *path = [_root stringByAppendingPathComponent:@"copy.sqlite3"];
+  NSString *path = self.databasePath;
+  NSString *journal = [self pinJournal];
+  BOOL corrupt = NO;
   @try {
-    check_sql(db, sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL));
+    int code = sqlite3_open_v2(path.fileSystemRepresentation, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL);
+    check_sql(db, code);
     check_sql(db, sqlite3_busy_timeout(db, 2500));
     query(db, "PRAGMA synchronous=FULL", @[], nil);
     query(db, "PRAGMA fullfsync=ON", @[], nil);
@@ -150,8 +222,11 @@ static BOOL sync_key(NSString *owner, NSString *key) {
     query(db, "COMMIT", @[], nil);
     _db = db;
   } @catch (NSException *e) {
-    if (db) sqlite3_close(db);
+    corrupt = sqlite_corruption([e.userInfo[@"sqlite_code"] intValue]);
+    close_database(db, corrupt);
     @throw e;
+  } @finally {
+    [self releaseJournal:journal preserve:corrupt];
   }
 }
 
@@ -175,8 +250,25 @@ static BOOL sync_key(NSString *owner, NSString *key) {
       }
       return KozoJsonString(response);
     } @catch (NSException *e) {
-      if (_db && !sqlite3_get_autocommit(_db)) sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL);
-      return KozoJsonString(@{@"store" : @(ident), @"ok" : @NO, @"error" : e.name, @"detail" : e.reason ?: @""});
+      int code = [e.userInfo[@"sqlite_code"] intValue];
+      BOOL corrupt = sqlite_corruption(code);
+      NSString *detail = e.reason ?: @"";
+      if (corrupt || code == SQLITE_IOERR) {
+        NSString *journal = corrupt && _db ? [self pinJournal] : nil;
+        close_database(_db, corrupt);
+        _db = NULL;
+        [self releaseJournal:journal preserve:corrupt];
+      } else if (_db && !sqlite3_get_autocommit(_db)) {
+        if (sqlite3_exec(_db, "ROLLBACK", NULL, NULL, NULL) != SQLITE_OK) {
+          close_database(_db, NO);
+          _db = NULL;
+        }
+      }
+      if (corrupt) {
+        NSString *error = [self quarantineDatabase];
+        if (error) detail = [detail stringByAppendingFormat:@"; quarantine failed: %@", error];
+      }
+      return KozoJsonString(@{@"store" : @(ident), @"ok" : @NO, @"error" : e.name, @"detail" : detail});
     }
   }
 }
