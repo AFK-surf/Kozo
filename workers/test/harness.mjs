@@ -53,8 +53,10 @@ export async function fakeGitHub() {
 export async function startWorker({ vars = {}, quiet = true, dir = WORKERS, persistTo } = {}) {
   const port = await freePort();
   const state = persistTo ? null : mkdtempSync(join(tmpdir(), 'kozo-workers-'));
+  // Let workerd bind the inspector atomically. Wrangler's default probe releases
+  // the port before the second Worker can bind its InspectorProxyWorker.
   const args = [join(dir, 'node_modules/wrangler/wrangler-dist/cli.js'),
-    'dev', '--env', 'test', '--local', '--port', String(port), '--ip', '127.0.0.1',
+    'dev', '--env', 'test', '--local', '--port', String(port), '--ip', '127.0.0.1', '--inspector-port', '0',
     '--persist-to', persistTo ?? join(state, 'state'), '--show-interactive-dev-session=false', '--log-level', 'log'];
   for (const [k, v] of Object.entries(vars)) args.push('--var', `${k}:${v}`);
   const child = spawn(process.execPath, args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'], detached: true,

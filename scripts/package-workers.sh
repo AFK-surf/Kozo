@@ -38,7 +38,8 @@ check() {
   npm ci --no-audit --no-fund --loglevel=error
   port="$(node -e 'const s=require("net").createServer().listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
   log="$dir/wrangler.log"
-  WRANGLER_SEND_METRICS=false CI=1 node node_modules/wrangler/wrangler-dist/cli.js dev --local --ip 127.0.0.1 --port "$port" \
+  # As in the smoke test, have workerd allocate its inspector port at bind time.
+  WRANGLER_SEND_METRICS=false CI=1 node node_modules/wrangler/wrangler-dist/cli.js dev --local --ip 127.0.0.1 --port "$port" --inspector-port 0 \
     --persist-to "$dir/state" --show-interactive-dev-session=false --var KOZO_PASSWORD:pw \
     --var KOZO_PUBLIC_URL:http://localhost > "$log" 2>&1 &
   pid=$!
