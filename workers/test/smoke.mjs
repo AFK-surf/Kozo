@@ -3,7 +3,7 @@
 // scripts/smoke-workers.sh runs it; CI runs it on every pull request.
 import { randomUUID } from 'node:crypto';
 import {
-  Client, createWorkspace, fakeGitHub, mp4, newDocument, sha256, signInWithGitHub,
+  Client, createWorkspace, fakeGitHub, mcpUpload, mp4, newDocument, sha256, signInWithGitHub,
   snapshot, stageOriginal, startStage, startWorker, syncGuard, targetOf, uploadAsset,
 } from './harness.mjs';
 
@@ -504,13 +504,27 @@ async function walk(w) {
   ok('public share: SSR page and .md, no credentials');
 
   // --- MCP with a personal access token ------------------------------------------------------------
-  const secret = (await c.json('POST', '/api/v1/sync/tokens', { name: 'agent', scopes: ['read'], operation_id: randomUUID() })).secret;
+  const secret = (await c.json('POST', '/api/v1/sync/tokens', { name: 'agent', scopes: ['read', 'write'], operation_id: randomUUID() })).secret;
   const mcp = async (method, params) => anon.json('POST', '/mcp', { jsonrpc: '2.0', id: method, method, params }, 200, { bearer: secret });
   const tools = await mcp('tools/list', {});
   check(tools.result.tools.some(t => t.name === 'doc_get'), 'MCP tools/list');
   const call = await mcp('tools/call', { name: 'doc_get', arguments: { workspace_id: ws, path } });
   check(call.result.structuredContent.doc.content === got.content, JSON.stringify(call).slice(0, 300));
-  ok(`MCP: tools/list (${tools.result.tools.length} tools), tools/call doc_get with a PAT`);
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64');
+  const media = await mcpUpload(anon, 'asset_upload', {
+    workspace_id: ws, sync: syncGuard(await view(), {}),
+  }, image, secret, 'NA', 'EU', true);
+  check(media.markdown === `![](${media.path})` && media.hash === await sha256(image), 'MCP image metadata');
+  const uploadedImage = await anon.request('GET', `${wsb}/assets/${media.hash}`, { bearer: secret });
+  check(uploadedImage.status === 200 && Buffer.from(await uploadedImage.arrayBuffer()).equals(image), 'MCP image bytes');
+  const note = `图片\r\n${media.markdown}\r\n`;
+  await mcpUpload(anon, 'doc_write_upload', {
+    workspace_id: ws, path: 'upload.md',
+    sync: syncGuard(await view(), { object_id: randomUUID(), parent_id: null }),
+  }, note, secret, 'EU', 'NA', true);
+  const read = await c.json('GET', `${wsb}/doc?path=upload.md`);
+  check(read.doc.content === note, 'MCP Markdown with uploaded image');
+  ok('MCP tools/list, PAT read, cross-object image and Markdown uploads with retry');
 
   // --- Redis: events between the continents' objects, search ----------------------------------------
   if (REDIS) {

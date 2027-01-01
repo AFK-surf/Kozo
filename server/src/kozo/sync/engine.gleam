@@ -128,11 +128,11 @@ fn receipt_key(actor: Actor, key: BatchKey) -> String {
   }
 }
 
-fn bounded_token(value: String) -> Bool {
+pub fn bounded_token(value: String) -> Bool {
   value != "" && string.code_unit_size(value) <= 128
 }
 
-fn validate(query: Query) -> Result(Nil, Problem) {
+pub fn validate(query: Query) -> Result(Nil, Problem) {
   let valid = case query.key {
     model.Replica(replica, n) ->
       bounded_token(replica)

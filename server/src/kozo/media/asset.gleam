@@ -51,7 +51,11 @@ pub fn markdown(asset: Asset, alt: String) -> String {
 }
 
 pub fn json(found: Asset) -> Json {
-  json.object([
+  json.object(json_fields(found))
+}
+
+pub fn json_fields(found: Asset) -> List(#(String, Json)) {
+  [
     #("hash", json.string(found.hash)),
     #("ext", json.string(found.ext)),
     #("path", json.string(path_of(found.hash, found.ext))),
@@ -60,7 +64,7 @@ pub fn json(found: Asset) -> Json {
     #("width", json.nullable(found.width, json.int)),
     #("height", json.nullable(found.height, json.int)),
     #("markdown", json.string(markdown(found, ""))),
-  ])
+  ]
 }
 
 pub fn is_hash(text: String) -> Bool {
@@ -207,6 +211,22 @@ pub fn finish_as(
   expected_hash: Option(String),
   destination: fn(String, String) -> String,
 ) -> Result(Asset, MediaError) {
+  finish_checked(upload, destination, fn(e) { e }, fn(found) {
+    case expected_hash {
+      Some(expected) if expected != found.hash -> Error(HashMismatch)
+      _ -> Ok(Nil)
+    }
+  })
+}
+
+/// Check the measured identity before committing any permanent bytes.
+/// A direct upload uses this point to bind its stage to exactly one file.
+pub fn finish_checked(
+  upload: Upload,
+  destination: fn(String, String) -> String,
+  wrap: fn(MediaError) -> e,
+  check: fn(Asset) -> Result(Nil, e),
+) -> Result(Asset, e) {
   let failed = fn(error) {
     upload.handle.abort()
     Error(error)
@@ -216,30 +236,31 @@ pub fn finish_as(
     None -> sniff.sniff(upload.head)
   }
   case upload.size, kind {
-    0, _ -> failed(Empty)
-    _, Error(_) -> failed(Unsupported)
+    0, _ -> failed(wrap(Empty))
+    _, Error(_) -> failed(wrap(Unsupported))
     _, Ok(kind) -> {
       let hash =
         crypto.digest(upload.hasher)
         |> bit_array.base16_encode
         |> string.lowercase
-      case expected_hash {
-        Some(expected) if expected != hash -> failed(HashMismatch)
-        _ -> {
-          let found = asset(hash, kind, upload.size, upload.head)
+      let found = asset(hash, kind, upload.size, upload.head)
+      case check(found) {
+        Error(e) -> failed(e)
+        Ok(_) -> {
           let at = destination(hash, found.ext)
           case upload.storage.stat(at) {
             Ok(port.Stat(is_dir: False, size:, ..)) if size == found.size -> {
               upload.handle.abort()
               verify(upload.storage, at, found.size, hash)
+              |> result.map_error(wrap)
               |> result.replace(found)
             }
-            Ok(_) -> failed(HashMismatch)
+            Ok(_) -> failed(wrap(HashMismatch))
             Error(port.NotFound) ->
               upload.handle.commit(at)
-              |> result.map_error(Storage)
+              |> result.map_error(fn(e) { wrap(Storage(e)) })
               |> result.replace(found)
-            Error(error) -> failed(Storage(error))
+            Error(error) -> failed(wrap(Storage(error)))
           }
         }
       }

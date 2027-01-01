@@ -993,7 +993,7 @@ fn pull_response(
   )
 }
 
-fn query(args: Args) -> Result(model.Query, Problem) {
+pub fn query(args: Args) -> Result(model.Query, Problem) {
   use replica <- result.try(present(args, "replica_id", decode.string))
   use number <- result.try(present(args, "batch_id", decode.int))
   use digest <- result.try(present(args, "digest", decode.string))
@@ -1032,7 +1032,7 @@ fn receipt_parts(receipt: model.Receipt) -> #(String, Json) {
   )
 }
 
-fn receipt_json(receipt: model.Receipt) -> Json {
+pub fn receipt_json(receipt: model.Receipt) -> Json {
   let #(status, payload) = receipt_parts(receipt)
   json.object([#("status", json.string(status)), #("receipt", payload)])
 }

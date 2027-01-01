@@ -167,13 +167,19 @@ pub fn scope_name(scope: Scope) -> String {
 /// Deadline for a notification connection. The next connection checks current
 /// credentials and membership again. An expiring PAT can end the lease sooner.
 pub fn event_stream_expires_at(ctx: AuthContext) -> Int {
-  let now = id.now_ms()
-  let renewal = now + 900_000
   case ctx.via {
     WebSession(_, expires_at) -> expires_at
+    _ -> credential_deadline(ctx, id.now_ms() + 900_000)
+  }
+}
+
+/// A delegated request must end no later than the originating credential.
+pub fn credential_deadline(ctx: AuthContext, renewal: Int) -> Int {
+  case ctx.via {
+    WebSession(_, expires_at) -> int.min(renewal, expires_at)
     PersonalToken(token) if token.expires_at > 0 ->
       int.min(renewal, token.expires_at)
     PersonalToken(_) -> renewal
-    Anonymous -> now
+    Anonymous -> id.now_ms()
   }
 }

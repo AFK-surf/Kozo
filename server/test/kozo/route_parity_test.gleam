@@ -20,6 +20,7 @@ import simplifile
 /// architecture decision, not a way to make the test pass.
 const allowed_infra = [
   "GET /healthz", "GET /api/v1/openapi.json", "POST /mcp",
+  "PUT /api/v1/mcp/upload",
   // the web app: `GET /`, and any other GET outside the server's prefixes
   // (`router.server_prefixes`) is one of its files or its page
   "GET /",
@@ -74,7 +75,7 @@ pub fn every_operation_is_routed_under_api_v1_test() {
 
 pub fn operations_are_unambiguous_test() {
   let names = list.map(ops.all(), fn(op) { op.name })
-  let tools = list.map(ops.all(), ops.tool_name)
+  let tools = list.map(ops.tools(), ops.tool_name)
   let routes = list.map(ops.all(), fn(op) { #(op.method, op.path) })
   assert list.unique(names) == names
   assert list.unique(tools) == tools
@@ -260,4 +261,39 @@ pub fn workers_run_every_server_route_first_test() {
   use patterns <- list.each(lists)
   use path <- list.each(paths)
   assert covered(patterns, path) as path
+}
+
+pub fn mcp_projects_metadata_and_keeps_rest_bodies_test() {
+  let assert InfraRoute(router.McpUpload, []) =
+    router.route(Put, segments("/api/v1/mcp/upload"))
+  let assert MethodNotAllowed([Put]) =
+    router.route(Post, segments("/api/v1/mcp/upload"))
+  use op <- list.each(ops.all())
+  let name = ops.tool_name(op)
+  let names = fn(op: ops.Op) { list.map(op.params, fn(p) { p.name }) }
+  case name {
+    "doc_create" | "doc_write" | "import_markdown" | "sync_push" -> {
+      let assert Error(Nil) = ops.find_tool(name)
+      let assert Ok(tool) = ops.find_tool(name <> "_upload")
+      assert op.policy == tool.policy
+      let field = case name {
+        "sync_push" -> "operations"
+        _ -> "content"
+      }
+      assert list.contains(names(op), field)
+      assert names(tool)
+        == list.filter(names(op), fn(p) { p != field && p != "cancel" })
+      case name {
+        "sync_push" -> {
+          let assert Ok(cancel) = ops.find_tool("sync_cancel")
+          assert names(cancel) == names(tool)
+        }
+        _ -> Nil
+      }
+    }
+    _ -> {
+      let assert Ok(tool) = ops.find_tool(name)
+      assert names(tool) == names(op)
+    }
+  }
 }

@@ -188,20 +188,79 @@ pub fn seal(
     None, True -> {
       use sealed <- result.try(assemble(storage, at, plan))
       use _ <- result.try(check_audience(plan, authorize))
-      let tag = case sealed.ext {
-        Some(ext) -> ext
-        None -> "-"
-      }
-      use _ <- result.try(
-        case store_once(storage, at <> "/seal", <<tag:utf8>>) {
-          Error(Conflict) -> {
-            use _ <- result.try(check_expired(storage, at))
-            Error(Conflict)
-          }
-          outcome -> outcome
-        },
-      )
+      use _ <- result.try(write_seal(storage, at, sealed))
       Ok(Status(..status, seal: Some(sealed)))
+    }
+  }
+}
+
+fn write_seal(
+  storage: Storage,
+  at: String,
+  sealed: Seal,
+) -> Result(Nil, Error) {
+  let tag = case sealed.ext {
+    Some(ext) -> ext
+    None -> "-"
+  }
+  case store_once(storage, at <> "/seal", <<tag:utf8>>) {
+    Error(Conflict) -> {
+      use _ <- result.try(check_expired(storage, at))
+      Error(Conflict)
+    }
+    outcome -> outcome
+  }
+}
+
+/// One raw PUT streams to the same verified content address as multipart
+/// uploads. Freeze the measured plan before commit, then seal it for the
+/// ordinary PublishAsset transaction. Concurrent retries agree on both.
+pub fn put_asset(
+  scope: Scope,
+  id: String,
+  audience: Audience,
+  max_bytes: Int,
+  reader: Reader,
+  authorize: Authorize,
+) -> Result(asset.Asset, Error) {
+  use at <- result.try(upload_path(scope, id))
+  use _ <- result.try(authorize(audience) |> result.map_error(Denied))
+  use upload <- result.try(
+    asset.begin_at(scope.storage, at, max_bytes) |> result.map_error(Media),
+  )
+  use upload <- result.try(feed_asset(upload, reader))
+  use found <- result.try(
+    asset.finish_checked(upload, payload_path, Media, fn(found) {
+      let plan = Plan(Asset, found.hash, found.size, audience)
+      start(scope, id, plan, max_bytes, authorize) |> result.replace(Nil)
+    }),
+  )
+  use _ <- result.try(authorize(audience) |> result.map_error(Denied))
+  use _ <- result.try(write_seal(scope.storage, at, Seal(Some(found.ext))))
+  Ok(found)
+}
+
+fn feed_asset(
+  upload: asset.Upload,
+  reader: Reader,
+) -> Result(asset.Upload, Error) {
+  case reader(transport.read_chunk_bytes) {
+    Error(_) -> {
+      asset.cancel(upload)
+      Error(BadBody)
+    }
+    Ok(transport.Done) -> Ok(upload)
+    Ok(transport.Chunk(bytes, next)) -> {
+      use upload <- result.try(
+        asset.feed(upload, bytes)
+        |> result.map_error(fn(e) {
+          case e {
+            asset.TooLarge(limit) -> TooLarge(limit)
+            _ -> Media(e)
+          }
+        }),
+      )
+      feed_asset(upload, next)
     }
   }
 }

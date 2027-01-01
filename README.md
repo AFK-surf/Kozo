@@ -153,7 +153,32 @@ Create a token in the app (*API tokens* in the drawer; the sheet shows the confi
 }
 ```
 
-Every operation is an MCP tool (`doc_list`, `doc_get`, `doc_create`, `doc_write`, `doc_edit`, `doc_search`, `doc_move`, `share_create`, `workspace_list`, …) and the same REST call under `/api/v1`, with the same scopes and workspace roles. The full contract is served at `GET /api/v1/openapi.json`:
+Use `workspace_list`, `doc_list` and `doc_get` to read. For small changes use `doc_edit` (unique text matches) or `doc_update` (metadata).
+
+### Upload a file from an agent
+
+1. Call `sync_snapshot` for the workspace. In `sync`, copy its `snapshot` to `cursor`, copy `members_rev` and choose a fresh `idempotency_key` for this write.
+2. Call one tool below with `workspace_id`, `sync` and the indicated metadata. Keep the file on disk. The tool returns an absolute `url`, `method` (`PUT`) and `expires_at_ms` (Unix milliseconds).
+3. PUT the raw file once. That request commits the write. It needs no cookies, token or follow-up call.
+
+```sh
+curl --fail-with-body -sS --upload-file "$file" "$url"
+```
+
+| Tool | File and metadata |
+| --- | --- |
+| `asset_upload` | Original image or video. Paste the returned `markdown` into the document. The reply also includes `path`, `hash` and the new `cursor`. |
+| `doc_create_upload` | UTF-8 Markdown with a `title` and optional `font` and `tags`. An empty file uses the title as a heading. |
+| `import_markdown_upload` | UTF-8 Markdown with the original file `name`. |
+| `doc_write_upload` | UTF-8 Markdown with the destination `path`. Supports creation and overwrite. |
+
+For a new document add a fresh `object_id` and the destination folder's `parent_id` (`null` at the root) to `sync`. For an overwrite copy the existing entry's `object_id`, `generation`, `content_rev` and `share_rev` from the snapshot. Include `location_rev` for `auto_rename`.
+
+Keep the URL private and omit query strings from access logs. Set `KOZO_PUBLIC_URL` to the externally reachable origin. The URL lasts up to five minutes. On transient errors or a lost reply, repeat the same PUT. If it expired, request another URL using the same metadata and key for that file. On HTTP 409, review the latest snapshot and issue a new write with fresh preconditions and a new key.
+
+For replica batches, `sync_push_upload` takes `workspace_id`, `replica_id`, `batch_id`, `cursor`, `consumed` and `digest`. PUT the frozen JSON operations array matching that digest. Use `sync_cancel` with the same metadata to cancel. MCP rejects inline `content`, `operations` and `cancel` on these upload tools.
+
+REST uses the same scopes and workspace roles. Existing REST document and device sync writes still accept JSON in one request. `POST /api/v1/workspaces/{workspace_id}/assets` issues a media upload URL. See `GET /api/v1/openapi.json` for the REST contract.
 
 ```sh
 curl -H "Authorization: Bearer kozo_pat_..." https://kozo.example.com/api/v1/workspaces
