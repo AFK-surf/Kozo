@@ -9,6 +9,8 @@ NS_ASSUME_NONNULL_BEGIN
 @interface KozoServerUrl : NSObject
 /// `origin` as scheme://host[:port] in lower case, or nil where it is not one.
 + (nullable NSString *)origin:(nullable NSString *)origin;
+/// Video reads use HTTPS or the app's own local media proxy.
++ (BOOL)allowsVideo:(NSString *)url mediaRoot:(NSString *)mediaRoot;
 /// The server ("" none named) and invite secret of a link the app was opened with
 /// (kozo://invite?server=…&invite=…, or a server's https://host/?invite=…), or nil where it is not one of Kozo's.
 + (nullable NSArray<NSString *> *)invite:(nullable NSString *)link;

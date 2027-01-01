@@ -637,6 +637,12 @@ static BOOL scoped_path(NSString *method, NSString *path, NSString *local, NSStr
 
 - (void)readVideo:(long long)rid at:(long long)at length:(long long)len url:(NSString *)url read:(NSMutableDictionary *)read {
   if ([self stopped:read]) return;
+  NSString *mediaRoot;
+  @synchronized(_lock) { mediaRoot = _mediaRoot; }
+  if (![KozoServerUrl allowsVideo:url mediaRoot:mediaRoot]) {
+    [_platform mediaRead:rid data:[NSData data] total:-2 more:NO];
+    return;
+  }
   NSDictionary *range = @{@"Range" : len > 0 ? [NSString stringWithFormat:@"bytes=%lld-%lld", at, at + len - 1]
                                               : [NSString stringWithFormat:@"bytes=%lld-", at]};
   KozoStream *s = [KozoClient openURL:url headers:range error:NULL];

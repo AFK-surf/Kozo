@@ -23,6 +23,9 @@
 @end
 
 static const unsigned long long kMaxArchiveEntries = 10000;
+static const unsigned long long kMaxRestoreEntries = 100000;
+static const unsigned long long kMaxArchiveBytes = 2ULL << 30;
+static const unsigned long long kMaxRestoreBytes = 64ULL << 30;
 static const unsigned long long kMaxBackupManifestBytes = 4096;
 
 static void fail(NSString *reason) {
@@ -399,6 +402,10 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
 }
 
 - (NSDictionary *)archiveStage:(NSDictionary *)q workspaceVersion:(long long)version {
+  return [self archiveStage:q workspaceVersion:version byteLimit:kMaxRestoreBytes];
+}
+
+- (NSDictionary *)archiveStage:(NSDictionary *)q workspaceVersion:(long long)version byteLimit:(unsigned long long)byteLimit {
   NSDictionary *pick = [self pick:q kind:@"zip"];
   BOOL restore = KozoBool(pick[@"scope"], @"restore");
   if (version < 0 || (restore && version != 0)) fail(@"view_changed");
@@ -428,8 +435,22 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
     @try {
       unz_global_info64 global = {0};
       require_zip(unzGetGlobalInfo64(archive, &global));
+      unsigned long long entryLimit = restore ? kMaxRestoreEntries : kMaxArchiveEntries;
+      if (global.number_entry > entryLimit) fail(@"too_many_archive_entries");
+      unsigned long long maxBytes = MIN(byteLimit, restore ? kMaxRestoreBytes : kMaxArchiveBytes);
+      unsigned long long declared = 0, visited = 0;
+      int code = unzGoToFirstFile(archive);
+      while (code == UNZ_OK) {
+        [self require:q];
+        if (++visited > entryLimit) fail(@"too_many_archive_entries");
+        unz_file_info64 info = {0};
+        require_zip(unzGetCurrentFileInfo64(archive, &info, NULL, 0, NULL, 0, NULL, 0));
+        if (info.uncompressed_size > maxBytes - declared) fail(@"archive_too_large");
+        declared += info.uncompressed_size;
+        code = unzGoToNextFile(archive);
+      }
+      if (code != UNZ_END_OF_LIST_OF_FILE) fail(@"invalid_archive");
       BOOL identified = unzLocateFile(archive, backup_header.UTF8String, 1) == UNZ_OK;
-      if (!identified && global.number_entry > kMaxArchiveEntries) fail(@"too_many_archive_entries");
       if (identified && !restore) fail(@"backup_restore_required");
       if (identified) {
         unz_file_info64 header = {0};
@@ -450,14 +471,13 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
             KozoNum(marker, @"version", -1) != 1) fail(@"invalid_backup");
       }
       if (restore) write_archive_value(@YES, KozoPrivateZipMarker(inputPath), NO);
-      unsigned long long visited = 0;
-      int code = unzGoToFirstFile(archive);
+      __block unsigned long long remaining = maxBytes;
+      code = unzGoToFirstFile(archive);
       while (code == UNZ_OK) {
         @autoreleasepool {
           [self require:q];
           unz_file_info64 info = {0};
           require_zip(unzGetCurrentFileInfo64(archive, &info, NULL, 0, NULL, 0, NULL, 0));
-          if (!identified && ++visited > kMaxArchiveEntries) fail(@"too_many_archive_entries");
           if (!info.size_filename || info.size_filename > UINT16_MAX || (info.flag & 1) || info.disk_num_start ||
               info.uncompressed_size > LLONG_MAX) fail(@"unsupported_archive_entry");
           NSMutableData *nameBytes = [NSMutableData dataWithLength:info.size_filename + 1];
@@ -470,6 +490,7 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
           path_entry(path, directory, entries, files, dirs);
           NSDictionary *row = nil;
           if (directory) {
+            if (info.uncompressed_size != 0) fail(@"invalid_archive_size");
             path_entry(path, YES, targetEntries, targetFiles, targetDirs);
           } else {
             NSString *ext = ext_of(path);
@@ -480,7 +501,7 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
             if (privateHash.length && !identified) fail(@"invalid_backup");
             BOOL backup = !privateHash.length && (backup_path(path) || trash);
             BOOL doc = !backup && !media_directory(path) && markdown;
-            if ((doc || backup) && info.uncompressed_size > KozoMaxTextBytes) fail(@"text_too_large");
+            if ((doc || backup) && info.uncompressed_size > KozoMaxTextBytes) fail(@"archive_text_too_large");
             if (!identified && !doc && !backup && !KozoMediaType(path)) fail(@"unsupported_archive_entry");
             NSString *target = doc && [ext isEqualToString:@"markdown"]
                 ? [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"md"] : path;
@@ -489,7 +510,12 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
             NSDictionary *asset;
             @try {
               asset = [self asset:q ext:ext size:(long long)info.uncompressed_size expected:privateHash
-                             pull:^NSData * { return unzip_frame(archive); } type:@"" staging:staging][@"asset"];
+                             pull:^NSData * {
+                NSData *frame = unzip_frame(archive);
+                if (frame.length > remaining) fail(@"archive_too_large");
+                remaining -= frame.length;
+                return frame;
+              } type:@"" staging:staging][@"asset"];
             } @catch (NSException *e) {
               unzCloseCurrentFile(archive);
               @throw e;

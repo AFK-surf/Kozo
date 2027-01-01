@@ -546,7 +546,7 @@ public final class BridgeTest {
         });
     }
 
-    private static Object tryArchive(ReplicaFiles files, Map<String, Object> q, byte[] zip, boolean failOnFinish) {
+    private static void pickArchive(ReplicaFiles files, Map<String, Object> q, byte[] zip, boolean failOnFinish) {
         KozoCore.Source source = new KozoCore.Source() {
             @Override public InputStream open() { return new java.io.ByteArrayInputStream(zip); }
             @Override public long length() { return zip.length; }
@@ -556,6 +556,10 @@ public final class BridgeTest {
         };
         Object pick = Json.parse(files.picked(Json.encode(q), "zip", "Fixture.zip", "application/zip", source));
         q.put("source", Json.str(Json.parse(Json.str(pick, "value")), "source"));
+    }
+
+    private static Object tryArchive(ReplicaFiles files, Map<String, Object> q, byte[] zip, boolean failOnFinish) {
+        pickArchive(files, q, zip, failOnFinish);
         return Json.parse(files.answer(q, ignored -> Json.object("ok", true, "workspace_version", 0)));
     }
 
@@ -576,6 +580,37 @@ public final class BridgeTest {
             }
         }
         return bytes.toByteArray();
+    }
+
+    private static void archiveExpandedLimit() {
+        test("replica: cumulative expanded ZIP limit rolls back the entire stage", () -> {
+            java.io.File root = java.nio.file.Files.createTempDirectory("kozo-archive-bytes").toFile();
+            try {
+                ReplicaAccess access = new ReplicaAccess();
+                String origin = "https://kozo.example";
+                access.verified(origin, "usr_1");
+                String generation = access.unlock(origin, LIN, "");
+                ReplicaFiles files = new ReplicaFiles(root, null, access);
+                Map<String, Object> q = new java.util.LinkedHashMap<>(Map.of(
+                        "owner", LIN, "ws", "ws_1", "generation", generation, "op", "zip_stage"));
+                ReplicaFiles.Scope scope = new ReplicaFiles.Scope(q);
+                byte[] zip = archiveBytes(new String[]{"notes/first.md", "assets/second.png"}, 2, 2);
+                pickArchive(files, q, zip, false);
+                try {
+                    new ReplicaArchive(files).stage(q, scope, 0, 3);
+                    throw new AssertionError("four expanded bytes fit a three-byte archive budget");
+                } catch (IOException e) {
+                    check(e.getMessage().equals("archive_too_large"), e.toString());
+                }
+                java.io.File originals = files.original(scope, "", "").getParentFile();
+                check(Arrays.equals(originals.list(), new String[]{"archives"}) &&
+                        new java.io.File(originals, "archives").list().length == 0, "remove staged source and entries");
+                Object result = Json.parse(new ReplicaArchive(files).stage(q, scope, 0, 4));
+                check(Json.bool(result, "ok"), "exactly four bytes fit the same archive");
+            } finally {
+                remove(root);
+            }
+        });
     }
 
     private static void archiveLimits() {
@@ -844,6 +879,7 @@ public final class BridgeTest {
         stores();
         replicaFiles();
         archiveLimits();
+        archiveExpandedLimit();
 
         try (Stub stub = new Stub()) {
             test("password sign-in: its cookies kept, kozo_refresh sent only to /auth", () -> {

@@ -571,6 +571,7 @@ static NSData *read_source(NSInputStream *s) {
     if (!matches(url, pattern)) reject(@"invalid_remote_url");
     KozoStream *r = [_client open:url headers:[self headers:q] readTimeoutMs:KozoClient.readTimeoutMs error:NULL];
     @try {
+      if (!r) reject(@"offline");
       if (r.status != 200) reject([NSString stringWithFormat:@"http_%d", r.status]);
       NSData *(^pull)(void) = ^NSData * {
         NSData *frame = [r read:64 * 1024];

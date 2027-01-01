@@ -44,6 +44,11 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     return path;
   };
   const pathIndexKey = (path) => path.normalize('NFKC').toLocaleLowerCase('und');
+  const maxImportEntries = 10_000;
+  const maxRestoreEntries = 100_000;
+  const maxImportBytes = 2 * 1024 ** 3;
+  const maxRestoreBytes = 64 * 1024 ** 3;
+  const maxArchiveTextBytes = 64 * 1024 ** 2;
   const backupRoot = 'kozo-backup';
   const backupManifest = backupRoot + '/manifest.json';
   const backupFormat = '{"format":"kozo-local-backup","version":1}';
@@ -139,7 +144,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
   });
   // A resumed download only trusts blocks already referenced by the saved
   // progress record. Rebuild the digest one block at a time before appending.
-  const sinkFor = (c, signal, expectedSize, resume) => {
+  const sinkFor = (c, signal, expectedSize, resume, countBytes) => {
     const blob = resume?.blob || crypto.randomUUID();
     const hash = resume?.hasher || window.sha256.create();
     let bytes = new Uint8Array(blockSize);
@@ -166,6 +171,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     const sink = new WritableStream({
       async write(data) {
         signal.throwIfAborted();
+        countBytes?.(data.length);
         size += data.length;
         if (!sizeOK(size) || (expectedSize !== undefined && size > expectedSize)) throw fail('length_mismatch');
         hash.update(data);
@@ -174,7 +180,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
           bytes.set(data.subarray(at, next), used);
           used += next - at;
           at = next;
-          if (used === blockSize) await flush();
+          // Keep the last block private until the whole response is validated.
+          if (used === blockSize && (!resume || durable + used < expectedSize)) await flush();
         }
       },
       close() {
@@ -184,6 +191,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     });
     return {
       sink,
+      get offset() { return durable; },
       discard: () => dropBlob(blob),
       finish(expectedHash) {
         bytes = null;
@@ -298,31 +306,59 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       return progress.complete;
     }
     if (progress.offset > size || (progress.offset < size && progress.offset % blockSize !== 0)) throw fail('invalid_download_offset');
-    const response = progress.offset === size ? null : await remoteResponse(c, path, signal, progress.offset);
-    if (response?.status === 200 && progress.offset) {
-      // A server that ignores Range still provides the full original. Start
-      // over with that response without prepending the old persisted prefix.
-      await resetProgress(c, progress);
-      progress = await progressFor(c, source);
-      if (progress.complete || progress.offset) {
-        await response.body.cancel();
-        if (progress.complete) return progress.complete;
-        throw fail('download_changed');
-      }
-    } else if (response && (response.status !== (progress.offset ? 206 : 200) ||
-        progress.offset && response.headers.get('Content-Range') !== 'bytes ' + progress.offset + '-' + (size - 1) + '/' + size)) {
-      await response.body.cancel();
-      throw fail('invalid_download_range');
-    }
     const hasher = window.sha256.create();
     for (let i = 0; i * blockSize < progress.offset; i++) {
       signal.throwIfAborted();
       const stored = await D.block(progress.blob, i);
       hasher.update(new Uint8Array(await stored.arrayBuffer()));
     }
-    const out = sinkFor(c, signal, size, { ...progress, hasher });
+    let offset = progress.offset;
+    let out = sinkFor(c, signal, size, { ...progress, hasher });
+    let writer = out.sink.getWriter();
     try {
-      if (response) await response.body.pipeTo(out.sink, { signal });
+      while (offset < size) {
+        const response = await remoteResponse(c, path, signal, offset);
+        let end = size - 1;
+        if (response.status === 200) {
+          if (offset) {
+            // A server may ignore Range and send the full original.
+            try {
+              await resetProgress(c, { ...progress, offset: out.offset });
+              progress = await progressFor(c, source);
+              if (progress.complete) {
+                if (progress.complete.size !== size) throw fail('length_mismatch');
+                await response.body.cancel();
+                return progress.complete;
+              }
+              if (progress.offset) throw fail('download_changed');
+            } catch (error) {
+              await response.body.cancel();
+              throw error;
+            }
+            writer.releaseLock();
+            out = sinkFor(c, signal, size, progress);
+            writer = out.sink.getWriter();
+            offset = 0;
+          }
+        } else {
+          const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range'));
+          end = range ? Number(range[2]) : -1;
+          if (response.status !== 206 || !offset || !range || Number(range[1]) !== offset ||
+              Number(range[3]) !== size || end < offset || end >= size) {
+            await response.body.cancel();
+            throw fail('invalid_download_range');
+          }
+        }
+        await response.body.pipeTo(new WritableStream({
+          async write(bytes) {
+            if (bytes.length > end + 1 - offset) throw fail('length_mismatch');
+            await writer.write(bytes);
+            offset += bytes.length;
+          },
+        }), { signal });
+        if (offset !== end + 1) throw fail('length_mismatch');
+      }
+      await writer.close();
       return await finishDownload(c, source, progress, out.finish(sha256));
     } catch (error) {
       if (error.message === 'checksum_mismatch') {
@@ -330,6 +366,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
         if (latest.blob === progress.blob) await resetProgress(c, latest);
       }
       throw error;
+    } finally {
+      writer.releaseLock();
     }
   };
   const assetStage = staging(async (c, signal) => {
@@ -504,8 +542,25 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       const original = { ...await stageStream(c, signal, file.stream(), file.size), ext: 'zip', mime: 'application/zip' };
       staged.push(original);
       reader = new zip.ZipReader(readArchive(original, readBlocks(c, signal)), options);
-      // Freeze the central directory before streaming any entry bodies.
-      const entries = await reader.getEntries();
+      // Check declared sizes before any entry body is inflated.
+      const maxEntries = restore ? maxRestoreEntries : maxImportEntries;
+      const maxBytes = restore ? maxRestoreBytes : maxImportBytes;
+      const entries = [];
+      let declared = 0;
+      for await (const entry of reader.getEntriesGenerator()) {
+        signal.throwIfAborted();
+        if (entries.length === maxEntries) throw fail('too_many_archive_entries');
+        const size = entry.uncompressedSize;
+        if (!sizeOK(size) || (entry.directory && size !== 0)) throw fail('invalid_archive_size', undefined, [entry.filename]);
+        if (size > maxBytes - declared) throw fail('archive_too_large');
+        declared += size;
+        entries.push(entry);
+      }
+      let expanded = 0;
+      const countBytes = (length) => {
+        if (length > maxBytes - expanded) throw fail('archive_too_large');
+        expanded += length;
+      };
       const backup = entries.some((entry) => entry.filename === backupManifest && !entry.directory);
       if (!restore && entries.some((entry) => reservedPath(entry.filename) || trashPath(entry.filename))) {
         throw fail('backup_restore_required');
@@ -531,15 +586,16 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
                    !(restore && backup && path === backupRoot + '/originals')) throw fail('reserved_archive_path', undefined, [path]);
           continue;
         }
-        if (!sizeOK(entry.uncompressedSize)) throw fail('invalid_archive_size', undefined, [path]);
         if (reservedPath(path) && !backupMetadata(path) && !hashOfOriginal) throw fail('reserved_archive_path', undefined, [path]);
         if (path === backupManifest && entry.uncompressedSize !== backupFormat.length) throw fail('invalid_backup_manifest');
         if (!hashOfOriginal && (privatePath || markdown)) {
+          if (entry.uncompressedSize > maxArchiveTextBytes) throw fail('archive_text_too_large', undefined, [path]);
           const decoder = utf8();
           const hasher = window.sha256.create();
           const offset = textOffset;
           const sink = new WritableStream({
             async write(bytes) {
+              countBytes(bytes.length);
               if (textOffset + bytes.length - offset > entry.uncompressedSize) throw fail('length_mismatch');
               decoder.decode(bytes, { stream: true });
               hasher.update(bytes);
@@ -557,7 +613,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
           const ext = extOf(path);
           const mime = mimeOf(ext);
           if (!hashOfOriginal && !/^(image|video|audio)\//.test(mime)) throw fail('invalid_archive_extension', undefined, [path]);
-          const out = sinkFor(c, signal, entry.uncompressedSize);
+          const out = sinkFor(c, signal, entry.uncompressedSize, undefined, countBytes);
           let item;
           try {
             await entry.getData(out.sink, { checkSignature: true, checkOverlappingEntry: true, signal });

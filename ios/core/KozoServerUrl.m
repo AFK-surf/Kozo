@@ -46,6 +46,14 @@
   return [NSString stringWithFormat:@"%@://%@", scheme, rest];
 }
 
++ (BOOL)allowsVideo:(NSString *)url mediaRoot:(NSString *)mediaRoot {
+  NSURLComponents *target = [NSURLComponents componentsWithString:url];
+  if (!target.host.length || target.user || target.password) return NO;
+  NSString *scheme = target.scheme.lowercaseString;
+  return [scheme isEqualToString:@"https"] ||
+      ([scheme isEqualToString:@"http"] && mediaRoot.length && [url hasPrefix:[mediaRoot stringByAppendingString:@"/"]]);
+}
+
 + (NSArray<NSString *> *)invite:(NSString *)link {
   if (!link) return nil;
   NSString *t = [link stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
