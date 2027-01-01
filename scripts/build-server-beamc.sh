@@ -18,6 +18,7 @@
 #   KOZO_OPENSSL_INCLUDE  the target's OpenSSL/LibreSSL headers
 #   KOZO_VERSION          what `kozo version` prints, vYYYY.M.N (default: gleam.toml's version)
 #   KOZO_OUT              output file (default server/build/native/kozo)
+#   KOZO_ERLANG_SHIPMENT  read-only export from this run of scripts/build-release-many.sh
 set -euo pipefail
 # Also macOS /bin/bash 3.2: no mapfile; an empty array is expanded as ${a[@]+"${a[@]}"}.
 
@@ -55,10 +56,14 @@ if [ -z "$web_dir" ]; then
 fi
 "$ROOT/scripts/build-static-nifs.sh" "$WORK/nifs" > /dev/null &
 nifs_pid=$!
-(cd "$ROOT/server" && gleam export erlang-shipment > /dev/null)
-step "gleam export"
+shipment="${KOZO_ERLANG_SHIPMENT:-}"
+if [ -z "$shipment" ]; then
+  (cd "$ROOT/server" && gleam export erlang-shipment > /dev/null)
+  shipment="$ROOT/server/build/erlang-shipment"
+  step "gleam export"
+fi
 wait "$nifs_pid"
-escript "$ROOT/server/release.escript" "$ROOT/server/build/erlang-shipment" "$WORK/nifs/beams" "$WORK/release"
+escript "$ROOT/server/release.escript" "$shipment" "$WORK/nifs/beams" "$WORK/release"
 step "release inputs"
 
 if [ -n "$web_pid" ]; then wait "$web_pid"; fi

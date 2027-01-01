@@ -4,9 +4,8 @@
 #
 #   scripts/build-release-many.sh OUT_DIR TARGET...
 #
-# Each target builds in a copy of the tree of its own (build-server-beamc.sh writes server/build:
-# the Gleam export, its work directory and the beamc object cache), after what they share under
-# ~/.cache/kozo and the Gleam dependencies are fetched once. Each target's output goes to a log
+# Each target builds in a copy of the tree of its own, with its own static NIFs, release inputs
+# and beamc object cache. The targets read one Gleam export. Each target's output goes to a log
 # of its own, printed in a group after all have finished; the script fails, naming them, if any did.
 set -euo pipefail
 
@@ -26,29 +25,38 @@ asset() { # TARGET -> kozo-<os>-<arch>
 # One target alone needs no copy.
 if [ "$#" = 1 ]; then exec "$ROOT/scripts/build-release.sh" "$1" "$OUT_DIR/$(asset "$1")"; fi
 
-# What the builds share, fetched once (each fetch is a no-op once its cache is complete).
+SECONDS=0
+step() { echo "[release ${SECONDS}s] $*"; }
+
+# The shared downloads must be complete before the target builds can check them concurrently.
 "$ROOT/scripts/fetch-beamc.sh" > /dev/null
 "$ROOT/scripts/fetch-otp-src.sh" > /dev/null
-for target in "$@"; do
-  case "$target" in
-    openbsd-x86_64) "$ROOT/scripts/openbsd-sysroot.sh" amd64 > /dev/null ;;
-    openbsd-aarch64) "$ROOT/scripts/openbsd-sysroot.sh" arm64 > /dev/null ;;
-  esac
-done
-(cd "$ROOT/server" && gleam deps download > /dev/null)
+step "shared beamc and OTP source ready"
 
 # Every copy is made before any build starts: a build writing OUT_DIR while tar still reads the
 # tree would fail tar ("file changed as we read it"). OUT_DIR is left out of the copies.
-excludes=(--exclude=./.git)
-case "$OUT_DIR/" in "$ROOT"/*) excludes+=("--exclude=./${OUT_DIR#"$ROOT"/}") ;; esac
 work="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/kozo-release.XXXXXX")"
+work="$(cd "$work" && pwd)"
+trap 'rm -rf "$work"' EXIT
+excludes=(--exclude=./.git --exclude=./server/build/erlang-shipment)
+case "$OUT_DIR/" in "$ROOT"/*) excludes+=("--exclude=./${OUT_DIR#"$ROOT"/}") ;; esac
+case "$work/" in "$ROOT"/*) excludes+=("--exclude=./${work#"$ROOT"/}") ;; esac
 for target in "$@"; do
   mkdir "$work/$target"
   tar -C "$ROOT" "${excludes[@]}" -cf - . | tar -C "$work/$target" -xf -
 done
+step "target copies ready"
+
+# Export in one of this run's copies. All target builds only read the shipment.
+export_server="$work/$1/server"
+(cd "$export_server" && ERL_COMPILER_OPTIONS='[deterministic]' gleam export erlang-shipment > /dev/null)
+step "shared Gleam export ready"
+
 pids=()
 for target in "$@"; do
-  "$work/$target/scripts/build-release.sh" "$target" "$OUT_DIR/$(asset "$target")" > "$work/$target.log" 2>&1 &
+  # Use the copy's beamc object cache even if the caller set a cache for single builds.
+  KOZO_ERLANG_SHIPMENT="$export_server/build/erlang-shipment" BEAMC_OBJECT_CACHE= \
+    "$work/$target/scripts/build-release.sh" "$target" "$OUT_DIR/$(asset "$target")" > "$work/$target.log" 2>&1 &
   pids+=("$!")
 done
 
@@ -61,7 +69,6 @@ for target in "$@"; do
   cat "$work/$target.log"
   echo "::endgroup::"
 done
-rm -rf "$work"
 if [ "${#failed[@]}" -gt 0 ]; then
   for target in "${failed[@]}"; do echo "::error title=release build failed::$target (its log is in the group above)"; done
   exit 1
