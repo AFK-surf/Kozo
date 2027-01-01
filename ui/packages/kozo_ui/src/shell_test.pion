@@ -1000,6 +1000,8 @@ test "sidebar mobile doc row menu: anchored beside … button inside drawer with
   debug_assert(app.drawer.untracked(), "mobile drawer stays open behind row menu")
   let menu_rect = t.get(view::Role::Menu, label="Actions for Ideas").rect
   debug_assert(menu_rect.1 >= actions_btn.rect.1 + actions_btn.rect.3 - 1.0 && menu_rect.1 <= actions_btn.rect.1 + actions_btn.rect.3 + 24.0, "mobile menu anchored right below … button: y=\{menu_rect.1} vs btn=\{actions_btn.rect.1}+\{actions_btn.rect.3}")
+  let trash_item = t.get(view::Role::MenuItem, has="Move to trash")
+  debug_assert(trash_item.rect.3 >= 40.0, "mobile menu items have >= 40 pt touch height: \{trash_item.rect.3}")
   lg::assert_no_nested_glass(t, label="kozo_mobile_doc_row_menu", allow_large_overlay=true)
   lg::assert_apple_ui(t, label="kozo_mobile_doc_row_menu", allow_large_overlay=true)
   // Clicking outside the menu dismisses only the menu and keeps the drawer open.
@@ -1007,7 +1009,19 @@ test "sidebar mobile doc row menu: anchored beside … button inside drawer with
   t.frames(16)
   debug_assert(app.row_menu.untracked() == RowMenu::Closed, "outside tap closed mobile doc row menu")
   debug_assert(app.drawer.untracked(), "outside tap kept mobile drawer open")
-  // Reopen and choose Rename… -> closes menu & drawer and opens RenameDoc sheet.
+  // Folder row menu on mobile also anchors beside … inside drawer with zero nested glass.
+  let folder_btn = t.get(view::Role::Button, label="Actions for notes")
+  t.click(view::Role::Button, label="Actions for notes")
+  t.frames(16)
+  debug_assert(app.row_menu.untracked() == RowMenu::Folder("notes"), "mobile folder row menu opened")
+  let fmenu_rect = t.get(view::Role::Menu, label="Actions for notes").rect
+  debug_assert(fmenu_rect.1 >= folder_btn.rect.1 + folder_btn.rect.3 - 1.0 && fmenu_rect.1 <= folder_btn.rect.1 + folder_btn.rect.3 + 24.0, "mobile folder menu anchored below …")
+  lg::assert_no_nested_glass(t, label="kozo_mobile_folder_row_menu", allow_large_overlay=true)
+  lg::assert_apple_ui(t, label="kozo_mobile_folder_row_menu", allow_large_overlay=true)
+  t.tap(40.0, 700.0)
+  t.frames(16)
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "outside tap closed mobile folder row menu")
+  // Reopen doc menu and choose Rename… -> closes menu & drawer and opens RenameDoc sheet.
   t.click(view::Role::Button, label="Actions for Ideas")
   t.frames(16)
   t.click(view::Role::MenuItem, has="Rename")
@@ -1058,5 +1072,16 @@ test "sidebar keyboard & split consistency: tabbing to a tree row reveals action
     Some(n) => debug_assert(n.label == "Actions for Ideas", "Escape restored focus to trigger: \{n.label}")
     None => debug_assert(false, "expected focus restored to Actions for Ideas after Escape")
   }
+  // Reopen with Enter, ArrowDown -> Move to folder…, ArrowDown -> Rename…, Enter activates it and closes the menu.
+  t.key(ui::key_enter)
+  t.frames(20)
+  t.key(ui::key_code_down)
+  t.frames(4)
+  t.key(ui::key_code_down)
+  t.frames(4)
+  t.key(ui::key_enter)
+  t.frames(24)
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "ArrowDown+Enter closed anchored menu")
+  debug_assert(app.sheet.untracked() == SheetKind::RenameDoc, "ArrowDown+Enter activated Rename…")
   t.dispose()
 }

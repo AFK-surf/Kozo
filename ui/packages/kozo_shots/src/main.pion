@@ -131,7 +131,7 @@ fn open_tree(app : kozo_ui::App) -> Unit {
   app.open_doc("projects/kozo/research/object-stores-and-empty-folders.md")
 }
 
-///| The drawer open while letting the workspace replica finish syncing `notes/paper-and-ink.md` cleanly.
+///| Opens the drawer without interrupting initial startup sync of the default showcase document.
 fn open_drawer_ready(app : kozo_ui::App) -> Unit {
   app.drawer.set(true)
 }

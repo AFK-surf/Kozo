@@ -41,7 +41,7 @@ Read this file and [`DESIGN.md`](DESIGN.md) before changing any code. Keep this 
 
 6. **Invar Top-Tier Minimalist UI & Apple Two-Layer Craft**:
    - Content canvas is 100% solid paper (`lg::surface()`, Light/Dark/Sepia) — NEVER put Liquid Glass on prose/editor/cards/sidebar content.
-   - All floating chrome (vanishing top bar, `Cmd+K` palette, drawer, menus, dialogs) MUST use `invar/packages/lg` components. Zero hand-rolled `paint::Glass::liquid` outside `invar` (enforced by static audit).
+   - All floating chrome (vanishing top bar, `Cmd+K` palette, drawer, menus, dialogs) MUST use `invar/packages/lg` components. Zero hand-rolled `paint::Glass::liquid` outside `invar` (enforced by static audit). Temporary exemption: `kozo_ui`'s mobile sidebar row menu (`sidebar_solid_menu_node`) renders a solid `headless::Popover` + `headless::menu` using `lg::surface_for` / `lg::colors_in` / `lg::r_overlay` / `lg::row_radius` tokens inside the Liquid Glass `lg::Drawer` to prevent glass-on-glass nesting until `invar/packages/lg` adds a non-glass menu variant.
    - Never run blocking IO on the render thread (`ui::Worker` + `#render_thread`).
    - Every UI test suite MUST run `lg::assert_apple_ui(t, label=...)`.
    - Three self-hosted font presets (`sans`, `serif`, `mono`) with sliced CJK WOFF2 and Invar `setCjkFace` (`pwid` + weight compensation). No external font CDN.

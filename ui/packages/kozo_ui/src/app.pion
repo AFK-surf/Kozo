@@ -3267,9 +3267,20 @@ fn App::take_local_event(self : App, ev : kozo_core::ApiEvent) -> Unit {
 }
 
 fn App::refresh_workspace_projection(self : App, ws : String, refresh_trash~ : Bool) -> Unit {
+  match self.row_menu.untracked() {
+    RowMenu::Doc(path) | RowMenu::Folder(path) => {
+      let still_at_path = match self.sheet_object.v {
+        Some((id, generation)) => self.sync.v.target_path(ws, id, generation) == Some(path)
+        None => false
+      }
+      if !still_at_path {
+        self.close_row_menu()
+      }
+    }
+    RowMenu::Closed => ()
+  }
   match self.sheet_object.v {
     Some((id, generation)) if self.sync.v.target_path(ws, id, generation) is None => {
-      self.close_row_menu()
       match self.sheet.untracked() {
         SheetKind::DeleteFolder if self.folder_ws.v == ws => {
           self.set_sheet(SheetKind::NoSheet)

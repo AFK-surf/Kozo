@@ -1487,8 +1487,24 @@ fn tree_row(line : view::View, host : view::View, app : App, slot : TreeSlot, bi
     }
   }
   // Keep desktop's trailing `…` trigger mounted while its Liquid Glass menu morphs shut / restores focus on Escape.
+  // Immediately clear the closing hold if this virtualized slot is recycled to a different row (e.g. after Move to trash).
   let menu_closing = signals::signal(false)
   let menu_close_seq = signals::ref_new(0)
+  line.reacts(
+    fn() {
+      match slot.row.get() {
+        Some(r) => r.key()
+        None => ""
+      }
+    },
+    fn(_key : String) -> Unit {
+      menu_close_seq.v = menu_close_seq.v + 1
+      if menu_closing.untracked() {
+        menu_closing.set(false)
+      }
+    },
+    at_start=false,
+  )
   line.reacts(
     slot_menu_open,
     fn(on : Bool) -> Unit {
@@ -1576,11 +1592,11 @@ fn tree_row(line : view::View, host : view::View, app : App, slot : TreeSlot, bi
       r.ground(fn() {
         let p = paper_of(app.theme.get())
         if slot.active.get() {
-          if docked { p.sheet_active } else { lg::alpha(p.ink, 0.075) }
+          if docked { p.sheet_active } else { lg::alpha(p.ink, 0.085) }
         } else if btn.pressed() {
           lg::alpha(p.ink, 0.08)
         } else if slot_menu_open() {
-          lg::alpha(p.ink, 0.06)
+          if docked { lg::alpha(p.ink, 0.06) } else { lg::alpha(p.ink, 0.035) }
         } else if btn.hovered() || line.pointer_within() {
           lg::alpha(p.ink, 0.045)
         } else {
@@ -1642,7 +1658,7 @@ fn tree_row(line : view::View, host : view::View, app : App, slot : TreeSlot, bi
       }, at_once=true)
     },
   )
-  // Right-click (desktop) / long-press (touch) opens the same anchored contextual menu beside this row.
+  // Right-click / keyboard menu key opens the same anchored contextual menu beside this row.
   ignore(main.on_menu(fn(_m : view::Menu) -> Unit {
     match slot.row.untracked() {
       Some(kozo_core::TreeRow::DocRow(d, _, _)) => app.open_doc_actions(d.path)
@@ -1965,7 +1981,8 @@ fn sidebar_row_menu_btn(
 }
 
 ///| Solid elevated anchored contextual menu for rows inside the mobile Liquid Glass drawer (avoids glass-on-glass
-///| while matching `lg::liquid_menu_node`'s concentric `r_card` 20 pt / `4 pt` equal-edge / `lg::button_h` capsule grammar).
+///| while using `lg::surface_for` / `lg::colors_in` tokens and concentric `r_overlay` 28 pt / 8 pt / `row_radius` 20 pt
+///| 40 pt touch capsules; temporary exemption until `invar/packages/lg` adds a non-glass menu variant).
 fn sidebar_solid_menu_node(
   parent : view::View,
   host : view::View,
@@ -1990,24 +2007,16 @@ fn sidebar_solid_menu_node(
       ignore(headless::menu(
         v,
         fn(panel : view::View, menu : headless::Menu) -> Unit {
+          let surf = fn() -> lg::SurfacePalette { lg::surface_for(paper_of(app.theme.get()).dark) }
           panel
-          .min_width(216.0)
-          .max_width(248.0)
-          .padding((4.0, 4.0, 4.0, 4.0))
+          .min_width(224.0)
+          .max_width(260.0)
+          .padding((8.0, 8.0, 8.0, 8.0))
           .gap(2.0)
-          .radius(lg::r_card)
-          .ground(fn() {
-            let p = paper_of(app.theme.get())
-            if p.dark { 0x2A2825FFL } else { p.sheet }
-          })
-          .edge(fn() {
-            let p = paper_of(app.theme.get())
-            if p.dark { (lg::hairline_w, 0xFFFFFF22L) } else { (lg::hairline_w, p.rule) }
-          })
-          .shadow(fn() {
-            let p = paper_of(app.theme.get())
-            if p.dark { (20.0, 6.0, 0x00000070L) } else { (18.0, 6.0, 0x1E1B1628L) }
-          })
+          .radius(lg::r_overlay)
+          .ground(fn() { surf().card })
+          .edge(fn() { (lg::hairline_w, surf().separator_strong) })
+          .shadow(fn() { (18.0, 6.0, lg::colors_in(panel).scrim) })
           .shadow_outside(true)
           let list = signals::untracked(entries)
           let mut seen_item = false
@@ -2022,11 +2031,11 @@ fn sidebar_solid_menu_node(
             if pending_sep {
               pending_sep = false
               panel.box(fn(sep : view::View) -> Unit {
-                sep.padding((10.0, 4.0, 10.0, 4.0))
+                sep.padding((12.0, 4.0, 12.0, 4.0))
                 sep.box(fn(ln : view::View) -> Unit {
                   ln
                   .height(lg::hairline_w)
-                  .ground(fn() { paper_of(app.theme.get()).rule })
+                  .ground(fn() { surf().separator })
                   .says(Some(view::said(view::Role::Separator)))
                 })
               })
@@ -2044,27 +2053,23 @@ fn sidebar_solid_menu_node(
               },
               fn(r : view::View, item : headless::MenuItem) -> Unit {
                 let ink = fn() -> Int64 {
-                  let p = paper_of(app.theme.get())
-                  if item_entry.destructive {
-                    if p.dark { 0xFF6961FFL } else { 0xD70015FFL }
-                  } else {
-                    p.ink
-                  }
+                  let s = surf()
+                  if item_entry.destructive { s.danger } else { s.ink }
                 }
                 r
                 .row(true)
                 .align_items(view::Along::Middle)
-                .min_height(lg::button_h)
-                .padding((10.0, 5.0, 10.0, 5.0))
-                .gap(8.0)
-                .radius(lg::button_h / 2.0)
+                .min_height(lg::row_radius * 2.0)
+                .padding((12.0, 6.0, 12.0, 6.0))
+                .gap(10.0)
+                .radius(lg::row_radius)
                 .cursor(Some(view::Cursor::Hand))
                 .ground(fn() {
-                  let p = paper_of(app.theme.get())
+                  let s = surf()
                   if item.pressed() {
-                    lg::alpha(p.ink, 0.10)
+                    lg::alpha(s.ink, 0.10)
                   } else if item.hovered() || (item.focused() && item.focus_shown()) {
-                    lg::alpha(p.ink, 0.06)
+                    s.row_hover
                   } else {
                     0L
                   }
@@ -2075,18 +2080,18 @@ fn sidebar_solid_menu_node(
                   Some(draw_ic) =>
                   ignore(
                     r.box(fn(col : view::View) -> Unit {
-                      col.width(15.0).height(15.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
+                      col.width(16.0).height(16.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
                       draw_ic(col, ink)
                     }),
                   )
                   None => ()
                 }
                 r.box(fn(w : view::View) -> Unit {
-                  w.grow(1.0).basis(0.0).min_width(0.0).words(item_entry.label, look=lg::words_at(14.0, wrap=false)).allow_ellipsis(true).ink(ink)
+                  w.grow(1.0).basis(0.0).min_width(0.0).words(item_entry.label, look=lg::words_at(15.0, wrap=false)).allow_ellipsis(true).ink(ink)
                 })
                 if item_entry.shortcut != "" {
                   r.box(fn(sc : view::View) -> Unit {
-                    sc.shrink(0.0).words(item_entry.shortcut, look=lg::words_at(12.0, wrap=false)).ink(fn() { paper_of(app.theme.get()).soft })
+                    sc.shrink(0.0).words(item_entry.shortcut, look=lg::words_at(13.0, wrap=false)).ink(fn() { surf().ink_secondary })
                   })
                 }
               },
