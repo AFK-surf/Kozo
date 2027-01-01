@@ -60,7 +60,7 @@ test "audience one review covers only its shown drafts, refreshes staged proof a
   let first = audience_fixture_draft(device, r, "first", "Original private note.")
   let hash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
   let staged = ReplicaAsset::{ hash, ext: "png", size: 11L, upload_id: "11111111111111111111111111111111", sealed: true, published: false }
-  let second = audience_fixture_draft(device, r, "second", "Original image\n\n![](" + staged.src() + ")")
+  let second = audience_fixture_draft(device, r, "second", "Original image ![](" + staged.src() + ")")
   second.media.push(staged)
   let third = audience_fixture_draft(device, r, "members", "This note has a new public link.")
   third.share_rev = 5L
@@ -127,6 +127,27 @@ test "audience one review covers only its shown drafts, refreshes staged proof a
   assert(second.media[0].hash == hash && second.media[0].size == 11L)
   assert(second.media[0].upload_id == "" && !second.media[0].sealed)
   assert(second.pending[0].text == second.local_body)
+}
+
+test "inline media uses server reference order and adds an asset publication dependency" {
+  let (device, r, _) = audience_fixture()
+  let staged = ReplicaAsset::{
+    hash: "abababababababababababababababababababababababababababababababab",
+    ext: "png", size: 11L, upload_id: "11111111111111111111111111111111", sealed: true, published: false,
+  }
+  let list_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  let quote_hash = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  let list = "assets/bb/" + list_hash + ".jpeg"
+  let quote = "assets/cc/" + quote_hash + ".PNG"
+  let doc = "See ![](" + staged.src() + ")\n\n- ![](" + list + ")\n\n> ![](" + quote + ")"
+  let invalid_hash = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  let ignored = " assets/ab/" + staged.hash + ".gif assets/aa/" + invalid_hash + ".png assets/dd/" + invalid_hash + ".abcdefghi"
+  assert(referenced_media(doc + ignored) == [staged.src(), list, quote])
+  let entry = audience_fixture_draft(device, r, "inline", doc)
+  entry.media.push(staged)
+  let (commands, dependencies) = must(device.prepare_media(r, entry, entry.pending[0]))
+  assert(commands.contains("\"asset.publish\""))
+  assert(dependencies == "[\"op\",\"asset_" + staged.upload_id + "\"]")
 }
 
 test "audience unknown original batch cannot be confirmed; verified rejection preserves its draft" {

@@ -31,6 +31,9 @@ public final class ReplicaArchive {
     private static final String BACKUP_ORIGINALS = "kozo-backup/originals/";
     private static final int MAX_MANIFEST_BYTES = 4096;
     private static final int MAX_IMPORT_ENTRIES = 10_000;
+    private static final int MAX_RESTORE_ENTRIES = 100_000;
+    private static final long MAX_IMPORT_BYTES = 2L << 30;
+    private static final long MAX_RESTORE_BYTES = 64L << 30;
     private static final long MAX_TEXT_BYTES = 64L * 1024 * 1024;
     record Export(File file, String name, String mime) {}
     private final ReplicaFiles files;
@@ -41,6 +44,10 @@ public final class ReplicaArchive {
     }
 
     String stage(Object q, ReplicaFiles.Scope scope, long version) throws IOException {
+        return stage(q, scope, version, MAX_RESTORE_BYTES);
+    }
+
+    String stage(Object q, ReplicaFiles.Scope scope, long version, long byteLimit) throws IOException {
         ReplicaFiles.Pick pick = files.pick(q, scope, "zip");
         boolean restore = pick.restore();
         if (restore && version != 0) throw new IOException("view_changed");
@@ -63,7 +70,21 @@ public final class ReplicaArchive {
                 if (header != null && !restore) throw new IOException("backup_restore_required");
                 if (restore) privateZips.add(input.original());
                 boolean identified = header != null;
-                if (!identified && zip.size() > MAX_IMPORT_ENTRIES) throw new IOException("too_many_archive_entries");
+                int maxEntries = restore ? MAX_RESTORE_ENTRIES : MAX_IMPORT_ENTRIES;
+                if (zip.size() > maxEntries) throw new IOException("too_many_archive_entries");
+                long maxBytes = Math.min(byteLimit, restore ? MAX_RESTORE_BYTES : MAX_IMPORT_BYTES);
+                long declared = 0;
+                for (var headers = zip.entries(); headers.hasMoreElements(); ) {
+                    files.require(scope);
+                    ZipEntry entry = headers.nextElement();
+                    long size = entry.getSize();
+                    if (size < 0 || entry.getCrc() < 0 || (entry.isDirectory() && size != 0)) {
+                        throw new IOException("invalid_archive_size");
+                    }
+                    if (size > maxBytes - declared) throw new IOException("archive_too_large");
+                    declared += size;
+                }
+                long remaining = maxBytes;
                 if (identified) {
                     if (header.getSize() < 0 || header.getSize() > MAX_MANIFEST_BYTES) throw new IOException("invalid_backup");
                     try (CheckedInputStream in = new CheckedInputStream(zip.getInputStream(header), new CRC32())) {
@@ -79,9 +100,6 @@ public final class ReplicaArchive {
                     files.require(scope);
                     ZipEntry entry = entries.nextElement();
                     long size = entry.getSize();
-                    if (size < 0 || entry.getCrc() < 0 || (entry.isDirectory() && size != 0)) {
-                        throw new IOException("invalid_archive_size");
-                    }
                     String name = entry.getName();
                     if (entry.isDirectory()) name = name.substring(0, name.length() - 1);
                     paths.add(name, entry.isDirectory());
@@ -103,10 +121,11 @@ public final class ReplicaArchive {
                     if ((doc || backup) && size > MAX_TEXT_BYTES) throw new IOException("archive_text_too_large");
                     String mime = mediaType(ext);
                     if (!identified && !doc && !backup && mime == null) throw new IOException("unsupported_archive_entry");
-                    try (CheckedInputStream in = new CheckedInputStream(zip.getInputStream(entry), new CRC32())) {
+                    try (ArchiveInput in = new ArchiveInput(zip.getInputStream(entry), remaining)) {
                         // Only regular files created by our own staging code are ever materialized.
                         ReplicaFiles.StagedOriginal staged = files.stageOriginal(scope, dir, in, size, privateHash, ext);
                         originals.add(staged);
+                        remaining = in.remaining;
                         if (in.getChecksum().getValue() != entry.getCrc()) throw new IOException("invalid_archive_crc");
                         String nameOnDisk = staged.original().getName();
                         if (!privateHash.isEmpty()) {
@@ -152,6 +171,22 @@ public final class ReplicaArchive {
         String sha = source.getName().substring(0, 64);
         return ReplicaFiles.success(q, "manifest", manifest, "remaining", count, "workspace_version", version, "restore", restore, "source",
                 new Json.Raw(Json.object("sha256", sha, "size", source.length(), "ext", "zip")));
+    }
+
+    private static final class ArchiveInput extends CheckedInputStream {
+        long remaining;
+
+        ArchiveInput(InputStream in, long remaining) {
+            super(in, new CRC32());
+            this.remaining = remaining;
+        }
+
+        @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+            int count = super.read(bytes, offset, length);
+            if (count > remaining) throw new IOException("archive_too_large");
+            if (count > 0) remaining -= count;
+            return count;
+        }
     }
 
     private void publish(Object q, ReplicaFiles.Scope scope, ReplicaFiles.Pick pick,

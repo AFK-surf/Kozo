@@ -12,7 +12,7 @@ const src = ['vendor/sha256.js', 'vendor/zip-core.min.js', 'local_disk.js', 'loc
 const el = () => ({ style: {}, appendChild() {}, addEventListener() {}, remove() {}, click() {} });
 
 // A page of the browser: `tell` and the answers the program would read; `fetched` answers its requests.
-const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore, onBlock, clipboard, ClipboardItem } = {}) => {
+const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname = '/', search = '', hash = '', sessionStore, onBlock, clipboard, ClipboardItem, script = src } = {}) => {
   const H = {};
   const listeners = {};
   const on = (n, f) => { (listeners[n] = listeners[n] || []).push(f); };
@@ -71,7 +71,7 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
   if (ClipboardItem) ctx.ClipboardItem = ClipboardItem;
   ctx.window.document = ctx.document;
   vm.createContext(ctx);
-  vm.runInContext(src, ctx);
+  vm.runInContext(script, ctx);
   if (onBlock) {
     const { block } = ctx.KozoDisk;
     ctx.KozoDisk.block = (blob, index) => {
@@ -92,6 +92,7 @@ const pageOf = ({ idb, Channel, fetched = () => new Promise(() => {}), pathname 
   let id = 0;
   return {
     H,
+    zip: ctx.zip,
     location,
     replaced,
     assigned,
@@ -418,6 +419,69 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   check('reopening after a replayed archive write does not duplicate restored rows',
     (await reopened.ask('open', { ...scope, generation: auth.generation })).docs?.map((r) => r.key).sort(), baseRows);
   check('the repeated archive was consumed', idb.data.get('archives').has(replay), false);
+}
+
+// The first stream ends after one durable block. Subsequent responses may be capped by the server.
+{
+  const idb = new FakeIndexedDB();
+  const block = 1024 * 1024;
+  const bytes = Buffer.alloc(11 * block + 17, 31);
+  bytes[block] = 0;
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const url = `/api/v1/workspaces/ws_1/assets/${sha256}.png?epoch=e1&seq=1&commit_id=first`;
+  const offsets = [];
+  const page = pageOf({ idb, fetched: async (path, init) => {
+    assert.equal(path, url);
+    const start = init.headers.Range ? Number(/bytes=(\d+)-/.exec(init.headers.Range)[1]) : 0;
+    offsets.push(start);
+    if (!start) return new Response(bytes.subarray(0, block));
+    const end = Math.min(start + 8 * block, bytes.length);
+    const delivered = offsets.length === 2 ? start + block : end;
+    return new Response(bytes.subarray(start, delivered), { status: 206,
+      headers: { 'Content-Range': `bytes ${start}-${end - 1}/${bytes.length}` } });
+  } });
+  await page.ask('unlock', { owner: 'https%3A%2F%2Fkozo.example/local' });
+  idb.data.get('access').set('account', { key: 'account', owner: lin, epoch: 'fixture' });
+  const { generation } = await page.ask('unlock', { owner: lin });
+  const request = { owner: lin, ws: 'ws_1', server_ws: 'ws_1', generation,
+    remote: { url, size: bytes.length, sha256, ext: 'png' } };
+  check('short 200 preserves exactly the durable download prefix', (await page.ask('asset_stage', request)).error, 'length_mismatch');
+  check('short 206 is rejected before requesting the next window',
+    [(await page.ask('asset_stage', request)).error, [...offsets]], ['length_mismatch', [0, block]]);
+  const resumed = await page.ask('asset_stage', request);
+  check('capped 206 responses finish one verified original', [resumed.error, resumed.asset?.hash, resumed.asset?.size, offsets],
+    [undefined, sha256, bytes.length, [0, block, 2 * block, 10 * block]]);
+  check('completed ranged download removes its partial record',
+    [...idb.data.get('archives').keys()].some((key) => key.startsWith('partial:')), false);
+}
+
+// Real ZIPs with small entries keep the byte-budget boundary quick to exercise.
+{
+  for (const [error, script, count, directory] of [
+    ['too_many_archive_entries', src, 10_001, true],
+    ['archive_too_large', src.replace('const maxImportBytes = 2 * 1024 ** 3;', 'const maxImportBytes = 3;'), 2, false],
+    ['archive_text_too_large', src.replace('const maxArchiveTextBytes = 64 * 1024 ** 2;', 'const maxArchiveTextBytes = 1;'), 1, false],
+  ]) {
+    const idb = new FakeIndexedDB();
+    const page = pageOf({ idb, script });
+    const owner = 'https%3A%2F%2Fkozo.example/local';
+    const { generation } = await page.ask('unlock', { owner });
+    const scope = { owner, generation, ws: 'local_import' };
+    const { ZipWriter, BlobWriter, TextReader } = page.zip;
+    const zip = new ZipWriter(new BlobWriter(), { useWebWorkers: false });
+    for (let i = 0; i < count; i++) {
+      await zip.add(directory ? `folder-${i}/` : `note-${i}.md`, directory ? undefined : new TextReader('ok'),
+        { directory, level: 0 });
+    }
+    page.tell('kozo.pick_import', JSON.stringify({ ...scope, local: true, uid: 1 }));
+    const input = page.inputs.at(-1);
+    input.files = [new File([await zip.close()], 'fixture.zip', { type: 'application/zip' })];
+    input.onchange();
+    const { source } = JSON.parse((await page.until((event) => event.host === 'picked')).value);
+    const result = await page.ask('zip_stage', { ...scope, source });
+    check(`ZIP import rejects ${error} and removes all staged data`,
+      [result.error, ...['archives', 'chunks', 'objects'].map((name) => idb.data.get(name).size)], [error, 0, 0, 0]);
+  }
 }
 
 // The same numbered backup records from a private draft export must remain readable by Restore.

@@ -24,6 +24,10 @@
 #import "KozoServerUrl.h"
 #include "../vendor/minizip/zip.h"
 
+@interface KozoReplica (ArchiveBudgetTest)
+- (NSDictionary *)archiveStage:(NSDictionary *)q workspaceVersion:(long long)version byteLimit:(unsigned long long)byteLimit;
+@end
+
 static int passed, failed;
 
 #define CHECK(ok, ...)                                                                                       \
@@ -918,6 +922,38 @@ static NSSet *original_files(NSString *dir) {
   return files;
 }
 
+static void archive_expanded_limit(void) {
+  test(@"replica: cumulative expanded ZIP limit rolls back the entire stage", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    CHECK([fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:NULL], @"test root");
+    @try {
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:[KZPlatform new] origin:@"https://kozo.example" token:@"" cookies:@""];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]), @"generation");
+      NSMutableDictionary *q = [@{@"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation} mutableCopy];
+      KZSource *source = archive_fixture(root, @[@[@"notes/first.md", @"ok"], @[@"assets/second.png", @"go"]]);
+      id picked = KozoJsonParse([replica picked:q kind:@"zip" name:@"fixture.zip" type:@"application/zip" source:source]);
+      q[@"source"] = KozoStr(KozoJsonParse(KozoStr(picked, @"value")), @"source");
+      NSString *reason = nil;
+      @try {
+        [replica archiveStage:q workspaceVersion:0 byteLimit:3];
+      } @catch (NSException *error) {
+        reason = error.reason;
+      }
+      CHECK([reason isEqualToString:@"archive_too_large"], @"four bytes exceed a three-byte archive budget: %@", reason);
+      NSString *originals = [root stringByAppendingPathComponent:@"originals"];
+      CHECK(original_files(originals).count == 0, @"remove staged source and entries");
+      CHECK([replica archiveStage:q workspaceVersion:0 byteLimit:4][@"manifest"] != nil, @"exactly four bytes fit the same archive");
+      [core close];
+    } @finally {
+      [fm removeItemAtPath:root error:NULL];
+    }
+  });
+}
+
 static void archive_limits(void) {
   test(@"replica: ZIP manifest and entry limits, media extensions, and rollback of new originals", ^{
     NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
@@ -961,7 +997,7 @@ static void archive_limits(void) {
                      @"ok"), @"seed the backup as a deduplicated source");
       before = original_files(originals);
       id text = replica_pick_operation(replica, store, restore, @"zip_stage", @"zip", @"backup.zip", tooBigText);
-      CHECK([KozoStr(text, @"error") isEqualToString:@"text_too_large"], @"rejects oversized text: %@", text);
+      CHECK([KozoStr(text, @"error") isEqualToString:@"archive_text_too_large"], @"rejects oversized text: %@", text);
       CHECK([original_files(originals) isEqualToSet:before], @"failed restore leaves no files or new private marker");
       KZSource *oversizedPick = [KZSource generated:(long long)KozoMaxTextBytes + 1];
       id read = replica_pick_operation(replica, store, scope, @"text_read", @"markdown", @"draft.md", oversizedPick);
@@ -1405,6 +1441,15 @@ int main(void) {
             @"no empty or '.' part");
     });
 
+    test(@"ServerUrl: video reads use HTTPS or the configured local media root", ^{
+      NSString *root = @"http://127.0.0.1:9999/media";
+      CHECK([KozoServerUrl allowsVideo:@"https://example.com/video.mp4" mediaRoot:@""], @"HTTPS media");
+      CHECK([KozoServerUrl allowsVideo:[root stringByAppendingString:@"/clip.mp4"] mediaRoot:root], @"local proxy media");
+      CHECK(![KozoServerUrl allowsVideo:@"http://192.168.1.1/a.mp4" mediaRoot:root], @"plain HTTP elsewhere");
+      CHECK(![KozoServerUrl allowsVideo:@"http://127.0.0.1:9999/other" mediaRoot:root], @"outside the proxy root");
+      CHECK(![KozoServerUrl allowsVideo:@"http://127.0.0.1:9999/media-other/clip.mp4" mediaRoot:root], @"require a path boundary");
+    });
+
     test(@"Sse: names, multi-line data, comments, a blank line ends a message", ^{
       KozoSse *s = [KozoSse new];
       CHECK(![s line:@": keep-alive"] && ![s line:@""], @"comment");
@@ -1419,6 +1464,7 @@ int main(void) {
     store_recovery();
     replica_files();
     archive_limits();
+  archive_expanded_limit();
     archive_concurrency();
     backup_originals();
     full_disk();
@@ -1600,6 +1646,30 @@ int main(void) {
       CHECK(r.status == 0 && [r.text containsString:@"\"code\":\"offline\""], @"%@", r.text);
       [k setOrigin:@"javascript:alert(1)"];
       CHECK(k.origin.length == 0 && [k request:@"GET" path:@"/x" body:nil].status == 0, @"not an origin");
+    });
+
+    test(@"replica: disconnected body and original fetches report offline", ^{
+      NSString *device = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+      KozoClient *client = [[KozoClient alloc] initWithJar:[KozoCookieJar new] credentials:[KZCreds new]];
+      [client setOrigin:@"https://kozo.example"];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:device client:client];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:device];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]), @"generation");
+      [client setOrigin:nil];
+      NSString *hash = [KozoLocalStore name:@"fixture"];
+      NSString *base = @"/api/v1/workspaces/ws_1";
+      NSMutableDictionary *q = [@{@"owner" : LIN, @"ws" : @"ws_1", @"server_ws" : @"ws_1", @"generation" : generation,
+        @"op" : @"body_fetch", @"sha256" : hash, @"size" : @7,
+        @"url" : [base stringByAppendingFormat:@"/sync/content/obj_1/%@", hash]} mutableCopy];
+      id body = KozoJsonParse([replica answer:q store:store]);
+      q[@"op"] = @"asset_stage";
+      q[@"remote"] = @{@"url" : [base stringByAppendingFormat:@"/assets/%@.png", hash], @"sha256" : hash, @"size" : @7, @"ext" : @"png"};
+      id asset = KozoJsonParse([replica answer:q store:store]);
+      [client close];
+      [NSFileManager.defaultManager removeItemAtPath:device error:NULL];
+      CHECK([KozoStr(body, @"error") isEqualToString:@"offline"] && [KozoStr(asset, @"error") isEqualToString:@"offline"],
+            @"body %@, asset %@", body, asset);
     });
 
     test(@"core: requests answered in the program's protocol, token kept once auth.me takes it", ^{
@@ -1821,6 +1891,7 @@ int main(void) {
       b = fetch(image, @{@"Range" : @"bytes=10-19"}, nil, &res);
       CHECK(back && res.statusCode == 206 && b.length == 10 && [proxy.root isEqualToString:root], @"by itself: reopens %ld, %ld",
             proxy.reopens, (long)res.statusCode);
+      [core setMediaRoot:root];
       [core tell:@"kozo.media_read" arg:[NSString stringWithFormat:@"7\n1000\n300000\n%@", url]];
       NSMutableData *got = [NSMutableData new];
       double total = 0;

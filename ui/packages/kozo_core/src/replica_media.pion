@@ -89,13 +89,27 @@ fn Sync::asset_staged(self : Sync, ws : String, id : String, generation : Int, u
   }
 }
 
+// Match kozo_doc_ffi:asset_refs/1 so a document and its publication name the same originals.
 fn referenced_media(text : String) -> Array[String] {
   let out : Array[String] = []
-  for block in parse(text).blocks {
-    match block.block {
-      Block::Image(_, src) | Block::Video(_, src) => out.push(src)
-      _ => ()
+  let seen : Map[String, Bool] = Map::new()
+  let length = text.length()
+  for start in 0..<length {
+    let ext = start + 75
+    if ext >= length { break }
+    if text.code_unit_at(start) != 97 || text.slice(start, start + 7) != "assets/" ||
+    text.code_unit_at(start + 9) != 47 || text.code_unit_at(ext - 1) != 46 { continue }
+    let hash = text.slice(start + 10, ext - 1)
+    if !is_digest(hash) || text.slice(start + 7, start + 9) != hash.slice(0, 2) || seen.get(hash) != None { continue }
+    let mut end = ext
+    while end < length && end - ext <= 8 {
+      let c = text.code_unit_at(end)
+      if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122) { break }
+      end = end + 1
     }
+    if end == ext || end - ext > 8 { continue }
+    seen.set(hash, true)
+    out.push(text.slice(start, end))
   }
   out
 }
