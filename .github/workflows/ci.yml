@@ -53,13 +53,100 @@ jobs:
           sh scripts/test-ci-prune-caches.sh
           sh scripts/ci-trim-beamc-cache.sh --self-test
 
+      - name: Pin the Pion toolchain identity
+        run: |
+          source scripts/pion-env.sh
+          echo "PION_REV=$PION_REV" >> "$GITHUB_ENV"
+
+      # Evaluate the server source globs before any restore can populate build directories.
+      - name: Restore Gleam packages, Gleam build and beamc objects
+        id: server-build
+        background: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            server/build/packages
+            server/build/dev
+            server/build/beamc-cache
+            workers/build/packages
+            workers/build/dev
+            workers/build/beamc-cache
+            ~/.cache/gleam
+            ~/.cache/rebar3
+          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh', 'workers/src/**', 'workers/erlang/*', 'workers/gleam.toml', 'workers/manifest.toml') }}
+          restore-keys: |
+            server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
+
       # --- toolchains: keyed on their pins only; a miss is filled here or by the lanes
       - name: Restore OTP, Gleam and rebar3
         id: beam
+        background: true
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/.setup-beam
           key: beam-v2-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ env.REBAR3_VERSION }}
+
+      - name: Restore beamc
+        id: beamc
+        background: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/beamc-*
+          key: beamc-v1-${{ runner.os }}-${{ hashFiles('scripts/fetch-beamc.sh') }}
+
+      - name: Restore OTP source (static crypto/asn1 NIFs)
+        id: otp-src
+        background: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/otp-src-*
+          key: otp-src-v1-${{ hashFiles('scripts/fetch-otp-src.sh') }}
+
+      - name: Restore pionc and invar
+        id: pion
+        background: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cache/kozo/pion-*
+            ~/.cache/kozo/invar-*
+          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
+
+      - name: Restore web fonts
+        id: fonts
+        background: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/kozo/fonts-v1
+          key: fonts-v1-${{ hashFiles('scripts/fetch-fonts.sh', 'scripts/fonts-css.py') }}
+
+      - name: Restore npm packages (Workers lane)
+        id: npm
+        background: true
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.npm
+          key: npm-v1-${{ runner.os }}-${{ hashFiles('workers/package-lock.json') }}
+
+      # pionc may only be built inside the ui lane (toolchain cache miss), so the CAS key uses the
+      # pinned PION_REV as pion-id instead of hashing pionc. One snapshot per lock state per UTC
+      # day, saved from main only (the save step below); ssa/ is kept for the wasm32 web build.
+      - name: Restore Pion CAS and git dependency cache
+        uses: AFK-surf/pion/.github/actions/setup-pion@bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b
+        with:
+          mode: restore
+          pion-id: ${{ env.PION_REV }}
+          slot: kozo
+          locks: ui/**/pion.lock
+          cas-dir: ~/.cache/kozo/cas
+
+      - name: Wait for cache restores
+        wait-all: true
+
+      # beamc's object caches never evict: mark what was restored so the trim below keeps only what this
+      # build read or wrote, instead of carrying every older build's objects into the next save.
+      - name: Mark the restored beamc objects
+        run: sh scripts/ci-trim-beamc-cache.sh mark "$RUNNER_TEMP/beamc-cache-trim" server/build/beamc-cache workers/build/beamc-cache
 
       - name: Install OTP, Gleam and rebar3 (cache miss only)
         if: steps.beam.outputs.cache-hit != 'true'
@@ -76,88 +163,11 @@ jobs:
             echo "$RUNNER_TEMP/.setup-beam/$tool/bin" >> "$GITHUB_PATH"
           done
 
-      - name: Restore beamc
-        id: beamc
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/kozo/beamc-*
-          key: beamc-v1-${{ runner.os }}-${{ hashFiles('scripts/fetch-beamc.sh') }}
-
-      - name: Restore OTP source (static crypto/asn1 NIFs)
-        id: otp-src
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/kozo/otp-src-*
-          key: otp-src-v1-${{ hashFiles('scripts/fetch-otp-src.sh') }}
-
-      - name: Restore pionc and invar
-        id: pion
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            ~/.cache/kozo/pion-*
-            ~/.cache/kozo/invar-*
-          key: pion-v1-${{ runner.os }}-${{ hashFiles('scripts/pion-env.sh', 'scripts/fetch-pion.sh') }}
-
-      - name: Restore web fonts
-        id: fonts
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.cache/kozo/fonts-v1
-          key: fonts-v1-${{ hashFiles('scripts/fetch-fonts.sh', 'scripts/fonts-css.py') }}
-
-      # --- build outputs: newest entry for the same pins, refreshed when sources change
-      - name: Restore Gleam packages, Gleam build and beamc objects
-        id: server-build
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: |
-            server/build/packages
-            server/build/dev
-            server/build/beamc-cache
-            workers/build/packages
-            workers/build/dev
-            workers/build/beamc-cache
-            ~/.cache/gleam
-            ~/.cache/rebar3
-          key: server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-${{ hashFiles('server/**/*.gleam', 'server/**/*.erl', 'server/**/*.escript', 'server/native/*', 'server/gleam.toml', 'scripts/build-static-nifs.sh', 'workers/src/**', 'workers/erlang/*', 'workers/gleam.toml', 'workers/manifest.toml') }}
-          restore-keys: |
-            server-v1-${{ runner.os }}-${{ env.OTP_VERSION }}-${{ env.GLEAM_VERSION }}-${{ hashFiles('scripts/fetch-beamc.sh', 'server/manifest.toml') }}-
-
-      # beamc's object caches never evict: mark what was restored so the trim below keeps only what this
-      # build read or wrote, instead of carrying every older build's objects into the next save.
-      - name: Mark the restored beamc objects
-        run: sh scripts/ci-trim-beamc-cache.sh mark "$RUNNER_TEMP/beamc-cache-trim" server/build/beamc-cache workers/build/beamc-cache
-
-      - name: Pin the Pion toolchain identity
-        run: |
-          source scripts/pion-env.sh
-          echo "PION_REV=$PION_REV" >> "$GITHUB_ENV"
-
-      # pionc may only be built inside the ui lane (toolchain cache miss), so the CAS key uses the
-      # pinned PION_REV as pion-id instead of hashing pionc. One snapshot per lock state per UTC
-      # day, saved from main only (the save step below); ssa/ is kept for the wasm32 web build.
-      - name: Restore Pion CAS and git dependency cache
-        uses: AFK-surf/pion/.github/actions/setup-pion@bd95f04ff3d3b18c559818f0c5d970dbc53e2a5b
-        with:
-          mode: restore
-          pion-id: ${{ env.PION_REV }}
-          slot: kozo
-          locks: ui/**/pion.lock
-          cas-dir: ~/.cache/kozo/cas
-
       # The Workers lane's wrangler and workerd: pinned by workers/package-lock.json.
       - name: Node for the Workers lane
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
-
-      - name: Restore npm packages (Workers lane)
-        id: npm
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
-        with:
-          path: ~/.npm
-          key: npm-v1-${{ runner.os }}-${{ hashFiles('workers/package-lock.json') }}
 
       - name: Server ∥ Workers ∥ UI
         id: lanes
