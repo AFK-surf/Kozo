@@ -113,6 +113,7 @@ if [ -z "$web_dir" ]; then
   if [ -f "$ROOT/server/build/web/index.html" ]; then web_dir="$ROOT/server/build/web"; else web_dir="$ROOT/server/priv"; fi
 fi
 cp -R "$web_dir" "$OUT/web"
+cp "$W/headers" "$OUT/web/_headers"
 cp -R "$BEAMC_HOME/share/beamc/wasm/js" "$OUT/beamc-wasm"
 printf '%s\n' "$version" > "$OUT/version.txt"
 

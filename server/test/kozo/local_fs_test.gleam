@@ -492,3 +492,20 @@ pub fn instance_storage_urls_test() {
     == Error("KOZO_STORAGE must be local:///path or s3://bucket[/prefix]")
   let assert Error(_) = instance.parse("https://host/path")
 }
+
+pub fn new_control_records_and_streams_are_private_test() {
+  let #(base, storage) = fresh()
+  let root = base <> "/ws/w1"
+  let assert Ok(Nil) = storage.mkdir_p(".kozo")
+  let assert Ok(Nil) = storage.write_atomic(".kozo/password", <<"fixture">>)
+  let assert Ok(_) =
+    storage.publish(".kozo/signing_key.json", port.Absent, <<"fixture">>)
+  let assert Ok(writer) = storage.open_temp_write(".kozo")
+  let assert Ok(Nil) = writer.write(<<"fixture">>)
+  let assert Ok(Nil) = writer.commit(".kozo/stream")
+  assert permissions(root) == 448
+  assert permissions(root <> "/.kozo") == 448
+  list.each(["password", "signing_key.json", "stream"], fn(name) {
+    assert permissions(root <> "/.kozo/" <> name) == 384
+  })
+}

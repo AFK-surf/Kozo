@@ -208,9 +208,11 @@ export function r2Driver(): HostDriver<any> {
   }
 
   function startUpload(port: PortHandle<any>, args: Map<string, string>): Upload {
+    const tmp = args.get('tmp');
+    if (tmp === undefined) throw new TypeError('missing temporary upload prefix');
     const state: Upload = {
       kind: 'upload',
-      tmp: args.get('tmp') ?? '.kozo/.uploads',
+      tmp,
       parts: [],
       buffered: 0,
       multipart: undefined,

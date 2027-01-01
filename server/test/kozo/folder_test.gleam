@@ -1,5 +1,6 @@
 //// Published folders through the directory index and the REST/MCP routes.
 
+import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/http
@@ -11,6 +12,7 @@ import gleam/string
 import kozo/auth/context
 import kozo/auth/problem
 import kozo/auth/session
+import kozo/auth/signing
 import kozo/doc/published
 import kozo/doc/service
 import kozo/doc_service_test as fixture
@@ -19,6 +21,7 @@ import kozo/mem_storage
 import kozo/sim
 import kozo/storage/local_fs
 import kozo/storage/port
+import kozo/store/control
 import kozo/store/model as account
 import kozo/support
 import kozo/sync/content
@@ -32,6 +35,7 @@ import kozo/workspace/workspace
 pub fn directory_pages_are_disjoint_and_pinned_test() {
   let #(_, store) = mem_storage.new()
   let #(actor, view) = fixture.initialize(store)
+  let assert Ok(keys) = signing.load_or_create(control.new(store))
   let visible = fixture.audience(view, 0)
   let root = fixture.workspace_root
   let folder = model.Target("folder", 1)
@@ -62,8 +66,56 @@ pub fn directory_pages_are_disjoint_and_pinned_test() {
       ..files
     ])
 
-  let assert Ok(first) = published.list_page(view, "Notes", False, 3, None)
+  let assert Ok(first) =
+    published.list_page(view, keys, actor.user_id, "Notes", False, 3, None)
   let assert Some(cursor) = first.next_cursor
+  let original = state.workspace(view)
+  let assert Ok(other) =
+    engine.initialize(store, account.Workspace(..original, id: "ws_OTHER"))
+  let assert Error(problem.Invalid(_)) =
+    published.list_page(
+      other,
+      keys,
+      actor.user_id,
+      "Notes",
+      False,
+      3,
+      Some(cursor),
+    )
+  let assert Ok(payload) = signing.verify(keys, cursor)
+  let unsigned = bit_array.base64_url_encode(<<payload:utf8>>, False)
+  let assert Error(problem.Invalid(_)) =
+    published.list_page(
+      view,
+      keys,
+      actor.user_id,
+      "Notes",
+      False,
+      3,
+      Some(unsigned),
+    )
+
+  let assert Error(problem.Invalid(_)) =
+    published.list_page(
+      view,
+      keys,
+      "usr_other",
+      "Notes",
+      False,
+      3,
+      Some(cursor),
+    )
+  let assert Error(problem.Invalid(_)) =
+    published.list_page(
+      view,
+      keys,
+      actor.user_id,
+      "Notes",
+      False,
+      3,
+      Some(cursor <> "a"),
+    )
+
   let updated =
     fixture.submit(store, actor, view, "new", [
       model.CreateDocument(
@@ -75,17 +127,43 @@ pub fn directory_pages_are_disjoint_and_pinned_test() {
       ),
     ])
   let assert Error(problem.Conflict(_)) =
-    published.list_page(updated, "Notes", False, 3, Some(cursor))
+    published.list_page(
+      updated,
+      keys,
+      actor.user_id,
+      "Notes",
+      False,
+      3,
+      Some(cursor),
+    )
   let assert Error(problem.Invalid(_)) =
-    published.list_page(view, "Notes", True, 3, Some(cursor))
+    published.list_page(
+      view,
+      keys,
+      actor.user_id,
+      "Notes",
+      True,
+      3,
+      Some(cursor),
+    )
   let assert Error(problem.Invalid(_)) =
-    published.list_page(view, "Notes", False, 3, Some("bad"))
+    published.list_page(
+      view,
+      keys,
+      actor.user_id,
+      "Notes",
+      False,
+      3,
+      Some("bad"),
+    )
   let assert Error(service.Invalid(_)) = service.check_limit(Some(0))
   let assert Error(service.Invalid(_)) = service.check_limit(Some(501))
-  let assert Error(_) = published.list_page(view, ".trash", False, 3, None)
-  let assert Error(_) = published.list_page(view, "absent", False, 3, None)
+  let assert Error(_) =
+    published.list_page(view, keys, actor.user_id, ".trash", False, 3, None)
+  let assert Error(_) =
+    published.list_page(view, keys, actor.user_id, "absent", False, 3, None)
 
-  let later = pages(view, "Notes", False, Some(cursor))
+  let later = pages(view, keys, actor.user_id, "Notes", False, Some(cursor))
   let assert Ok(last) = list.last(later)
   assert !last.has_more && last.next_cursor == None
   let paths =
@@ -105,25 +183,39 @@ pub fn directory_pages_are_disjoint_and_pinned_test() {
       #([], list.take(list.drop(paths, 5), 3)),
       #([empty], list.drop(paths, 8)),
     ]
-  let nested = pages(view, "Notes", True, None)
+  let nested = pages(view, keys, actor.user_id, "Notes", True, None)
   assert list.flat_map(nested, fn(page) { page.folders }) == [daily, empty]
   let nested_docs =
     nested |> list.flat_map(fn(page) { list.map(page.docs, fn(e) { e.path }) })
   assert nested_docs == ["Notes/Daily/deep.md", ..paths]
-  assert published.list_page(view, "Notes/Empty", False, 3, None)
+  assert published.list_page(
+      view,
+      keys,
+      actor.user_id,
+      "Notes/Empty",
+      False,
+      3,
+      None,
+    )
     == Ok(service.Page([], [], None, False))
 }
 
 fn pages(
   view: state.View,
+  keys: signing.Keyring,
+  user_id: String,
   folder: String,
   recursive: Bool,
   cursor: Option(String),
 ) -> List(service.Page) {
-  let assert Ok(page) = published.list_page(view, folder, recursive, 3, cursor)
+  let assert Ok(page) =
+    published.list_page(view, keys, user_id, folder, recursive, 3, cursor)
   assert list.length(page.folders) + list.length(page.docs) <= 3
   case page.next_cursor {
-    Some(next) -> [page, ..pages(view, folder, recursive, Some(next))]
+    Some(next) -> [
+      page,
+      ..pages(view, keys, user_id, folder, recursive, Some(next))
+    ]
     None -> [page]
   }
 }

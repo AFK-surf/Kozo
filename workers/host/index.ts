@@ -73,23 +73,71 @@ function busy(): Response {
   );
 }
 
+function trackBody(response: Response, finished: () => void): Response {
+  const reader = response.body!.getReader();
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    reader.releaseLock();
+    finished();
+  };
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          controller.close();
+          release();
+        } else {
+          controller.enqueue(chunk.value);
+        }
+      } catch (error) {
+        controller.error(error);
+        release();
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        release();
+      }
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, response);
+}
+
 export class KozoReactor extends BeamDurableObject<Env> {
   protected readonly wasm = module;
   #inFlight = 0;
+  #events = 0;
 
-  /**
-   * At most `KOZO_MAX_IN_FLIGHT` requests in the VM at once, counted here until their answer's
-   * head: one more answers 503 `busy` at once and never reaches the VM. A body that streams
-   * afterwards (a download, an event stream) holds one process in the VM, not a place here.
-   */
+  /** Hold a slot until the response body closes or its consumer cancels. */
   override async fetch(request: Request): Promise<Response> {
     const limit = Number(this.env.KOZO_MAX_IN_FLIGHT) || DEFAULT_MAX_IN_FLIGHT;
     if (this.#inFlight >= limit) return busy();
     this.#inFlight++;
+    let streaming = false;
     try {
-      return await super.fetch(request);
+      const response = await super.fetch(request);
+      if (!response.body) return response;
+      const events = response.headers.get('content-type') === 'text/event-stream';
+      // Event streams can live for minutes. Leave at least one slot for RPCs.
+      if (events && this.#events >= Math.min(limit - 1, Math.floor(limit / 2))) {
+        await response.body.cancel();
+        return busy();
+      }
+      const finished = () => {
+        this.#inFlight--;
+        if (events) this.#events--;
+      };
+      const tracked = trackBody(response, finished);
+      streaming = true;
+      if (events) this.#events++;
+      return tracked;
     } finally {
-      this.#inFlight--;
+      if (!streaming) this.#inFlight--;
     }
   }
 

@@ -19,6 +19,7 @@ import kozo/http/mist_adapter
 import kozo/index/index
 import kozo/index/reconcile
 import kozo/index/redis
+import kozo/maintenance/temporary
 import kozo/services
 import kozo/storage/instance
 import kozo/storage/port.{type Storage}
@@ -113,6 +114,7 @@ pub fn start(
     |> supervisor.start
     |> result.map_error(string.inspect),
   )
+  temporary.start(storage)
   logging.log(
     logging.Info,
     "kozo listening on "

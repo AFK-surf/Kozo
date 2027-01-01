@@ -617,10 +617,15 @@ fn dispatch(req: In, services: Services) -> Reply {
       use ctx <- scoped_credential(req, services, model.ScopeRead)
       let ws_id = arg(args, "workspace_id")
       use _ <- workspace_stream(ctx, ws_id)
-      case hubs.listen(services.events, ws_id) {
-        Ok(hub) -> sse.stream(req, hub, sse.default_keepalive_ms)
-        Error(_) -> problem(503, "unavailable", "events are not available")
-      }
+      sse.stream(
+        req,
+        fn(pid, send, seen) {
+          let _ = hubs.subscribe(services.events, ws_id, pid, send, seen)
+          Nil
+        },
+        sse.default_keepalive_ms,
+        context.event_stream_expires_at(ctx),
+      )
     }
     InfraRoute(SharePage, args) ->
       shared(
@@ -763,7 +768,7 @@ fn identify_credential(
                     AuthContext(
                       ..anonymous,
                       user: Some(user),
-                      via: context.WebSession(access.sid),
+                      via: context.WebSession(access.sid, access.expires_at),
                       token_scopes: context.all_scopes,
                     )
                   case context.revalidate(ctx) {

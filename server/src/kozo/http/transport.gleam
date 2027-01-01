@@ -7,10 +7,11 @@
 
 import gleam/bit_array
 import gleam/bytes_tree.{type BytesTree}
+import gleam/erlang/process.{type Pid}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/option.{type Option}
-import kozo/events/hub.{type Hub}
+import kozo/events/hub.{type Delivery}
 
 /// The next piece of a request body.
 pub type Read {
@@ -34,9 +35,17 @@ pub type Out {
   /// `read(offset, length)` as the client takes them, so it is never held
   /// whole.  A transport chooses the piece size.
   Pieces(size: Int, read: fn(Int, Int) -> Result(BitArray, Nil))
-  /// Server-sent events of `hub` until the client goes away (`kozo/events/sse`).
-  Events(hub: Hub, last_event_id: Option(String), keepalive_ms: Int)
+  /// Server-sent events of a workspace until expiry or disconnect (`kozo/events/sse`).
+  Events(
+    subscribe: Subscribe,
+    last_event_id: Option(String),
+    keepalive_ms: Int,
+    expires_at_ms: Int,
+  )
 }
+
+pub type Subscribe =
+  fn(Pid, fn(Delivery) -> Nil, Option(String)) -> Nil
 
 pub type Reply =
   Response(Out)

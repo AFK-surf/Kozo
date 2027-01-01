@@ -322,7 +322,7 @@ def check(files):
 
     page = block(files[PUBLISHED], "pub fn list_page(", "\n}\n")
     walk = block(files[PUBLISHED], "fn walk(", "\n}\n")
-    need("walk(view, positions, recursive, limit," in page and "state.children(" in walk,
+    need("walk(view, Some(position), folder, recursive, limit," in page and "state.children(" in walk,
          f"{PUBLISHED}: list_page must walk indexed children with the requested page budget")
     for call in (*STORAGE_SCANS, *STORAGE_WRITES, "state.objects("):
         need(call not in page and call not in walk,
@@ -506,8 +506,8 @@ def self_test(files):
          listing.replace("service.check_limit(", "other.unchecked_limit(", 1)),
         ("doc.list adds a raw storage fallback", OPS, "use page <- with(published.list_page(",
          'let _ = ws.storage.list("")\n        use page <- with(published.list_page('),
-        ("list_page bypasses its page budget", PUBLISHED, "walk(view, positions, recursive, limit,",
-         "walk(view, positions, recursive, 1000000,"),
+        ("list_page bypasses its page budget", PUBLISHED, "walk(view, Some(position), folder, recursive, limit,",
+         "walk(view, Some(position), folder, recursive, 1000000,"),
         ("list_page walks raw storage", PUBLISHED, "use page <- result.try(state.children(",
          'let _ = view.storage.list("")\n      use page <- result.try(state.children('),
         ("list_page mutates storage", PUBLISHED, "use page <- result.try(state.children(",

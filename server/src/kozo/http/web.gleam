@@ -106,4 +106,7 @@ fn respond(req: In, asset: Asset) -> Reply {
   |> response.set_header("etag", asset.etag)
   |> response.set_header("cache-control", asset.cache_control)
   |> response.set_header("x-content-type-options", "nosniff")
+  |> response.set_header("referrer-policy", "no-referrer")
+  |> response.set_header("x-frame-options", "DENY")
+  |> response.set_header("content-security-policy", "frame-ancestors 'none'")
 }

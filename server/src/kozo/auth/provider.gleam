@@ -15,6 +15,7 @@ import gleam/dynamic/decode
 import gleam/json
 import gleam/list
 import gleam/result
+import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/auth/signing.{type Keyring}
 import kozo/store/id
@@ -146,8 +147,16 @@ pub fn check_state(
 pub fn safe_return(r: String) -> String {
   case r {
     "//" <> _ -> "/"
-    "/\\" <> _ -> "/"
-    "/" <> _ -> r
+    "/" <> _ ->
+      case string.to_utf_codepoints(r) |> list.any(unsafe_return_character) {
+        True -> "/"
+        False -> r
+      }
     _ -> "/"
   }
+}
+
+fn unsafe_return_character(character: UtfCodepoint) -> Bool {
+  let code = string.utf_codepoint_to_int(character)
+  code < 32 || code == 127 || code == 92
 }

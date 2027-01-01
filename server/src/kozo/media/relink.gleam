@@ -68,7 +68,20 @@ pub fn normalize(name: String) -> Result(String, Nil) {
 }
 
 @external(erlang, "kozo_media_ffi", "next_media_link")
-fn next_media_link(text: String) -> Result(#(String, String), Nil)
+fn next_media_link(
+  text: String,
+  spans: Dict(Int, #(Int, Int)),
+) -> Result(#(String, String), Nil)
+
+type FenceMode {
+  Media
+}
+
+@external(erlang, "kozo_inline_ffi", "code_spans")
+fn code_spans(text: String, mode: FenceMode) -> Dict(Int, #(Int, Int))
+
+@external(erlang, "kozo_inline_ffi", "link_delimiter")
+fn link_delimiter(text: String) -> Result(#(String, String), Bool)
 
 fn rewrite(
   source: String,
@@ -164,21 +177,32 @@ fn relink_text(
   place: fn(String) -> Result(String, Nil),
   placed: List(String),
 ) -> #(String, List(String)) {
-  let unchanged = #(text, placed)
-  case next_media_link(text) {
-    Error(_) -> unchanged
-    Ok(#(before, rest)) -> {
-      let skip = fn() {
-        let #(rest, placed) = relink_text(rest, place, placed)
-        #(before <> "![" <> rest, placed)
-      }
-      case string.split_once(rest, "](") {
-        Error(_) -> unchanged
+  let code = case string.contains(text, "`") {
+    True -> code_spans(text, Media)
+    False -> dict.new()
+  }
+  let #(parts, placed) = relink_links(text, place, code, placed, [])
+  #(string.concat(list.reverse(parts)), placed)
+}
+
+fn relink_links(
+  text: String,
+  place: fn(String) -> Result(String, Nil),
+  code: Dict(Int, #(Int, Int)),
+  placed: List(String),
+  parts: List(String),
+) -> #(List(String), List(String)) {
+  case next_media_link(text, code) {
+    Error(_) -> #([text, ..parts], placed)
+    Ok(#(before, rest)) ->
+      case link_delimiter(rest) {
+        Error(False) -> #([text, ..parts], placed)
+        Error(True) ->
+          relink_links(rest, place, code, placed, ["![", before, ..parts])
         Ok(#(alt, after)) ->
-          case string.contains(alt, "!["), string.split_once(after, ")") {
-            // The `![` found opens no link; the next one may.
-            True, _ | _, Error(_) -> skip()
-            False, Ok(#(dest, tail)) -> {
+          case string.split_once(after, ")") {
+            Error(_) -> #([text, ..parts], placed)
+            Ok(#(dest, tail)) -> {
               let #(src, title) = case string.split_once(dest, " ") {
                 Ok(#(src, title)) -> #(src, " " <> title)
                 Error(_) -> #(dest, "")
@@ -187,14 +211,18 @@ fn relink_text(
                 Ok(new) -> #(new, [new, ..placed])
                 Error(_) -> #(src, placed)
               }
-              let #(tail, placed) = relink_text(tail, place, placed)
-              #(
-                before <> "![" <> alt <> "](" <> new <> title <> ")" <> tail,
-                placed,
-              )
+              relink_links(tail, place, code, placed, [
+                ")",
+                title,
+                new,
+                "](",
+                alt,
+                "![",
+                before,
+                ..parts
+              ])
             }
           }
       }
-    }
   }
 }

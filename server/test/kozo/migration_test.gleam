@@ -9,6 +9,7 @@ import gleam/result
 import gleam/string
 import gleeunit/should
 import kozo/auth/problem
+import kozo/auth/signing
 import kozo/config
 import kozo/doc/path
 import kozo/doc/published
@@ -430,14 +431,14 @@ fn redis_recovery() -> Nil {
   let #(root, raw, _) = fixture()
   let assert Ok(first) = finish(root, 20)
   let assert Ok(_) = reconcile.run_sync(idx, first)
-  indexed_paths(idx, first) |> should.equal(["notes/note.md", "old.md"])
+  indexed_paths(root, idx, first) |> should.equal(["notes/note.md", "old.md"])
 
   // No event subscriber or Redis mutation hook runs when the engine commits.
   let #(batch, receipt) = move_and_reuse(root, first)
   let assert Ok(Some(next)) = state.probe(root, workspace)
   let assert Ok(_) = reconcile.run_sync(idx, next)
   let expected = ["archive/note.md", "notes/note.md", "old.md"]
-  indexed_paths(idx, next) |> should.equal(expected)
+  indexed_paths(root, idx, next) |> should.equal(expected)
   let assert Ok(hits) =
     reconcile.read_sync(idx, next, fn() {
       index.search(idx, workspace, "fresh", None, 10)
@@ -446,7 +447,7 @@ fn redis_recovery() -> Nil {
 
   // A delayed refresh with an older pinned root cannot rewind Redis rows.
   reconcile.run_sync(idx, first) |> should.be_error
-  indexed_paths(idx, next) |> should.equal(expected)
+  indexed_paths(root, idx, next) |> should.equal(expected)
 
   // A rebuild at the same cursor still invalidates a reader which spans it.
   reconcile.read_sync(idx, next, fn() {
@@ -467,14 +468,20 @@ fn redis_recovery() -> Nil {
   )
   |> should.equal(Ok(model.Found(receipt)))
   let assert Ok(_) = reconcile.run_sync(idx, fresh)
-  indexed_paths(idx, fresh) |> should.equal(expected)
+  indexed_paths(root, idx, fresh) |> should.equal(expected)
   redis.stop(client)
   redis_mock.stop(mock)
 }
 
-fn indexed_paths(idx: index.Index, view: state.View) -> List(String) {
+fn indexed_paths(
+  root: port.Storage,
+  idx: index.Index,
+  view: state.View,
+) -> List(String) {
   let assert Ok(_) = reconcile.read_sync(idx, view, fn() { Ok(Nil) })
-  let assert Ok(page) = published.list_page(view, "", True, 100, None)
+  let assert Ok(keys) = signing.load_or_create(control.new(root))
+  let assert Ok(page) =
+    published.list_page(view, keys, "usr_test", "", True, 100, None)
   list.map(page.docs, fn(entry) { entry.path })
 }
 

@@ -4,11 +4,11 @@
 
 import gleam/dynamic/decode
 import gleam/erlang/process
-import gleam/http.{Get, Post}
+import gleam/http.{Get, Patch, Post}
 import gleam/http/request
 import gleam/json
 import gleam/list
-import gleam/option.{Some}
+import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/context
@@ -16,7 +16,11 @@ import kozo/auth/login
 import kozo/auth/problem.{Conflict, Forbidden, Invalid, Missing, Unavailable}
 import kozo/auth/provider
 import kozo/auth/session
+import kozo/auth/tokens
 import kozo/doc/published
+import kozo/events/event
+import kozo/events/hub
+import kozo/events/hubs
 import kozo/http/router
 import kozo/sim as simulate
 import kozo/storage/port
@@ -467,4 +471,40 @@ pub fn rest_and_mcp_enforce_rbac_test() {
         decode.string,
       ),
     )
+}
+
+pub fn workspace_updates_use_admin_scope_and_notify_listeners_test() {
+  let services = support.services()
+  let lin = support.ctx(services, support.sign_in(services, 1, "lin"))
+  let kai = support.ctx(services, support.sign_in(services, 2, "kai"))
+  let ws = first(lin)
+  let assert Ok(issued) =
+    tokens.create_once(lin, "Fixture", [model.ScopeWrite], None, "write-only")
+  let response =
+    simulate.request(Patch, "/api/v1/workspaces/" <> ws)
+    |> simulate.header("authorization", "Bearer " <> issued.secret)
+    |> simulate.json_body(json.object([#("name", json.string("New name"))]))
+    |> router.handle(services)
+  assert response.status == 403
+
+  let assert Ok(#(_, secret)) =
+    workspace.create_invite_guarded(
+      lin,
+      ws,
+      model.Member,
+      600,
+      guard(lin, ws, False),
+    )
+  let inbox = process.new_subject()
+  let assert Ok(_) =
+    hubs.subscribe(
+      services.events,
+      ws,
+      process.self(),
+      process.send(inbox, _),
+      None,
+    )
+  let assert Ok(_) = workspace.accept_invite(kai, secret)
+  let assert Ok(hub.Delivery(event: event.WorkspaceChanged("sync", _, _), ..)) =
+    process.receive(inbox, 2000)
 }

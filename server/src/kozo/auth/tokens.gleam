@@ -61,7 +61,7 @@ pub fn create_once(
   use user <- result.try(context.require_user(ctx))
   use _ <- result.try(context.revalidate(ctx))
   use _ <- result.try(case ctx.via {
-    WebSession(_) -> Ok(Nil)
+    WebSession(..) -> Ok(Nil)
     PersonalToken(_) ->
       case list.contains(ctx.token_scopes, model.ScopeAdmin) {
         True -> Ok(Nil)

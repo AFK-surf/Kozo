@@ -405,7 +405,7 @@ fn stage_scope(tx: Transaction) -> Result(stage.Scope, Problem) {
 
 fn stage_error(error: stage.Error) -> Problem {
   case error {
-    stage.Incomplete | stage.Missing ->
+    stage.Incomplete | stage.Missing | stage.Expired ->
       problem.PreconditionRequired("missing_objects")
     stage.Denied(error) -> error
     stage.Store(error) | stage.Media(asset.Storage(error)) ->
@@ -1238,9 +1238,12 @@ fn apply_command(
     model.RenameWorkspace(name, revision) -> {
       use _ <- result.try(state.authorize(tx.view, tx.actor, account.Admin))
       use _ <- result.try(require(
-        revision == tx.view.commit.revision && string.trim(name) != "",
+        revision == tx.view.commit.revision,
         "workspace changed",
       ))
+      use name <- result.try(
+        account.workspace_name(name) |> result.map_error(problem.Invalid),
+      )
       outcome(
         workspace(tx, account.Workspace(..tx.workspace, name:)),
         op_id,

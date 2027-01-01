@@ -960,3 +960,11 @@ pub fn only_workspace_upgrading_refreshes_the_share_page_test() {
   assert unavailable.status == 503
   assert !string.contains(text(unavailable), "http-equiv=\"refresh\"")
 }
+
+pub fn long_inline_text_keeps_markdown_and_escaped_html_semantics_test() {
+  let row = " [note] *ink* <https://example.com> `inline` & "
+  let expected =
+    " [note] <em>ink</em> <a href=\"https://example.com\" rel=\"noopener noreferrer nofollow\">https://example.com</a> <code>inline</code> &amp; "
+  assert html.inline(string.repeat(row, 2300), "")
+    == string.repeat(expected, 2300)
+}

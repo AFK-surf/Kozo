@@ -3,6 +3,7 @@
 //// byte of the document reaches the page unescaped: Markdown is rendered
 //// from the block tree, raw HTML in it is shown as text.
 
+import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -48,14 +49,52 @@ type Mode {
   Text
 }
 
+type Inline {
+  Inline(
+    mode: Mode,
+    depth: Int,
+    code: Dict(Int, #(Int, Int)),
+    autolinks: Dict(Int, Int),
+  )
+}
+
+@external(erlang, "kozo_inline_ffi", "code_spans")
+fn code_spans(text: String, mode: FenceMode) -> Dict(Int, #(Int, Int))
+
+type FenceMode {
+  HtmlFence
+}
+
+@external(erlang, "kozo_inline_ffi", "autolink_ends")
+fn autolink_ends(text: String) -> Dict(Int, Int)
+
 /// Inline Markdown as HTML.
 pub fn inline(text: String, asset_base: String) -> String {
-  walk(text, "", Html(asset_base), "")
+  render(text, Html(asset_base), 0)
 }
 
 /// Inline Markdown as the words a reader would see.
 pub fn plain(text: String) -> String {
-  walk(text, "", Text, "")
+  render(text, Text, 0)
+}
+
+fn render(text: String, mode: Mode, depth: Int) -> String {
+  case depth >= 16 {
+    True -> out(text, mode)
+    False -> {
+      let code = case string.contains(text, "`") {
+        True -> code_spans(text, HtmlFence)
+        False -> dict.new()
+      }
+      let autolinks = case string.contains(text, "<") {
+        True -> autolink_ends(text)
+        False -> dict.new()
+      }
+      walk(text, "", Inline(mode, depth, code, autolinks), [])
+      |> list.reverse
+      |> string.concat
+    }
+  }
 }
 
 fn out(text: String, mode: Mode) -> String {
@@ -92,78 +131,84 @@ fn first(text: String) -> String {
 }
 
 /// `prev` is the grapheme before `rest`, `""` at the start.
-fn walk(rest: String, prev: String, mode: Mode, acc: String) -> String {
+fn walk(
+  rest: String,
+  prev: String,
+  inline: Inline,
+  acc: List(String),
+) -> List(String) {
+  let mode = inline.mode
   case rest {
     "" -> acc
     "\\" <> after ->
       case string.pop_grapheme(after) {
-        Ok(#("\n", tail)) -> walk(tail, "\n", mode, acc <> line_break(mode))
+        Ok(#("\n", tail)) -> walk(tail, "\n", inline, [line_break(mode), ..acc])
         Ok(#(c, tail)) ->
           case string.contains(punctuation, c) {
-            True -> walk(tail, c, mode, acc <> out(c, mode))
-            False -> walk(after, "\\", mode, acc <> "\\")
+            True -> walk(tail, c, inline, [out(c, mode), ..acc])
+            False -> walk(after, "\\", inline, ["\\", ..acc])
           }
-        Error(_) -> acc <> "\\"
+        Error(_) -> ["\\", ..acc]
       }
     "`" <> _ ->
-      case code_span(rest) {
+      case code_span(rest, inline.code) {
         Ok(#(code, tail)) ->
-          walk(tail, "`", mode, acc <> wrap("code", out(code, mode), mode))
-        Error(_) -> literal(rest, mode, acc)
+          walk(tail, "`", inline, [wrap("code", out(code, mode), mode), ..acc])
+        Error(_) -> literal(rest, inline, acc)
       }
     "![" <> after ->
       case link_parts(after) {
         Ok(#(alt, dest, tail)) ->
-          walk(tail, ")", mode, acc <> media(plain(alt), dest, mode))
-        Error(_) -> walk(after, "[", mode, acc <> "![")
+          walk(tail, ")", inline, [
+            media(render(alt, Text, inline.depth + 1), dest, mode),
+            ..acc
+          ])
+        Error(_) -> walk(after, "[", inline, ["![", ..acc])
       }
     "[" <> after ->
       case link_parts(after) {
         Ok(#(label, dest, tail)) -> {
-          let inner = walk(label, "", mode, "")
+          let inner = render(label, mode, inline.depth + 1)
           let html = case mode, safe_href(dest) {
-            Html(_), Ok(href) ->
-              "<a href=\""
-              <> escape(href)
-              <> "\" rel=\"noopener noreferrer nofollow\">"
-              <> inner
-              <> "</a>"
+            Html(_), Ok(href) -> link(href, inner)
             _, _ -> inner
           }
-          walk(tail, ")", mode, acc <> html)
+          walk(tail, ")", inline, [html, ..acc])
         }
-        Error(_) -> literal(rest, mode, acc)
+        Error(_) -> literal(rest, inline, acc)
       }
     "<" <> after ->
-      // An autolink: <https://example.com>.
-      case string.split_once(after, ">") {
-        Ok(#(url, tail)) ->
-          case safe_href(url), string.starts_with(url, "#") {
-            Ok(href), False -> {
-              let html = case mode {
-                Html(_) ->
-                  "<a href=\""
-                  <> escape(href)
-                  <> "\" rel=\"noopener noreferrer nofollow\">"
-                  <> escape(url)
-                  <> "</a>"
-                Text -> url
-              }
-              walk(tail, ">", mode, acc <> html)
-            }
-            _, _ -> literal(rest, mode, acc)
+      case dict.get(inline.autolinks, string.code_unit_size(after)) {
+        Ok(length) -> {
+          let #(url, tail) = around(after, 0, length, 1)
+          let html = case mode {
+            Html(_) -> link(url, escape(url))
+            Text -> url
           }
-        Error(_) -> literal(rest, mode, acc)
+          walk(tail, ">", inline, [html, ..acc])
+        }
+        Error(_) -> literal(rest, inline, acc)
       }
-    "**" <> after -> span(rest, after, "**", "strong", False, prev, mode, acc)
-    "__" <> after -> span(rest, after, "__", "strong", True, prev, mode, acc)
-    "~~" <> after -> span(rest, after, "~~", "del", False, prev, mode, acc)
-    "*" <> after -> span(rest, after, "*", "em", False, prev, mode, acc)
-    "_" <> after -> span(rest, after, "_", "em", True, prev, mode, acc)
-    "  \n" <> after -> walk(after, "\n", mode, acc <> line_break(mode))
-    _ -> literal(rest, mode, acc)
+    "**" <> after -> span(after, "**", "strong", False, prev, inline, acc)
+    "__" <> after -> span(after, "__", "strong", True, prev, inline, acc)
+    "~~" <> after -> span(after, "~~", "del", False, prev, inline, acc)
+    "*" <> after -> span(after, "*", "em", False, prev, inline, acc)
+    "_" <> after -> span(after, "_", "em", True, prev, inline, acc)
+    "  \n" <> after -> walk(after, "\n", inline, [line_break(mode), ..acc])
+    _ -> literal(rest, inline, acc)
   }
 }
+
+fn link(href: String, inner: String) -> String {
+  "<a href=\""
+  <> escape(href)
+  <> "\" rel=\"noopener noreferrer nofollow\">"
+  <> inner
+  <> "</a>"
+}
+
+@external(erlang, "kozo_inline_ffi", "around")
+fn around(text: String, skip: Int, take: Int, close: Int) -> #(String, String)
 
 fn line_break(mode: Mode) -> String {
   case mode {
@@ -173,105 +218,93 @@ fn line_break(mode: Mode) -> String {
 }
 
 /// Emit the first grapheme as it is and go on.
-fn literal(rest: String, mode: Mode, acc: String) -> String {
+fn literal(rest: String, inline: Inline, acc: List(String)) -> List(String) {
   case string.pop_grapheme(rest) {
-    Ok(#(c, tail)) -> walk(tail, c, mode, acc <> out(c, mode))
+    Ok(#(c, tail)) -> walk(tail, c, inline, [out(c, inline.mode), ..acc])
     Error(_) -> acc
   }
 }
 
-/// Emphasis from `after` (what follows the opening `mark`) to the next
-/// `mark`.  The inside must be there and must not begin or end in space; an
-/// underscore mark must not sit inside a word, so `snake_case_names` stay.
 fn span(
-  rest: String,
   after: String,
   mark: String,
   tag: String,
   word_bound: Bool,
   prev: String,
-  mode: Mode,
-  acc: String,
-) -> String {
+  inline: Inline,
+  acc: List(String),
+) -> List(String) {
+  let mode = inline.mode
   let found = case string.length(mark) {
-    1 -> split_single(after, mark, "")
+    1 -> split_single(after, mark, [])
     _ -> string.split_once(after, mark)
   }
-  let ok = case found {
-    Ok(#(inner, tail)) ->
-      inner != ""
-      && string.trim(inner) == inner
-      && !string.contains(inner, "\n\n")
-      && { !word_bound || { !is_word(prev) && !is_word(first(tail)) } }
-    Error(_) -> False
-  }
-  case found, ok {
-    Ok(#(inner, tail)), True ->
-      walk(tail, mark, mode, acc <> wrap(tag, walk(inner, "", mode, ""), mode))
-    _, _ -> {
-      // Not emphasis: the mark is text.
-      let after_mark = string.drop_start(rest, string.length(mark))
-      walk(after_mark, mark, mode, acc <> out(mark, mode))
+  case found {
+    Ok(#(inner, tail)) -> {
+      let ok =
+        inner != ""
+        && string.trim(inner) == inner
+        && !string.contains(inner, "\n\n")
+        && { !word_bound || { !is_word(prev) && !is_word(first(tail)) } }
+      case ok {
+        True ->
+          walk(tail, mark, inline, [
+            wrap(tag, render(inner, mode, inline.depth + 1), mode),
+            ..acc
+          ])
+        False -> walk(after, mark, inline, [out(mark, mode), ..acc])
+      }
     }
+    Error(_) -> walk(after, mark, inline, [out(mark, mode), ..acc])
   }
 }
 
-/// Split at the first `mark` that is not doubled.
 fn split_single(
   text: String,
   mark: String,
-  before: String,
+  before: List(String),
 ) -> Result(#(String, String), Nil) {
   use #(head, tail) <- result.try(string.split_once(text, mark))
   case string.starts_with(tail, mark) {
     True ->
-      split_single(
-        string.drop_start(tail, 1),
+      split_single(string.drop_start(tail, 1), mark, [
         mark,
-        before <> head <> mark <> mark,
-      )
-    False -> Ok(#(before <> head, tail))
+        mark,
+        head,
+        ..before
+      ])
+    False -> Ok(#(string.concat(list.reverse([head, ..before])), tail))
   }
 }
 
-/// A run of backticks, the code, the same run again.
-fn code_span(rest: String) -> Result(#(String, String), Nil) {
-  let ticks = count_ticks(rest, 0)
-  let fence = string.repeat("`", ticks)
-  let after = string.drop_start(rest, ticks)
-  use #(code, tail) <- result.try(string.split_once(after, fence))
-  case string.starts_with(tail, "`") || code == "" {
-    True -> Error(Nil)
-    False -> {
-      // One space of padding on both sides is not part of the code.
-      let padded =
-        string.starts_with(code, " ")
-        && string.ends_with(code, " ")
-        && string.trim(code) != ""
-      Ok(#(
-        case padded {
-          True -> code |> string.drop_start(1) |> string.drop_end(1)
-          False -> code
-        },
-        tail,
-      ))
-    }
-  }
-}
-
-fn count_ticks(text: String, n: Int) -> Int {
-  case text {
-    "`" <> rest -> count_ticks(rest, n + 1)
-    _ -> n
-  }
+fn code_span(
+  rest: String,
+  spans: Dict(Int, #(Int, Int)),
+) -> Result(#(String, String), Nil) {
+  use #(ticks, length) <- result.map(dict.get(
+    spans,
+    string.code_unit_size(rest),
+  ))
+  let #(code, tail) = around(rest, ticks, length, ticks)
+  let padded =
+    string.starts_with(code, " ")
+    && string.ends_with(code, " ")
+    && string.trim(code) != ""
+  #(
+    case padded {
+      True -> code |> string.drop_start(1) |> string.drop_end(1)
+      False -> code
+    },
+    tail,
+  )
 }
 
 /// After `[`: the label up to its `]`, then `(destination "title")`.
 fn link_parts(after: String) -> Result(#(String, String, String), Nil) {
-  use #(label, rest) <- result.try(closing(after, "[", "]", 0, ""))
+  use #(label, rest) <- result.try(closing(after, "[", "]", 0, []))
   case rest {
     "(" <> rest -> {
-      use #(inside, tail) <- result.map(closing(rest, "(", ")", 0, ""))
+      use #(inside, tail) <- result.map(closing(rest, "(", ")", 0, []))
       let dest = case string.split_once(string.trim(inside), " ") {
         Ok(#(dest, _title)) -> dest
         Error(_) -> string.trim(inside)
@@ -294,20 +327,24 @@ fn closing(
   open: String,
   close: String,
   depth: Int,
-  before: String,
+  before: List(String),
 ) -> Result(#(String, String), Nil) {
+  use _ <- result.try(case depth >= 16 {
+    True -> Error(Nil)
+    False -> Ok(Nil)
+  })
   use #(c, rest) <- result.try(string.pop_grapheme(text))
   case c == close, c == open, c {
-    True, _, _ if depth == 0 -> Ok(#(before, rest))
-    True, _, _ -> closing(rest, open, close, depth - 1, before <> c)
-    _, True, _ -> closing(rest, open, close, depth + 1, before <> c)
+    True, _, _ if depth == 0 -> Ok(#(string.concat(list.reverse(before)), rest))
+    True, _, _ -> closing(rest, open, close, depth - 1, [c, ..before])
+    _, True, _ -> closing(rest, open, close, depth + 1, [c, ..before])
     _, _, "\\" ->
       case string.pop_grapheme(rest) {
         Ok(#(escaped, rest)) ->
-          closing(rest, open, close, depth, before <> c <> escaped)
+          closing(rest, open, close, depth, [escaped, c, ..before])
         Error(_) -> Error(Nil)
       }
-    _, _, _ -> closing(rest, open, close, depth, before <> c)
+    _, _, _ -> closing(rest, open, close, depth, [c, ..before])
   }
 }
 

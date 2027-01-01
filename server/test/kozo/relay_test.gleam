@@ -26,8 +26,8 @@ fn replica(settings: redis.Settings) -> #(Hubs, Relay) {
 
 fn listen(h: Hubs, ws: String) -> Subject(Delivery) {
   let inbox = process.new_subject()
-  let assert Ok(found) = hubs.listen(h, ws)
-  hub.subscribe(found, process.self(), process.send(inbox, _), None)
+  let assert Ok(_) =
+    hubs.subscribe(h, ws, process.self(), process.send(inbox, _), None)
   inbox
 }
 
@@ -116,19 +116,33 @@ pub fn the_reader_ends_with_its_last_listener_test() {
   wait_until(fn() { !reading(a_relay) }, 300)
 }
 
-/// The reader may ask whether anyone listens between `listen` and the
-/// listener's `subscribe` (the SSE response is being started): that question
-/// keeps it going; only one with no one listening and no `listen` since ends it.
-pub fn a_listener_not_yet_subscribed_keeps_the_reader_test() {
+pub fn a_workspace_hub_is_reclaimed_and_recreated_test() {
   let assert Ok(started) = hubs.start(None)
   let h = started.data
-  let assert Ok(found) = hubs.listen(h, "ws_relay_" <> support.unique())
+  let ws = "ws_relay_fixture"
+  let ready = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let assert Ok(old) =
+        hubs.subscribe(h, ws, process.self(), fn(_) { Nil }, None)
+      let done = process.new_subject()
+      process.send(ready, #(old, done))
+      process.receive_forever(done)
+    })
+  let assert Ok(#(old, done)) = process.receive(ready, 2000)
+  let assert Ok(pid) = hub.owner(old)
+  let monitor = process.monitor(pid)
+  let selector =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(_) { Nil })
   assert hubs.listening(h)
+  process.send(done, Nil)
+  assert process.selector_receive(selector, 2000) == Ok(Nil)
   assert !hubs.listening(h)
-  let _ = hubs.listen(h, "ws_relay_" <> support.unique())
-  hub.subscribe(found, process.self(), fn(_) { Nil }, None)
-  assert hubs.listening(h)
-  assert hubs.listening(h)
+  let inbox = listen(h, ws)
+  let changed = WorkspaceChanged("new", "", 42)
+  hubs.publish(h, ws, changed)
+  assert next(inbox) == changed
 }
 
 pub fn a_redis_that_is_away_never_holds_up_publishing_test() {

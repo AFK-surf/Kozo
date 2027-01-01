@@ -1,5 +1,5 @@
 //// The event hubs of this server process, one per workspace, started when a
-//// workspace is first published to or listened on.  They are not state to
+//// listener arrives and stopped when the last listener leaves.  They are not state to
 //// keep: a hub holds only its current listeners, and a listener that
 //// reconnects is told to resync.
 ////
@@ -9,11 +9,10 @@
 
 import gleam/dict.{type Dict}
 import gleam/erlang/process.{type Pid, type Subject}
-import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import kozo/events/event.{type Event}
-import kozo/events/hub.{type Hub}
+import kozo/events/hub.{type Delivery, type Hub}
 import kozo/events/relay.{type Relay}
 
 pub opaque type Hubs {
@@ -21,10 +20,15 @@ pub opaque type Hubs {
 }
 
 type Message {
-  Get(workspace_id: String, reply: Subject(Result(Hub, Nil)))
-  /// `Get`, and the reader started if there is none.
-  Listen(workspace_id: String, reply: Subject(Result(Hub, Nil)))
-  /// Another instance's event: for a hub that is here, never a new one.
+  Subscribe(
+    workspace_id: String,
+    pid: Pid,
+    send: fn(Delivery) -> Nil,
+    seen: Option(String),
+    reply: Subject(Result(Hub, Nil)),
+  )
+  Idle(workspace_id: String, hub: Hub)
+  /// An event for a hub that is here, never a new one.
   Forward(workspace_id: String, event: Event)
   /// The reader asks whether anyone still listens; it ends on `False`.
   KeepGoing(reply: Subject(Bool))
@@ -36,9 +40,6 @@ type State {
     hubs: Dict(String, Hub),
     relay: Option(Relay),
     reader: Option(Pid),
-    /// A `Listen` since the reader last asked: its listener may not have
-    /// subscribed yet (the SSE response is still being started).
-    listened: Bool,
   )
 }
 
@@ -46,7 +47,7 @@ pub fn start(
   relay: Option(Relay),
 ) -> Result(actor.Started(Hubs), actor.StartError) {
   actor.new_with_initialiser(1000, fn(self) {
-    actor.initialised(State(self, dict.new(), relay, None, False))
+    actor.initialised(State(self, dict.new(), relay, None))
     |> actor.returning(Hubs(self, relay))
     |> Ok
   })
@@ -56,16 +57,30 @@ pub fn start(
 
 fn handle(state: State, message: Message) -> actor.Next(State, Message) {
   case message {
-    Get(workspace_id:, reply:) -> {
+    Subscribe(workspace_id:, pid:, send:, seen:, reply:) -> {
       let #(state, found) = hub_of(state, workspace_id)
+      case found {
+        Ok(hub) -> hub.subscribe(hub, pid, send, seen)
+        Error(_) -> Nil
+      }
       process.send(reply, found)
-      actor.continue(state)
+      actor.continue(reading(state))
     }
-    Listen(workspace_id:, reply:) -> {
-      let #(state, found) = hub_of(state, workspace_id)
-      process.send(reply, found)
-      actor.continue(reading(State(..state, listened: True)))
-    }
+    Idle(workspace_id:, hub: idle) ->
+      case dict.get(state.hubs, workspace_id) {
+        Ok(current) if current == idle -> {
+          case hub.subscriber_count(current) {
+            0 -> {
+              hub.stop(current)
+              actor.continue(
+                State(..state, hubs: dict.delete(state.hubs, workspace_id)),
+              )
+            }
+            _ -> actor.continue(state)
+          }
+        }
+        _ -> actor.continue(state)
+      }
     Forward(workspace_id:, event:) -> {
       case dict.get(state.hubs, workspace_id) {
         Ok(found) -> hub.publish(found, event)
@@ -74,13 +89,10 @@ fn handle(state: State, message: Message) -> actor.Next(State, Message) {
       actor.continue(state)
     }
     KeepGoing(reply:) -> {
-      let listeners =
-        dict.values(state.hubs)
-        |> list.fold(0, fn(n, h) { n + hub.subscriber_count(h) })
-      let going = listeners > 0 || state.listened
+      let going = dict.size(state.hubs) > 0
       process.send(reply, going)
       case going {
-        True -> actor.continue(State(..state, listened: False))
+        True -> actor.continue(state)
         False -> actor.continue(State(..state, reader: None))
       }
     }
@@ -91,7 +103,11 @@ fn hub_of(state: State, workspace_id: String) -> #(State, Result(Hub, Nil)) {
   case dict.get(state.hubs, workspace_id) {
     Ok(found) -> #(state, Ok(found))
     Error(_) ->
-      case hub.start() {
+      case
+        hub.start_with_idle(fn(hub) {
+          process.send(state.self, Idle(workspace_id, hub))
+        })
+      {
         Ok(started) -> #(
           State(
             ..state,
@@ -128,34 +144,29 @@ fn reading(state: State) -> State {
   }
 }
 
-/// The hub of a workspace.
-pub fn of(hubs: Hubs, workspace_id: String) -> Result(Hub, Nil) {
-  process.call(hubs.subject, 5000, Get(workspace_id, _))
-}
-
-/// The hub of a workspace for a listener: with a relay, this process reads
-/// what the other instances publish while it has listeners.
-pub fn listen(hubs: Hubs, workspace_id: String) -> Result(Hub, Nil) {
-  process.call(hubs.subject, 5000, Listen(workspace_id, _))
+/// Register the connection and start its hub in one coordinator message.
+pub fn subscribe(
+  hubs: Hubs,
+  workspace_id: String,
+  pid: Pid,
+  send: fn(Delivery) -> Nil,
+  seen: Option(String),
+) -> Result(Hub, Nil) {
+  process.call(hubs.subject, 5000, Subscribe(workspace_id, pid, send, seen, _))
 }
 
 /// Publish to a workspace's listeners in this process, and to the other
 /// instances when there is a relay.  Never fails or waits for the caller: an
 /// event that cannot be delivered is one a listener resyncs over.
 pub fn publish(hubs: Hubs, workspace_id: String, event: Event) -> Nil {
-  case of(hubs, workspace_id) {
-    Ok(found) -> hub.publish(found, event)
-    Error(_) -> Nil
-  }
+  process.send(hubs.subject, Forward(workspace_id, event))
   case hubs.relay {
     Some(r) -> relay.publish(r, workspace_id, event)
     None -> Nil
   }
 }
 
-/// Whether anyone listens in this process, or has just asked to (`listen`,
-/// whose listener may not have subscribed yet); asked by the reader, at most
-/// every 3 s, which ends on `False`.
+/// Whether any workspace still has a listener, asked by the relay reader.
 pub fn listening(hubs: Hubs) -> Bool {
   process.call(hubs.subject, 5000, KeepGoing)
 }

@@ -21,6 +21,7 @@ import kozo/auth/context.{
 import kozo/auth/password
 import kozo/auth/problem.{type Problem}
 import kozo/auth/provider
+import kozo/auth/signing
 import kozo/auth/tokens
 import kozo/auth/users
 import kozo/doc/markdown
@@ -450,23 +451,21 @@ fn synchronization() -> List(Op) {
       ],
       returns: receipt_response,
       run: fn(ctx, args) {
-        use ws_id <- arg(str(args, "workspace_id"))
-        use answer <- arg(synchronize(wire.push)(ctx, args))
-        case
-          json.parse(
-            json.to_string(answer),
-            decode.at(["status"], decode.string),
-          )
-        {
-          Ok("committed") ->
-            hubs.publish(
-              ctx.services.events,
-              ws_id,
-              event.WorkspaceChanged("sync", "", 0),
-            )
-          _ -> Nil
-        }
-        Ok(answer)
+        synchronize(fn(root, _, ws, actor, args, max) {
+          wire.push(root, ws, actor, args, max, fn(operations) {
+            case
+              list.any(operations, fn(op) {
+                case op.command {
+                  sync_model.RemoveWorkspace(_) -> True
+                  _ -> False
+                }
+              })
+            {
+              True -> workspace.after_delete(ctx, ws)
+              False -> workspace.notify_change(ctx, ws)
+            }
+          })
+        })(ctx, args)
       },
     ),
     Op(
@@ -483,7 +482,9 @@ fn synchronization() -> List(Op) {
         sync_cursor(),
       ],
       returns: receipt_response,
-      run: synchronize(wire.status),
+      run: synchronize(fn(root, _, ws, actor, args, max) {
+        wire.status(root, ws, actor, args, max)
+      }),
     ),
   ]
 }
@@ -533,8 +534,14 @@ fn importer_failure(error: importer.Error) -> Failure {
 }
 
 fn synchronize(
-  operation: fn(port.Storage, String, sync_model.Actor, Args, Int) ->
-    Result(Json, Problem),
+  operation: fn(
+    port.Storage,
+    signing.Keyring,
+    String,
+    sync_model.Actor,
+    Args,
+    Int,
+  ) -> Result(Json, Problem),
 ) -> fn(AuthContext, Args) -> Result(Json, Failure) {
   fn(ctx, args) {
     use ws_id <- arg(str(args, "workspace_id"))
@@ -542,6 +549,7 @@ fn synchronize(
     use actor <- with(context.sync_actor(ctx))
     operation(
       ctx.services.storage,
+      ctx.services.keys,
       ws_id,
       actor,
       args,
@@ -904,6 +912,8 @@ pub fn stage_failure(error: stage.Error) -> Failure {
     stage.Invalid -> InvalidArgument("Invalid upload metadata or part offset.")
     stage.BadBody -> InvalidArgument("The upload part had the wrong length.")
     stage.Missing -> NotFound("No such upload.")
+    stage.Expired ->
+      Conflict("The upload expired. Start a new upload with a new ID.")
     stage.Conflict ->
       Conflict("This upload position already holds different bytes.")
     stage.Incomplete -> Conflict("The original is missing upload parts.")
@@ -1028,7 +1038,7 @@ fn control_plane() -> List(Op) {
             #(
               "token_kind",
               json.string(case ctx.via {
-                context.WebSession(_) -> "session"
+                context.WebSession(..) -> "session"
                 context.PersonalToken(_) -> "pat"
                 context.Anonymous -> "none"
               }),
@@ -1191,7 +1201,7 @@ fn control_plane() -> List(Op) {
       method: Patch,
       path: ws_path(""),
       summary: "Rename a workspace (admin).",
-      policy: write,
+      policy: admin,
       params: [
         account_sync_param(),
         ws_param,
@@ -1223,15 +1233,6 @@ fn control_plane() -> List(Op) {
         use ws_id <- arg(str(args, "workspace_id"))
         use guard <- arg(account_guard(args))
         use _ <- with(workspace.delete_at(ctx, ws_id, guard))
-        // Its documents' text leaves the index with it (the periodic
-        // reconciliation retries if Redis is away now).
-        case ctx.services.index {
-          Some(idx) -> {
-            let _ = index.purge(idx, ws_id)
-            Nil
-          }
-          None -> Nil
-        }
         ok()
       },
     ),
@@ -2795,8 +2796,11 @@ fn documents() -> List(Op) {
         use limit <- arg(
           service.check_limit(limit) |> result.map_error(doc_failure),
         )
+        use user <- with(context.require_user(ctx))
         use page <- with(published.list_page(
           view,
+          ctx.services.keys,
+          user.id,
           option.unwrap(folder, ""),
           option.unwrap(recursive, True),
           option.unwrap(limit, 100),

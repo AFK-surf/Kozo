@@ -551,6 +551,12 @@ pub fn search_and_listing_test() {
   assert status == 200 && paths(answer, "hits") == []
   let #(status, _) = api.rest(Get, "/search?q=%20", None)
   assert status == 400
+  let q =
+    support.seq(1, 33)
+    |> list.map(fn(n) { "term" <> int.to_string(n) })
+    |> string.join("%20")
+  let #(status, _) = api.rest(Get, "/search?q=" <> q, None)
+  assert status == 400
   let mcp = api.mcp("doc_search", [#("q", json.string("纸与字"))])
   assert string.contains(mcp, "notes/纸与墨.md")
     && !string.contains(mcp, "elsewhere")
@@ -773,11 +779,53 @@ pub fn deleted_workspaces_leave_redis_test() {
     ])
   let #(status, _) = api.rest(Delete, "", Some(json.object([#("sync", guard)])))
   assert status == 200
-  assert mine() == []
+  wait_until(fn() { mine() == [] }, 100)
   let assert Ok(redis.Array(left)) =
     redis.command(idx.client, ["SMEMBERS", index.workspaces_key])
   assert !list.contains(left, redis.Bulk(api.ws_id))
   assert list.contains(left, redis.Bulk(api.other_ws))
+}
+
+pub fn sync_push_removal_purges_its_redis_index_test() {
+  use api <- with_redis("redisearch")
+  let assert Some(mock) = api.mock
+  seed(api)
+  wait_ready(api, api.ws_id)
+  let keys = fn() {
+    redis_mock.keys(mock) |> list.filter(string.contains(_, api.ws_id))
+  }
+  assert keys() != []
+  let current = view(api, api.ws_id)
+  let operations = [
+    model.Operation(
+      "remove-fixture",
+      [],
+      model.RemoveWorkspace(state.revision(current)),
+    ),
+  ]
+  let body =
+    json.object([
+      #("replica_id", json.string("remove-fixture")),
+      #("batch_id", json.int(1)),
+      #("digest", json.string(digest.digest(operations))),
+      #("cursor", head.cursor_json(state.cursor(current))),
+      #(
+        "operations",
+        json.preprocessed_array([
+          json.preprocessed_array([
+            json.string("remove-fixture"),
+            json.preprocessed_array([]),
+            json.preprocessed_array([
+              json.string("workspace.remove"),
+              json.int(state.revision(current)),
+            ]),
+          ]),
+        ]),
+      ),
+    ])
+  let #(status, answer) = api.rest(Post, "/sync/push", Some(body))
+  assert status == 200 && string.contains(answer, "\"status\":\"committed\"")
+  wait_until(fn() { keys() == [] }, 100)
 }
 
 // --- a real Redis ------------------------------------------------------------

@@ -20,6 +20,7 @@ import kozo/http/mist_adapter
 import kozo/http/router
 import kozo/http/transport
 import kozo/sim
+import kozo/store/id
 import kozo/store/model as account
 import kozo/support
 import kozo/sync/head
@@ -156,8 +157,15 @@ pub fn published_document_changes_reach_subscribers_test() {
   let ctx = support.ctx(services, login)
   let assert Ok(ws) = workspace.create_sync(ctx, "Live", "live_workspace")
   let assert Ok(actor) = context.sync_actor(ctx)
-  let assert Ok(hub) = hubs.of(services.events, ws.id)
-  let inbox = listen(hub, None)
+  let inbox = process.new_subject()
+  let assert Ok(_) =
+    hubs.subscribe(
+      services.events,
+      ws.id,
+      process.self(),
+      process.send(inbox, _),
+      None,
+    )
   let current = fn() {
     let assert Ok(view) =
       state.current(services.storage, ws.id, actor, account.Member)
@@ -233,7 +241,20 @@ pub fn the_stream_carries_events_keepalives_and_resyncs_test() {
     mist.new(
       mist_adapter.handler(fn(req) {
         case request.path_segments(req) {
-          ["events"] -> sse.stream(req, h, 40)
+          ["short"] ->
+            sse.stream(
+              req,
+              fn(pid, send, seen) { hub.subscribe(h, pid, send, seen) },
+              15_000,
+              id.now_ms() + 50,
+            )
+          ["events"] ->
+            sse.stream(
+              req,
+              fn(pid, send, seen) { hub.subscribe(h, pid, send, seen) },
+              40,
+              id.now_ms() + 60_000,
+            )
           _ ->
             response.new(404)
             |> response.set_body(transport.Bytes(bytes_tree.new()))
@@ -245,6 +266,12 @@ pub fn the_stream_carries_events_keepalives_and_resyncs_test() {
     |> mist.after_start(fn(port, _, _) { process.send(port_inbox, port) })
     |> mist.start
   let assert Ok(port) = process.receive(port_inbox, 2000)
+
+  let short = open(port, "GET /short HTTP/1.1\r\nhost: localhost\r\n\r\n")
+  let assert Ok(ended) = read_until(short, "\r\n0\r\n\r\n", 2000)
+  assert string.starts_with(ended, "HTTP/1.1 200")
+  close(short)
+  wait_for(fn() { hub.subscriber_count(h) == 0 })
 
   let client =
     open(

@@ -17,7 +17,9 @@ import kozo/storage/port.{type Storage, type StorageError, type WriteHandle}
 
 pub const part_bytes = 1_048_576
 
-const directory = ".kozo/sync-media"
+pub const directory = ".kozo/sync-media"
+
+const expired_seal = "!expired"
 
 pub type Kind {
   Asset
@@ -44,6 +46,7 @@ pub type Seal {
 pub type Error {
   Invalid
   Missing
+  Expired
   Conflict
   Incomplete
   HashMismatch
@@ -98,6 +101,7 @@ pub fn start(
   authorize: Authorize,
 ) -> Result(Status, Error) {
   use at <- result.try(upload_path(scope, id))
+  use _ <- result.try(check_expired(scope.storage, at))
   use _ <- result.try(validate(plan, max_bytes))
   use _ <- result.try(check_audience(plan, authorize))
   use _ <- result.try(store_once(
@@ -128,6 +132,7 @@ pub fn put_part(
 ) -> Result(Status, Error) {
   use at <- result.try(upload_path(scope, id))
   let storage = scope.storage
+  use _ <- result.try(check_expired(storage, at))
   use plan <- result.try(read_plan(storage, at))
   use _ <- result.try(check_audience(plan, authorize))
   use _ <- result.try(
@@ -151,6 +156,7 @@ pub fn put_part(
     Ok(existing) if existing == hash -> inspect(storage, at, plan)
     Ok(_) -> Error(Conflict)
     Error(Missing) -> {
+      use _ <- result.try(check_expired(storage, at))
       // Immutable bytes precede the slot. A competing part can only leave
       // inaccessible bytes after losing the conditional write of its slot.
       use _ <- result.try(write_part(storage, at, hash, bytes))
@@ -158,6 +164,7 @@ pub fn put_part(
       use _ <- result.try(
         store_once(storage, part_slot(at, index), <<hash:utf8>>),
       )
+      use _ <- result.try(check_expired(storage, at))
       Ok(Status(plan, offset + size, None))
     }
     Error(error) -> Error(error)
@@ -184,7 +191,15 @@ pub fn seal(
         Some(ext) -> ext
         None -> "-"
       }
-      use _ <- result.try(store_once(storage, at <> "/seal", <<tag:utf8>>))
+      use _ <- result.try(
+        case store_once(storage, at <> "/seal", <<tag:utf8>>) {
+          Error(Conflict) -> {
+            use _ <- result.try(check_expired(storage, at))
+            Error(Conflict)
+          }
+          outcome -> outcome
+        },
+      )
       Ok(Status(..status, seal: Some(sealed)))
     }
   }
@@ -285,6 +300,7 @@ fn inspect(storage: Storage, at: String, plan: Plan) -> Result(Status, Error) {
   case read_record(storage, at <> "/seal") {
     Ok(bytes) ->
       case bit_array.to_string(bytes) {
+        Ok(found) if found == expired_seal -> Error(Expired)
         Ok("-") if plan.kind != Asset ->
           Ok(Status(plan, plan.size, Some(Seal(None))))
         Ok(ext) if plan.kind == Asset ->
@@ -513,6 +529,36 @@ fn encode_plan(plan: Plan) -> BitArray {
   ])
   |> json.to_string
   |> bit_array.from_string
+}
+
+fn check_expired(storage: Storage, at: String) -> Result(Nil, Error) {
+  case read_record(storage, at <> "/seal") {
+    Ok(bytes) if bytes == <<expired_seal:utf8>> -> Error(Expired)
+    Ok(_) | Error(port.NotFound) -> Ok(Nil)
+    Error(reason) -> Error(Store(reason))
+  }
+}
+
+/// The janitor and seal share one conditional record. Retain the marker so
+/// a late part or seal cannot resurrect an expired ID on any replica.
+pub fn expire_unsealed(
+  storage: Storage,
+  at: String,
+) -> Result(Bool, StorageError) {
+  let key = at <> "/seal"
+  let expired = <<expired_seal:utf8>>
+  case read_record(storage, key) {
+    Ok(bytes) -> Ok(bytes == expired)
+    Error(port.NotFound) ->
+      case storage.publish(key, port.Absent, expired) {
+        Ok(_) -> Ok(True)
+        Error(port.PreconditionFailed) | Error(port.OutcomeUnknown(_)) ->
+          read_record(storage, key)
+          |> result.map(fn(bytes) { bytes == expired })
+        Error(reason) -> Error(reason)
+      }
+    Error(reason) -> Error(reason)
+  }
 }
 
 fn read_plan(storage: Storage, at: String) -> Result(Plan, Error) {

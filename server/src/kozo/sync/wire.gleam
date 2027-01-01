@@ -14,7 +14,6 @@ import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/auth/signing
 import kozo/storage/port.{type Storage}
-import kozo/store/control
 import kozo/store/model as account
 import kozo/sync/content
 import kozo/sync/data
@@ -127,13 +126,8 @@ fn token_decoder() -> Decoder(Token) {
   }
 }
 
-fn ring(root: Storage) -> Result(signing.Keyring, Problem) {
-  signing.load_or_create(control.new(root))
-  |> result.map_error(problem.storage_problem)
-}
-
 fn load_token(
-  root: Storage,
+  keys: signing.Keyring,
   args: Args,
   expected: Token,
 ) -> Result(Token, Problem) {
@@ -141,9 +135,8 @@ fn load_token(
   case supplied {
     None -> Ok(expected)
     Some(supplied) -> {
-      use ring <- result.try(ring(root))
       use payload <- result.try(
-        signing.verify(ring, supplied)
+        signing.verify(keys, supplied)
         |> result.replace_error(problem.Invalid("invalid sync page token")),
       )
       use token <- result.try(
@@ -168,13 +161,11 @@ fn load_token(
   }
 }
 
-fn next_token(root: Storage, token: Option(Token)) -> Result(Json, Problem) {
+fn next_token(keys: signing.Keyring, token: Option(Token)) -> Json {
   case token {
-    None -> Ok(json.null())
-    Some(token) -> {
-      use ring <- result.map(ring(root))
-      signing.sign(ring, json.to_string(token_json(token))) |> json.string
-    }
+    None -> json.null()
+    Some(token) ->
+      signing.sign(keys, json.to_string(token_json(token))) |> json.string
   }
 }
 
@@ -206,6 +197,7 @@ fn within_budget(entries: List(Entry), remaining: Int) -> List(Json) {
 
 pub fn snapshot(
   root: Storage,
+  keys: signing.Keyring,
   workspace_id: String,
   actor: Actor,
   args: Args,
@@ -223,7 +215,7 @@ pub fn snapshot(
   use history <- result.try(optional(args, "history", history_decoder()))
   case history {
     Some(history) ->
-      history_snapshot(root, current, at, history, args, limit, max_bytes)
+      history_snapshot(keys, current, at, history, args, limit, max_bytes)
     None -> {
       let at = option.unwrap(at, state.cursor(current))
       use view <- result.try(state.checked_view(current, at))
@@ -238,14 +230,14 @@ pub fn snapshot(
           "objects",
           None,
         )
-      use token <- result.try(load_token(root, args, expected))
-      snapshot_response(root, view, token, limit, max_bytes)
+      use token <- result.try(load_token(keys, args, expected))
+      snapshot_response(keys, view, token, limit, max_bytes)
     }
   }
 }
 
 fn history_snapshot(
-  root: Storage,
+  keys: signing.Keyring,
   current: state.View,
   at: Option(Cursor),
   request: History,
@@ -283,7 +275,6 @@ fn history_snapshot(
     Some(_) -> Error(problem.Invalid("invalid history before revision"))
   }
   use start <- result.try(start)
-  use keys <- result.try(ring(root))
   use #(versions, more) <- result.try(
     history_versions(view, keys, start, limit, []),
   )
@@ -452,14 +443,14 @@ fn history_response(
 }
 
 fn snapshot_response(
-  root: Storage,
+  keys: signing.Keyring,
   view: state.View,
   token: Token,
   limit: Int,
   max_bytes: Int,
 ) -> Result(Json, Problem) {
   use #(entries, next) <- result.try(snapshot_page(view, token, limit))
-  use next <- result.try(next_token(root, next))
+  let next = next_token(keys, next)
   use total <- result.try(inventory.read(view))
   use members_expanded <- result.try(state.members_expanded_rev(view))
   let shape = fn(entries) {
@@ -478,7 +469,7 @@ fn snapshot_response(
   let left = max_bytes - bytes(plain)
   case left >= 0, limit > 1 {
     True, _ -> Ok(shape(within_budget(entries, left)))
-    False, True -> snapshot_response(root, view, token, limit / 2, max_bytes)
+    False, True -> snapshot_response(keys, view, token, limit / 2, max_bytes)
     False, False -> sized(plain, max_bytes)
   }
 }
@@ -784,6 +775,7 @@ fn change_entries(
 
 pub fn pull(
   root: Storage,
+  keys: signing.Keyring,
   workspace_id: String,
   actor: Actor,
   args: Args,
@@ -828,8 +820,8 @@ pub fn pull(
               "changes",
               None,
             )
-          use token <- result.try(load_token(root, args, expected))
-          pull_page(root, current, pinned, actor, base, token, limit, max_bytes)
+          use token <- result.try(load_token(keys, args, expected))
+          pull_page(keys, current, pinned, actor, base, token, limit, max_bytes)
         }
       }
     }
@@ -837,7 +829,7 @@ pub fn pull(
 }
 
 fn pull_page(
-  root: Storage,
+  keys: signing.Keyring,
   current: state.View,
   pinned: state.View,
   actor: Actor,
@@ -852,7 +844,7 @@ fn pull_page(
   use #(cursor, commits, next) <- result.try(
     gather_pull(current, pinned, actor, base, token, limit, budget, []),
   )
-  use next <- result.try(next_token(root, next))
+  let next = next_token(keys, next)
   pull_response(through, cursor, list.reverse(commits), next, max_bytes)
 }
 
@@ -1051,6 +1043,7 @@ pub fn push(
   actor: Actor,
   args: Args,
   max_bytes: Int,
+  on_commit: fn(List(model.Operation)) -> Nil,
 ) -> Result(Json, Problem) {
   use _ <- result.try(state.require_scope(actor, account.ScopeWrite))
   use query <- result.try(query(args))
@@ -1060,21 +1053,28 @@ pub fn push(
     _ -> {
       use value <- result.try(present(args, "operations", decode.dynamic))
       use operations <- result.try(operations.from(value))
-      engine.push_checked(
-        root,
-        workspace_id,
-        actor,
-        model.Batch(
-          query.key,
-          query.digest,
-          query.base,
-          query.consumed,
-          operations,
+      use receipt <- result.map(
+        engine.push_checked(
+          root,
+          workspace_id,
+          actor,
+          model.Batch(
+            query.key,
+            query.digest,
+            query.base,
+            query.consumed,
+            operations,
+          ),
+          fn(receipt) {
+            sized(receipt_json(receipt), max_bytes) |> result.map(fn(_) { Nil })
+          },
         ),
-        fn(receipt) {
-          sized(receipt_json(receipt), max_bytes) |> result.map(fn(_) { Nil })
-        },
       )
+      case receipt.decision {
+        model.Accepted(_) -> on_commit(operations)
+        _ -> Nil
+      }
+      receipt
     }
   }
   case outcome {

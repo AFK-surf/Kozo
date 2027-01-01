@@ -1,6 +1,7 @@
 //// Who is calling and what the server offers them: the `AuthContext` every
 //// operation runs with.
 
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -65,7 +66,7 @@ pub type AuthContext {
 pub type Credential {
   Anonymous
   /// A web access token of refresh-token session `sid`.
-  WebSession(sid: String)
+  WebSession(sid: String, expires_at: Int)
   /// A personal access token.
   PersonalToken(Token)
 }
@@ -105,13 +106,13 @@ pub fn require_user(ctx: AuthContext) -> Result(User, Problem) {
 }
 
 /// Re-read the credential that named this account before continuing an
-/// operation across a publication retry, page boundary or long-lived stream.
+/// operation across a publication retry or a byte-stream read.
 pub fn revalidate(ctx: AuthContext) -> Result(Nil, Problem) {
   use user <- result.try(require_user(ctx))
   use current <- result.try(
     case ctx.via {
       Anonymous -> Ok(False)
-      WebSession(sid) -> session.revalidate(ctx.store, user.id, sid)
+      WebSession(sid, _) -> session.revalidate(ctx.store, user.id, sid)
       PersonalToken(original) ->
         control.read(
           ctx.store,
@@ -161,4 +162,18 @@ pub const all_scopes = model.all_scopes
 
 pub fn scope_name(scope: Scope) -> String {
   model.scope_name(scope)
+}
+
+/// Deadline for a notification connection. The next connection checks current
+/// credentials and membership again. An expiring PAT can end the lease sooner.
+pub fn event_stream_expires_at(ctx: AuthContext) -> Int {
+  let now = id.now_ms()
+  let renewal = now + 900_000
+  case ctx.via {
+    WebSession(_, expires_at) -> expires_at
+    PersonalToken(token) if token.expires_at > 0 ->
+      int.min(renewal, token.expires_at)
+    PersonalToken(_) -> renewal
+    Anonymous -> now
+  }
 }

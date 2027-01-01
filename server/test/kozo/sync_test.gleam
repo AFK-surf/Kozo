@@ -10,6 +10,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import kozo/auth/problem
+import kozo/auth/signing
 import kozo/http/transport
 import kozo/media/asset as media
 import kozo/media/stage
@@ -31,6 +32,11 @@ import kozo/sync/wire
 import simplifile
 
 const workspace_id = "ws_TEST"
+
+fn test_keys(storage: port.Storage) -> signing.Keyring {
+  let assert Ok(keys) = signing.load_or_create(control.new(storage))
+  keys
+}
 
 fn owner() -> model.Actor {
   model.Actor("usr_TEST", account.all_scopes, fn() { Ok(Nil) })
@@ -688,14 +694,20 @@ pub fn snapshot_inline_page_batches_reads_and_respects_byte_budget_test() {
     engine.push(storage, workspace_id, actor, seed)
 
   let reads = process.new_subject()
+  let keys = test_keys(storage)
   let counted =
     port.Storage(..storage, read_all: fn(at) {
       process.send(reads, at)
       storage.read_all(at)
     })
+  let counted =
+    port.Storage(..counted, read_head: fn(at) {
+      assert at != signing.key_path
+      counted.read_head(at)
+    })
   let request = args(json.object([#("limit", json.int(500))]))
   let assert Ok(first) =
-    wire.snapshot(counted, workspace_id, actor, request, 1_048_576)
+    wire.snapshot(counted, keys, workspace_id, actor, request, 1_048_576)
   let entries =
     json.parse(
       json.to_string(first),
@@ -728,7 +740,7 @@ pub fn snapshot_inline_page_batches_reads_and_respects_byte_budget_test() {
       ]),
     )
   let assert Ok(_) =
-    wire.snapshot(counted, workspace_id, actor, more, 1_048_576)
+    wire.snapshot(counted, keys, workspace_id, actor, more, 1_048_576)
   let reads = received_reads(reads, [])
   let pages = list.count(reads, string.contains(_, "/pages/"))
   let chunks = list.count(reads, string.contains(_, "/body/"))
@@ -772,14 +784,15 @@ pub fn snapshot_inline_page_batches_reads_and_respects_byte_budget_test() {
     engine.push(storage, workspace_id, actor, docs)
   let two = args(json.object([#("limit", json.int(2))]))
   let assert Ok(large_page) =
-    wire.snapshot(storage, workspace_id, actor, two, 16_384)
+    wire.snapshot(storage, test_keys(storage), workspace_id, actor, two, 16_384)
   assert snapshot_texts(large_page) == [Some(short), None]
   let assert Ok(small_page) =
-    wire.snapshot(storage, workspace_id, actor, two, 4096)
+    wire.snapshot(storage, test_keys(storage), workspace_id, actor, two, 4096)
   assert snapshot_texts(small_page) == [None, None]
   let assert Ok(pull) =
     wire.pull(
       storage,
+      test_keys(storage),
       workspace_id,
       actor,
       pull_args(state.cursor(staged)),
@@ -877,6 +890,7 @@ pub fn stale_asset_remove_cannot_delete_republished_hash_test() {
   let assert Ok(changes) =
     wire.pull(
       storage,
+      test_keys(storage),
       workspace_id,
       actor,
       pull_args(state.cursor(initial)),
@@ -954,14 +968,14 @@ pub fn oversized_wire_receipt_is_rejected_before_publication_test() {
   assert budget > 1024
   let assert Error(problem.Invalid(
     "sync response exceeds the deployment page budget",
-  )) = wire.push(storage, workspace_id, actor, request, budget)
+  )) = wire.push(storage, workspace_id, actor, request, budget, fn(_) { Nil })
   let assert Ok(Some(unchanged)) = state.probe(storage, workspace_id)
   assert state.cursor(unchanged) == state.cursor(initial)
   let assert Ok(status) =
     wire.status(storage, workspace_id, actor, request, budget)
   assert json.to_string(status) == "{\"status\":\"not_found\"}"
   let assert Ok(accepted) =
-    wire.push(storage, workspace_id, actor, request, 65_536)
+    wire.push(storage, workspace_id, actor, request, 65_536, fn(_) { Nil })
   let size = string.code_unit_size(json.to_string(accepted))
   assert size > budget
   let assert Ok(status) =
@@ -1076,6 +1090,7 @@ pub fn history_uses_stable_id_and_revision_across_move_reuse_rotation_and_revoca
   let assert Ok(latest) =
     wire.snapshot(
       storage,
+      test_keys(storage),
       workspace_id,
       writer,
       history_args(target.id, None, None),
@@ -1105,7 +1120,14 @@ pub fn history_uses_stable_id_and_revision_across_move_reuse_rotation_and_revoca
   assert before == state.cursor(written).seq
   let more = history_args(target.id, Some(before), Some(state.cursor(rotated)))
   let assert Ok(previous) =
-    wire.snapshot(storage, workspace_id, writer, more, 65_536)
+    wire.snapshot(
+      storage,
+      test_keys(storage),
+      workspace_id,
+      writer,
+      more,
+      65_536,
+    )
   let previous = json.to_string(previous)
   assert json.parse(previous, history_pin) == Ok(state.cursor(rotated))
   let assert Ok([published_cursor]) = json.parse(previous, version_cursors)
@@ -1153,7 +1175,14 @@ pub fn history_uses_stable_id_and_revision_across_move_reuse_rotation_and_revoca
       ))
     })
   let assert Error(problem.Missing(_)) =
-    wire.snapshot(storage, workspace_id, writer, more, 65_536)
+    wire.snapshot(
+      storage,
+      test_keys(storage),
+      workspace_id,
+      writer,
+      more,
+      65_536,
+    )
 }
 
 fn change_test_members(
@@ -1234,9 +1263,16 @@ pub fn pages_of_a_pinned_view_continue_while_members_change_test() {
       )),
       decode.success,
     )
+  let keys = test_keys(storage)
+  let checked =
+    port.Storage(..storage, read_head: fn(at) {
+      assert at != signing.key_path
+      storage.read_head(at)
+    })
   let snapshot = fn(actor, token) {
     wire.snapshot(
-      storage,
+      checked,
+      keys,
       workspace_id,
       actor,
       args(
@@ -1251,7 +1287,8 @@ pub fn pages_of_a_pinned_view_continue_while_members_change_test() {
   }
   let pull = fn(actor, token) {
     wire.pull(
-      storage,
+      checked,
+      keys,
       workspace_id,
       actor,
       args(
@@ -1415,7 +1452,14 @@ pub fn member_audience_proves_shrink_but_remembers_rejoin_and_role_expansion_tes
   assert state.check_audience(shared, promoted_rev, Some(#("a", 0)))
     == Error(problem.Conflict("share audience changed"))
   let assert Ok(page) =
-    wire.snapshot(storage, workspace_id, actor, args(json.object([])), 65_536)
+    wire.snapshot(
+      storage,
+      test_keys(storage),
+      workspace_id,
+      actor,
+      args(json.object([])),
+      65_536,
+    )
   let exposed = decode.field("members_expanded_rev", decode.int, decode.success)
   assert json.parse(json.to_string(page), exposed) == Ok(promoted_rev)
 }
@@ -1525,7 +1569,14 @@ pub fn document_audience_allows_only_proven_shrink_even_after_a_share_is_revoked
     ..,
   )) = engine.push(storage, workspace_id, actor, stale)
   let assert Ok(page) =
-    wire.snapshot(storage, workspace_id, actor, args(json.object([])), 65_536)
+    wire.snapshot(
+      storage,
+      test_keys(storage),
+      workspace_id,
+      actor,
+      args(json.object([])),
+      65_536,
+    )
   let boundary =
     decode.field(
       "entries",
@@ -1736,4 +1787,40 @@ Some more text"
   assert state.document_missing_asset(latest, doc.id, hash, "png") == Ok(True)
   assert state.document_references_asset(latest, doc.id, hash, "png")
     == Ok(False)
+}
+
+pub fn rename_workspace_validates_and_normalizes_names_test() {
+  let #(_, storage) = mem_storage.new()
+  let actor = owner()
+  let assert Ok(initial) =
+    engine.initialize(
+      storage,
+      account.Workspace(
+        id: workspace_id,
+        name: "Old",
+        created_by: actor.user_id,
+        members: [account.Membership(actor.user_id, account.Owner, 1)],
+        invites: [],
+        created_at: 1,
+      ),
+    )
+  let long =
+    model.RenameWorkspace(string.repeat("a", 101), state.revision(initial))
+  let assert Error(problem.Invalid(_)) =
+    engine.push(
+      storage,
+      workspace_id,
+      actor,
+      batch(model.Idempotent("long"), initial, [op("long", long)]),
+    )
+  let name = model.RenameWorkspace("  New  ", state.revision(initial))
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(
+      storage,
+      workspace_id,
+      actor,
+      batch(model.Idempotent("name"), initial, [op("name", name)]),
+    )
+  let assert Ok(Some(view)) = state.probe(storage, workspace_id)
+  assert state.workspace(view).name == "New"
 }

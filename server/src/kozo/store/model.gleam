@@ -11,6 +11,15 @@ import kozo/store/id
 
 pub const schema_version = 1
 
+pub fn workspace_name(name: String) -> Result(String, String) {
+  let name = string.trim(name)
+  case string.length(name) {
+    0 -> Error("a workspace needs a name")
+    n if n > 100 -> Error("a workspace name has at most 100 characters")
+    _ -> Ok(name)
+  }
+}
+
 // ---------------------------------------------------------------- users
 
 /// A person, `.kozo/users/<id>.json`.  Nothing about them is unique but

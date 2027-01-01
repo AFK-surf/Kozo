@@ -40,6 +40,9 @@ pub fn index_and_revalidation_test() {
   assert resp.status == 200
   assert header(resp, "content-type") == "text/html; charset=utf-8"
   assert header(resp, "cache-control") == "no-cache"
+  assert header(resp, "referrer-policy") == "no-referrer"
+  assert header(resp, "x-frame-options") == "DENY"
+  assert header(resp, "content-security-policy") == "frame-ancestors 'none'"
   assert string.contains(simulate.read_body(resp), "<title>Kozo</title>")
   let etag = header(resp, "etag")
   assert string.starts_with(etag, "\"")

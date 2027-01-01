@@ -86,7 +86,7 @@ fn access_token(
 }
 
 /// The signed session id includes the family and expiry to let an in-flight
-/// operation or SSE stream recheck the credential before another read or
+/// operation recheck the credential before another read or
 /// publication. Access cookies issued before this format can refresh.
 pub fn revalidate(
   c: Control,

@@ -10,10 +10,11 @@ import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import kozo/auth/context.{type Services}
-import kozo/events/hub.{type Delivery, type Hub}
+import kozo/events/hub.{type Delivery}
 import kozo/events/sse
 import kozo/http/router
 import kozo/http/transport.{type In, type Reader, type Reply}
+import kozo/store/id
 import logging
 import mist.{type Connection, type ResponseData}
 
@@ -74,13 +75,14 @@ fn send(req: Request(Connection), reply: Reply) -> Response(ResponseData) {
     transport.Bytes(tree) -> response.set_body(reply, mist.Bytes(tree))
     transport.Pieces(size:, read:) ->
       pieces(req, response.set_body(reply, Nil), size, read)
-    transport.Events(hub:, last_event_id:, keepalive_ms:) ->
+    transport.Events(subscribe:, last_event_id:, keepalive_ms:, expires_at_ms:) ->
       events(
         req,
         response.set_body(reply, Nil),
-        hub,
+        subscribe,
         last_event_id,
         keepalive_ms,
+        expires_at_ms,
       )
   }
 }
@@ -164,36 +166,42 @@ type State {
 fn events(
   req: Request(Connection),
   head: Response(Nil),
-  hub: Hub,
+  subscribe: transport.Subscribe,
   seen: Option(String),
   keepalive_ms: Int,
+  expires_at_ms: Int,
 ) -> Response(ResponseData) {
   chunked(
     req,
     head,
     fn(self) {
-      hub.subscribe(
-        hub,
-        process.self(),
-        fn(d) { process.send(self, Deliver(d)) },
-        seen,
-      )
+      subscribe(process.self(), fn(d) { process.send(self, Deliver(d)) }, seen)
       process.send(self, Tick)
       State(self:, keepalive_ms:)
     },
     fn(state: State, message, connection) {
-      let sent = case message {
-        Deliver(delivery) ->
-          mist.send_chunk(connection, <<sse.frame(delivery):utf8>>)
-        Tick -> {
-          process.send_after(state.self, state.keepalive_ms, Tick)
-          mist.send_chunk(connection, <<sse.keepalive:utf8>>)
+      let remaining = expires_at_ms - id.now_ms()
+      case remaining <= 0 {
+        True -> mist.ChunkStop
+        False -> {
+          let sent = case message {
+            Deliver(delivery) ->
+              mist.send_chunk(connection, <<sse.frame(delivery):utf8>>)
+            Tick -> {
+              process.send_after(
+                state.self,
+                int.min(state.keepalive_ms, remaining),
+                Tick,
+              )
+              mist.send_chunk(connection, <<sse.keepalive:utf8>>)
+            }
+          }
+          case sent {
+            Ok(_) -> mist.ChunkContinue(state)
+            // The client closed: stopping ends the subscription with us.
+            Error(_) -> mist.ChunkStop
+          }
         }
-      }
-      case sent {
-        Ok(_) -> mist.ChunkContinue(state)
-        // The client closed: stopping ends the subscription with us.
-        Error(_) -> mist.ChunkStop
       }
     },
   )

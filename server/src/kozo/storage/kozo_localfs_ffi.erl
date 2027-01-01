@@ -287,7 +287,7 @@ write_atomic(Root, Rel, Data) ->
     end).
 
 write_synced(Path, Data) ->
-    case file:open(Path, [write, exclusive, raw, binary]) of
+    case open_private_file(Path, [write, exclusive, raw, binary]) of
         {ok, F} ->
             try
                 case file:write(F, Data) of
@@ -300,6 +300,20 @@ write_synced(Path, Data) ->
         Error -> Error
     end.
 
+%% Set permissions before writing any data, independent of the process umask.
+open_private_file(Path, Modes) ->
+    case file:open(Path, Modes) of
+        {ok, F} ->
+            case file:change_mode(Path, 8#600) of
+                ok -> {ok, F};
+                Error ->
+                    _ = file:close(F),
+                    _ = file:delete(Path),
+                    Error
+            end;
+        Error -> Error
+    end.
+
 %% Streamed writes: a temporary file in Dir, renamed onto the target on
 %% commit.  A janitor process removes the temporary file if the opener exits
 %% without committing or aborting.
@@ -308,7 +322,7 @@ open_temp_write(Root, Dir) ->
         {ok, nil} ->
             with(Root, Dir, strict, fun(DirPath) ->
                 Tmp = filename:join(DirPath, ?TMP_PREFIX ++ "up-" ++ random_hex()),
-                case file:open(Tmp, [write, exclusive, binary]) of
+                case open_private_file(Tmp, [write, exclusive, binary]) of
                     {ok, F} ->
                         Owner = self(),
                         Janitor = spawn(fun() -> janitor(Owner, Tmp) end),
@@ -408,7 +422,15 @@ mkdir_each(Root, Done, [Seg | Rest], Scope) ->
 
 make_synced_dir(Path) ->
     case file:make_dir(Path) of
-        ok -> sync_dir(filename:dirname(Path));
+        ok ->
+            case file:change_mode(Path, 8#700) of
+                ok ->
+                    case sync_dir(Path) of
+                        ok -> sync_dir(filename:dirname(Path));
+                        Error -> Error
+                    end;
+                Error -> Error
+            end;
         {error, eexist} ->
             case filelib:is_dir(Path) of
                 %% The concurrent mkdir_p that created this directory may
