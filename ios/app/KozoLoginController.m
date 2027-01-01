@@ -76,7 +76,9 @@ static NSString *origin_of(NSURL *u) {
 - (void)webView:(WKWebView *)webView
     decidePolicyForNavigationAction:(WKNavigationAction *)action
                     decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
-  if (!web_scheme(action.request.URL)) {
+  BOOL aboutSubframe = action.targetFrame && !action.targetFrame.isMainFrame &&
+      [action.request.URL.scheme.lowercaseString isEqualToString:@"about"];
+  if (!web_scheme(action.request.URL) && !aboutSubframe) {
     decisionHandler(WKNavigationActionPolicyCancel);
     return;
   }

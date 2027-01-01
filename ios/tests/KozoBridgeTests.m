@@ -468,6 +468,17 @@ static void send_json(KZReq *r, int status, NSString *json, NSArray *headers) {
 }
 @end
 
+@interface KZPausedSource : KZSource
+@property(nonatomic, strong) dispatch_semaphore_t opening, proceed;
+@end
+@implementation KZPausedSource
+- (NSInputStream *)open:(NSError **)error {
+  dispatch_semaphore_signal(self.opening);
+  if (dispatch_semaphore_wait(self.proceed, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) return nil;
+  return [super open:error];
+}
+@end
+
 /// Answers taken from the core until one holds `needle` (as the program's frames take them).
 static NSString *await_answer(KozoCore *core, NSString *needle) {
   NSMutableString *all = [NSMutableString new];
@@ -711,6 +722,8 @@ static void store_recovery(void) {
         CHECK([[@"unreadable database file" stringByAppendingString:suffix] writeToFile:path atomically:YES
                        encoding:NSUTF8StringEncoding error:NULL], @"corrupt fixture %@", suffix);
       }
+      NSString *orphan = [root stringByAppendingPathComponent:[@"copy.sqlite3-journal.opening-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+      CHECK([fm linkItemAtPath:[root stringByAppendingPathComponent:@"copy.sqlite3-journal"] toPath:orphan error:NULL], @"orphan journal link");
       KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
       NSString *key = [LIN stringByAppendingString:@"/ws_1/recovered.md"];
       id response = ask(store, @"get", @{@"key" : key});
@@ -733,6 +746,42 @@ static void store_recovery(void) {
       CHECK(KozoBool(commit(store, doc(key, 0, YES, @"new draft"), @""), @"ok"), @"reopened for writes");
       CHECK([body_of_doc(store, key) isEqualToString:@"new draft"], @"reopened for reads");
     } @finally {
+      [fm removeItemAtPath:root error:NULL];
+    }
+  });
+
+  test(@"store: an open handle survives SQLite BUSY and recovers after runtime corruption", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    sqlite3 *other = NULL;
+    @try {
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      NSString *key = [LIN stringByAppendingString:@"/ws_1/draft.md"];
+      CHECK(KozoBool(commit(store, doc(key, 0, YES, @"initial"), @""), @"ok"), @"keep a draft through the live connection");
+      NSString *path = [root stringByAppendingPathComponent:@"copy.sqlite3"];
+      CHECK(sqlite3_open(path.fileSystemRepresentation, &other) == SQLITE_OK, @"open auxiliary fixture connection");
+      CHECK(sqlite3_exec(other, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK, @"hold the writer lock");
+      id busy = ask(store, @"get", @{@"key" : key});
+      CHECK(!KozoBool(busy, @"ok") && [KozoStr(busy, @"detail") containsString:@"locked"], @"SQLite BUSY: %@", busy);
+      CHECK(sqlite3_exec(other, "ROLLBACK", NULL, NULL, NULL) == SQLITE_OK, @"release the writer lock");
+      CHECK([body_of_doc(store, key) isEqualToString:@"initial"], @"non-corrupt failure preserves the draft");
+      CHECK([[fm contentsOfDirectoryAtPath:root error:NULL] isEqualToArray:@[@"copy.sqlite3"]], @"busy never quarantines");
+
+      CHECK(sqlite3_db_config(other, SQLITE_DBCONFIG_DEFENSIVE, 0, NULL) == SQLITE_OK, @"enable writing the fixture schema");
+      const char *damage = "PRAGMA writable_schema=ON; "
+          "UPDATE sqlite_master SET sql='invalid fixture schema' WHERE name='docs'; PRAGMA schema_version=900;";
+      CHECK(sqlite3_exec(other, damage, NULL, NULL, NULL) == SQLITE_OK, @"invalidate one schema entry after the store has opened: %s", sqlite3_errmsg(other));
+      sqlite3_close(other);
+      other = NULL;
+      id corrupt = ask(store, @"get", @{@"key" : key});
+      CHECK(!KozoBool(corrupt, @"ok") && [KozoStr(corrupt, @"detail") containsString:@"malformed database schema"],
+            @"live connection observes corrupt schema: %@", corrupt);
+      NSArray *files = [fm contentsOfDirectoryAtPath:root error:NULL];
+      CHECK(files.count == 1 && [files.firstObject hasPrefix:@"copy.sqlite3.corrupt-"], @"live database quarantined: %@", files);
+      CHECK(KozoBool(commit(store, doc(key, 0, YES, @"recovered"), @""), @"ok") && [body_of_doc(store, key) isEqualToString:@"recovered"],
+            @"same store reopens with a usable handle");
+    } @finally {
+      if (other) sqlite3_close(other);
       [fm removeItemAtPath:root error:NULL];
     }
   });
@@ -805,15 +854,27 @@ static void full_disk(void) {
   });
 }
 
-static KZSource *archive_fixture(NSString *root, NSArray<NSArray<NSString *> *> *entries) {
+static KZSource *archive_fixture(NSString *root, NSArray<NSArray *> *entries) {
   NSString *path = [root stringByAppendingPathComponent:@"fixture.zip"];
   zipFile zip = zipOpen64(path.fileSystemRepresentation, APPEND_STATUS_CREATE);
   CHECK(zip, @"create ZIP fixture");
   @try {
-    for (NSArray<NSString *> *row in entries) {
-      CHECK(zipOpenNewFileInZip64(zip, row[0].UTF8String, NULL, NULL, 0, NULL, 0, NULL, 0, 0, 0) == ZIP_OK, @"add fixture entry");
-      NSData *bytes = [row[1] dataUsingEncoding:NSUTF8StringEncoding];
-      if (bytes.length) CHECK(zipWriteInFileInZip(zip, bytes.bytes, (uInt)bytes.length) == ZIP_OK, @"write fixture entry");
+    for (NSArray *row in entries) {
+      NSString *name = row[0];
+      BOOL generated = [row[1] isKindOfClass:NSNumber.class];
+      CHECK(zipOpenNewFileInZip64(zip, name.UTF8String, NULL, NULL, 0, NULL, 0, NULL, generated ? Z_DEFLATED : 0,
+                                 Z_DEFAULT_COMPRESSION, 0) == ZIP_OK, @"add fixture entry");
+      if (generated) {
+        NSData *frame = [NSMutableData dataWithLength:64 * 1024];
+        for (NSUInteger left = [row[1] unsignedIntegerValue]; left;) {
+          NSUInteger count = MIN(left, frame.length);
+          CHECK(zipWriteInFileInZip(zip, frame.bytes, (uInt)count) == ZIP_OK, @"generate text frame");
+          left -= count;
+        }
+      } else {
+        NSData *bytes = [row[1] dataUsingEncoding:NSUTF8StringEncoding];
+        if (bytes.length) CHECK(zipWriteInFileInZip(zip, bytes.bytes, (uInt)bytes.length) == ZIP_OK, @"write fixture entry");
+      }
       CHECK(zipCloseFileInZip(zip) == ZIP_OK, @"close fixture entry");
     }
   } @finally {
@@ -882,6 +943,20 @@ static void archive_limits(void) {
       CHECK([KozoStr(invalid, @"error") isEqualToString:@"invalid_backup"], @"manifest rejected before buffering: %@", invalid);
       CHECK([original_files(originals) isEqualToSet:before], @"new backup ZIP and privacy marker removed");
 
+      NSString *header = @"{\"format\":\"kozo-local-backup\",\"version\":1}";
+      KZSource *tooBigText = archive_fixture(root, @[@[@"kozo-backup/manifest.json", header],
+          @[@"assets/fresh.png", @"new bytes"], @[@"draft.md", @(KozoMaxTextBytes + 1)]]);
+      // A backup may already exist in the content store. A failed restore must leave even its metadata untouched.
+      CHECK(KozoBool(replica_pick_operation(replica, store, scope, @"asset_stage", @"asset", @"prior-backup.zip", tooBigText),
+                     @"ok"), @"seed the backup as a deduplicated source");
+      before = original_files(originals);
+      id text = replica_pick_operation(replica, store, restore, @"zip_stage", @"zip", @"backup.zip", tooBigText);
+      CHECK([KozoStr(text, @"error") isEqualToString:@"text_too_large"], @"rejects oversized text: %@", text);
+      CHECK([original_files(originals) isEqualToSet:before], @"failed restore leaves no files or new private marker");
+      KZSource *oversizedPick = [KZSource generated:(long long)KozoMaxTextBytes + 1];
+      id read = replica_pick_operation(replica, store, scope, @"text_read", @"markdown", @"draft.md", oversizedPick);
+      CHECK([KozoStr(read, @"error") isEqualToString:@"text_too_large"], @"direct text read enforces the same bound: %@", read);
+
       NSMutableArray *entries = [NSMutableArray new];
       for (int i = 0; i <= 10000; i++) [entries addObject:@[[NSString stringWithFormat:@"folder-%d/", i], @""]];
       id tooMany = replica_pick_operation(replica, store, scope, @"zip_stage", @"zip", @"many.zip", archive_fixture(root, entries));
@@ -890,6 +965,107 @@ static void archive_limits(void) {
       [core close];
     } @finally {
       [fm removeItemAtPath:root error:NULL];
+    }
+  });
+}
+
+static void archive_concurrency(void) {
+  test(@"replica: waiting for a ZIP source does not block an independent original", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    CHECK([fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:NULL], @"test root");
+    @try {
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:[KZPlatform new] origin:@"https://kozo.example" token:@"" cookies:@""];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]), @"generation");
+      NSDictionary *scope = @{@"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation};
+      KZPausedSource *zip = [KZPausedSource new];
+      zip.opening = dispatch_semaphore_create(0);
+      zip.proceed = dispatch_semaphore_create(0);
+      zip.data = archive_fixture(root, @[@[@"a.png", @"same bytes"], @[@"b.html", @"ordinary text"]]).data;
+      zip.n = (long long)zip.data.length;
+      dispatch_group_t running = dispatch_group_create();
+      dispatch_queue_t workers = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+      dispatch_semaphore_t staged = dispatch_semaphore_create(0);
+      __block id imported, asset;
+      dispatch_group_async(running, workers, ^{
+        imported = replica_pick_operation(replica, store, scope, @"zip_stage", @"zip", @"import.zip", zip);
+      });
+      @try {
+        CHECK(dispatch_semaphore_wait(zip.opening, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0, @"ZIP is waiting for its source");
+        dispatch_group_async(running, workers, ^{
+          asset = replica_pick_operation(replica, store, scope, @"asset_stage", @"asset", @"a.png", [KZSource bytes:@"same bytes"]);
+          dispatch_semaphore_signal(staged);
+        });
+        CHECK(dispatch_semaphore_wait(staged, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) == 0 && KozoBool(asset, @"ok"),
+              @"original can be published without waiting for the ZIP: %@", asset);
+      } @finally {
+        dispatch_semaphore_signal(zip.proceed);
+        CHECK(dispatch_group_wait(running, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0, @"both operations finished");
+      }
+      CHECK([KozoStr(imported, @"error") isEqualToString:@"unsupported_archive_entry"], @"ordinary ZIP refused: %@", imported);
+      NSString *originals = [root stringByAppendingPathComponent:@"originals"];
+      NSSet *files = original_files(originals);
+      CHECK(files.count == 1 && [[files.anyObject lastPathComponent] isEqualToString:[asset[@"asset"][@"hash"] stringByAppendingPathExtension:@"png"]],
+            @"independently published, deduplicated original survives rejection: %@", files);
+      [core close];
+    } @finally {
+      [fm removeItemAtPath:root error:NULL];
+    }
+  });
+}
+
+static void backup_originals(void) {
+  test(@"replica: local backup exports and restores a HEIC original in an empty workspace", ^{
+    NSString *root = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
+    @try {
+      KozoCore *core = [[KozoCore alloc] initWithPlatform:[KZPlatform new] origin:@"https://kozo.example" token:@"" cookies:@""];
+      KozoLocalStore *store = [[KozoLocalStore alloc] initWithRoot:root];
+      KozoReplica *replica = [[KozoReplica alloc] initWithRoot:root client:core.client];
+      [replica verified:@{@"user" : @{@"id" : @"usr_1"}}];
+      NSString *generation = KozoStr(KozoJsonParse([replica answer:@{@"op" : @"unlock", @"owner" : LIN} store:store]), @"generation");
+      NSDictionary *sourceScope = @{@"owner" : LIN, @"ws" : @"ws_1", @"generation" : generation};
+      KZSource *photo = [KZSource bytes:@"original photo bytes"];
+      id staged = replica_pick_operation(replica, store, sourceScope, @"asset_stage", @"asset", @"photo.heic", photo);
+      CHECK(KozoBool(staged, @"ok"), @"stage a HEIC original: %@", staged);
+      NSDictionary *asset = staged[@"asset"];
+      NSMutableDictionary *request = [sourceScope mutableCopy];
+      request[@"op"] = @"zip_begin";
+      request[@"backup"] = @YES;
+      request[@"name"] = @"Kozo.zip";
+      request[@"manifest"] = KozoStr(KozoJsonParse([replica answer:request store:store]), @"manifest");
+      CHECK([request[@"manifest"] length] > 0, @"begin a local backup");
+      request[@"op"] = @"zip_add";
+      request[@"part"] = @0;
+      request[@"entries"] = @[@{@"path" : @"kozo-backup/manifest.json", @"text" : @"{\"format\":\"kozo-local-backup\",\"version\":1}"},
+                               @{@"path" : @"assets/photo.heic", @"asset" : asset}];
+      CHECK(KozoBool(KozoJsonParse([replica answer:request store:store]), @"ok"), @"stage export entries");
+      request[@"op"] = @"zip_save";
+      request[@"parts"] = @1;
+      id exported = [replica prepareExport:request];
+      KZSource *file = [KZSource new];
+      file.data = [NSData dataWithContentsOfFile:exported[@"path"]];
+      file.n = (long long)file.data.length;
+      CHECK(file.n > 0, @"export archive");
+
+      NSDictionary *restore = @{@"owner" : LIN, @"ws" : @"ws_restored", @"generation" : generation, @"restore" : @YES};
+      id imported = replica_pick_operation(replica, store, restore, @"zip_stage", @"zip", @"Kozo.zip", file);
+      CHECK(KozoBool(imported, @"ok") && KozoNum(imported, @"remaining", -1) == 2, @"restore a local backup with HEIC: %@", imported);
+      NSMutableDictionary *page = [restore mutableCopy];
+      page[@"op"] = @"zip_page";
+      page[@"manifest"] = imported[@"manifest"];
+      page[@"after"] = @"1";
+      id row = [KozoList(KozoJsonParse([replica answer:page store:store]), @"items") firstObject];
+      CHECK([row[@"asset"][@"hash"] isEqual:asset[@"hash"]] && [row[@"asset"][@"ext"] isEqual:@"heic"], @"restore the same asset metadata");
+      NSString *name = [asset[@"hash"] stringByAppendingPathExtension:@"heic"];
+      NSString *path = [NSString pathWithComponents:@[root, @"originals", [KozoLocalStore name:LIN],
+          [KozoLocalStore name:@"ws_restored"], name]];
+      CHECK([[NSData dataWithContentsOfFile:path] isEqualToData:photo.data], @"restored original is byte-for-byte identical");
+      [core close];
+    } @finally {
+      [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
     }
   });
 }
@@ -1233,6 +1409,8 @@ int main(void) {
     store_recovery();
     replica_files();
     archive_limits();
+    archive_concurrency();
+    backup_originals();
     full_disk();
 
     KZStub *stub = [KZStub new];

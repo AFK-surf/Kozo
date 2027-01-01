@@ -59,7 +59,7 @@ static BOOL sqlite_corruption(int code) {
 static void close_database(sqlite3 *db, BOOL preserveWAL) {
   if (!db) return;
   if (preserveWAL) sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, NULL);
-  sqlite3_close(db);
+  sqlite3_close_v2(db);
 }
 
 typedef void (^ReadRow)(sqlite3_stmt *);
@@ -130,11 +130,21 @@ static BOOL sync_key(NSString *owner, NSString *key) {
 }
 
 - (void)dealloc {
-  if (_db) sqlite3_close(_db);
+  close_database(_db, NO);
 }
 
 - (NSString *)databasePath {
   return [_root stringByAppendingPathComponent:@"copy.sqlite3"];
+}
+
+- (void)discardOldJournalPins {
+  NSFileManager *fm = NSFileManager.defaultManager;
+  NSString *prefix = @"copy.sqlite3-journal.opening-";
+  for (NSString *name in [fm contentsOfDirectoryAtPath:_root error:NULL]) {
+    if ([name hasPrefix:prefix] && [[NSUUID alloc] initWithUUIDString:[name substringFromIndex:prefix.length]]) {
+      [fm removeItemAtPath:[_root stringByAppendingPathComponent:name] error:NULL];
+    }
+  }
 }
 
 // SQLite may unlink the rollback journal during recovery or close. Keep its inode
@@ -197,6 +207,7 @@ static BOOL sync_key(NSString *owner, NSString *key) {
   if (![NSFileManager.defaultManager createDirectoryAtPath:_root withIntermediateDirectories:YES attributes:nil error:&error]) {
     invalid(error.localizedDescription);
   }
+  [self discardOldJournalPins];
   sqlite3 *db = NULL;
   NSString *path = self.databasePath;
   NSString *journal = [self pinJournal];
