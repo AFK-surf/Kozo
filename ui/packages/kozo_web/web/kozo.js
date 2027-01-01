@@ -168,7 +168,7 @@
     } catch (_) {}
   };
   const signIn = (url) => {
-    if (!url || !url.startsWith('/')) return; // same-site paths only (auth.providers gives them)
+    if (typeof url !== 'string' || !url.startsWith('/') || url.startsWith('//') || /[\\\x00-\x1f\x7f]/.test(url)) return;
     if (location.pathname && location.pathname.startsWith('/w/')) writePendingRoute(location.pathname);
     const back = location.pathname + location.search;
     location.assign(`${url}${url.includes('?') ? '&' : '?'}return_to=${encodeURIComponent(back)}`);

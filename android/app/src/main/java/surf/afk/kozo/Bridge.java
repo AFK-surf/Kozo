@@ -23,6 +23,7 @@ import dev.invar.KozoHost;
 import dev.invar.NativeViews;
 import surf.afk.kozo.net.KozoCore;
 import surf.afk.kozo.net.MediaProxy;
+import surf.afk.kozo.net.ServerUrl;
 
 /**
  * Kozo's app calls on Android (ui/packages/kozo_android/src/main.pion has the protocol): the program's {@code said}
@@ -185,24 +186,34 @@ public final class Bridge {
 
     /** NativeViews.Direct: {@code length} bytes from {@code offset} of the video at {@code how}, read on a thread. */
     static Runnable readVideo(String how, long offset, int length, NativeViews.Answers to) {
-        if (!how.startsWith("https://") && !how.startsWith("http://")) return null;
+        MediaProxy proxy = media;
+        if (!ServerUrl.allowsVideo(how, proxy == null ? "" : proxy.root())) return null;
         final boolean[] stopped = {false};
         final HttpURLConnection[] conn = {null};
         videoPool.execute(() -> {
             HttpURLConnection c = null;
             try {
-                c = (HttpURLConnection) new URL(how).openConnection();
-                synchronized (conn) {
-                    if (stopped[0]) {
-                        c.disconnect();
-                        return;
+                URL target = new URL(how);
+                int status;
+                for (int redirects = 0; ; redirects++) {
+                    c = (HttpURLConnection) target.openConnection();
+                    c.setInstanceFollowRedirects(false);
+                    synchronized (conn) {
+                        if (stopped[0]) return;
+                        conn[0] = c;
                     }
-                    conn[0] = c;
+                    c.setConnectTimeout(15_000);
+                    c.setReadTimeout(60_000);
+                    c.setRequestProperty("Range", "bytes=" + offset + "-" + (length > 0 ? offset + length - 1 : ""));
+                    status = c.getResponseCode();
+                    if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308) break;
+                    String location = c.getHeaderField("Location");
+                    if (location == null || redirects == 19) break;
+                    URL next = new URL(target, location);
+                    if (!ServerUrl.allowsVideo(next.toString(), "")) break;
+                    c.disconnect();
+                    target = next;
                 }
-                c.setConnectTimeout(15_000);
-                c.setReadTimeout(60_000);
-                c.setRequestProperty("Range", "bytes=" + offset + "-" + (length > 0 ? offset + length - 1 : ""));
-                int status = c.getResponseCode();
                 double total = -1;
                 String range = c.getHeaderField("Content-Range");
                 if (range != null && range.contains("/")) {

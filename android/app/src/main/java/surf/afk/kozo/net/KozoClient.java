@@ -69,6 +69,7 @@ public final class KozoClient {
 
     /** An answer read as it comes (SSE, media): closed by its reader. */
     public static final class Stream implements Closeable {
+        private static final int MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
         public final int status;
         public final HttpURLConnection conn;
         public final InputStream in;
@@ -84,10 +85,18 @@ public final class KozoClient {
         }
 
         public byte[] readAll() throws IOException {
+            return readAll(MAX_RESPONSE_BYTES);
+        }
+
+        byte[] readAll(int maxBytes) throws IOException {
             if (in == null) return new byte[0];
+            if (conn != null && conn.getContentLengthLong() > maxBytes) throw new IOException("response too large");
             ByteArrayOutputStream out = new ByteArrayOutputStream();
             byte[] buf = new byte[16 * 1024];
-            for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            for (int n; (n = in.read(buf)) >= 0; ) {
+                if (n > maxBytes - out.size()) throw new IOException("response too large");
+                out.write(buf, 0, n);
+            }
             return out.toByteArray();
         }
 

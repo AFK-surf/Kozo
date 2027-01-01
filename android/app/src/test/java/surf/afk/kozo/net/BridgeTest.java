@@ -528,6 +528,98 @@ public final class BridgeTest {
         });
     }
 
+    private static Object tryArchive(ReplicaFiles files, Map<String, Object> q, byte[] zip, boolean failOnFinish) {
+        KozoCore.Source source = new KozoCore.Source() {
+            @Override public InputStream open() { return new java.io.ByteArrayInputStream(zip); }
+            @Override public long length() { return zip.length; }
+            @Override public void finished() {
+                if (failOnFinish) throw new IllegalStateException("fixture_finish_failed");
+            }
+        };
+        Object pick = Json.parse(files.picked(Json.encode(q), "zip", "Fixture.zip", "application/zip", source));
+        q.put("source", Json.str(Json.parse(Json.str(pick, "value")), "source"));
+        return Json.parse(files.answer(q, ignored -> Json.object("ok", true, "workspace_version", 0)));
+    }
+
+    private static byte[] archiveBytes(String[] names, int count, long bodyBytes) throws IOException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
+            zip.setLevel(java.util.zip.Deflater.BEST_SPEED);
+            byte[] block = new byte[64 * 1024];
+            for (int i = 0; i < count; i++) {
+                String name = names.length == 0 ? "notes/" + i + ".md" : names[i];
+                zip.putNextEntry(new java.util.zip.ZipEntry(name));
+                for (long left = bodyBytes; left > 0; ) {
+                    int n = (int) Math.min(left, block.length);
+                    zip.write(block, 0, n);
+                    left -= n;
+                }
+                zip.closeEntry();
+            }
+        }
+        return bytes.toByteArray();
+    }
+
+    private static void archiveLimits() {
+        test("replica: ZIP bounds, media allowlist, and rollback preserve deduplicated originals", () -> {
+            java.io.File root = java.nio.file.Files.createTempDirectory("kozo-archive-limits").toFile();
+            try {
+                ReplicaAccess access = new ReplicaAccess();
+                String origin = "https://kozo.example";
+                access.verified(origin, "usr_1");
+                String generation = access.unlock(origin, LIN, "");
+                ReplicaFiles files = new ReplicaFiles(root, null, access);
+                Map<String, Object> q = new java.util.LinkedHashMap<>(Map.of(
+                        "owner", LIN, "ws", "ws_1", "generation", generation, "op", "zip_stage"));
+                ReplicaFiles.Scope scope = new ReplicaFiles.Scope(q);
+                java.io.File existing = files.copy(scope, InputStream.nullInputStream(), 0, "", "png");
+                java.io.File originals = existing.getParentFile();
+
+                q.put("restore", true);
+                Object result = tryArchive(files, q, archiveBytes(new String[]{"kozo-backup/manifest.json"}, 1, 4097), false);
+                check(Json.str(result, "error").equals("invalid_backup"), result.toString());
+                q.put("restore", false);
+
+                result = tryArchive(files, q, archiveBytes(new String[0], 10_001, 0), false);
+                check(Json.str(result, "error").equals("too_many_archive_entries"), result.toString());
+                result = tryArchive(files, q, archiveBytes(new String[]{"oversize.md"}, 1, (64L << 20) + 1), false);
+                check(Json.str(result, "error").equals("archive_text_too_large"), result.toString());
+
+                result = tryArchive(files, q, archiveBytes(new String[]{"assets/reused.png", "assets/new.jpg", "assets/unsafe.html"}, 3, 0), false);
+                check(Json.str(result, "error").equals("unsupported_archive_entry"), result.toString());
+                result = tryArchive(files, q, archiveBytes(new String[]{"assets/unsafe.exe"}, 1, 0), false);
+                check(Json.str(result, "error").equals("unsupported_archive_entry"), result.toString());
+
+                result = tryArchive(files, q, archiveBytes(new String[]{"assets/reused.png", "assets/new.jpg"}, 2, 0), true);
+                check(Json.str(result, "error").equals("fixture_finish_failed"), result.toString());
+                check(Arrays.equals(originals.list((dir, name) -> new java.io.File(dir, name).isFile()), new String[]{existing.getName()}) &&
+                        existing.length() == 0, "keep pre-existing original and remove all new originals and source ZIPs");
+                check(new java.io.File(originals, "archives").list().length == 0, "remove failed stage directories");
+
+                result = tryArchive(files, q, archiveBytes(new String[]{"assets/photo.heic"}, 1, 0), false);
+                check(Json.str(result, "error").equals("unsupported_archive_entry"), "HEIC needs an identified backup");
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (var zip = new java.util.zip.ZipOutputStream(bytes)) {
+                    zip.putNextEntry(new java.util.zip.ZipEntry("kozo-backup/manifest.json"));
+                    zip.write("{\"format\":\"kozo-local-backup\", \"version\": 1}".getBytes(StandardCharsets.UTF_8));
+                    zip.closeEntry();
+                    zip.putNextEntry(new java.util.zip.ZipEntry("assets/photo.heic"));
+                    zip.write(new byte[] {1, 2, 3});
+                    zip.closeEntry();
+                    for (int i = 0; i < 10_000; i++) {
+                        zip.putNextEntry(new java.util.zip.ZipEntry("assets/" + i + "/"));
+                        zip.closeEntry();
+                    }
+                }
+                q.put("restore", true);
+                result = tryArchive(files, q, bytes.toByteArray(), false);
+                check(Json.bool(result, "ok") && Json.num(result, "remaining", 0) == 2, "backup restores HEIC and over 10,000 entries");
+            } finally {
+                remove(root);
+            }
+        });
+    }
+
     static KozoCore.Source generated(long n) {
         return new KozoCore.Source() {
             @Override public InputStream open() {
@@ -555,6 +647,59 @@ public final class BridgeTest {
             check(Json.num(v, "id", -1) == 7 && Json.str(v, "path").equals("/a?b=\"c\"\n") && Json.bool(v, "ok"), s);
             check(((List<?>) ((Map<?, ?>) v).get("x")).size() == 3, "array");
             check(Json.str(Json.parse("{\"a\":\"\\u4e2d\\/\"}"), "a").equals("中/"), "unicode escape");
+        });
+
+        test("Json: rejects over 128 nested containers before recursing further", () -> {
+            Json.parse("[".repeat(128) + "0" + "]".repeat(128));
+            for (String deep : List.of("[".repeat(500), "{\"a\":".repeat(500))) {
+                try {
+                    Json.parse(deep);
+                    throw new AssertionError("deep JSON accepted");
+                } catch (IllegalArgumentException expected) {
+                    check(expected.getMessage().equals("JSON nesting too deep"), expected.toString());
+                }
+            }
+        });
+
+        test("KozoClient: bounds declared and streamed response bodies", () -> {
+            HttpURLConnection oversized = new HttpURLConnection(null) {
+                @Override public long getContentLengthLong() { return (64L << 20) + 1; }
+                @Override public void connect() {}
+                @Override public void disconnect() {}
+                @Override public boolean usingProxy() { return false; }
+            };
+            try (var stream = new KozoClient.Stream(200, oversized, InputStream.nullInputStream())) {
+                try {
+                    stream.readAll();
+                    throw new AssertionError("oversized Content-Length accepted");
+                } catch (IOException expected) {
+                    check(expected.getMessage().equals("response too large"), expected.toString());
+                }
+            }
+            int bound = 32 * 1024;
+            try (var stream = new KozoClient.Stream(200, null, generated(bound + 1).open())) {
+                try {
+                    stream.readAll(bound);
+                    throw new AssertionError("oversized stream accepted");
+                } catch (IOException expected) {
+                    check(expected.getMessage().equals("response too large"), expected.toString());
+                }
+            }
+            try (var stream = new KozoClient.Stream(200, null, generated(bound).open())) {
+                check(stream.readAll(bound).length == bound, "accept exactly the byte limit");
+            }
+        });
+
+        test("CookieJar: WebView sign-in imports only the two Kozo cookies at their paths", () -> {
+            CookieJar jar = new CookieJar();
+            jar.replaceAll(CookieJar.loginCookies(
+                    "sso_session=parent; kozo_access=access; analytics=sample",
+                    "sso_session=parent; kozo_access=shadow; kozo_refresh=refresh; analytics=sample"));
+            long now = System.currentTimeMillis();
+            check(jar.header("/api/v1/auth/me", now).equals("kozo_access=access"), "access cookie at root only");
+            check(jar.header("/auth/refresh", now).equals("kozo_refresh=refresh; kozo_access=access"), "only Kozo cookies");
+            check(CookieJar.loginCookies("kozo_refresh=wrong-scope", "kozo_access=wrong-scope").isEmpty(),
+                    "ignore Kozo names at the wrong lookup path");
         });
 
         test("CookieJar: paths, Max-Age, Expires, deletion, saved and loaded", () -> {
@@ -587,6 +732,37 @@ public final class BridgeTest {
             i = ServerUrl.invite("kozo://invite?server=https%3A%2F%2Fkozo.example.com&invite=s%2B3");
             check(i != null && i[0].equals("https://kozo.example.com") && i[1].equals("s+3"), "kozo:// invite");
             check(ServerUrl.invite("https://kozo.example.com/") == null, "no invite");
+        });
+
+        test("ServerUrl: HTTP only for local hosts, numeric private networks, and loopback media", () -> {
+            for (String url : List.of("http://localhost", "http://127.0.0.1:8080", "http://127.255.1.1",
+                    "http://192.168.1.20:8080", "http://10.255.1.1", "http://172.16.0.1", "http://172.31.255.255",
+                    "http://169.254.0.1", "http://[::1]:8080", "http://[0:0:0:0:0:0:0:1]:8080",
+                    "http://[fd00::1]", "http://[febf::1]", "http://nas.local:8080", "https://example.com")) {
+                check(url.equals(ServerUrl.origin(url)), url);
+                check(url.equals(ServerUrl.navigationOrigin(url + "/auth/github?return_to=%2F")), url);
+            }
+            for (String url : List.of("http://example.com", "http://8.8.8.8", "http://172.15.0.1",
+                    "http://172.32.0.1", "http://[fec0::1]", "http://[2001:db8::1]", "http://127.00.0.1",
+                    "http://127.0.0.1.example.com", "http://localhost.example.com", "http://example.com@localhost")) {
+                check(ServerUrl.origin(url) == null && ServerUrl.navigationOrigin(url + "/") == null, url);
+            }
+            for (String url : List.of("file:///tmp/example", "javascript:void(0)", "content://example/path",
+                    "intent://example/path", "//example.com/path")) {
+                check(ServerUrl.navigationOrigin(url) == null, url);
+            }
+            check(ServerUrl.invite("kozo://invite?server=http%3A%2F%2Fexample.com&invite=abc") == null, "public HTTP invite");
+            KozoClient client = new KozoClient(new CookieJar(), new Creds());
+            client.setOrigin("http://example.com");
+            check(client.origin().isEmpty(), "client rejects public cleartext");
+            client.setOrigin("http://192.168.1.20:8080");
+            check(client.origin().equals("http://192.168.1.20:8080"), "client accepts LAN");
+            String media = "http://127.0.0.1:8000/local/media";
+            check(ServerUrl.allowsVideo(media + "/clip.mp4", media), "local proxy");
+            check(!ServerUrl.allowsVideo(media + "-other/clip.mp4", media), "root path boundary");
+            check(!ServerUrl.allowsVideo("http://127.0.0.1:8001/local/media/clip.mp4", media), "root port boundary");
+            check(!ServerUrl.allowsVideo("http://nas.local/clip.mp4", media), "external cleartext video blocked");
+            check(ServerUrl.allowsVideo("https://example.com/clip.mp4", media), "HTTPS video");
         });
 
         test("core: taking an earlier invite cannot clear a newer invite", () -> {
@@ -649,6 +825,7 @@ public final class BridgeTest {
 
         stores();
         replicaFiles();
+        archiveLimits();
 
         try (Stub stub = new Stub()) {
             test("password sign-in: its cookies kept, kozo_refresh sent only to /auth", () -> {

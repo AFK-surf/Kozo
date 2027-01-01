@@ -10,10 +10,10 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
-import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
+
+import surf.afk.kozo.net.CookieJar;
+import surf.afk.kozo.net.ServerUrl;
 
 /**
  * The server's own sign-in (`GET /auth/{provider}`, e.g. GitHub's OAuth) in a login screen, for the session cookies
@@ -32,12 +32,11 @@ public final class LoginActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         String url = getIntent().getStringExtra(URL);
-        Uri u = url == null ? null : Uri.parse(url);
-        if (u == null || u.getScheme() == null || u.getAuthority() == null) {
+        origin = ServerUrl.navigationOrigin(url);
+        if (origin == null) {
             finish();
             return;
         }
-        origin = u.getScheme() + "://" + u.getAuthority();
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
@@ -47,12 +46,13 @@ public final class LoginActivity extends Activity {
         web.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
-                return back(request.getUrl());
+                Uri target = request.getUrl();
+                return request.isForMainFrame() && (ServerUrl.navigationOrigin(target.toString()) == null || back(target));
             }
 
             @Override
             public void onPageStarted(WebView view, String page, Bitmap favicon) {
-                if (back(Uri.parse(page))) view.stopLoading();
+                if (ServerUrl.navigationOrigin(page) == null || back(Uri.parse(page))) view.stopLoading();
             }
         });
         setContentView(web);
@@ -63,38 +63,19 @@ public final class LoginActivity extends Activity {
 
     /** The app's page on its server after the sign-in: the session taken, and this screen closed (true). */
     private boolean back(Uri u) {
-        if (done || u == null || u.getScheme() == null || u.getAuthority() == null) return false;
-        if (!origin.equals(u.getScheme() + "://" + u.getAuthority())) return false;
+        if (done || !origin.equals(ServerUrl.navigationOrigin(u.toString()))) return false;
         String path = u.getPath();
         if (!(path == null || path.isEmpty() || path.equals("/")) || !"signed_in".equals(u.getQueryParameter("kozo_app"))) {
             return false;
         }
         done = true;
         CookieManager jar = CookieManager.getInstance();
-        Map<String, String> atRoot = pairs(jar.getCookie(origin + "/"));
-        Map<String, String> atAuth = pairs(jar.getCookie(origin + "/auth/refresh"));
-        List<String[]> cookies = new ArrayList<>();
-        for (Map.Entry<String, String> c : atAuth.entrySet()) {
-            // what /auth alone is sent is the refresh token's (Path=/auth); the rest is the whole site's
-            cookies.add(new String[] {c.getKey(), c.getValue(), atRoot.containsKey(c.getKey()) ? "/" : "/auth"});
-        }
-        for (Map.Entry<String, String> c : atRoot.entrySet()) {
-            if (!atAuth.containsKey(c.getKey())) cookies.add(new String[] {c.getKey(), c.getValue(), "/"});
-        }
+        List<String[]> cookies = CookieJar.loginCookies(
+                jar.getCookie(origin + "/"), jar.getCookie(origin + "/auth/refresh"));
         jar.removeAllCookies(ignored -> jar.flush());
         if (!cookies.isEmpty()) Bridge.signedIn(cookies);
         finish();
         return true;
-    }
-
-    static Map<String, String> pairs(String header) {
-        Map<String, String> m = new LinkedHashMap<>();
-        if (header == null) return m;
-        for (String kv : header.split(";\\s*")) {
-            int eq = kv.indexOf('=');
-            if (eq > 0) m.put(kv.substring(0, eq).trim(), kv.substring(eq + 1).trim());
-        }
-        return m;
     }
 
     @Override

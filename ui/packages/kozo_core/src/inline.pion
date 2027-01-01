@@ -49,7 +49,7 @@ pub fn inline_spans(text : String) -> Array[Inline] {
     return [Inline::{ from: 0, to: n, bold: false, italic: false, code: false, strike: false, link: false, mark: false }]
   }
   let out : Array[Inline] = []
-  scan(text, 0, n, plain_style, out)
+  scan(text, 0, n, plain_style, out, 0)
   out
 }
 
@@ -118,7 +118,33 @@ fn find_close_byte(text : String, from : Int, end : Int, dc : Int, dlen : Int) -
   -1
 }
 
-fn try_delim(text : String, i : Int, end : Int, dc : Int, dlen : Int) -> Int {
+///| Cache where the scan would first succeed from every byte in the remaining suffix. The single-delimiter
+///| scan skips pairs and both scans skip escapes, so an unmatched run can still contain a valid later close.
+fn remember_delim_suffix(text : String, from : Int, end : Int, dc : Int, dlen : Int, suffix : Array[Int]) -> Unit {
+  suffix.push(from)
+  for _ in from..<end + 2 {
+    suffix.push(-1)
+  }
+  let mut i = end
+  let mut run_end = end
+  while i > from {
+    i -= 1
+    let c = text.code_unit_at(i)
+    if c != dc {
+      run_end = i
+    }
+    let at = i - from + 1
+    if c == 92 {
+      suffix[at] = suffix[at + 2]
+    } else if c == dc && i + dlen <= run_end && !is_space_byte(text.code_unit_at(i - 1)) {
+      suffix[at] = if dlen == 1 && i + 1 < run_end { suffix[at + 2] } else { run_end - dlen }
+    } else {
+      suffix[at] = suffix[at + 1]
+    }
+  }
+}
+
+fn try_delim(text : String, i : Int, end : Int, dc : Int, dlen : Int, suffix : Array[Int]) -> Int {
   if i + dlen > end {
     return -1
   }
@@ -133,7 +159,16 @@ fn try_delim(text : String, i : Int, end : Int, dc : Int, dlen : Int) -> Int {
   if inner >= end || is_space_byte(text.code_unit_at(inner)) {
     return -1
   }
-  find_close_byte(text, inner, end, dc, dlen)
+  let first = inner + (if at(text, inner, 92) { 2 } else { 1 })
+  if suffix.length() != 0 {
+    return suffix[first - suffix[0] + 1]
+  }
+  let close = find_close_byte(text, inner, end, dc, dlen)
+  // Short failed searches cost bounded work without allocating a table.
+  if close < 0 && end - first > 32 {
+    remember_delim_suffix(text, first, end, dc, dlen, suffix)
+  }
+  close
 }
 
 fn find_byte(s : String, needle : Int, from : Int, end : Int) -> Int {
@@ -161,7 +196,21 @@ fn with(s : Style, bold~ : Bool = false, italic~ : Bool = false, strike~ : Bool 
   }
 }
 
-fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) -> Unit {
+fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline], depth : Int) -> Unit {
+  if depth >= 16 {
+    push(out, from, end, s, false)
+    return
+  }
+  let star_pair : Array[Int] = []
+  let star_single : Array[Int] = []
+  let underscore_pair : Array[Int] = []
+  let underscore_single : Array[Int] = []
+  let tilde_pair : Array[Int] = []
+  let mut brackets : Array[Int] = []
+  let mut bracket_from = 0
+  let mut no_paren_from = end
+  let mut ticks : Array[Int] = []
+  let mut ticks_from = 0
   let mut i = from
   let mut plain_from = from
   while i < end {
@@ -176,12 +225,18 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
     }
     if c == 96 {
       // `code`, with as many backticks to close as opened it.
-      let mut n = 0
-      while at(text, i + n, 96) {
-        n += 1
+      let end_run = tick_end(text, i, end)
+      let n = end_run - i
+      let close = if ticks.length() != 0 {
+        ticks[i - ticks_from]
+      } else {
+        let found = find_ticks(text, end_run, end, n)
+        if found < 0 && end - end_run > 32 {
+          ticks = tick_closes(text, i, end)
+          ticks_from = i
+        }
+        found
       }
-      let ticks = text.slice(i, i + n)
-      let close = index_from(text, ticks, i + n)
       if close >= 0 && close + n <= end {
         push(out, plain_from, i, s, false)
         push(out, i, i + n, s, true)
@@ -199,31 +254,31 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
       let mut kind = 0
       let mut close = -1
       if c == 42 {
-        close = try_delim(text, i, end, 42, 2)
+        close = try_delim(text, i, end, 42, 2, star_pair)
         if close >= 0 {
           dlen = 2
           kind = 0
         } else {
-          close = try_delim(text, i, end, 42, 1)
+          close = try_delim(text, i, end, 42, 1, star_single)
           if close >= 0 {
             dlen = 1
             kind = 1
           }
         }
       } else if c == 95 {
-        close = try_delim(text, i, end, 95, 2)
+        close = try_delim(text, i, end, 95, 2, underscore_pair)
         if close >= 0 {
           dlen = 2
           kind = 0
         } else {
-          close = try_delim(text, i, end, 95, 1)
+          close = try_delim(text, i, end, 95, 1, underscore_single)
           if close >= 0 {
             dlen = 1
             kind = 1
           }
         }
       } else {
-        close = try_delim(text, i, end, 126, 2)
+        close = try_delim(text, i, end, 126, 2, tilde_pair)
         if close >= 0 {
           dlen = 2
           kind = 2
@@ -238,7 +293,7 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
           1 => with(s, italic=true)
           _ => with(s, strike=true)
         }
-        scan(text, inner, close, inner_style, out)
+        scan(text, inner, close, inner_style, out, depth + 1)
         push(out, close, close + dlen, s, true)
         i = close + dlen
         plain_from = i
@@ -248,17 +303,25 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
     if c == 91 || (c == 33 && at(text, i + 1, 91)) {
       // [words](url) and ![alt](src): the words set as a link, the rest marks.
       let open = if c == 33 { i + 1 } else { i }
-      let close = find_bracket(text, open + 1, end)
+      if brackets.length() == 0 {
+        brackets = bracket_closes(text, open, end)
+        bracket_from = open
+      }
+      let close = brackets[open - bracket_from]
       if close >= 0 && at(text, close + 1, 40) {
-        let paren = find_byte(text, 41, close + 2, end)
-        if paren >= 0 && paren < end {
+        let after_open = close + 2
+        let paren = find_byte(text, 41, after_open, no_paren_from)
+        if paren >= 0 {
           push(out, plain_from, i, s, false)
           push(out, i, open + 1, s, true)
-          scan(text, open + 1, close, with(s, link=true), out)
+          scan(text, open + 1, close, with(s, link=true), out, depth + 1)
           push(out, close, paren + 1, s, true)
           i = paren + 1
           plain_from = i
           continue
+        }
+        if after_open < no_paren_from {
+          no_paren_from = after_open
         }
       }
     }
@@ -267,16 +330,65 @@ fn scan(text : String, from : Int, end : Int, s : Style, out : Array[Inline]) ->
   push(out, plain_from, end, s, false)
 }
 
-fn index_from(s : String, needle : String, from : Int) -> Int {
-  if from >= s.length() {
-    return -1
+fn tick_end(text : String, start : Int, end : Int) -> Int {
+  let mut i = start
+  while i < end && text.code_unit_at(i) == 96 {
+    i += 1
   }
-  let k = s.slice(from, s.length()).index_of(needle)
-  if k < 0 { -1 } else { from + k }
+  i
 }
 
-fn find_bracket(text : String, from : Int, end : Int) -> Int {
-  let mut depth = 0
+fn find_ticks(text : String, from : Int, end : Int, width : Int) -> Int {
+  let mut i = from
+  while i + width <= end {
+    if text.code_unit_at(i) == 96 {
+      let mut matched = 1
+      while matched < width && text.code_unit_at(i + matched) == 96 {
+        matched += 1
+      }
+      if matched == width {
+        return i
+      }
+      i += matched
+    } else {
+      i += 1
+    }
+  }
+  -1
+}
+
+///| A run closes pending openings that need no more ticks than it has. Include suffixes of runs because escaping
+///| a tick or closing with a prefix can leave an opening in the middle of a run.
+fn tick_closes(text : String, from : Int, end : Int) -> Array[Int] {
+  let closes : Array[Int] = Array::make(end - from, -1)
+  let pending : Array[(Int, Int)] = []
+  let mut i = from
+  while i < end {
+    if text.code_unit_at(i) != 96 {
+      i += 1
+      continue
+    }
+    let run_end = tick_end(text, i, end)
+    let width = run_end - i
+    while pending.length() > 0 {
+      let (open, needed) = pending[pending.length() - 1]
+      if needed > width {
+        break
+      }
+      ignore(pending.pop())
+      closes[open - from] = i
+    }
+    while i < run_end {
+      pending.push((i, run_end - i))
+      i += 1
+    }
+  }
+  closes
+}
+
+fn bracket_closes(text : String, from : Int, end : Int) -> Array[Int] {
+  let closes : Array[Int] = Array::make(end - from, -1)
+  let opens : Array[Int] = []
   let mut i = from
   while i < end {
     let c = text.code_unit_at(i)
@@ -285,16 +397,16 @@ fn find_bracket(text : String, from : Int, end : Int) -> Int {
       continue
     }
     if c == 91 {
-      depth += 1
+      opens.push(i)
     } else if c == 93 {
-      if depth == 0 {
-        return i
+      match opens.pop() {
+        Some(open) => closes[open - from] = i
+        None => ()
       }
-      depth -= 1
     }
     i += 1
   }
-  -1
+  closes
 }
 
 // --- inline formatting commands ----------------------------------------------

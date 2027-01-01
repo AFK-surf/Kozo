@@ -156,6 +156,10 @@ const mira = 'https%3A%2F%2Fkozo.example/usr_10';
   // OAuth deep-link round-trip: unauthenticated visit to /w/<ws>/<doc> -> signIn -> callback lands on / -> restores route.
   const ss = new Map();
   const beforeOAuth = pageOf({ pathname: '/w/ws_team/notes/spec.md', sessionStore: ss });
+  for (const url of ['//evil.com', '/\\evil.com', '/\t/evil.com', '/auth/\x00', '/auth/\x7f']) {
+    beforeOAuth.tell('kozo.sign_in', url);
+  }
+  check('signIn rejects external and control-character URLs before touching navigation state', [beforeOAuth.assigned.length, ss.has('kozo_pending_route')], [0, false]);
   beforeOAuth.tell('kozo.sign_in', '/auth/github');
   check('signIn encodes return_to and stashes pending route in sessionStorage', [beforeOAuth.assigned[0], ss.get('kozo_pending_route')], ['/auth/github?return_to=%2Fw%2Fws_team%2Fnotes%2Fspec.md', '/w/ws_team/notes/spec.md']);
   const afterOAuth = pageOf({ pathname: '/', sessionStore: ss });
