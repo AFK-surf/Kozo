@@ -3,12 +3,11 @@
 //// pieces, each read from storage only once the previous one is sent, and an
 //// event stream runs in the process that owns the socket.
 
-import gleam/bytes_tree
 import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import kozo/auth/context.{type Services}
 import kozo/events/hub.{type Delivery, type Hub}
@@ -86,20 +85,53 @@ fn send(req: Request(Connection), reply: Reply) -> Response(ResponseData) {
   }
 }
 
+fn chunked(
+  req: Request(Connection),
+  head: Response(Nil),
+  init: fn(Subject(message)) -> state,
+  loop: fn(state, message, Connection) -> mist.ChunkNext(state),
+) -> Response(ResponseData) {
+  let owner = process.self()
+  mist.chunked(
+    request: req,
+    response: response.set_header(head, "connection", "close"),
+    init: fn(self) { #(Some(owner), init(self)) },
+    loop: fn(stream, message, connection) {
+      let #(owner, state) = stream
+      // Mist waits for init to return before transferring the socket, then the
+      // request process exits. Wait on the first message before writing.
+      case owner {
+        Some(owner) ->
+          process.new_selector()
+          |> process.select_specific_monitor(process.monitor(owner), fn(_) {
+            Nil
+          })
+          |> process.selector_receive_forever
+        None -> Nil
+      }
+      case loop(state, message, connection) {
+        mist.ChunkContinue(state) -> mist.ChunkContinue(#(None, state))
+        mist.ChunkStop -> mist.ChunkStop
+        mist.ChunkAbort(reason) -> mist.ChunkAbort(reason)
+      }
+    },
+  )
+}
+
 fn pieces(
   req: Request(Connection),
   head: Response(Nil),
   size: Int,
   read: fn(Int, Int) -> Result(BitArray, Nil),
 ) -> Response(ResponseData) {
-  mist.chunked(
-    request: req,
-    response: response.set_body(head, mist.Bytes(bytes_tree.new())),
-    init: fn(self) {
+  chunked(
+    req,
+    head,
+    fn(self) {
       process.send(self, 0)
       self
     },
-    loop: fn(self, offset, connection) {
+    fn(self, offset, connection) {
       let length = int.min(piece_bytes, size - offset)
       case
         read(offset, length)
@@ -136,11 +168,10 @@ fn events(
   seen: Option(String),
   keepalive_ms: Int,
 ) -> Response(ResponseData) {
-  mist.chunked(
-    request: req,
-    response: response.set_body(head, mist.Bytes(bytes_tree.new())),
-    init: fn(self) {
-      // In the process that owns the socket from here on.
+  chunked(
+    req,
+    head,
+    fn(self) {
       hub.subscribe(
         hub,
         process.self(),
@@ -150,7 +181,7 @@ fn events(
       process.send(self, Tick)
       State(self:, keepalive_ms:)
     },
-    loop: fn(state: State, message, connection) {
+    fn(state: State, message, connection) {
       let sent = case message {
         Deliver(delivery) ->
           mist.send_chunk(connection, <<sse.frame(delivery):utf8>>)
