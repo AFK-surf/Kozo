@@ -410,22 +410,15 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
             pinch_start_focal.v = (p.wx, p.wy)
             pinch_scale0.v = 1.0
             if (p.scale - 1.0).abs() > 0.0001 {
-              let target_zoom = pinch_start_zoom.v * p.scale
-              let (nz, np) = apply_zoom_at(
+              ignore(apply_zoom_at(
                 pinch_start_zoom.v,
                 pinch_start_pan.v,
                 pinch_start_focal.v.0,
                 pinch_start_focal.v.1,
-                target_zoom,
+                pinch_start_zoom.v * p.scale,
                 p.wx,
                 p.wy,
-              )
-              if target_zoom < 0.5 || target_zoom > 5.0 {
-                pinch_start_zoom.v = nz
-                pinch_start_pan.v = np
-                pinch_start_focal.v = (p.wx, p.wy)
-                pinch_scale0.v = if p.scale > 0.001 { p.scale } else { 1.0 }
-              }
+              ))
             }
             true
           }
@@ -439,22 +432,15 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
               pinch_start_focal.v = (p.wx, p.wy)
               pinch_scale0.v = if p.scale > 0.001 { p.scale } else { 1.0 }
             } else {
-              let target_zoom = pinch_start_zoom.v * (p.scale / pinch_scale0.v)
-              let (nz, np) = apply_zoom_at(
+              ignore(apply_zoom_at(
                 pinch_start_zoom.v,
                 pinch_start_pan.v,
                 pinch_start_focal.v.0,
                 pinch_start_focal.v.1,
-                target_zoom,
+                pinch_start_zoom.v * (p.scale / pinch_scale0.v),
                 p.wx,
                 p.wy,
-              )
-              if target_zoom < 0.5 || target_zoom > 5.0 {
-                pinch_start_zoom.v = nz
-                pinch_start_pan.v = np
-                pinch_start_focal.v = (p.wx, p.wy)
-                pinch_scale0.v = if p.scale > 0.001 { p.scale } else { 1.0 }
-              }
+              ))
             }
             true
           }
@@ -465,6 +451,22 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
         }
       })
       .on_wheel(fn(w : view::Wheel) -> Unit {
+        let is_zoom_mod = (w.mods & (view::wheel_pinch | 2 | 8)) != 0
+        let is_trackpad_scroll = !is_zoom_mod && (w.mods & (view::wheel_fingers | view::wheel_momentum)) != 0
+        let is_web_2d_pan = !is_zoom_mod &&
+        (w.mods & view::wheel_notch) == 0 &&
+        app.lightbox_zoom.untracked() > 1.001 &&
+        w.dx.abs() > 0.01
+        if is_trackpad_scroll || is_web_2d_pan {
+          if app.lightbox_zoom.untracked() > 1.001 {
+            let lay = signals::untracked(fn() { stage_layout(stage) })
+            let cur = app.lightbox_pan.untracked()
+            let nx = clamp_double(cur.0 - w.dx, -lay.max_px, lay.max_px)
+            let ny = clamp_double(cur.1 - w.dy, -lay.max_py, lay.max_py)
+            app.lightbox_pan.set((nx, ny))
+          }
+          return
+        }
         let is_pinch = (w.mods & view::wheel_pinch) != 0
         let step = if is_pinch {
           clamp_double(-w.dy * 0.01, -0.25, 0.25)
@@ -599,22 +601,15 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
                 let dist = (dx * dx + dy * dy).sqrt()
                 let mid_x = (ax + bx) / 2.0
                 let mid_y = (ay + by) / 2.0
-                let target_zoom = touch_zoom0.v * (dist / touch_dist0.v)
-                let (nz, np) = apply_zoom_at(
+                ignore(apply_zoom_at(
                   touch_zoom0.v,
                   touch_pan0.v,
                   touch_mid0.v.0,
                   touch_mid0.v.1,
-                  target_zoom,
+                  touch_zoom0.v * (dist / touch_dist0.v),
                   mid_x,
                   mid_y,
-                )
-                if (target_zoom < 0.5 || target_zoom > 5.0) && dist >= 8.0 {
-                  touch_zoom0.v = nz
-                  touch_pan0.v = np
-                  touch_mid0.v = (mid_x, mid_y)
-                  touch_dist0.v = dist
-                }
+                ))
               } else if fs.length() == 1 {
                 let dx = d.wx - down_xy.v.0
                 let dy = d.wy - down_xy.v.1

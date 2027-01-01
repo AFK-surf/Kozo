@@ -235,20 +235,26 @@ test "article image lightbox: two-finger touch pinch zooms, pans, hands off clea
   t.frames(4)
   debug_assert(app.lightbox.get() is Some(_), "touch cancel keeps lightbox open")
 
-  // Reversing right after clamping at 5x max zoom responds immediately (no dead zone).
-  app.set_lightbox_zoom(4.0)
+  // At 5x max zoom, sequential two-finger panning (one pointer event at a time) must NOT ratchet zoom down.
+  app.set_lightbox_zoom(5.0)
+  app.lightbox_pan.set((0.0, 0.0))
   t.frames(4)
-  t.touch_raw(0, 401, 170.0, 420.0, 500.0)
-  t.touch_raw(0, 402, 220.0, 420.0, 508.0) // dist0 = 50
-  t.touch_raw(1, 401, 120.0, 420.0, 524.0)
-  t.touch_raw(1, 402, 270.0, 420.0, 532.0) // dist = 150 -> raw 12x, clamped to 5x
+  t.touch_raw(0, 401, 100.0, 420.0, 500.0)
+  t.touch_raw(0, 402, 200.0, 420.0, 508.0) // dist0 = 100
+  t.touch_raw(1, 402, 220.0, 420.0, 524.0) // right finger leads -> temporary dist = 120 (clamped to 5x)
+  t.touch_raw(1, 401, 120.0, 420.0, 532.0) // left finger follows -> dist returns to 100
+  t.touch_raw(1, 402, 240.0, 420.0, 548.0)
+  t.touch_raw(1, 401, 140.0, 420.0, 556.0)
   t.frames(4)
-  debug_assert((app.lightbox_zoom.get() - 5.0).abs() < 0.01, "clamped at 5x")
-  t.touch_raw(1, 401, 135.0, 420.0, 548.0) // dist = 135 -> immediate 4.5x
+  debug_assert((app.lightbox_zoom.get() - 5.0).abs() < 0.001, "two-finger pan at 5x kept zoom exact: \{app.lightbox_zoom.get()}")
+  debug_assert(app.lightbox_pan.get().0 > 35.0, "two-finger pan at 5x moved image right: \{app.lightbox_pan.get().0}")
+  // Pinching inward from 5x reduces zoom smoothly.
+  t.touch_raw(1, 401, 150.0, 420.0, 572.0)
+  t.touch_raw(1, 402, 230.0, 420.0, 580.0) // dist = 80 -> 4.0x
   t.frames(4)
-  debug_assert(app.lightbox_zoom.get() < 4.7, "reversing from 5x responds immediately: \{app.lightbox_zoom.get()}")
-  t.touch_raw(2, 401, 135.0, 420.0, 564.0)
-  t.touch_raw(2, 402, 270.0, 420.0, 572.0)
+  debug_assert((app.lightbox_zoom.get() - 4.0).abs() < 0.02, "pinching inward from 5x zoomed to 4x: \{app.lightbox_zoom.get()}")
+  t.touch_raw(2, 401, 150.0, 420.0, 596.0)
+  t.touch_raw(2, 402, 230.0, 420.0, 604.0)
   t.frames(4)
   t.dispose()
 }
@@ -292,5 +298,24 @@ test "article image lightbox: staged trackpad on_pinch and web ctrl+wheel pinch 
   t.wheel_with(920.0, 450.0, 0.0, 20.0, pinch_mods)
   t.frames(4)
   debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.02, "opposite ctrl+wheel pinch returned to 1x: \{app.lightbox_zoom.get()}")
+
+  // Trackpad two-finger scroll (wheel_fingers phase 1) pans when zoomed without changing zoom, and stays idle at 1x.
+  t.wheel_phase(720.0, 450.0, 24.0, 1, dx=18.0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 1.0).abs() < 0.001, "trackpad scroll at 1x does not zoom")
+  app.set_lightbox_zoom(2.0)
+  app.lightbox_pan.set((0.0, 0.0))
+  t.frames(4)
+  t.wheel_phase(720.0, 450.0, 24.0, 1, dx=18.0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.001, "trackpad scroll when zoomed keeps zoom constant")
+  let pan_tp = app.lightbox_pan.get()
+  debug_assert(pan_tp.0 < -15.0 && pan_tp.1 < -20.0, "trackpad scroll pans 2D: (\{pan_tp.0}, \{pan_tp.1})")
+  // Web 2D trackpad pan (dx != 0, no pinch/notch) when zoomed also pans without zooming.
+  let pan_web0 = app.lightbox_pan.get()
+  t.wheel_with(720.0, 450.0, -25.0, -15.0, 0)
+  t.frames(4)
+  debug_assert((app.lightbox_zoom.get() - 2.0).abs() < 0.001, "web 2D trackpad pan keeps zoom constant")
+  debug_assert(app.lightbox_pan.get().0 > pan_web0.0 + 20.0 && app.lightbox_pan.get().1 > pan_web0.1 + 10.0, "web 2D trackpad pan shifted image")
   t.dispose()
 }
