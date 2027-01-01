@@ -149,13 +149,16 @@ pub fn redeem(
       }
     }
     "session:" <> sid -> {
-      use user <- result.map(users.current(ctx.store, ticket.user_id))
-      AuthContext(
-        ..ctx,
-        user: Some(user),
-        via: context.WebSession(sid, ticket.expires),
-        token_scopes: context.all_scopes,
-      )
+      use user <- result.try(users.current(ctx.store, ticket.user_id))
+      let current =
+        AuthContext(
+          ..ctx,
+          user: Some(user),
+          via: context.WebSession(sid, ticket.expires),
+          token_scopes: context.all_scopes,
+        )
+      use _ <- result.map(context.revalidate(current))
+      current
     }
     _ -> Error(invalid)
   })
