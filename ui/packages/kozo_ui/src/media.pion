@@ -200,17 +200,32 @@ fn lightbox_icon_btn(
 }
 
 fn clamp_double(v : Double, lo : Double, hi : Double) -> Double {
-  if v < lo { lo } else if v > hi { hi } else { v }
+  if !(v == v) { lo } else if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-fn lightbox_stage_rect(
+fn finite_double(v : Double) -> Bool {
+  v == v && (v - v) == 0.0
+}
+
+struct LightboxLayout {
+  x : Double
+  y : Double
+  w : Double
+  h : Double
+  cx : Double
+  cy : Double
+  max_px : Double
+  max_py : Double
+}
+
+fn lightbox_stage_layout(
   vw : Double,
   vh : Double,
   natural : Option[(Int, Int)],
   zoom : Double,
   pan : (Double, Double),
   has_bottom : Bool,
-) -> (Double, Double, Double, Double, Double, Double) {
+) -> LightboxLayout {
   let pad_x = if vw < 600.0 { 20.0 } else { 48.0 }
   let pad_top = 68.0
   let pad_bot = if has_bottom { 72.0 } else { 44.0 }
@@ -237,9 +252,50 @@ fn lightbox_stage_rect(
   let py = clamp_double(pan.1, -max_py, max_py)
   let cx = vw / 2.0
   let cy = pad_top + avail_h / 2.0
-  let img_x = cx - draw_w / 2.0 + px
-  let img_y = cy - draw_h / 2.0 + py
-  (img_x, img_y, draw_w, draw_h, max_px, max_py)
+  LightboxLayout::{
+    x: cx - draw_w / 2.0 + px,
+    y: cy - draw_h / 2.0 + py,
+    w: draw_w,
+    h: draw_h,
+    cx,
+    cy,
+    max_px,
+    max_py,
+  }
+}
+
+///| Computes the new `(zoom, pan)` when zooming from `(start_zoom, start_pan)` anchored at
+///  `(start_fx, start_fy)` to `target_zoom` with the focal point moved to `(cur_fx, cur_fy)`.
+///  Using the post-clamp ratio keeps the image anchored cleanly at the 50%..500% bounds.
+fn lightbox_zoom_pan_from(
+  vw : Double,
+  vh : Double,
+  natural : Option[(Int, Int)],
+  has_bottom : Bool,
+  start_zoom : Double,
+  start_pan : (Double, Double),
+  start_fx : Double,
+  start_fy : Double,
+  target_zoom : Double,
+  cur_fx : Double,
+  cur_fy : Double,
+) -> (Double, (Double, Double)) {
+  let base_zoom = if finite_double(start_zoom) && start_zoom > 0.001 { start_zoom } else { 1.0 }
+  let safe_target = if finite_double(target_zoom) && target_zoom > 0.0 { target_zoom } else { base_zoom }
+  let new_zoom = clamp_double(safe_target, 0.5, 5.0)
+  let ratio = new_zoom / base_zoom
+  let next = lightbox_stage_layout(vw, vh, natural, new_zoom, (0.0, 0.0), has_bottom)
+  let clamped_pan = if new_zoom <= 1.001 {
+    (0.0, 0.0)
+  } else {
+    let raw_px = cur_fx - next.cx - (start_fx - next.cx - start_pan.0) * ratio
+    let raw_py = cur_fy - next.cy - (start_fy - next.cy - start_pan.1) * ratio
+    (
+      clamp_double(if finite_double(raw_px) { raw_px } else { 0.0 }, -next.max_px, next.max_px),
+      clamp_double(if finite_double(raw_py) { raw_py } else { 0.0 }, -next.max_py, next.max_py),
+    )
+  }
+  (new_zoom, clamped_pan)
 }
 
 fn build_image_lightbox(slot : view::View, app : App) -> Unit {
@@ -255,7 +311,7 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
         _ => None
       }
     }
-    let stage_rect = fn(stage : view::View) -> (Double, Double, Double, Double, Double, Double) {
+    let stage_inputs = fn(stage : view::View) -> (Double, Double, Option[(Int, Int)], Bool) {
       let vw = stage.window_w()
       let vh = stage.window_h()
       let (natural, has_bottom) = match current() {
@@ -265,10 +321,60 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
         }
         None => (None, false)
       }
-      lightbox_stage_rect(vw, vh, natural, app.lightbox_zoom.get(), app.lightbox_pan.get(), has_bottom)
+      (vw, vh, natural, has_bottom)
+    }
+    let stage_layout = fn(stage : view::View) -> LightboxLayout {
+      let (vw, vh, natural, has_bottom) = stage_inputs(stage)
+      lightbox_stage_layout(vw, vh, natural, app.lightbox_zoom.get(), app.lightbox_pan.get(), has_bottom)
+    }
+    let current_key = fn() -> (String, Int, Int, Int) {
+      match app.lightbox.untracked() {
+        Some(lb) => (lb.ws, lb.pane, lb.doc_gen, lb.index)
+        None => ("", -1, -1, -1)
+      }
     }
     // Full-viewport GPU image stage: zero-relayout zoom & pan via `View::image_in`, full-res decode (`max_px=0`).
     bg.box(fn(stage : view::View) -> Unit {
+      let clamped_current_pan = fn() -> (Double, Double) {
+        let lay = signals::untracked(fn() { stage_layout(stage) })
+        let cur = app.lightbox_pan.untracked()
+        (clamp_double(cur.0, -lay.max_px, lay.max_px), clamp_double(cur.1, -lay.max_py, lay.max_py))
+      }
+      let apply_zoom_at = fn(
+        start_zoom : Double,
+        start_pan : (Double, Double),
+        start_fx : Double,
+        start_fy : Double,
+        target_zoom : Double,
+        cur_fx : Double,
+        cur_fy : Double,
+      ) -> (Double, (Double, Double)) {
+        let (vw, vh, natural, has_bottom) = signals::untracked(fn() { stage_inputs(stage) })
+        let (nz, np) = lightbox_zoom_pan_from(
+          vw,
+          vh,
+          natural,
+          has_bottom,
+          start_zoom,
+          start_pan,
+          start_fx,
+          start_fy,
+          target_zoom,
+          cur_fx,
+          cur_fy,
+        )
+        signals::batch(fn() {
+          app.lightbox_zoom.set(nz)
+          app.lightbox_pan.set(np)
+        })
+        (nz, np)
+      }
+      let pinch_active = signals::ref_new(false)
+      let pinch_key = signals::ref_new(("", -1, -1, -1))
+      let pinch_start_zoom = signals::ref_new(1.0)
+      let pinch_start_pan = signals::ref_new((0.0, 0.0))
+      let pinch_start_focal = signals::ref_new((0.0, 0.0))
+      let pinch_scale0 = signals::ref_new(1.0)
       stage
       .over(true, edges=(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
       .as_ground()
@@ -284,8 +390,8 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
         }
       })
       .image_in(fn() {
-        let (x, y, w, h, _, _) = stage_rect(stage)
-        Some(((x, y, w, h), 0L))
+        let lay = stage_layout(stage)
+        Some(((lay.x, lay.y, lay.w, lay.h), 0L))
       })
       .cursor(fn() {
         if app.lightbox_zoom.get() > 1.001 {
@@ -294,12 +400,82 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
           None
         }
       })
+      .on_pinch(fn(p : view::Pinch) -> Bool {
+        match p.phase {
+          view::PinchIs::Began => {
+            pinch_active.v = true
+            pinch_key.v = current_key()
+            pinch_start_zoom.v = app.lightbox_zoom.untracked()
+            pinch_start_pan.v = clamped_current_pan()
+            pinch_start_focal.v = (p.wx, p.wy)
+            pinch_scale0.v = 1.0
+            if (p.scale - 1.0).abs() > 0.0001 {
+              let target_zoom = pinch_start_zoom.v * p.scale
+              let (nz, np) = apply_zoom_at(
+                pinch_start_zoom.v,
+                pinch_start_pan.v,
+                pinch_start_focal.v.0,
+                pinch_start_focal.v.1,
+                target_zoom,
+                p.wx,
+                p.wy,
+              )
+              if target_zoom < 0.5 || target_zoom > 5.0 {
+                pinch_start_zoom.v = nz
+                pinch_start_pan.v = np
+                pinch_start_focal.v = (p.wx, p.wy)
+                pinch_scale0.v = if p.scale > 0.001 { p.scale } else { 1.0 }
+              }
+            }
+            true
+          }
+          view::PinchIs::Changed => {
+            let key = current_key()
+            if !pinch_active.v || pinch_key.v != key {
+              pinch_active.v = true
+              pinch_key.v = key
+              pinch_start_zoom.v = app.lightbox_zoom.untracked()
+              pinch_start_pan.v = clamped_current_pan()
+              pinch_start_focal.v = (p.wx, p.wy)
+              pinch_scale0.v = if p.scale > 0.001 { p.scale } else { 1.0 }
+            } else {
+              let target_zoom = pinch_start_zoom.v * (p.scale / pinch_scale0.v)
+              let (nz, np) = apply_zoom_at(
+                pinch_start_zoom.v,
+                pinch_start_pan.v,
+                pinch_start_focal.v.0,
+                pinch_start_focal.v.1,
+                target_zoom,
+                p.wx,
+                p.wy,
+              )
+              if target_zoom < 0.5 || target_zoom > 5.0 {
+                pinch_start_zoom.v = nz
+                pinch_start_pan.v = np
+                pinch_start_focal.v = (p.wx, p.wy)
+                pinch_scale0.v = if p.scale > 0.001 { p.scale } else { 1.0 }
+              }
+            }
+            true
+          }
+          view::PinchIs::Ended | view::PinchIs::Cancelled => {
+            pinch_active.v = false
+            true
+          }
+        }
+      })
       .on_wheel(fn(w : view::Wheel) -> Unit {
-        let clamped_dy = clamp_double(w.dy, -120.0, 120.0)
-        let step = clamp_double(-clamped_dy * 0.0025, -0.25, 0.25)
+        let is_pinch = (w.mods & view::wheel_pinch) != 0
+        let step = if is_pinch {
+          clamp_double(-w.dy * 0.01, -0.25, 0.25)
+        } else {
+          clamp_double(-clamp_double(w.dy, -120.0, 120.0) * 0.0025, -0.25, 0.25)
+        }
         if step.abs() > 0.0001 {
           let factor = if step >= 0.0 { 1.0 + step } else { 1.0 / (1.0 - step) }
-          app.zoom_lightbox_by(factor)
+          let cur_zoom = app.lightbox_zoom.untracked()
+          let cur_pan = clamped_current_pan()
+          ignore(apply_zoom_at(cur_zoom, cur_pan, w.wx, w.wy, cur_zoom * factor, w.wx, w.wy))
         }
       })
       .on_menu(fn(m : view::Menu) -> Unit {
@@ -311,60 +487,193 @@ fn build_image_lightbox(slot : view::View, app : App) -> Unit {
           _ => ()
         }
       })
+      // Unified single-finger pan/tap/double-tap + two-finger touch pinch-to-zoom & pan
+      // (mobile Web, iOS, and Android route multi-touch pointers through `on_drag(..., fingers=2)`).
+      let active_fingers : signals::Ref[Array[(Int, Double, Double)]] = signals::ref_new([])
+      let had_multi = signals::ref_new(false)
+      let touch_pinch_key = signals::ref_new(("", -1, -1, -1))
+      let touch_dist0 = signals::ref_new(0.0)
+      let touch_mid0 = signals::ref_new((0.0, 0.0))
+      let touch_zoom0 = signals::ref_new(1.0)
+      let touch_pan0 = signals::ref_new((0.0, 0.0))
       let down_xy = signals::ref_new((0.0, 0.0))
       let down_pan = signals::ref_new((0.0, 0.0))
       let down_in_image = signals::ref_new(false)
       let dragged = signals::ref_new(false)
       let last_tap_ms = signals::ref_new(-10000.0)
-      ignore(stage.on_drag(fn(d : view::Drag) -> Unit {
-        match d.kind {
-          view::DragIs::Down => {
-            down_xy.v = (d.x, d.y)
-            dragged.v = false
-            let (ix, iy, iw, ih, max_px, max_py) = signals::untracked(fn() { stage_rect(stage) })
-            let cur_pan = app.lightbox_pan.untracked()
-            let clamped_pan = (clamp_double(cur_pan.0, -max_px, max_px), clamp_double(cur_pan.1, -max_py, max_py))
-            down_pan.v = clamped_pan
-            if clamped_pan != cur_pan {
-              app.lightbox_pan.set(clamped_pan)
-            }
-            down_in_image.v = d.x >= ix && d.x <= ix + iw && d.y >= iy && d.y <= iy + ih
+      let last_tap_xy = signals::ref_new((0.0, 0.0))
+      let upsert_finger = fn(fid : Int, wx : Double, wy : Double) -> Unit {
+        let fs = active_fingers.v
+        for i in 0..<fs.length() {
+          if fs[i].0 == fid {
+            fs[i] = (fid, wx, wy)
+            return
           }
-          view::DragIs::Moved => {
-            let dx = d.x - down_xy.v.0
-            let dy = d.y - down_xy.v.1
-            if dx.abs() > 3.0 || dy.abs() > 3.0 {
-              dragged.v = true
-            }
-            if down_in_image.v && app.lightbox_zoom.untracked() > 1.001 {
-              let (_, _, _, _, max_px, max_py) = signals::untracked(fn() { stage_rect(stage) })
-              let nx = clamp_double(down_pan.v.0 + dx, -max_px, max_px)
-              let ny = clamp_double(down_pan.v.1 + dy, -max_py, max_py)
-              app.lightbox_pan.set((nx, ny))
-            }
+        }
+        fs.push((fid, wx, wy))
+      }
+      let remove_finger = fn(fid : Int) -> Unit {
+        let next : Array[(Int, Double, Double)] = []
+        for f in active_fingers.v {
+          if f.0 != fid {
+            next.push(f)
           }
-          view::DragIs::Up =>
-          if !dragged.v {
-            if !down_in_image.v {
-              app.close_image_lightbox()
-            } else {
-              let now = ui::clock_now()
-              if now - last_tap_ms.v <= view::double_press_ms {
-                if app.lightbox_zoom.untracked() > 1.05 {
-                  app.reset_lightbox_view()
-                } else {
-                  app.lightbox_pan.set((0.0, 0.0))
-                  app.set_lightbox_zoom(2.0)
+        }
+        active_fingers.v = next
+      }
+      let anchor_touch_pinch = fn() -> Unit {
+        let fs = active_fingers.v
+        guard fs.length() >= 2 else {
+          touch_dist0.v = 0.0
+          return
+        }
+        let ax = fs[0].1
+        let ay = fs[0].2
+        let bx = fs[1].1
+        let by = fs[1].2
+        let dx = ax - bx
+        let dy = ay - by
+        let dist = (dx * dx + dy * dy).sqrt()
+        touch_pinch_key.v = current_key()
+        if dist >= 8.0 {
+          touch_dist0.v = dist
+          touch_mid0.v = ((ax + bx) / 2.0, (ay + by) / 2.0)
+          touch_zoom0.v = app.lightbox_zoom.untracked()
+          touch_pan0.v = clamped_current_pan()
+        } else {
+          touch_dist0.v = 0.0
+        }
+      }
+      ignore(stage.on_drag(
+        fn(d : view::Drag) -> Unit {
+          match d.kind {
+            view::DragIs::Down => {
+              upsert_finger(d.finger, d.wx, d.wy)
+              if active_fingers.v.length() == 1 {
+                had_multi.v = false
+                touch_dist0.v = 0.0
+                down_xy.v = (d.wx, d.wy)
+                dragged.v = false
+                let lay = signals::untracked(fn() { stage_layout(stage) })
+                let cur_pan = app.lightbox_pan.untracked()
+                let clamped_pan = (
+                  clamp_double(cur_pan.0, -lay.max_px, lay.max_px),
+                  clamp_double(cur_pan.1, -lay.max_py, lay.max_py),
+                )
+                down_pan.v = clamped_pan
+                if clamped_pan != cur_pan {
+                  app.lightbox_pan.set(clamped_pan)
                 }
-                last_tap_ms.v = -10000.0
+                down_in_image.v = d.wx >= lay.x && d.wx <= lay.x + lay.w && d.wy >= lay.y && d.wy <= lay.y + lay.h
               } else {
-                last_tap_ms.v = now
+                had_multi.v = true
+                dragged.v = true
+                last_tap_ms.v = -10000.0
+                anchor_touch_pinch()
               }
             }
+            view::DragIs::Moved => {
+              let fs = active_fingers.v
+              let mut found = false
+              for i in 0..<fs.length() {
+                if fs[i].0 == d.finger {
+                  fs[i] = (d.finger, d.wx, d.wy)
+                  found = true
+                  break
+                }
+              }
+              if !found {
+                return
+              }
+              if fs.length() >= 2 {
+                if touch_pinch_key.v != current_key() || touch_dist0.v < 8.0 {
+                  anchor_touch_pinch()
+                  return
+                }
+                let ax = fs[0].1
+                let ay = fs[0].2
+                let bx = fs[1].1
+                let by = fs[1].2
+                let dx = ax - bx
+                let dy = ay - by
+                let dist = (dx * dx + dy * dy).sqrt()
+                let mid_x = (ax + bx) / 2.0
+                let mid_y = (ay + by) / 2.0
+                let target_zoom = touch_zoom0.v * (dist / touch_dist0.v)
+                let (nz, np) = apply_zoom_at(
+                  touch_zoom0.v,
+                  touch_pan0.v,
+                  touch_mid0.v.0,
+                  touch_mid0.v.1,
+                  target_zoom,
+                  mid_x,
+                  mid_y,
+                )
+                if (target_zoom < 0.5 || target_zoom > 5.0) && dist >= 8.0 {
+                  touch_zoom0.v = nz
+                  touch_pan0.v = np
+                  touch_mid0.v = (mid_x, mid_y)
+                  touch_dist0.v = dist
+                }
+              } else if fs.length() == 1 {
+                let dx = d.wx - down_xy.v.0
+                let dy = d.wy - down_xy.v.1
+                if dx.abs() > 3.0 || dy.abs() > 3.0 {
+                  dragged.v = true
+                }
+                if (down_in_image.v || had_multi.v) && app.lightbox_zoom.untracked() > 1.001 {
+                  let lay = signals::untracked(fn() { stage_layout(stage) })
+                  let nx = clamp_double(down_pan.v.0 + dx, -lay.max_px, lay.max_px)
+                  let ny = clamp_double(down_pan.v.1 + dy, -lay.max_py, lay.max_py)
+                  app.lightbox_pan.set((nx, ny))
+                }
+              }
+            }
+            view::DragIs::Up => {
+              remove_finger(d.finger)
+              touch_dist0.v = 0.0
+              if active_fingers.v.length() == 1 {
+                let rem = active_fingers.v[0]
+                down_xy.v = (rem.1, rem.2)
+                down_pan.v = clamped_current_pan()
+                down_in_image.v = true
+                dragged.v = true
+              } else if active_fingers.v.is_empty() {
+                if !had_multi.v && !dragged.v {
+                  if !down_in_image.v {
+                    app.close_image_lightbox()
+                  } else {
+                    let now = ui::clock_now()
+                    let tx = d.wx - last_tap_xy.v.0
+                    let ty = d.wy - last_tap_xy.v.1
+                    if now - last_tap_ms.v <= view::double_press_ms && tx * tx + ty * ty <= 1600.0 {
+                      if app.lightbox_zoom.untracked() > 1.05 {
+                        app.reset_lightbox_view()
+                      } else {
+                        let cur_zoom = app.lightbox_zoom.untracked()
+                        let cur_pan = clamped_current_pan()
+                        ignore(apply_zoom_at(cur_zoom, cur_pan, d.wx, d.wy, 2.0, d.wx, d.wy))
+                      }
+                      last_tap_ms.v = -10000.0
+                    } else {
+                      last_tap_ms.v = now
+                      last_tap_xy.v = (d.wx, d.wy)
+                    }
+                  }
+                }
+                had_multi.v = false
+              }
+            }
+            view::DragIs::Off => {
+              active_fingers.v = []
+              touch_dist0.v = 0.0
+              had_multi.v = false
+              dragged.v = false
+            }
           }
-          view::DragIs::Off => ()
-        }
-      }))
+        },
+        fingers=2,
+      ))
     })
     // Top floating Liquid Glass controls: left = multi-image nav (desktop) or zoom (phone); right = actions + close.
     bg.box(fn(top : view::View) -> Unit {
