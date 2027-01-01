@@ -15,6 +15,7 @@
 //   GET  /__test/r2get?key=K       read the precise stored bytes of object K
 //   POST /__test/upgrade?prefix=K  pause this object's third migration slot write
 //   GET  /__test/upgrade           check that its second migration slot reached R2
+//   GET  /__test/pending-writes    document PUTs still awaiting response headers
 //   POST /__test/r2slow?ms=N        hold every multipart part back N ms before it goes up (0
 //                                  ends it), and answer how far uploads' bytes ran ahead of
 //                                  the parts that went up, at most, since the last call
@@ -95,6 +96,7 @@ function testBucket(bucket: R2Bucket, upgrade: UpgradeBarrier): R2Bucket {
 let constructed = 0;
 export class KozoTestReactor extends KozoReactor {
   private readonly upgrade: UpgradeBarrier;
+  private pendingWrites = 0;
   constructor(ctx: DurableObjectState, env: Env) {
     const upgrade: UpgradeBarrier = {};
     super(ctx, { ...env, KOZO_BUCKET: testBucket(env.KOZO_BUCKET, upgrade) });
@@ -150,6 +152,9 @@ export class KozoTestReactor extends KozoReactor {
           paused: this.upgrade.paused ?? false,
         });
       }
+      case '/__test/pending-writes':
+        if (request.method === 'GET') return Response.json({ pending: this.pendingWrites });
+        return super.fetch(request);
       case '/__test/r2slow': {
         if (request.method === 'GET') return Response.json({ started: ahead.started });
         const max = ahead.max;
@@ -169,8 +174,17 @@ export class KozoTestReactor extends KozoReactor {
       case '/__test/dispose':
         (await this.reactor()).dispose('test dispose');
         return new Response(null, { status: 204 });
-      default:
-        return super.fetch(request);
+      default: {
+        if (request.method !== 'PUT' || !/^\/api\/v1\/workspaces\/[^/]+\/doc$/.test(url.pathname)) {
+          return super.fetch(request);
+        }
+        this.pendingWrites++;
+        try {
+          return await super.fetch(request);
+        } finally {
+          this.pendingWrites--;
+        }
+      }
     }
   }
 }
