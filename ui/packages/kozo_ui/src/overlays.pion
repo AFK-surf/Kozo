@@ -100,6 +100,7 @@ fn build_drawer_overlay(slot : view::View, host : view::View, app : App) -> Unit
     fn() { app.drawer.get() && slot.window_w() < sidebar_min_w },
     fn() {
       app.ws_menu.set(false)
+      app.close_row_menu()
       app.drawer.set(false)
     },
     fn() { "" },
@@ -449,6 +450,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
           fn() { "Close" },
           fn(_e) -> Unit {
             app.ws_menu.set(false)
+            app.close_row_menu()
             app.drawer.set(false)
           },
           fn(r : view::View, btn : headless::Button) -> Unit {
@@ -530,6 +532,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
         // Collapse sidebar button (32x32 capsule; single document creation button lives cleanly in the Documents header)
         ignore(sidebar_icon_btn(top, app, "sidebar", fn() { "Close sidebar" }, fn() {
           app.ws_menu.set(false)
+          app.close_row_menu()
           app.drawer.set(false)
         }, size=15.0, width=lg::button_h, capsule=true))
       }
@@ -695,6 +698,27 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
             slot.box(fn(list : view::View) -> Unit {
               list.grow(1.0).basis(0.0).min_height(0.0).padding(if docked { (6.0, 0.0, 6.0, 4.0) } else { (0.0, 0.0, 0.0, 4.0) })
               let scroller = if docked { app.tree_scroll_docked } else { app.tree_scroll_drawer }
+              let last_scroll_y = signals::ref_new(-1.0)
+              list.reacts(
+                fn() { scroller.drawn_now() },
+                fn(y : Double) -> Unit {
+                  let prev = last_scroll_y.v
+                  last_scroll_y.v = y
+                  if prev >= 0.0 && (y - prev).abs() > 1.0 && app.row_menu.untracked() != RowMenu::Closed {
+                    app.close_row_menu()
+                  }
+                },
+                at_start=false,
+              )
+              list.reacts(
+                fn() { !app.drawer.get() || app.ws_menu.get() || app.show_trash.get() },
+                fn(hidden : Bool) -> Unit {
+                  if hidden && app.row_menu.untracked() != RowMenu::Closed {
+                    app.close_row_menu()
+                  }
+                },
+                at_start=false,
+              )
               ignore(list.scrolls(
                 scroller,
                 fn(inner : view::View) -> Unit {
@@ -821,7 +845,7 @@ fn sidebar_content(parent : view::View, host : view::View, app : App, docked~ : 
                           pool.show(
                             fn() { slot.present.get() },
                             fn(row_slot : view::View) -> Unit {
-                              tree_row(row_slot, app, slot, bind_icons, docked~)
+                              tree_row(row_slot, host, app, slot, bind_icons, docked~)
                             },
                             at_once=true,
                           )
@@ -1448,12 +1472,43 @@ fn TreeSlot::update(
 }
 
 ///| A pooled line of the tree, created once per visible slot and updated in place via `slot` as the tree folds,
-///| unfolds, or scrolls. `main` spans 100% width at rest (zero permanent action-gutter truncation); while hover or
-///| keyboard focus mounts the trailing action buttons, `main` widens its trailing padding in place so the row's
-///| single surface fill, hairline edge, focus ring, and `L`/`R` split badge remain uninterrupted (zero backing patch).
-fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::View, TreeSlot) -> Unit, docked~ : Bool) -> Unit {
+///| unfolds, or scrolls. `main` spans 100% width at rest (zero permanent action-gutter truncation); while hover,
+///| keyboard focus, or this row's anchored `…` menu mounts the trailing action buttons, `main` widens its trailing
+///| padding in place so the row's single surface fill, hairline edge, focus ring, and `L`/`R` split badge remain
+///| uninterrupted (zero backing patch).
+fn tree_row(line : view::View, host : view::View, app : App, slot : TreeSlot, bind_icons : (view::View, TreeSlot) -> Unit, docked~ : Bool) -> Unit {
   let row_h = if docked { tree_row_h } else { mobile_tree_row_h }
   let in_h = if docked { tree_row_in_h } else { 40.0 }
+  let slot_menu_open = fn() -> Bool {
+    match (app.row_menu.get(), slot.row.get()) {
+      (RowMenu::Doc(p), Some(kozo_core::TreeRow::DocRow(d, _, _))) => p == d.path
+      (RowMenu::Folder(p), Some(kozo_core::TreeRow::FolderRow(fp, _, _, _, _))) => p == fp
+      _ => false
+    }
+  }
+  // Keep desktop's trailing `…` trigger mounted while its Liquid Glass menu morphs shut / restores focus on Escape.
+  let menu_closing = signals::signal(false)
+  let menu_close_seq = signals::ref_new(0)
+  line.reacts(
+    slot_menu_open,
+    fn(on : Bool) -> Unit {
+      menu_close_seq.v = menu_close_seq.v + 1
+      let seq = menu_close_seq.v
+      if on {
+        if menu_closing.untracked() {
+          menu_closing.set(false)
+        }
+      } else if docked {
+        menu_closing.set(true)
+        ignore(ui::after(line, 360.0, fn() {
+          if menu_close_seq.v == seq && menu_closing.untracked() {
+            menu_closing.set(false)
+          }
+        }))
+      }
+    },
+    at_start=false,
+  )
   line.width_share(1.0).row(true).align_items(view::Along::Middle).height(row_h)
   // Full-height continuous vertical indent rail on `line` (O(1), zero tree mutation across depth boundaries, zero inter-row gap)
   line.box(fn(rail : view::View) -> Unit {
@@ -1511,7 +1566,7 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
           0
         } else if !docked {
           1
-        } else if line.pointer_within() || line.focus_within() {
+        } else if line.pointer_within() || line.focus_within() || slot_menu_open() || menu_closing.get() {
           2
         } else {
           0
@@ -1524,6 +1579,8 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
           if docked { p.sheet_active } else { lg::alpha(p.ink, 0.075) }
         } else if btn.pressed() {
           lg::alpha(p.ink, 0.08)
+        } else if slot_menu_open() {
+          lg::alpha(p.ink, 0.06)
         } else if btn.hovered() || line.pointer_within() {
           lg::alpha(p.ink, 0.045)
         } else {
@@ -1585,12 +1642,21 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
       }, at_once=true)
     },
   )
+  // Right-click (desktop) / long-press (touch) opens the same anchored contextual menu beside this row.
+  ignore(main.on_menu(fn(_m : view::Menu) -> Unit {
+    match slot.row.untracked() {
+      Some(kozo_core::TreeRow::DocRow(d, _, _)) => app.open_doc_actions(d.path)
+      Some(kozo_core::TreeRow::FolderRow(p, _, _, _, _)) => app.open_folder_actions(p)
+      _ => ()
+    }
+  }))
   // Trailing hover/focus action cluster: transparent backing over `main`'s widened trailing padding so the row's
   // hover tint, active slip, hairline border, and focus ring stay 100% seamless while preserving keyboard Tab order.
   let edge_y = (row_h - lg::button_h) / 2.0
+  let edge_r = if docked { 0.0 } else { 2.0 }
   line.box(fn(acts : view::View) -> Unit {
     acts
-    .over(true, edges=(None, Some(edge_y), Some(0.0), Some(edge_y)))
+    .over(true, edges=(None, Some(edge_y), Some(edge_r), Some(edge_y)))
     .row(true)
     .align_items(view::Along::Middle)
     .points(false)
@@ -1600,7 +1666,7 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
         if k != 0 && k != 1 {
           return false
         }
-        line.pointer_within() || !docked || main.focused() || acts.focus_within()
+        line.pointer_within() || !docked || main.focused() || acts.focus_within() || slot_menu_open() || menu_closing.get()
       },
       fn(inner : view::View) -> Unit {
         inner
@@ -1635,7 +1701,22 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
                   width=26.0,
                 ))
               }
-              ignore(folder_menu_button(act_slot, app, path))
+              ignore(sidebar_row_menu_btn(
+                act_slot,
+                host,
+                app,
+                docked~,
+                slot_menu_open,
+                fn(on : Bool) -> Unit {
+                  if on {
+                    app.open_folder_actions(path())
+                  } else {
+                    app.close_row_menu()
+                  }
+                },
+                fn() { "Actions for \{kozo_core::base_of(path())}" },
+                fn() { folder_row_menu_entries(app, path()) },
+              ))
             } else if kind == 1 {
               let path = fn() -> String {
                 match slot.row.get() {
@@ -1669,19 +1750,26 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
                   width=26.0,
                 ))
               }, at_once=true)
-              ignore(sidebar_icon_btn(
+              ignore(sidebar_row_menu_btn(
                 act_slot,
+                host,
                 app,
-                "more-horizontal",
+                docked~,
+                slot_menu_open,
+                fn(on : Bool) -> Unit {
+                  if on {
+                    app.open_doc_actions(path())
+                  } else {
+                    app.close_row_menu()
+                  }
+                },
                 fn() {
                   match slot.row.get() {
                     Some(kozo_core::TreeRow::DocRow(d, _, _)) => "Actions for \{d.title}"
                     _ => "Document actions"
                   }
                 },
-                fn() { app.open_doc_actions(path()) },
-                size=14.0,
-                width=26.0,
+                fn() { doc_row_menu_entries(app, path(), act_slot.window_w()) },
               ))
             }
           },
@@ -1694,17 +1782,326 @@ fn tree_row(line : view::View, app : App, slot : TreeSlot, bind_icons : (view::V
   ignore(main)
 }
 
-///| A folder's "…": its actions, in a sheet.
-fn folder_menu_button(parent : view::View, app : App, path : () -> String) -> view::View {
-  sidebar_icon_btn(
-    parent,
-    app,
-    "more-horizontal",
-    fn() { "Actions for \{kozo_core::base_of(path())}" },
-    fn() { app.folder_sheet(SheetKind::FolderActions, path()) },
-    size=14.0,
-    width=26.0,
+///| Contextual actions for a sidebar document row, grouped by affinity (organize / export / trash).
+fn doc_row_menu_entries(app : App, path : String, window_w : Double) -> Array[lg::LiquidMenuEntry] {
+  let out : Array[lg::LiquidMenuEntry] = [
+    lg::LiquidMenuEntry::item(
+      label="Move to folder…",
+      icon=icon("folder", size=15.0),
+      on_select=fn() {
+        if app.doc_action_ws_matches() {
+          app.open_move_doc(path)
+        }
+      },
+    ),
+    lg::LiquidMenuEntry::item(
+      label="Rename…",
+      icon=icon("pen", size=15.0),
+      on_select=fn() {
+        if app.doc_action_ws_matches() {
+          app.open_rename_doc(path)
+        }
+      },
+    ),
+  ]
+  if canvas_width(app, window_w) >= split_min_w {
+    out.push(lg::LiquidMenuEntry::item(
+      label="Open in split",
+      icon=icon("panel-right", size=15.0),
+      on_select=fn() {
+        if app.doc_action_ws_matches() {
+          app.open_split(path=path)
+        }
+      },
+    ))
+  }
+  out.push(lg::LiquidMenuEntry::separator())
+  out.push(lg::LiquidMenuEntry::item(
+    label="Export as Markdown",
+    shortcut=".md",
+    icon=icon("download", size=15.0),
+    on_select=fn() {
+      if app.doc_action_ws_matches() {
+        app.export_doc_at(path, kozo_core::ExportFormat::Markdown)
+      }
+    },
+  ))
+  out.push(lg::LiquidMenuEntry::item(
+    label="Export as ZIP",
+    shortcut=".zip",
+    icon=icon("archive", size=15.0),
+    on_select=fn() {
+      if app.doc_action_ws_matches() {
+        app.export_doc_at(path, kozo_core::ExportFormat::Zip)
+      }
+    },
+  ))
+  out.push(lg::LiquidMenuEntry::separator())
+  out.push(lg::LiquidMenuEntry::item(
+    label="Move to trash",
+    icon=icon("trash", size=15.0),
+    destructive=true,
+    on_select=fn() {
+      if app.doc_action_ws_matches() {
+        app.trash_doc_at(path)
+      }
+    },
+  ))
+  out
+}
+
+///| Contextual actions for a sidebar folder row, grouped by affinity (create / organize / delete).
+fn folder_row_menu_entries(app : App, folder : String) -> Array[lg::LiquidMenuEntry] {
+  [
+    lg::LiquidMenuEntry::item(
+      label="New document here",
+      icon=icon("compose", size=15.0),
+      on_select=fn() {
+        if app.folder_action_matches() {
+          if app.window_w.untracked() < sidebar_min_w {
+            app.drawer.set(false)
+          }
+          app.new_doc(folder=folder)
+        }
+      },
+    ),
+    lg::LiquidMenuEntry::item(
+      label="New folder inside",
+      icon=icon("folder-plus", size=15.0),
+      on_select=fn() {
+        if app.folder_action_matches() {
+          app.folder_sheet(SheetKind::NewFolder, folder)
+        }
+      },
+    ),
+    lg::LiquidMenuEntry::separator(),
+    lg::LiquidMenuEntry::item(
+      label="Rename…",
+      icon=icon("pen", size=15.0),
+      on_select=fn() {
+        if app.folder_action_matches() {
+          app.folder_sheet(SheetKind::RenameFolder, folder)
+        }
+      },
+    ),
+    lg::LiquidMenuEntry::item(
+      label="Move to folder…",
+      icon=icon("folder", size=15.0),
+      on_select=fn() {
+        if app.folder_action_matches() {
+          app.folder_sheet(SheetKind::MoveFolder, folder)
+        }
+      },
+    ),
+    lg::LiquidMenuEntry::separator(),
+    lg::LiquidMenuEntry::item(
+      label="Delete…",
+      icon=icon("trash", size=15.0),
+      destructive=true,
+      on_select=fn() {
+        if app.folder_action_matches() {
+          app.folder_sheet(SheetKind::DeleteFolder, folder)
+        }
+      },
+    ),
+  ]
+}
+
+///| Anchored `…` menu button for a sidebar row:
+///| - Desktop (solid floating paper sheet): `lg::liquid_menu_node` anchored `RightStart` beside `…` (1 glass layer, 0 nesting).
+///| - Mobile (inside Liquid Glass `lg::Drawer`): solid elevated anchored menu `BelowEnd` beside `…` (0 nested glass).
+fn sidebar_row_menu_btn(
+  parent : view::View,
+  host : view::View,
+  app : App,
+  docked~ : Bool,
+  open : () -> Bool,
+  set_open : (Bool) -> Unit,
+  label : () -> String,
+  entries : () -> Array[lg::LiquidMenuEntry],
+) -> view::View {
+  let trigger_look = fn(r : view::View, disc : headless::Disclosure) -> Unit {
+    r
+    .width(lg::button_h)
+    .height(lg::button_h)
+    .shrink(0.0)
+    .radius(lg::button_h / 2.0)
+    .align_items(view::Along::Middle)
+    .justify(view::Lies::Middle)
+    .cursor(Some(view::Cursor::Hand))
+    .ground(fn() {
+      let p = paper_of(app.theme.get())
+      if open() || disc.pressed() {
+        lg::alpha(p.ink, 0.10)
+      } else if disc.hovered() {
+        lg::alpha(p.ink, 0.06)
+      } else {
+        0L
+      }
+    })
+    .ring_inset_is(true)
+    .ring(fn() { if r.focused() && disc.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+    ignore(icons::icon_node(r, "more-horizontal", size=14.0, ink=fn() { paper_of(app.theme.get()).soft }))
+  }
+  if docked {
+    lg::liquid_menu_node(
+      parent,
+      host,
+      open,
+      set_open,
+      label,
+      trigger_look,
+      entries,
+      menu_label=label,
+      placement=headless::Placement::RightStart,
+      min_width=216.0,
+      max_width=248.0,
+      anchor_size=(lg::button_h, lg::button_h),
+      modal=true,
+    )
+  } else {
+    sidebar_solid_menu_node(parent, host, app, open, set_open, label, trigger_look, entries)
+  }
+}
+
+///| Solid elevated anchored contextual menu for rows inside the mobile Liquid Glass drawer (avoids glass-on-glass
+///| while matching `lg::liquid_menu_node`'s concentric `r_card` 20 pt / `4 pt` equal-edge / `lg::button_h` capsule grammar).
+fn sidebar_solid_menu_node(
+  parent : view::View,
+  host : view::View,
+  app : App,
+  open : () -> Bool,
+  set_open : (Bool) -> Unit,
+  label : () -> String,
+  trigger_look : (view::View, headless::Disclosure) -> Unit,
+  entries : () -> Array[lg::LiquidMenuEntry],
+) -> view::View {
+  let pop = headless::Popover::new(open, set_open, modal=true)
+  let trigger = pop.trigger(parent, label, trigger_look)
+  pop.layer(
+    host,
+    label,
+    at_once=true,
+    fn(v : view::View, opener : Option[view::View]) -> Unit {
+      match opener {
+        Some(op) => ignore(v.beside(op.id(), side=view::Side::Bottom, along=view::Along::End, offset=6.0, padding=10.0))
+        None => ()
+      }
+      ignore(headless::menu(
+        v,
+        fn(panel : view::View, menu : headless::Menu) -> Unit {
+          panel
+          .min_width(216.0)
+          .max_width(248.0)
+          .padding((4.0, 4.0, 4.0, 4.0))
+          .gap(2.0)
+          .radius(lg::r_card)
+          .ground(fn() {
+            let p = paper_of(app.theme.get())
+            if p.dark { 0x2A2825FFL } else { p.sheet }
+          })
+          .edge(fn() {
+            let p = paper_of(app.theme.get())
+            if p.dark { (lg::hairline_w, 0xFFFFFF22L) } else { (lg::hairline_w, p.rule) }
+          })
+          .shadow(fn() {
+            let p = paper_of(app.theme.get())
+            if p.dark { (20.0, 6.0, 0x00000070L) } else { (18.0, 6.0, 0x1E1B1628L) }
+          })
+          .shadow_outside(true)
+          let list = signals::untracked(entries)
+          let mut seen_item = false
+          let mut pending_sep = false
+          for e in list {
+            if e.kind == 2 {
+              if seen_item {
+                pending_sep = true
+              }
+              continue
+            }
+            if pending_sep {
+              pending_sep = false
+              panel.box(fn(sep : view::View) -> Unit {
+                sep.padding((10.0, 4.0, 10.0, 4.0))
+                sep.box(fn(ln : view::View) -> Unit {
+                  ln
+                  .height(lg::hairline_w)
+                  .ground(fn() { paper_of(app.theme.get()).rule })
+                  .says(Some(view::said(view::Role::Separator)))
+                })
+              })
+            }
+            seen_item = true
+            let item_entry = e
+            ignore(menu.item(
+              panel,
+              fn() { item_entry.label },
+              fn(_ev) -> Unit {
+                if !item_entry.disabled {
+                  set_open(false)
+                  (item_entry.on_select)()
+                }
+              },
+              fn(r : view::View, item : headless::MenuItem) -> Unit {
+                let ink = fn() -> Int64 {
+                  let p = paper_of(app.theme.get())
+                  if item_entry.destructive {
+                    if p.dark { 0xFF6961FFL } else { 0xD70015FFL }
+                  } else {
+                    p.ink
+                  }
+                }
+                r
+                .row(true)
+                .align_items(view::Along::Middle)
+                .min_height(lg::button_h)
+                .padding((10.0, 5.0, 10.0, 5.0))
+                .gap(8.0)
+                .radius(lg::button_h / 2.0)
+                .cursor(Some(view::Cursor::Hand))
+                .ground(fn() {
+                  let p = paper_of(app.theme.get())
+                  if item.pressed() {
+                    lg::alpha(p.ink, 0.10)
+                  } else if item.hovered() || (item.focused() && item.focus_shown()) {
+                    lg::alpha(p.ink, 0.06)
+                  } else {
+                    0L
+                  }
+                })
+                .ring_inset_is(true)
+                .ring(fn() { if r.focused() && item.focus_shown() { (2.0, 0.0, lg::colors_in(r).accent) } else { (0.0, 0.0, 0L) } })
+                match item_entry.icon {
+                  Some(draw_ic) =>
+                  ignore(
+                    r.box(fn(col : view::View) -> Unit {
+                      col.width(15.0).height(15.0).shrink(0.0).align_items(view::Along::Middle).justify(view::Lies::Middle)
+                      draw_ic(col, ink)
+                    }),
+                  )
+                  None => ()
+                }
+                r.box(fn(w : view::View) -> Unit {
+                  w.grow(1.0).basis(0.0).min_width(0.0).words(item_entry.label, look=lg::words_at(14.0, wrap=false)).allow_ellipsis(true).ink(ink)
+                })
+                if item_entry.shortcut != "" {
+                  r.box(fn(sc : view::View) -> Unit {
+                    sc.shrink(0.0).words(item_entry.shortcut, look=lg::words_at(12.0, wrap=false)).ink(fn() { paper_of(app.theme.get()).soft })
+                  })
+                }
+              },
+              disabled=fn() { item_entry.disabled },
+            ))
+          }
+        },
+        label=label,
+        on_close=fn() { set_open(false) },
+        takes_focus=true,
+        roving=true,
+      ))
+    },
   )
+  trigger
 }
 
 // --- the command palette ----------------------------------------------------------------
@@ -2367,8 +2764,6 @@ fn build_sheet_for(slot : view::View, app : App, kind : SheetKind) -> Unit {
     SheetKind::InviteLink => build_invite_sheet(slot, app)
     SheetKind::Move => build_move_sheet(slot, app)
     SheetKind::RenameDoc => build_rename_doc_sheet(slot, app)
-    SheetKind::DocActions => build_doc_actions_sheet(slot, app)
-    SheetKind::FolderActions => build_folder_actions_sheet(slot, app)
     SheetKind::NewFolder => build_new_folder_sheet(slot, app)
     SheetKind::RenameFolder => build_rename_folder_sheet(slot, app)
     SheetKind::MoveFolder => build_move_folder_sheet(slot, app)
@@ -3636,83 +4031,6 @@ fn RenameDocBody(parent : view::View, app~ : App, loc~ : String = "") -> view::V
   })
 }
 
-///| Actions sheet for any document chosen from the sidebar `…` button.
-fn build_doc_actions_sheet(root : view::View, app : App) -> Unit {
-  <lg::Sheet
-    in={root}
-    open_by=>{app.sheet.get() == SheetKind::DocActions}
-    on_close=>{app.set_sheet(SheetKind::NoSheet)}
-    title_by=>{ app.tree.doc_title(app.doc_target.get()) }
-    subtitle_by=>{ app.doc_target.get() }
-    width={400.0}
-    footer={fn(f : view::View) -> Unit {
-      f.row(true).gap(8.0)
-      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.set_sheet(SheetKind::NoSheet) } />
-    }}
-  >
-    <DocActionsBody app={app} />
-  </lg::Sheet>
-}
-
-fn DocActionsBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
-  parent.box(loc=loc, fn(body : view::View) -> Unit {
-    ignore(lg::liquid_list_node(
-      body,
-      fn() {
-        let p = app.doc_target.get()
-        let rows : Array[lg::LiquidListRow] = [
-          lg::LiquidListRow::new(title="Move to folder…", icon=icon("folder"), on_press=fn() {
-            if !app.doc_action_ws_matches() {
-              app.set_sheet(SheetKind::NoSheet)
-              return
-            }
-            app.open_move_doc(p)
-          }),
-          lg::LiquidListRow::new(title="Rename…", icon=icon("pen"), on_press=fn() {
-            if !app.doc_action_ws_matches() {
-              app.set_sheet(SheetKind::NoSheet)
-              return
-            }
-            app.open_rename_doc(p)
-          }),
-        ]
-        if canvas_width(app, body.window_w()) >= split_min_w {
-          rows.push(lg::LiquidListRow::new(title="Open in split", icon=icon("panel-right"), on_press=fn() {
-            let ok = app.doc_action_ws_matches()
-            app.set_sheet(SheetKind::NoSheet)
-            if ok {
-              app.open_split(path=p)
-            }
-          }))
-        }
-        rows.push(lg::LiquidListRow::new(title="Export as Markdown", value=".md", icon=icon("download"), on_press=fn() {
-          let ok = app.doc_action_ws_matches()
-          app.set_sheet(SheetKind::NoSheet)
-          if ok {
-            app.export_doc_at(p, kozo_core::ExportFormat::Markdown)
-          }
-        }))
-        rows.push(lg::LiquidListRow::new(title="Export as ZIP", value=".zip", icon=icon("archive"), on_press=fn() {
-          let ok = app.doc_action_ws_matches()
-          app.set_sheet(SheetKind::NoSheet)
-          if ok {
-            app.export_doc_at(p, kozo_core::ExportFormat::Zip)
-          }
-        }))
-        rows.push(lg::LiquidListRow::new(title="Move to trash", icon=icon("trash"), destructive=true, on_press=fn() {
-          let ok = app.doc_action_ws_matches()
-          app.set_sheet(SheetKind::NoSheet)
-          if ok {
-            app.trash_doc_at(p)
-          }
-        }))
-        rows
-      },
-      flat=true,
-    ))
-  })
-}
-
 // --- folders: a new one, renamed, moved, deleted ------------------------------------------
 
 fn where_label(folder : String) -> String {
@@ -3730,23 +4048,6 @@ fn can_move_folder(app : App) -> Bool {
   let dest = app.move_folder_selected.get()
   let cur_parent = kozo_core::folder_of(from)
   dest != cur_parent && dest != from && !dest.starts_with(from + "/")
-}
-
-fn build_folder_actions_sheet(root : view::View, app : App) -> Unit {
-  <lg::Sheet
-    in={root}
-    open_by=>{app.sheet.get() == SheetKind::FolderActions}
-    on_close=>{app.set_sheet(SheetKind::NoSheet)}
-    title_by=>{ kozo_core::base_of(app.folder_target.get()) }
-    subtitle_by=>{ app.folder_target.get() }
-    width={400.0}
-    footer={fn(f : view::View) -> Unit {
-      f.row(true).gap(8.0)
-      <lg::Button in={f} height={footer_h(f)} flat label="Cancel" on_press=>{ app.set_sheet(SheetKind::NoSheet) } />
-    }}
-  >
-    <FolderActionsBody app={app} />
-  </lg::Sheet>
 }
 
 fn build_new_folder_sheet(root : view::View, app : App) -> Unit {
@@ -3889,41 +4190,6 @@ fn LeaveBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View 
       "\{what} changes saved on this device. Sign in again to access them."
     }
     caption(body, fn() { words }, size=13.0, weight=450, alpha=0.75)
-  })
-}
-
-fn FolderActionsBody(parent : view::View, app~ : App, loc~ : String = "") -> view::View {
-  parent.box(loc=loc, fn(body : view::View) -> Unit {
-    ignore(lg::liquid_list_node(
-      body,
-      fn() {
-        let at = app.folder_target.get()
-        [
-          lg::LiquidListRow::new(title="New document here", icon=icon("compose"), on_press=fn() {
-            if !app.folder_action_matches() { return }
-            app.set_sheet(SheetKind::NoSheet)
-            app.new_doc(folder=at)
-          }),
-          lg::LiquidListRow::new(title="New folder inside", icon=icon("folder-plus"), on_press=fn() {
-            if !app.folder_action_matches() { return }
-            app.folder_sheet(SheetKind::NewFolder, at)
-          }),
-          lg::LiquidListRow::new(title="Rename…", icon=icon("pen"), on_press=fn() {
-            if !app.folder_action_matches() { return }
-            app.folder_sheet(SheetKind::RenameFolder, at)
-          }),
-          lg::LiquidListRow::new(title="Move to folder…", icon=icon("folder"), on_press=fn() {
-            if !app.folder_action_matches() { return }
-            app.folder_sheet(SheetKind::MoveFolder, at)
-          }),
-          lg::LiquidListRow::new(title="Delete…", icon=icon("trash"), destructive=true, on_press=fn() {
-            if !app.folder_action_matches() { return }
-            app.folder_sheet(SheetKind::DeleteFolder, at)
-          }),
-        ]
-      },
-      flat=true,
-    ))
   })
 }
 

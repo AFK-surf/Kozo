@@ -919,14 +919,21 @@ test "move & rename: sidebar doc actions move a non-open doc via visual folder p
   let ideas_row = t.get(view::Role::Button, label="Ideas")
   t.move_to(ideas_row.rect.0 + ideas_row.rect.2 / 2.0, ideas_row.rect.1 + ideas_row.rect.3 / 2.0)
   t.frames(4)
+  let actions_btn = t.get(view::Role::Button, label="Actions for Ideas")
   t.click(view::Role::Button, label="Actions for Ideas")
   t.frames(30)
-  debug_assert(app.sheet.untracked() == SheetKind::DocActions, "DocActions opened")
-  lg::assert_apple_ui(t, label="kozo_doc_actions_sheet", allow_large_overlay=true)
+  debug_assert(app.row_menu.untracked() == RowMenu::Doc("ideas.md"), "Doc actions menu opened")
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "Doc actions uses anchored menu, not bottom sheet")
+  let menu_rect = t.get(view::Role::Menu, label="Actions for Ideas").rect
+  debug_assert(menu_rect.0 >= actions_btn.rect.0 + actions_btn.rect.2 - 1.0 && menu_rect.0 <= actions_btn.rect.0 + actions_btn.rect.2 + 24.0, "menu anchored beside … button: x=\{menu_rect.0} vs btn=\{actions_btn.rect.0}+\{actions_btn.rect.2}")
+  debug_assert((menu_rect.1 - actions_btn.rect.1).abs() <= 24.0, "menu top aligned with row … button (not bottom of screen): y=\{menu_rect.1} vs btn=\{actions_btn.rect.1}")
+  lg::assert_no_nested_glass(t, label="kozo_doc_actions_menu")
+  lg::assert_apple_ui(t, label="kozo_doc_actions_menu")
 
   // Choose "Move to folder…": visual folder picker opens with stem `ideas` (no .md) and Workspace root selected.
-  t.click(view::Role::Button, has="Move to folder")
+  t.click(view::Role::MenuItem, has="Move to folder")
   t.frames(30)
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "Doc actions menu closed on selection")
   debug_assert(app.sheet.untracked() == SheetKind::Move, "Move sheet opened")
   debug_assert(app.move_name_field.text() == "ideas", "stem prefilled: \{app.move_name_field.text()}")
   debug_assert(!app.can_submit_move(), "Move disabled when destination unchanged")
@@ -981,6 +988,36 @@ test "sidebar mobile: 390x844 drawer workspace switcher completes workspace swit
   t.dispose()
 }
 
+test "sidebar mobile doc row menu: anchored beside … button inside drawer with zero nested glass" {
+  let (t, app) = tester(390.0, 844.0)
+  app.drawer.set(true)
+  t.frames(40)
+  let actions_btn = t.get(view::Role::Button, label="Actions for Ideas")
+  t.click(view::Role::Button, label="Actions for Ideas")
+  t.frames(20)
+  debug_assert(app.row_menu.untracked() == RowMenu::Doc("ideas.md"), "mobile doc row menu opened")
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "mobile doc row menu does not open a bottom sheet")
+  debug_assert(app.drawer.untracked(), "mobile drawer stays open behind row menu")
+  let menu_rect = t.get(view::Role::Menu, label="Actions for Ideas").rect
+  debug_assert(menu_rect.1 >= actions_btn.rect.1 + actions_btn.rect.3 - 1.0 && menu_rect.1 <= actions_btn.rect.1 + actions_btn.rect.3 + 24.0, "mobile menu anchored right below … button: y=\{menu_rect.1} vs btn=\{actions_btn.rect.1}+\{actions_btn.rect.3}")
+  lg::assert_no_nested_glass(t, label="kozo_mobile_doc_row_menu", allow_large_overlay=true)
+  lg::assert_apple_ui(t, label="kozo_mobile_doc_row_menu", allow_large_overlay=true)
+  // Clicking outside the menu dismisses only the menu and keeps the drawer open.
+  t.tap(40.0, 700.0)
+  t.frames(16)
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "outside tap closed mobile doc row menu")
+  debug_assert(app.drawer.untracked(), "outside tap kept mobile drawer open")
+  // Reopen and choose Rename… -> closes menu & drawer and opens RenameDoc sheet.
+  t.click(view::Role::Button, label="Actions for Ideas")
+  t.frames(16)
+  t.click(view::Role::MenuItem, has="Rename")
+  t.frames(24)
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "selecting Rename closed menu")
+  debug_assert(app.sheet.untracked() == SheetKind::RenameDoc, "Rename sheet opened from mobile row menu")
+  debug_assert(!app.drawer.untracked(), "opening Rename sheet closed mobile drawer")
+  t.dispose()
+}
+
 test "sidebar keyboard & split consistency: tabbing to a tree row reveals actions, and 1000pt docked hides Open in split" {
   let (t, app) = tester(1000.0, 900.0)
   app.drawer.set(true)
@@ -1009,6 +1046,17 @@ test "sidebar keyboard & split consistency: tabbing to a tree row reveals action
   match t.focused() {
     Some(n) => debug_assert(n.label == "Actions for Ideas", "Tab entered revealed action button: \{n.label}")
     None => debug_assert(false, "expected focus on Actions for Ideas button")
+  }
+  // Pressing Enter opens the anchored menu; pressing Escape closes it and restores focus to `Actions for Ideas`.
+  t.key(ui::key_enter)
+  t.frames(20)
+  debug_assert(app.row_menu.untracked() == RowMenu::Doc("ideas.md"), "Enter opened anchored doc menu")
+  t.key(ui::key_escape)
+  t.frames(30)
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "Escape closed anchored doc menu")
+  match t.focused() {
+    Some(n) => debug_assert(n.label == "Actions for Ideas", "Escape restored focus to trigger: \{n.label}")
+    None => debug_assert(false, "expected focus restored to Actions for Ideas after Escape")
   }
   t.dispose()
 }

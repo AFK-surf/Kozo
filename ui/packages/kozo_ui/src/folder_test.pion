@@ -183,9 +183,11 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   // Its menu: a document in it.
   t.click(view::Role::Button, label="Actions for Projects 2026")
   t.frames(40)
+  debug_assert(app.row_menu.untracked() == RowMenu::Folder("Projects 2026"), "folder actions menu opened")
+  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "folder actions uses anchored menu, not bottom sheet")
   lg::assert_apple_ui(t, label="kozo_folder_menu", allow_large_overlay=true)
   expect_create(server, "ws_personal", "Projects 2026", "")
-  t.click(view::Role::Button, has="New document here")
+  t.click(view::Role::MenuItem, has="New document here")
   t.frames(40)
   debug_assert(app.open_path().starts_with("Projects 2026/"), "opened in it: \{app.open_path()}")
   let doc = app.open_path()
@@ -194,7 +196,7 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   t.frames(40)
   t.click(view::Role::Button, label="Actions for Projects 2026")
   t.frames(40)
-  t.click(view::Role::Button, has="Rename…")
+  t.click(view::Role::MenuItem, has="Rename…")
   t.frames(40)
   debug_assert(app.sheet.untracked() == SheetKind::RenameFolder, "rename folder sheet")
   debug_assert(app.folder_field.text() == "Projects 2026", app.folder_field.text())
@@ -214,7 +216,7 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   t.frames(40)
   t.click(view::Role::Button, label="Actions for old-projects")
   t.frames(40)
-  t.click(view::Role::Button, has="Move to folder")
+  t.click(view::Role::MenuItem, has="Move to folder")
   t.frames(40)
   debug_assert(app.sheet.untracked() == SheetKind::MoveFolder, "move folder sheet")
   // Self (`old-projects`) is excluded from the visual picker.
@@ -233,7 +235,7 @@ test "folders are opened, made, filled, renamed, moved and deleted with the poin
   // Deleted: its documents to the trash.
   t.click(view::Role::Button, label="Actions for archive")
   t.frames(40)
-  t.click(view::Role::Button, has="Delete")
+  t.click(view::Role::MenuItem, has="Delete")
   t.frames(40)
   lg::assert_apple_ui(t, label="kozo_delete_folder", allow_large_overlay=true)
   let archive = fixture_row(server, "ws_personal", "archive")
@@ -632,7 +634,7 @@ test "sheet generation & request-ID guard: out-of-order FolderCreated, rapid dou
   t.dispose()
 }
 
-test "workspace freeze: switching workspace closes DocActions and never trashes same-named doc in target workspace" {
+test "workspace freeze: switching workspace closes row menu and never trashes same-named doc in target workspace" {
   let (app, server) = mock_app()
   server.seed("ws_personal", "ideas.md", "# Personal Ideas\n")
   server.seed("ws_team", "ideas.md", "# Team Ideas\n")
@@ -642,10 +644,10 @@ test "workspace freeze: switching workspace closes DocActions and never trashes 
   debug_assert(app.workspace.untracked() == "ws_personal", "starts in ws_personal")
   app.open_doc_actions("ideas.md")
   t.frames(20)
-  debug_assert(app.sheet.untracked() == SheetKind::DocActions, "DocActions opened for ws_personal/ideas.md")
+  debug_assert(app.row_menu.untracked() == RowMenu::Doc("ideas.md"), "doc row menu opened for ws_personal/ideas.md")
   app.switch_workspace("ws_team")
   t.frames(30)
-  debug_assert(app.sheet.untracked() == SheetKind::NoSheet, "switch_workspace closed DocActions immediately")
+  debug_assert(app.row_menu.untracked() == RowMenu::Closed, "switch_workspace closed row menu immediately")
   debug_assert(!app.doc_action_ws_matches(), "frozen doc action target invalidated")
   debug_assert(app.tree.index_of_key("d:ideas.md") >= 0, "ws_team/ideas.md untouched and listed")
   t.dispose()
