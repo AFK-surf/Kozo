@@ -226,9 +226,14 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"data": []})
         if u.path == "/v1/apps/1234567890/betaGroups":
             name = q.get("filter[name]")
-            groups = {"Internal Testers": [("g1", True)], "Public": [("g2", False)], "Twins": [("g3", True), ("g4", True)]}
-            return self.send(200, {"data": [{"id": i, "attributes": {"name": name, "isInternalGroup": internal}}
+            groups = {"Internal Testers": [("g1", True)], "Public": [("g2", False)], "Twins": [("g3", True), ("g4", True)],
+                      "Everyone": [("g5", True)], "Late": [("g6", True)], "Refused": [("g7", True)]}
+            return self.send(200, {"data": [{"id": i, "attributes": {"name": name, "isInternalGroup": internal,
+                                                                     "hasAccessToAllBuilds": i == "g5"}}
                                             for i, internal in groups.get(name, [])]})
+        if u.path in ("/v1/betaGroups/g6", "/v1/betaGroups/g7"):
+            return self.send(200, {"data": {"id": u.path[-2:], "attributes": {
+                "isInternalGroup": True, "hasAccessToAllBuilds": u.path.endswith("g6")}}})
         self.send(404, {})
 
     def do_POST(self):
@@ -245,6 +250,8 @@ class H(BaseHTTPRequestHandler):
             state["added"] += [d["id"] for d in body["data"]]
             open(log, "w").write(json.dumps(state))
             return self.send(204, {})
+        if self.path in ("/v1/betaGroups/g6/relationships/builds", "/v1/betaGroups/g7/relationships/builds"):
+            return self.send(422, {"errors": [{"code": "ENTITY_UNPROCESSABLE", "detail": "Cannot add internal group to a build."}]})
         if self.path == "/uploaded":  # (the fake altool says what it uploaded)
             state["uploaded"].append(body["build"])
             open(log, "w").write(json.dumps(state))
@@ -284,6 +291,12 @@ IOS_TESTFLIGHT_GROUP=Public asc "asc: distribute refuses an external group (Beta
 IOS_TESTFLIGHT_GROUP=Twins asc "asc: distribute refuses a group name that is not one group's" fail "2 beta groups" \
   distribute 2026.12.2 20260001
 asc "asc: distribute adds the build after the group's 404 a moment after processing" 0 "in 'Internal Testers'" \
+  distribute 2026.12.2 20260001
+IOS_TESTFLIGHT_GROUP=Everyone asc "asc: distribute adds nothing to a group that gets every build" 0 "gets every build" \
+  distribute 2026.12.2 20260001
+IOS_TESTFLIGHT_GROUP=Late asc "asc: distribute takes a 422 from a group that now gets every build" 0 "in 'Late'" \
+  distribute 2026.12.2 20260001
+IOS_TESTFLIGHT_GROUP=Refused asc "asc: distribute fails on a 422 from any other group" fail "HTTP 422" \
   distribute 2026.12.2 20260001
 ASC_KEY_ID=bad asc "asc: a key id that is none" fail "ASC_KEY_ID is 10" token
 ASC_PRIVATE_KEY_B64="$(printf 'no key' | base64)" asc "asc: a private key that is none" fail "not a private key" token
