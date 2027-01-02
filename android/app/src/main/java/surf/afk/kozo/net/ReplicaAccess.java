@@ -18,6 +18,16 @@ final class ReplicaAccess {
     private long epoch;
     private final Set<String> blocked = new HashSet<>();
 
+    private final Runnable onRevoke;
+
+    ReplicaAccess() {
+        this(() -> {});
+    }
+
+    ReplicaAccess(Runnable onRevoke) {
+        this.onRevoke = onRevoke;
+    }
+
     synchronized long epoch() {
         return epoch;
     }
@@ -30,6 +40,7 @@ final class ReplicaAccess {
         blocked.clear();
         restore = false;
         wholeLocked = true;
+        onRevoke.run();
     }
 
     synchronized void verified(String origin, String user) {
@@ -56,6 +67,7 @@ final class ReplicaAccess {
         }
         wholeLocked = false;
         if (!want.equals(owner) || generation.isEmpty()) {
+            if (!owner.isEmpty()) onRevoke.run();
             blocked.clear();
             owner = want;
             generation = UUID.randomUUID().toString();
@@ -65,6 +77,7 @@ final class ReplicaAccess {
 
     synchronized void lock(String want, String workspace) {
         if (!owner.equals(want)) return;
+        onRevoke.run();
         if (!workspace.isEmpty()) {
             blocked.add(workspace);
             return;

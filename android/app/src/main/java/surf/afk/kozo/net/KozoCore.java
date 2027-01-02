@@ -46,6 +46,8 @@ public final class KozoCore {
             done.accept(false);
         }
 
+        void clearClipboardImages();
+
         default void copyImage(String name, String type, Source source, Consumer<Boolean> done) {
             done.accept(false);
         }
@@ -86,7 +88,7 @@ public final class KozoCore {
     private volatile LocalStore store;
     private volatile ReplicaFiles files;
     private volatile Object subscription;
-    private final ReplicaAccess access = new ReplicaAccess();
+    private final ReplicaAccess access;
     private final ExecutorService storing = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "kozo-store");
         t.setDaemon(true);
@@ -95,6 +97,7 @@ public final class KozoCore {
 
     public KozoCore(Platform platform, String origin, String token, String cookies) {
         this.platform = platform;
+        access = new ReplicaAccess(platform::clearClipboardImages);
         jar.load(cookies, System.currentTimeMillis());
         jar.onChange(() -> {
             synchronized (cookiePersistLock) {
@@ -109,10 +112,12 @@ public final class KozoCore {
             }
 
             @Override public void tokenRefused() {
+                platform.clearClipboardImages();
                 keepTokenValue("");
             }
 
             @Override public void sessionEnded() {
+                platform.clearClipboardImages();
                 answer(Json.object("unauthenticated", true));
             }
         });
@@ -304,6 +309,13 @@ public final class KozoCore {
                     case "session":
                     case "keep_session":
                         if (!Paths.encode(client.origin()).equals(Json.str(question, "key"))) throw new IOException("locked");
+                        if (op.equals("keep_session")) {
+                            String value = Json.str(question, "value");
+                            Object session = value.isEmpty() ? null : Json.parse(value);
+                            if (session == null || Json.bool(session, "leaving") || Json.bool(session, "ended")) {
+                                platform.clearClipboardImages();
+                            }
+                        }
                         reply = s.answer(arg);
                         if (op.equals("session")) {
                             String saved = Json.str(Json.parse(reply), "value");

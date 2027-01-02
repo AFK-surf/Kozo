@@ -13,59 +13,55 @@ import android.provider.OpenableColumns;
 
 import java.io.File;
 import java.io.FileNotFoundException;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
-import java.util.Arrays;
-import java.util.Comparator;
 import java.util.Locale;
-import java.util.UUID;
 import java.util.function.Consumer;
 
+import surf.afk.kozo.net.ClipboardImageCache;
 import surf.afk.kozo.net.KozoCore;
 
 /** Read-only ContentProvider backing image copy to the Android system clipboard. */
 public final class ClipboardImageProvider extends ContentProvider {
-    private static final String DIR = "kozo-clipboard";
-    private static final int MAX_FILES = 4;
+    private static volatile ClipboardImageCache cache;
+
+    static void clear(java.util.concurrent.Executor worker) {
+        cache.clear(worker);
+    }
 
     static void copy(Context ctx, String name, String type, KozoCore.Source source, Consumer<Boolean> done) {
+        File out;
         try {
-            File dir = new File(ctx.getCacheDir(), DIR);
-            if (!dir.isDirectory() && !dir.mkdirs()) {
-                done.accept(false);
-                return;
-            }
-            String ext = extension(name, type);
-            String token = UUID.randomUUID().toString() + "." + ext;
-            File out = new File(dir, token);
-            try (InputStream in = source.open(); OutputStream os = new FileOutputStream(out)) {
-                byte[] buf = new byte[64 * 1024];
-                for (int n; (n = in.read(buf)) > 0; ) os.write(buf, 0, n);
-            }
-            prune(dir);
+            out = cache.write(extension(name, type), source);
+        } catch (IOException | RuntimeException e) {
+            done.accept(false);
+            return;
+        }
+        try {
             Uri uri = new Uri.Builder()
                     .scheme("content")
                     .authority(ctx.getPackageName() + ".clipboard")
-                    .appendPath(token)
+                    .appendPath(out.getName())
                     .build();
-            dev.invar.Host.mainHandler().post(() -> {
+            if (dev.invar.Host.mainHandler().post(() -> {
+                boolean copied = false;
                 try {
                     ClipboardManager cm = ctx.getSystemService(ClipboardManager.class);
-                    if (cm == null) {
-                        done.accept(false);
-                        return;
+                    if (cm != null && cache.available(out)) {
+                        String label = name == null || name.isEmpty() ? "Image" : name;
+                        cm.setPrimaryClip(ClipData.newUri(ctx.getContentResolver(), label, uri));
+                        copied = true;
                     }
-                    cm.setPrimaryClip(ClipData.newUri(ctx.getContentResolver(), name == null || name.isEmpty() ? "Image" : name, uri));
-                    done.accept(true);
-                } catch (RuntimeException e) {
-                    done.accept(false);
+                } catch (RuntimeException ignored) {
+                    // The system clipboard can refuse the URI.
                 }
-            });
-        } catch (IOException | RuntimeException e) {
-            done.accept(false);
+                if (!copied) out.delete();
+                done.accept(copied);
+            })) return;
+        } catch (RuntimeException ignored) {
+            // Could not schedule publication.
         }
+        out.delete();
+        done.accept(false);
     }
 
     private static String extension(String name, String type) {
@@ -84,25 +80,12 @@ public final class ClipboardImageProvider extends ContentProvider {
         return "png";
     }
 
-    private static void prune(File dir) {
-        File[] files = dir.listFiles(File::isFile);
-        if (files == null || files.length <= MAX_FILES) return;
-        Arrays.sort(files, Comparator.comparingLong(File::lastModified).reversed());
-        for (int i = MAX_FILES; i < files.length; i++) files[i].delete();
-    }
-
     private File resolve(Uri uri) throws FileNotFoundException {
-        Context ctx = getContext();
-        String seg = uri == null ? null : uri.getLastPathSegment();
-        if (ctx == null || seg == null || !seg.matches("[0-9a-f-]{36}\\.[a-z0-9]{1,10}")) {
-            throw new FileNotFoundException("invalid");
-        }
-        File f = new File(new File(ctx.getCacheDir(), DIR), seg);
-        if (!f.isFile()) throw new FileNotFoundException("missing");
-        return f;
+        return cache.resolve(uri == null ? null : uri.getLastPathSegment());
     }
 
     @Override public boolean onCreate() {
+        cache = new ClipboardImageCache(getContext().getCacheDir());
         return true;
     }
 

@@ -974,6 +974,14 @@ static void archive_limits(void) {
       NSString *originals = [root stringByAppendingPathComponent:@"originals"];
       NSSet *before = original_files(originals);
       CHECK(before.count == 2, @"two existing objects: %@", before);
+      // A later private root must win before the first entry is processed.
+      for (NSString *path in @[@".trash/gone.md", @"kozo-backup/records/1.json", @".TRASH/",
+                               @"Ｋozo-backup/", @"kozo-backup/other", @"kozo-backup/manifest.json"]) {
+        KZSource *mixed = archive_fixture(root, @[@[@"first.bin", @"data"], @[path, @""]]);
+        id refused = replica_pick_operation(replica, store, scope, @"zip_stage", @"zip", @"mixed.zip", mixed);
+        CHECK([KozoStr(refused, @"error") isEqualToString:@"backup_restore_required"], @"preflight %@: %@", path, refused);
+        CHECK([original_files(originals) isEqualToSet:before], @"no staged data remains");
+      }
       for (KZSource *source in @[html, archive_fixture(root, @[@[@"draft.md", @"fresh bytes"], @[@"extra.exe", @"text"]])]) {
         id refused = replica_pick_operation(replica, store, scope, @"zip_stage", @"zip", @"unsupported.zip", source);
         CHECK([KozoStr(refused, @"error") isEqualToString:@"unsupported_archive_entry"], @"media whitelist: %@", refused);
