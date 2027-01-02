@@ -3777,7 +3777,13 @@ pub fn submit_upload(
       _ -> {
         use bytes <- arg(
           transport.read_all(reader, limit)
-          |> result.replace_error(stage_failure(stage.TooLarge(limit))),
+          |> result.map_error(fn(error) {
+            case error {
+              transport.TooLarge -> stage_failure(stage.TooLarge(limit))
+              transport.Unreadable ->
+                InvalidArgument("Could not read upload body.")
+            }
+          }),
         )
         use _ <- with(upload.current(ticket))
         finish_text_upload(op, ctx, args, bytes)

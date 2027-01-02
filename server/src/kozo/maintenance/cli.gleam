@@ -146,9 +146,17 @@ fn with_archive(
     Local(path), True -> require_local_directory(path)
     _, _ -> Ok(Nil)
   })
-  use archive <- result.try(open_archive(cfg, archive, create))
-  use root <- result.try(app.open_storage(cfg))
-  run(source, root, archive)
+  let open_and_run = fn() {
+    use archive <- result.try(open_archive(cfg, archive, create))
+    use root <- result.try(app.open_storage(cfg))
+    run(source, root, archive)
+  }
+  // Acquire the source lock before creating a backup destination.
+  // Restore locks its destination after opening it.
+  case create {
+    True -> exclusive_maintenance(source, open_and_run)
+    False -> open_and_run()
+  }
 }
 
 fn parse_location(location: String) -> Result(Spec, String) {

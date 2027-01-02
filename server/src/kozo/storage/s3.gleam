@@ -627,33 +627,16 @@ fn handle_loop(
 ) -> Nil {
   case process.selector_receive_forever(selector) {
     Write(data, reply) -> {
-      let state =
-        HandleState(
-          ..state,
-          buffer: [data, ..state.buffer],
-          buffered: state.buffered + bit_array.byte_size(data),
-        )
-      case state.buffered >= cfg.part_size {
-        False -> {
+      case write_parts(cfg, state, data) {
+        Ok(next) -> {
           process.send(reply, Ok(Nil))
-          handle_loop(cfg, selector, state)
+          handle_loop(cfg, selector, next)
         }
-        True ->
-          case send_part(cfg, state) {
-            Ok(state) -> {
-              process.send(reply, Ok(Nil))
-              handle_loop(cfg, selector, state)
-            }
-            Error(e) -> {
-              // The bytes are lost: the handle can only be aborted now.
-              process.send(reply, Error(e))
-              handle_loop(
-                cfg,
-                selector,
-                HandleState(..state, buffer: [], buffered: 0, failed: True),
-              )
-            }
-          }
+        Error(e) -> {
+          // send_part already aborted the upload. Never commit a partial write.
+          process.send(reply, Error(e))
+          handle_loop(cfg, selector, HandleState([], 0, None, True))
+        }
       }
     }
     Commit(target, reply) ->
@@ -666,6 +649,39 @@ fn handle_loop(
       process.send(reply, Ok(Nil))
     }
     OwnerDown -> abort_upload(cfg, state)
+  }
+}
+
+/// R2 requires equal non-final parts, independent of the caller's write sizes.
+fn write_parts(
+  cfg: Config,
+  state: HandleState,
+  data: BitArray,
+) -> Result(HandleState, StorageError) {
+  let needed = cfg.part_size - state.buffered
+  case data {
+    _ if state.failed ->
+      Error(port.IoError("an earlier write of this upload failed"))
+    <<>> -> Ok(state)
+    <<piece:bytes-size(needed), rest:bytes>> -> {
+      use next <- result.try(send_part(
+        cfg,
+        HandleState(
+          ..state,
+          buffer: [piece, ..state.buffer],
+          buffered: cfg.part_size,
+        ),
+      ))
+      write_parts(cfg, next, rest)
+    }
+    _ ->
+      Ok(
+        HandleState(
+          ..state,
+          buffer: [data, ..state.buffer],
+          buffered: state.buffered + bit_array.byte_size(data),
+        ),
+      )
   }
 }
 

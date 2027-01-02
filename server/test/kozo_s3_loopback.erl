@@ -7,7 +7,7 @@
 %% with at most `PageCap` keys per page), CopyObject and the four multipart
 %% upload requests, and can fail the next requests with 503 to test retries.
 -module(kozo_s3_loopback).
--export([start/5, stop/1, fail_next/2, drop_next_put/1, ignore_conditions/1, stats/1, keys/1]).
+-export([start/5, stop/1, fail_next/2, drop_next_put/1, ignore_conditions/1, stats/1, keys/1, part_sizes/1]).
 
 -define(TIMEOUT, 30000).
 
@@ -62,6 +62,11 @@ stats(Server) ->
     [{_, Requests}] = ets:lookup(Counters, requests),
     [{_, Bad}] = ets:lookup(Counters, bad_signatures),
     {ets:info(Objects, size), ets:info(Uploads, size), Requests, Bad}.
+
+part_sizes(Server) ->
+    {_, Uploads, _} = named(Server),
+    [{_, _, Parts}] = ets:tab2list(Uploads),
+    [byte_size(Bytes) || {_, Bytes} <- lists:sort(maps:to_list(Parts))].
 
 keys(Server) ->
     {Objects, _, _} = named(Server),

@@ -980,3 +980,25 @@ pub fn an_idle_transport_reconnects_only_on_demand_test() {
   assert quiet
   assert again
 }
+
+pub fn rebuilding_skips_docs_above_the_current_text_limit_test() {
+  use api <- with_redis("redisearch")
+  let assert Some(idx) = api.index
+  let ws = api.ws_id
+  create(api, ws, "", "Small", "ok")
+  create(api, ws, "", "Large", string.repeat("x", 100))
+  let pinned = view(api, ws)
+  let assert Ok(_) = reconcile.run_sync(idx, pinned)
+  let path = fn(name) {
+    redis.command(idx.client, ["HGET", index.doc_key(ws, name), "path"])
+  }
+  assert path("large.md") == Ok(redis.Bulk("large.md"))
+  let limit = service.max_doc_bytes()
+  service.set_max_doc_bytes(32)
+  let rebuilt = reconcile.run_sync(idx, pinned)
+  service.set_max_doc_bytes(limit)
+  let assert Ok(_) = rebuilt
+  assert path("large.md") == Ok(redis.Null)
+  assert path("small.md") == Ok(redis.Bulk("small.md"))
+  assert sync_index.query(idx, pinned, fn() { Ok(Nil) }) == Ok(Nil)
+}

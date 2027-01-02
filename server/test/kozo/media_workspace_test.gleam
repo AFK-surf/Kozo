@@ -27,6 +27,7 @@ import kozo/storage/port
 import kozo/store/model as account
 import kozo/support
 import kozo/sync/engine
+import kozo/sync/inventory
 import kozo/sync/model
 import kozo/sync/state
 import kozo/transfer_test
@@ -137,7 +138,29 @@ pub fn attachment_and_body_appear_on_the_same_durable_head_test() {
   assert storage.read_all(found.payload_path) == Ok(png)
 }
 
-pub fn removing_assets_checks_references_added_in_the_current_batch_test() {
+pub fn retained_original_rejects_a_new_document_reference_test() {
+  let #(root, actor, removed, _, markdown) = retained_original()
+  let visible = model.Audience(state.members_rev(removed), 0)
+  let workspace_id = state.workspace(removed).id
+  let extra =
+    model.CreateDocument(
+      "doc_new",
+      model.Target("", 0),
+      "New.md",
+      model.Inline(markdown),
+      visible,
+    )
+  let added =
+    engine.push(
+      root,
+      workspace_id,
+      actor,
+      batch("new", removed, [model.Operation("new_ref", [], extra)]),
+    )
+  let assert Error(problem.PreconditionRequired("missing_objects")) = added
+}
+
+fn retained_original() {
   let #(_, root) = mem_storage.new()
   let workspace_id = "ws_refs"
   let author = "usr_author"
@@ -247,6 +270,44 @@ pub fn removing_assets_checks_references_added_in_the_current_batch_test() {
     )
   let assert asset.Stored(read:, size:) = reply.body
   assert read(0, size) == Ok(bytes)
+
+  #(root, actor, removed, original, markdown)
+}
+
+pub fn last_reference_releases_a_retained_asset_test() {
+  let #(root, actor, removed, original, markdown) = retained_original()
+  let hash = original.sha256
+  let document_id = "doc_refs"
+  let workspace_id = state.workspace(removed).id
+  let visible = model.Audience(state.members_rev(removed), 0)
+  let rewrite = fn(view, key, body) {
+    let assert Ok(item) = state.object(view, document_id)
+    let write =
+      model.Write(
+        model.Target(document_id, item.generation),
+        item.content_rev,
+        model.Inline(body),
+        visible,
+      )
+    let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+      engine.push(
+        root,
+        workspace_id,
+        actor,
+        batch(key, view, [model.Operation(key, [], write)]),
+      )
+    let assert Ok(next) =
+      state.current(root, workspace_id, actor, account.Member)
+    next
+  }
+  let kept = rewrite(removed, "keep", <<"edited ":utf8, markdown:bits>>)
+  assert state.asset(kept, hash, "png") == Ok(original)
+  let released = rewrite(kept, "release", <<"plain">>)
+  assert state.retained_assets(released, None, 20) == Ok(model.Page([], None))
+  let assert Error(problem.Missing(_)) = state.asset(released, hash, "png")
+  let assert Ok(page) = state.changes(released, None, 20)
+  assert list.contains(page.changes.items, model.AssetRemoved(hash, "png"))
+  assert inventory.read(released) == Ok(Some(inventory.Inventory(1, 0, 0, 5)))
 }
 
 fn stage_original(
@@ -827,4 +888,42 @@ pub fn media_upload_and_download_use_the_workspace_routes_over_http_test() {
   let assert #(304, _, _) =
     call(http.Get, original, [#("if-none-match", "\"" <> hash <> "\"")], <<>>)
   assert mem_storage.temps(tree) == 0
+}
+
+pub fn purging_the_last_trashed_reference_releases_the_original_test() {
+  let #(root, actor, view, original, _) = retained_original()
+  let ws = state.workspace(view).id
+  let apply = fn(view, key, command) {
+    let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+      engine.push(
+        root,
+        ws,
+        actor,
+        batch(key, view, [model.Operation(key, [], command)]),
+      )
+    let assert Ok(next) = state.current(root, ws, actor, account.Member)
+    next
+  }
+  let assert Ok(item) = state.object(view, "doc_refs")
+  let trashed =
+    apply(
+      view,
+      "trash",
+      model.Delete(
+        model.Target(item.id, item.generation),
+        item.location_rev,
+        item.content_rev,
+        item.tree_rev,
+        False,
+      ),
+    )
+  assert state.asset(trashed, original.sha256, "png") == Ok(original)
+  let assert Ok(item) = state.object(trashed, item.id)
+  let purged =
+    apply(
+      trashed,
+      "purge",
+      model.Purge(model.Target(item.id, item.generation), item.tree_rev),
+    )
+  assert state.retained_assets(purged, None, 20) == Ok(model.Page([], None))
 }

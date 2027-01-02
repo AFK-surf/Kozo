@@ -407,7 +407,7 @@ pub fn parse_range(header: String) -> Range {
 pub fn resolve_range(range: Range, size: Int) -> Result(#(Int, Int), Nil) {
   case range {
     Whole -> Ok(#(0, size))
-    Suffix(0) -> Error(Nil)
+    Suffix(length) if length <= 0 || size <= 0 -> Error(Nil)
     Suffix(length) -> {
       let length = int.min(length, size)
       Ok(#(size - length, int.min(length, max_range_bytes)))
