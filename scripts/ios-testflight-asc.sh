@@ -2,7 +2,8 @@
 # App Store Connect's API for scripts/ios-testflight.sh: a JWT of the team's API key (ES256, 20 minutes), and
 #
 #   scripts/ios-testflight-asc.sh preflight VERSION BUILD   the app IOS_ASC_APP_ID exists, its bundle id is IOS_BUNDLE_ID,
-#                                                          and build BUILD of VERSION is not uploaded yet
+#                                                          build BUILD of VERSION is not uploaded yet and, unless
+#                                                          IOS_TESTFLIGHT_WAIT=0, the beta group is there
 #   scripts/ios-testflight-asc.sh distribute VERSION BUILD  waits (up to IOS_TESTFLIGHT_WAIT_MINUTES, default 30) until
 #                                                          App Store Connect has processed that build, then adds it to
 #                                                          the beta group IOS_TESTFLIGHT_GROUP (default Internal Testers)
@@ -101,6 +102,22 @@ def builds(version, build, missing_ok=False):
     return got.get("data", [])
 
 
+def beta_group():
+    name = os.environ.get("IOS_TESTFLIGHT_GROUP", "Internal Testers")
+    # (/v1/apps/{id}/betaGroups takes no filter: it answers 400)
+    st, got = api("GET", "/v1/betaGroups", {"filter[app]": APP, "filter[name]": name, "limit": "5"})
+    if st != 200:
+        fail(f"beta groups of app {APP}: HTTP {st} {got}")
+    groups = [g for g in got.get("data", []) if g.get("attributes", {}).get("name") == name]
+    if not groups:
+        fail(f"no beta group {name!r} in app {APP}")
+    if len(groups) != 1:
+        fail(f"{len(groups)} beta groups are named {name!r} in app {APP}: which one is not clear")
+    if groups[0]["attributes"].get("isInternalGroup") is not True:
+        fail(f"beta group {name!r} is not an internal group: an external one needs Beta App Review")
+    return groups[0]
+
+
 def preflight(version, build):
     st, got = api("GET", f"/v1/apps/{APP}")
     if st != 200:
@@ -110,6 +127,8 @@ def preflight(version, build):
         fail(f"app {APP} is {bundle!r}, not {BUNDLE!r}")
     if builds(version, build):
         fail(f"build {build} of {version} is uploaded already: set another KOZO_IOS_BUILD")
+    if os.environ.get("IOS_TESTFLIGHT_WAIT", "1") == "1":
+        beta_group()  # (the one distribute adds it to: known before the upload, not after)
     print(f"preflight: app {APP} is {BUNDLE}; build {build} of {version} is new")
 
 
@@ -129,31 +148,24 @@ def distribute(version, build):
             fail(f"build {build} is still {state or 'not seen'} after {minutes:g} minutes")
         print(f"waiting for build {build}: {state or 'not seen yet'}", flush=True)
         time.sleep(poll)
-    group = os.environ.get("IOS_TESTFLIGHT_GROUP", "Internal Testers")
-    st, got = api("GET", f"/v1/apps/{APP}/betaGroups", {"filter[name]": group, "limit": "5"})
-    groups = [g for g in got.get("data", []) if g.get("attributes", {}).get("name") == group] if st == 200 else []
-    if not groups:
-        fail(f"no beta group {group!r} in app {APP} (HTTP {st})")
-    if len(groups) != 1:
-        fail(f"{len(groups)} beta groups are named {group!r} in app {APP}: which one is not clear")
-    if groups[0].get("attributes", {}).get("isInternalGroup") is not True:
-        fail(f"beta group {group!r} is not an internal group: an external one needs Beta App Review")
+    group = beta_group()
+    name = group["attributes"]["name"]
     # (App Store Connect refuses, with a 422, to add a build to an internal group that gets every build)
-    if groups[0]["attributes"].get("hasAccessToAllBuilds") is True:
-        print(f"build {build} of {version} is processed and in {group!r} (the group gets every build)")
+    if group["attributes"].get("hasAccessToAllBuilds") is True:
+        print(f"build {build} of {version} is processed and in {name!r} (the group gets every build)")
         return
     # (a build processed a moment ago may still be unknown to the group's endpoint: 404 asked again, a while)
     tries = int(os.environ.get("IOS_TESTFLIGHT_ADD_TRIES", "10"))
     for attempt in range(tries):
-        st, got = api("POST", f"/v1/betaGroups/{groups[0]['id']}/relationships/builds",
+        st, got = api("POST", f"/v1/betaGroups/{group['id']}/relationships/builds",
                       body={"data": [{"type": "builds", "id": build_id}]})
         if st != 404 or attempt == tries - 1:
             break
-        print(f"build {build} not known to {group!r} yet (404): again", flush=True)
+        print(f"build {build} not known to {name!r} yet (404): again", flush=True)
         time.sleep(poll * (attempt + 1))
     if st not in (200, 201, 204):
-        fail(f"adding build {build} to {group!r}: HTTP {st} {got}")
-    print(f"build {build} of {version} is processed and in {group!r}")
+        fail(f"adding build {build} to {name!r}: HTTP {st} {got}")
+    print(f"build {build} of {version} is processed and in {name!r}")
 
 
 cmd = sys.argv[1:] or ["?"]

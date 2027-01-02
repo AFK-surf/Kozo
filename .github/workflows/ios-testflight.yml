@@ -43,7 +43,7 @@ concurrency:
 jobs:
   testflight:
     if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'
-    runs-on: macos-latest
+    runs-on: xcode-27 # (App Store Connect takes only the iOS 27 SDK or later from April 2027)
     environment: ios-testflight
     timeout-minutes: 60
     env:

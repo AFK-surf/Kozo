@@ -205,7 +205,7 @@ def check(files):
     need(re.findall(r"^    environment: *(\S+)", tf, re.M) == ["ios-testflight"],
          f"{TESTFLIGHT}: runs in the `ios-testflight` environment")
     need("cancel-in-progress: false" in tf, f"{TESTFLIGHT}: never cancel an upload in progress")
-    need(re.findall(r"^    runs-on: *(\S+)", tf, re.M) == ["macos-latest"], f"{TESTFLIGHT}: runs on macos-latest")
+    need(re.findall(r"^    runs-on: *(\S+)", tf, re.M) == ["xcode-27"], f"{TESTFLIGHT}: runs on xcode-27 (the iOS 27 SDK)")
     need("scripts/ios-testflight.sh" in tf, f"{TESTFLIGHT}: uploads with scripts/ios-testflight.sh")
     need(re.findall(r"timeout-minutes: *(\S+)", tf) == ["60"], f"{TESTFLIGHT}: timeout-minutes must be 60")
     jobs = re.findall(r"^  ([\w-]+):\s*$", ci.split("\njobs:\n", 1)[-1], re.M)

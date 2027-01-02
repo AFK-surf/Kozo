@@ -224,7 +224,9 @@ class H(BaseHTTPRequestHandler):
                 st = "PROCESSING" if state["polls"] < 2 else "VALID"
                 return self.send(200, {"data": [{"id": "b1", "attributes": {"processingState": st}}]})
             return self.send(200, {"data": []})
-        if u.path == "/v1/apps/1234567890/betaGroups":
+        if u.path == "/v1/apps/1234567890/betaGroups" and any(k.startswith("filter") for k in q):
+            return self.send(400, {"errors": [{"code": "PARAMETER_ERROR.ILLEGAL"}]})  # (as App Store Connect)
+        if u.path == "/v1/betaGroups" and q.get("filter[app]") == "1234567890":
             name = q.get("filter[name]")
             groups = {"Internal Testers": [("g1", True)], "Public": [("g2", False)], "Twins": [("g3", True), ("g4", True)],
                       "Everyone": [("g5", True)]}
@@ -281,6 +283,10 @@ asc() { # LABEL WANT NEEDLE ARGS...
 asc "asc: preflight, the app's bundle id and a new build (an ES256 JWT the fake checks)" 0 "is new" preflight 2026.12.2 20261299
 IOS_ASC_APP_ID=999 asc "asc: preflight refuses an app of another bundle id" fail "is 'surf.afk.other'" preflight 2026.12.2 20261299
 asc "asc: preflight refuses a build number uploaded already" fail "uploaded already" preflight 2026.12.2 20260001
+IOS_TESTFLIGHT_GROUP=Nobody asc "asc: preflight refuses a beta group that is not there" fail "no beta group 'Nobody'" \
+  preflight 2026.12.2 20261299
+IOS_TESTFLIGHT_WAIT=0 IOS_TESTFLIGHT_GROUP=Nobody asc "asc: preflight needs no beta group for an upload alone" 0 "is new" \
+  preflight 2026.12.2 20261299
 IOS_TESTFLIGHT_GROUP=Nobody asc "asc: distribute refuses a beta group that is not there" fail "no beta group 'Nobody'" \
   distribute 2026.12.2 20260001
 IOS_TESTFLIGHT_GROUP=Public asc "asc: distribute refuses an external group (Beta App Review)" fail "not an internal group" \
