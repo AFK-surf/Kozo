@@ -29,6 +29,7 @@ import kozo/support
 import kozo/sync/engine
 import kozo/sync/inventory
 import kozo/sync/model
+import kozo/sync/reachability
 import kozo/sync/state
 import kozo/transfer_test
 import kozo/workspace/workspace
@@ -136,6 +137,84 @@ pub fn attachment_and_body_appear_on_the_same_durable_head_test() {
   assert #(found.width, found.height) == #(Some(37), Some(21))
   let storage = port.scoped(reopened, "workspaces/" <> workspace_id)
   assert storage.read_all(found.payload_path) == Ok(png)
+}
+
+pub fn a_named_extension_publishes_the_detected_original_test() {
+  let #(_, root) = mem_storage.new()
+  let workspace_id = "ws_media"
+  let author = "usr_author"
+  let workspace =
+    account.Workspace(
+      workspace_id,
+      "Media",
+      author,
+      1,
+      [account.Membership(author, account.Owner, 1)],
+      [],
+    )
+  let actor = model.Actor(author, account.all_scopes, fn() { Ok(Nil) })
+  let assert Ok(initial) = engine.initialize(root, workspace)
+  let members_rev = state.members_rev(initial)
+  let allow = fn(_) { Ok(Nil) }
+  let bytes = fx.decode(fx.webp_lossy_33x17)
+  let hash = stage.digest(bytes)
+  let size = bit_array.byte_size(bytes)
+  let upload = "0123456789abcdef0123456789abcdef"
+  let assert Ok(scope) = stage.make(root, workspace_id, author)
+  let plan =
+    stage.Plan(stage.Asset, hash, size, stage.Audience(members_rev, None))
+  let assert Ok(_) = stage.start(scope, upload, plan, size, allow)
+  let reader = fn(_) { Ok(transport.Chunk(bytes, transport.no_body())) }
+  let assert Ok(_) = stage.put_part(scope, upload, 0, reader, allow)
+  let assert Ok(_) = stage.seal(scope, upload, allow)
+  let visible = model.Audience(members_rev, 0)
+  // One original under the name it came with, and under its detected one.
+  let publish = fn(id, ext) {
+    model.Operation(
+      id,
+      [],
+      model.PublishAsset(upload, hash, ext, None, visible),
+    )
+  }
+  let body = <<"![A]":utf8, "(":utf8, asset.path_of(hash, "jpg"):utf8, ")":utf8>>
+  let commands = [
+    publish("op_named", "jpg"),
+    publish("op_detected", "webp"),
+    model.Operation(
+      "op_doc",
+      [model.Earlier("op_named")],
+      model.CreateDocument(
+        "doc_media",
+        model.Target("", 0),
+        "Media.md",
+        model.Inline(body),
+        visible,
+      ),
+    ),
+  ]
+  let batch =
+    model.Batch(
+      model.Replica("device", 1),
+      engine.digest(commands),
+      state.cursor(initial),
+      0,
+      commands,
+    )
+  let assert Ok(model.Receipt(decision: model.Accepted(_), ..)) =
+    engine.push(root, workspace_id, actor, batch)
+  let assert Ok(published) =
+    state.current(root, workspace_id, actor, account.Member)
+  let assert Ok(named) = state.asset(published, hash, "jpg")
+  assert named.payload_path == stage.payload_path(hash, "webp")
+  assert #(named.mime, named.width) == #("image/webp", Some(33))
+  let assert Ok(detected) = state.asset(published, hash, "webp")
+  assert detected.payload_path == named.payload_path
+  let storage = port.scoped(root, "workspaces/" <> workspace_id)
+  assert storage.read_all(named.payload_path) == Ok(bytes)
+  assert reachability.verify(published) == Ok(Nil)
+  // An extension that names no media stays refused.
+  assert stage.resolve_asset(scope, upload, hash, "html")
+    == Error(stage.Conflict)
 }
 
 pub fn retained_original_rejects_a_new_document_reference_test() {

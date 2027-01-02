@@ -374,8 +374,7 @@ fn expect_body(scan: Scan, object: model.Object) -> Result(Scan, Problem) {
 fn check_asset(scan: Scan, asset: model.Asset) -> Result(Scan, Problem) {
   let at = asset.payload_path
   use _ <- result.try(match(
-    data.is_hash(asset.sha256)
-      && at == stage.payload_path(asset.sha256, asset.ext),
+    data.is_hash(asset.sha256) && stage.is_payload(at, asset.sha256, asset.ext),
     "asset refers outside the shared media store",
   ))
   let expected = #(asset.sha256, asset.size)

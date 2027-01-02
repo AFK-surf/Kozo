@@ -1475,7 +1475,176 @@ test "sync stale receipt cleanup does not block another window's Markdown commit
   assert(must(device.replicas.get(ws)).consumed == batch.number)
 }
 
-test "sync v1 allows cancelling a wedged frozen batch on 413 or missing_objects and resets pagination on retry" {
+struct RefusedFixture {
+  engine : Sync
+  r : WorkspaceReplica
+  doc : Entry
+  digest : String
+}
+
+// A frozen edit of one document, asked about once and not yet answered.
+fn refused_fixture(body : String, kind~ : String = "doc.write") -> RefusedFixture {
+  let engine = Sync::new(replica_owner)
+  engine.ready = true
+  engine.unlocked = "fixture-generation"
+  let ws = "ws_demo"
+  engine.configure_workspace(ws, ws, "sync_v1")
+  let r = must(engine.replicas.get(ws))
+  r.selected = true
+  r.token = "device_a"
+  r.changed = false
+  r.stored = true
+  let base = SyncCursor::{ epoch: "e1", seq: 10L, commit_id: "c10" }
+  r.cursor = Some(base)
+  let doc = new_entry(1, ws, "Note.md")
+  doc.object_id = "d_note"
+  doc.generation = 1
+  doc.base_body = "old\n"
+  doc.local_body = body
+  doc.content_rev = 10L
+  engine.docs.set(doc.key(), doc)
+  engine.index_local(doc, doc.path)
+  engine.track(doc)
+  if kind == "doc.write" { engine.queue_text(r, doc) } else { engine.queue_intent(r, doc, kind, "") }
+  let digest = "b3699a706c5b54d1f2a7b2d6f10a0ab0ae5c35a17814029475011e3e5de5f06a"
+  r.frozen = Some(SyncBatch::{
+    number: 1L, base, operations: "[]", digest, object_id: "d_note", text: body, intent: doc.pending[0].number, consumed: 0L,
+    receipt: None, outcome: "", kind, op_id: "op_1", args: "", result_token: "", reason: "", cancel: false,
+  })
+  r.batch_id = 1L
+  r.queried = true
+  RefusedFixture::{ engine, r, doc, digest }
+}
+
+// The server confirms the withdrawal and the commit that carries its receipt arrives.
+fn RefusedFixture::withdrawn(self : RefusedFixture) -> Unit {
+  let c11 = SyncCursor::{ epoch: "e1", seq: 11L, commit_id: "c11" }
+  self.engine.replica_answer(self.r, SyncRpc::Push, 200, "{\"status\":\"cancelled\",\"receipt\":{\"replica_id\":\"device_a\",\"batch_id\":1,\"digest\":\{q(self.digest)},\"cursor\":\{c11.encode()}}}")
+  let own = must(self.r.frozen)
+  assert(own.outcome == "cancelled")
+  self.engine.apply_remote(self.r, ReplicaRead::{ cursor: c11, members_rev: 0L, members_expanded_rev: 0L, revision: 11L, inventory: None, rows: [], at: 0, receipt: Some(own), final_page: true })
+}
+
+test "a refused document is withdrawn and waits alone while its workspace keeps syncing" {
+  for answer in [
+    (200, "{\"status\":\"missing_objects\",\"missing\":[]}"), (400, "{\"message\":\"invalid name\"}"), (413, ""), (422, "{}"),
+  ] {
+    let f = refused_fixture("refused words\n")
+    f.engine.replica_answer(f.r, SyncRpc::Push, answer.0, answer.1)
+    assert(f.r.reason == "" && must(f.r.frozen).cancel && f.r.changed && f.r.batch_changed)
+    f.withdrawn()
+    assert(f.r.reason == "" && f.r.frozen is None && f.r.consumed == 1L)
+    assert(f.doc.local_body == "refused words\n" && f.doc.dirty && f.doc.pending.length() == 1 && f.doc.stuck != "")
+    assert(f.engine.find_object("ws_demo", "recovery:d_note:c11") is None)
+    // The next edit replaces the refused words and is free to go.
+    f.doc.local_body = "accepted words\n"
+    f.engine.queue_text(f.r, f.doc)
+    assert(f.doc.pending.length() == 1 && f.doc.pending[0].text == "accepted words\n" && f.doc.pending[0].kind == "doc.write")
+  }
+}
+
+test "words entered while a refused edit was away replace it at once" {
+  let f = refused_fixture("refused words\n")
+  f.doc.local_body = "later words\n"
+  f.engine.queue_text(f.r, f.doc)
+  assert(f.doc.pending.length() == 2)
+  f.engine.replica_answer(f.r, SyncRpc::Push, 200, "{\"status\":\"missing_objects\"}")
+  f.withdrawn()
+  assert(f.doc.stuck == "" && f.doc.due && f.doc.pending.length() == 1)
+  assert(f.doc.pending[0].text == "later words\n" && f.doc.local_body == "later words\n")
+}
+
+test "a refused move is undone with a recovery copy and stops nothing else" {
+  let f = refused_fixture("old\n", kind="move")
+  f.engine.replica_answer(f.r, SyncRpc::Push, 400, "{\"message\":\"invalid name\"}")
+  f.withdrawn()
+  assert(f.r.reason == "" && f.r.frozen is None && f.doc.pending.length() == 0 && !f.doc.dirty)
+  assert(f.engine.find_object("ws_demo", "recovery:d_note:c11") is Some(copy) && copy.recovery_reason == "invalid name")
+}
+
+test "a workspace stopped by an older version over a missing attachment continues" {
+  let f = refused_fixture("refused words\n")
+  f.r.reason = "missing_objects"
+  f.engine.drive_replica("ws_demo")
+  assert(f.r.reason == "" && must(f.r.frozen).cancel && f.r.changed)
+}
+
+test "an original only this device has is published with the document that names it" {
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  let src = "assets/01/" + hash + ".jpeg"
+  let f = refused_fixture("![](" + src + ")\n")
+  f.engine.uuids.clear()
+  f.engine.uuids.push("11111111-2222-3333-4444-555555555555")
+  let e = f.engine.asset_entry("ws_demo", hash, "jpeg")
+  let meta = ReplicaAssetMeta::{ size: 42L, width: 1, height: 1, available: true, state: ReplicaAssetState::Published }
+  // Published for the workspace already: nothing to send.
+  e.asset_meta = Some(meta)
+  assert(must(f.engine.prepare_media(f.r, f.doc, f.doc.pending[0])).0 == "" && f.doc.media.length() == 0)
+  e.asset_meta = Some(ReplicaAssetMeta::{ ..meta, state: ReplicaAssetState::Staged })
+  assert(f.engine.prepare_media(f.r, f.doc, f.doc.pending[0]) is None)
+  assert(f.doc.media.length() == 1 && f.doc.media[0].src() == src && f.doc.media[0].size == 42L)
+  assert(f.doc.media[0].upload_id == "11111111222233334444555555555555")
+  // The document had it, and the workspace removed it: it goes again.
+  f.doc.media[0].sealed = true
+  f.doc.media[0].published = true
+  e.asset_meta = Some(ReplicaAssetMeta::{ ..meta, state: ReplicaAssetState::Removed })
+  assert(f.engine.prepare_media(f.r, f.doc, f.doc.pending[0]) is None)
+  assert(f.doc.media.length() == 1 && !f.doc.media[0].published)
+  // The published document names it already: the server keeps that link.
+  f.doc.media.clear()
+  f.doc.base_body = f.doc.local_body
+  assert(must(f.engine.prepare_media(f.r, f.doc, f.doc.pending[0])).0 == "" && f.doc.media.length() == 0)
+}
+
+// Starts sending the document's one original and gives the request to answer.
+fn RefusedFixture::uploading(self : RefusedFixture) -> Int {
+  let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  self.r.frozen = None
+  self.r.batch_id = 0L
+  self.doc.media.push(ReplicaAsset::{ hash, ext: "png", size: 42L, upload_id: "1234567890abcdef1234567890abcdef", sealed: false, published: false })
+  self.engine.begin_media(self.r, self.doc, self.doc.pending[0], self.doc.media[0])
+  self.r.flight
+}
+
+test "an upload whose ID is spent starts again under a new one" {
+  for message in [
+    "The upload expired. Start a new upload with a new ID.", "This upload position already holds different bytes.",
+    "The original is missing upload parts.",
+  ] {
+    let f = refused_fixture("![](assets/01/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png)\n")
+    let request = f.uploading()
+    f.engine.upload_reply("ws_demo", request, 409, "{\"message\":\{q(message)}}")
+    assert(f.doc.stuck == "" && f.doc.media[0].upload_id == "" && !f.doc.media[0].sealed && f.r.flight == 0)
+  }
+  // An archive waits for its own record before it goes again.
+  let f = refused_fixture("words\n")
+  f.r.frozen = None
+  f.engine.uuids.clear()
+  f.engine.uuids.push("11111111-2222-3333-4444-555555555555")
+  let pending = ReplicaImport::{
+    op_id: "op_zip", manifest: "zip:1", hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", size: 42L,
+    members_rev: 0L, seq: 1, upload_id: "1234567890abcdef1234567890abcdef", blocked: "", cancelled: false, changed: false,
+  }
+  f.r.imports.set("op_zip", pending)
+  assert(f.engine.drive_import(f.r))
+  f.engine.upload_reply("ws_demo", f.r.flight, 409, "{\"message\":\"The upload expired. Start a new upload with a new ID.\"}")
+  assert(pending.blocked == "" && pending.changed && pending.upload_id == "11111111222233334444555555555555")
+}
+
+test "an unreadable original stops its document and not the workspace" {
+  for unreadable in [true, false] {
+    let f = refused_fixture("![](assets/01/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.png)\n")
+    let request = f.uploading()
+    f.engine.host_with_id(request, "asset_send", "", SyncHostWait::UploadPart("ws_demo", request))
+    let error = if unreadable { "missing_asset" } else { "offline" }
+    f.engine.sync_host_reply(request, "asset_send", archive_fixture_json(
+      "{\"ok\":false,\"owner\":\{q(replica_owner)},\"ws\":\"ws_demo\",\"generation\":\"fixture-generation\",\"error\":\{q(error)}}"))
+    assert((f.doc.stuck != "") == unreadable)
+    assert((f.r.retry_at > f.engine.now) == !unreadable)
+  }
+}
+
+test "sync v1 allows cancelling a wedged frozen batch and resets pagination on retry" {
   let engine = Sync::new(replica_owner)
   engine.ready = true
   engine.unlocked = "fixture-generation"
@@ -1508,14 +1677,14 @@ test "sync v1 allows cancelling a wedged frozen batch on 413 or missing_objects 
   r.batch_id = 1L
   r.queried = true
 
-  // 200 missing_objects sets r.changed and offers Cancel (no futile Retry loop); unsealing occurs on cancel settlement.
-  engine.replica_answer(r, SyncRpc::Push, 200, "{\"status\":\"missing_objects\",\"missing\":[]}")
-  assert(r.reason == "missing_objects" && r.changed)
+  // An answer nobody can act on stops the workspace and offers Cancel; unsealing occurs on cancel settlement.
+  engine.replica_answer(r, SyncRpc::Push, 403, "")
+  assert(r.reason == "sync_http_403" && r.changed)
   let items = engine.action_items(ws)
   let mut found_cancel = false
   for item in items {
     if item.id == ws {
-      assert(!item.actions.contains(SyncAction::Retry) && item.actions.contains(SyncAction::Cancel))
+      assert(item.actions.contains(SyncAction::Cancel))
       found_cancel = true
     }
   }

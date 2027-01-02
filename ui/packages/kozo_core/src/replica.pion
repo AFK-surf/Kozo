@@ -1045,6 +1045,7 @@ fn Sync::drive_replica(self : Sync, ws : String) -> Unit {
       }
     }
   }
+  if r.reason == "missing_objects" && self.withdraw_batch(r, missing_media_reason) { r.reason = "" }
   if r.changed || !r.stored || !self.online || self.now < r.retry_at || r.flight != 0 || r.reading is Some(_) ||
   r.reason != "" || r.paused || self.owner.ends_with("/local") {
     return
@@ -1326,7 +1327,8 @@ fn Sync::sync_host_reply(self : Sync, id : Int, op : String, v : json::Json) -> 
       else { self.asset_pick_failed(ws, uid, object_id, generation, "The original could not be saved on this device.") }
     }
     Some(SyncHostWait::UploadPart(ws, n)) if op == "asset_send" =>
-    self.upload_reply(ws, n, if ok && self.host_scope(ws, v) { n_from_reply(v) } else { 0 }, s(v, "body"))
+    if !ok && self.host_scope(ws, v) && local_original_error(s(v, "error")) { self.upload_unreadable(ws, n) }
+    else { self.upload_reply(ws, n, if ok && self.host_scope(ws, v) { n_from_reply(v) } else { 0 }, s(v, "body")) }
     Some(SyncHostWait::ReadMarkdown(ws, name)) if op == "text_read" =>
     if ok && self.host_scope(ws, v) {
       match v.get_str("text") {
@@ -1570,6 +1572,10 @@ fn Sync::replica_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, status
   }
   if status < 200 || status >= 300 || result == "forked" || result == "rebuild_required" {
     let code = s(v, "code")
+    if rpc == SyncRpc::Push && (status == 400 || status == 413 || status == 422) {
+      let message = s(v, "message")
+      if self.withdraw_batch(r, if message == "" { "The server did not accept this change (HTTP \{status})." } else { message }) { return }
+    }
     r.reason = if result != "" { result } else if code != "" { code } else { "sync_http_\{status}" }
     r.changed = true
     return
@@ -1645,16 +1651,58 @@ fn Sync::batch_answer(self : Sync, r : WorkspaceReplica, rpc : SyncRpc, v : json
       for result in items(receipt, "results") {
         if s(result, "op_id") == batch.op_id && s(result, "object_id") == batch.object_id { batch.result_token = s(result, "token") }
       }
-      batch.reason = s(receipt, "reason")
-      if batch.reason == "" { batch.reason = s(v, "reason") }
+      let why = s(receipt, "reason")
+      let reason = if why == "" { s(v, "reason") } else { why }
+      if !batch.cancel || reason != "" || status != "cancelled" { batch.reason = reason }
       r.batch_changed = true
       r.changed = true
       r.pull = true
       return
     }
   }
+  if rpc == SyncRpc::Push && status == "missing_objects" && self.withdraw_batch(r, missing_media_reason) { return }
   r.reason = if status == "" { "invalid_sync_receipt" } else { status }
   r.changed = true
+}
+
+let missing_media_reason : String = "An attachment in this document is not available here. Attach it again or remove it to sync this document."
+
+///| The server refused what the batch holds and recorded nothing, so sending it again cannot help. Withdraw it under its
+///| own ID and keep syncing the rest of the workspace. A refused withdrawal is not repeated: the caller stops instead.
+fn Sync::withdraw_batch(self : Sync, r : WorkspaceReplica, reason : String) -> Bool {
+  ignore(self)
+  match r.frozen {
+    Some(batch) if batch.receipt is None && !batch.cancel => {
+      batch.cancel = true
+      batch.reason = reason
+      r.batch_changed = true
+      r.changed = true
+      true
+    }
+    _ => false
+  }
+}
+
+///| A document whose text was refused stays as it is, with the reason, until its next edit. Later words already
+///| entered replace the refused ones and go at once.
+fn Sync::settle_withdrawn(self : Sync, e : Entry, batch : SyncBatch) -> Bool {
+  if batch.outcome != "cancelled" || batch.reason == "" || (batch.kind != "doc.write" && batch.kind != "doc.create") ||
+  e.object_id != batch.object_id || e.pending.length() == 0 || e.pending[0].number != batch.intent { return false }
+  for asset in e.media {
+    if !asset.published { asset.sealed = false }
+  }
+  e.stuck = batch.reason
+  while e.pending.length() > 1 {
+    let (refused, later) = (e.pending[0], e.pending[1])
+    if later.kind != "doc.write" || later.generation != refused.generation || later.members_rev != refused.members_rev ||
+    later.share_rev != refused.share_rev || later.content_rev != refused.content_rev { break }
+    if later.text != refused.text { e.stuck = "" }
+    e.pending[1] = SyncIntent::{ ..later, kind: refused.kind, args: if refused.kind == "doc.create" { "" } else { later.args } }
+    arr_remove(e.pending, 0)
+  }
+  e.due = e.due || e.stuck == ""
+  self.touch(e)
+  true
 }
 
 fn remote_rows(items_in : Array[json::Json]) -> Option[Array[RemoteObject]] {
@@ -2254,6 +2302,7 @@ fn Sync::apply_remote(self : Sync, r : WorkspaceReplica, read : ReplicaRead) -> 
         match self.find_object(r.id, batch.object_id) {
           Some(e) if batch.outcome != "committed" && self.preserve_audience_rejection(r, e, batch) => ()
           Some(e) if batch.outcome != "committed" && self.settle_cleanup_failure(r, e, batch) => ()
+          Some(e) if self.settle_withdrawn(e, batch) => ()
           Some(e) if batch.outcome != "committed" => {
             if batch.outcome == "cancelled" {
               for asset in e.media {
