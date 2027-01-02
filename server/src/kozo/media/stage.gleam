@@ -289,9 +289,7 @@ pub fn resolve_asset(
 ) -> Result(asset.Asset, Error) {
   use current <- result.try(status(scope, id))
   case current.plan.kind, current.plan.sha256, current.seal {
-    Asset, found, Some(Seal(Some(found_ext)))
-      if found == hash
-    -> {
+    Asset, found, Some(Seal(Some(found_ext))) if found == hash -> {
       use _ <- result.try(case asset.supported_extension(ext) {
         True -> Ok(Nil)
         False -> Error(Conflict)

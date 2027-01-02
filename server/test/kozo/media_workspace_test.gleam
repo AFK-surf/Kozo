@@ -176,7 +176,12 @@ pub fn a_named_extension_publishes_the_detected_original_test() {
       model.PublishAsset(upload, hash, ext, None, visible),
     )
   }
-  let body = <<"![A]":utf8, "(":utf8, asset.path_of(hash, "jpg"):utf8, ")":utf8>>
+  let body = <<
+    "![A]":utf8,
+    "(":utf8,
+    asset.path_of(hash, "jpg"):utf8,
+    ")":utf8,
+  >>
   let commands = [
     publish("op_named", "jpg"),
     publish("op_detected", "webp"),
