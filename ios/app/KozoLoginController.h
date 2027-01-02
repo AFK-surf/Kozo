@@ -13,8 +13,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable instancetype)initWithURL:(NSString *)url signedIn:(void (^)(NSArray<NSArray<NSString *> *> *cookies))signedIn;
 /// Whether `url` is the app's own page on `origin` after the sign-in (/?kozo_app=signed_in).
 + (BOOL)isBack:(NSURL *)url origin:(NSString *)origin;
-/// Whether a cookie of `domain` is the server's at `host` (host-only, or a domain cookie of it).
-+ (BOOL)domain:(NSString *)domain matches:(NSString *)host;
 @end
 
 NS_ASSUME_NONNULL_END
