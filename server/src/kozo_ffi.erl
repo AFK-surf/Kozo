@@ -40,7 +40,7 @@ web_asset(<<"/", Path/binary>>) ->
         false ->
             case file:read_file(filename:join([code:priv_dir(kozo) | Segments])) of
                 {ok, Bytes} ->
-                    Hash = binary:encode_hex(crypto:hash(sha256, Bytes), lowercase),
+                    Hash = crypto_kit:sha256_hex(Bytes),
                     ETag = <<$", (binary:part(Hash, 0, 32))/binary, $">>,
                     {ok, {content_type(filename:extension(Path)), ETag, cache_control(Path), Bytes}};
                 {error, _} ->

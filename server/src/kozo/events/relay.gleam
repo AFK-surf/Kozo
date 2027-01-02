@@ -7,15 +7,12 @@
 //// its listeners miss (they read the document when they next open it, or
 //// resync on reconnecting), never a write that waits or fails.
 
-import gleam/bit_array
-import gleam/crypto
 import gleam/erlang/process
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
-import gleam/string
 import kozo/events/event.{type Event}
 import kozo/index/redis
 import kozo/store/id
@@ -45,10 +42,7 @@ pub fn new(
   client: redis.Client,
   connect: fn() -> Result(redis.Client, String),
 ) -> Relay {
-  let origin =
-    crypto.strong_random_bytes(8)
-    |> bit_array.base16_encode
-    |> string.lowercase
+  let origin = id.random_hex(8)
   Relay(client:, connect:, origin:)
 }
 

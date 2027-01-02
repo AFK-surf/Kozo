@@ -1,6 +1,7 @@
 //// The published commit graph is rooted in one fixed epoch payload.
 //// Verify its immutable dependencies for rotation or archive capture.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/dict.{type Dict}
@@ -434,8 +435,7 @@ fn verify_chunked_body(
       },
     ),
   )
-  let hash =
-    crypto.digest(read.hasher) |> bit_array.base16_encode |> string.lowercase
+  let hash = crypto.digest(read.hasher) |> crypto_kit.hex_encode
   use _ <- result.try(match(hash == expected, "document body digest mismatch"))
   verify_body_length(read.scan, expected, read.length)
 }

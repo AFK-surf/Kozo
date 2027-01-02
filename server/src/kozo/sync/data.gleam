@@ -1,7 +1,7 @@
 //// Immutable, content-addressed records in one workspace namespace.
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
 import gleam/json.{type Json}
 import gleam/list
@@ -11,9 +11,7 @@ import kozo/auth/problem.{type Problem}
 import kozo/storage/port.{type Storage}
 
 pub fn hash(bytes: BitArray) -> String {
-  crypto.hash(crypto.Sha256, bytes)
-  |> bit_array.base16_encode
-  |> string.lowercase
+  crypto_kit.sha256_hex(bytes)
 }
 
 pub fn is_hash(value: String) -> Bool {

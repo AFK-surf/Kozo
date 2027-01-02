@@ -72,10 +72,14 @@ abandon(Root) ->
 child(Function, Args) ->
     Erl = filename:join([code:root_dir(), "bin", "erl"]),
     Ebin = filename:dirname(code:which(?MODULE)),
+    %% The isolated VM also needs the packages used by the storage adapter.
+    Build = filename:dirname(filename:dirname(Ebin)),
+    Ebins = filelib:wildcard("*/ebin", Build),
+    Paths = [filename:join(Build, Path) || Path <- Ebins],
     Command = "kozo_storage_test_ffi:" ++ Function ++ "().",
     open_port({spawn_executable, Erl}, [
-        {args, ["+S", "2:2", "+A", "1", "-noshell", "-pa", Ebin, "-eval",
-                Command, "-extra" | [binary_to_list(Arg) || Arg <- Args]]},
+        {args, ["+S", "2:2", "+A", "1", "-noshell", "-pa"] ++ Paths ++
+               ["-eval", Command, "-extra" | [binary_to_list(Arg) || Arg <- Args]]},
         {line, 1024}, exit_status, use_stdio, stderr_to_stdout, binary
     ]).
 

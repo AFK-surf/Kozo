@@ -297,3 +297,30 @@ pub fn mcp_projects_metadata_and_keeps_rest_bodies_test() {
     }
   }
 }
+
+pub fn mcp_single_request_contract_test() {
+  let ctx = anon()
+  assert mcp.handle("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]", ctx).0
+    == 400
+  let assert #(200, Some(reply)) =
+    mcp.handle(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}",
+      ctx,
+    )
+  assert json.parse(
+      json.to_string(reply),
+      decode.at(["result", "protocolVersion"], decode.string),
+    )
+    == Ok("2025-11-25")
+  let assert #(200, Some(reply)) =
+    mcp.handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", ctx)
+  let assert Ok(schemas) =
+    json.parse(
+      json.to_string(reply),
+      decode.at(
+        ["result", "tools"],
+        decode.list(decode.at(["outputSchema"], decode.dynamic)),
+      ),
+    )
+  assert list.length(schemas) == list.length(ops.tools())
+}

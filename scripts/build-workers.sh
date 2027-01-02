@@ -79,7 +79,8 @@ erlc -o "$WORK/ebin" "$WORK/kozo_workers_build.erl"
 
 inputs="$WORK/inputs.txt"
 {
-  for pkg in kozo_workers kozo gleam_stdlib gleam_erlang gleam_otp gleam_json gleam_http gleam_crypto envoy; do
+  for pkg in kozo_workers kozo gleam_stdlib gleam_erlang gleam_otp gleam_json gleam_http gleam_crypto envoy \
+             crypto_kit utc_time redis_resp sse mcp_protocol; do
     # The local filesystem NIF's on_load would try to load a native library.
     ls "$shipment/$pkg/ebin/"*.beam | grep -v '/kozo_localfs_nif\.beam$'
   done

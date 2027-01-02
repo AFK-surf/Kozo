@@ -15,7 +15,6 @@
 //// backoff on connection errors, 429 and 5xx.
 
 import gleam/bit_array
-import gleam/crypto
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
@@ -28,6 +27,8 @@ import kozo/storage/port.{
 }
 import kozo/storage/s3_sigv4.{type Credentials}
 import kozo/storage/s3_xml
+import kozo/store/id
+import utc_time
 
 pub type Config {
   Config(
@@ -734,8 +735,7 @@ fn send_part(
 }
 
 fn create_upload(cfg: Config) -> Result(Upload, StorageError) {
-  let k =
-    key(cfg, ".kozo/.uploads/" <> s3_sigv4.hex(crypto.strong_random_bytes(12)))
+  let k = key(cfg, ".kozo/.uploads/" <> id.random_hex(12))
   use resp <- result.try(
     send(cfg, "POST", Some(k), [#("uploads", "")], [], <<>>),
   )
@@ -826,9 +826,6 @@ fn http_request(
   timeout_ms: Int,
 ) -> Result(#(Int, List(#(String, String)), BitArray), String)
 
-@external(erlang, "kozo_s3_ffi", "now_seconds")
-fn now_seconds() -> Int
-
 /// One signed request on the bucket (`key` `None`) or an object, retried
 /// when that is safe.
 fn send(
@@ -869,7 +866,7 @@ fn send(
         cfg.credentials,
         cfg.region,
         "s3",
-        s3_sigv4.amz_date(now_seconds()),
+        utc_time.amz_date_now(),
       )
     http_request(method, url, signed, body, 120_000)
   })

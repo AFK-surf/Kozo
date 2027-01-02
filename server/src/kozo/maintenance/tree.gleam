@@ -1,5 +1,6 @@
 //// Read and copy an offline storage tree with bounded data reads.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
@@ -27,10 +28,6 @@ pub fn list_at(store: Storage, at: String) -> Result(List(Entry), String) {
     Error(port.NotFound) if at == "" -> Ok([])
     Error(reason) -> Error(error(at, reason))
   }
-}
-
-fn hex(hash: BitArray) -> String {
-  hash |> bit_array.base16_encode |> string.lowercase
 }
 
 pub fn digest(store: Storage, at: String, size: Int) -> Result(String, String) {
@@ -121,7 +118,7 @@ fn inventory(
   use #(hasher, files, dirs, bytes) <- result.map(
     walk(source, target, "", skip, #(crypto.new_hasher(crypto.Sha256), 0, 0, 0)),
   )
-  Manifest(hex(crypto.digest(hasher)), files, dirs, bytes)
+  Manifest(crypto_kit.hex_encode(crypto.digest(hasher)), files, dirs, bytes)
 }
 
 fn walk(
@@ -193,7 +190,7 @@ fn inventory_file(
           source.read_range(at, 0, size + 1) |> result.map_error(error(at, _)),
         )
         case bit_array.byte_size(bytes) == size {
-          True -> Ok(#(hex(crypto.hash(crypto.Sha256, bytes)), Some(bytes)))
+          True -> Ok(#(crypto_kit.sha256_hex(bytes), Some(bytes)))
           False ->
             Error(error(at, port.IoError("unexpected file size: " <> at)))
         }

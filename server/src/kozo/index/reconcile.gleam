@@ -1,13 +1,10 @@
 //// Build the optional index from the published workspace and replay later
 //// commits under Redis's reconciliation lock.
 
-import gleam/bit_array
-import gleam/crypto
 import gleam/erlang/process
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
-import gleam/string
 import kozo/index/index.{type Index}
 import kozo/index/redis
 import kozo/index/sync_index
@@ -140,10 +137,7 @@ fn locked(
   work: fn(String, String) -> Result(a, ReconcileError),
 ) -> Result(a, ReconcileError) {
   let lock = index.lock_key(id)
-  let token =
-    crypto.strong_random_bytes(16)
-    |> bit_array.base16_encode
-    |> string.lowercase
+  let token = id.random_hex(16)
   case
     redis.command(index.client, ["SET", lock, token, "NX", "EX", lock_seconds])
   {

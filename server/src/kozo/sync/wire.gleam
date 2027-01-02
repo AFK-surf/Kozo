@@ -1,6 +1,7 @@
 //// REST and MCP share these decoders and projections. Page tokens bind
 //// the untrusted position to the principal, workspace and pinned history.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
@@ -360,7 +361,7 @@ fn history_entry(
   let owner = option.then(link, state.receipt_owner)
   let author =
     option.then(owner, fn(value) {
-      bit_array.base16_decode(value)
+      crypto_kit.hex_decode(value)
       |> result.try(bit_array.to_string)
       |> option.from_result
     })

@@ -1,6 +1,7 @@
 //// Streaming ZIP export of a caller's pinned, authorized view.
 //// Only entry metadata stays in memory; bytes go straight to a temp writer.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/dict.{type Dict}
@@ -129,8 +130,7 @@ fn write_entry(
     0,
     initial,
   ))
-  let actual =
-    crypto.digest(hasher) |> bit_array.base16_encode |> string.lowercase
+  let actual = crypto.digest(hasher) |> crypto_kit.hex_encode
   case hash == actual {
     False -> Error(BadContents(name))
     True -> {

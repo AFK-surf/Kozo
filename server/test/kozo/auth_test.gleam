@@ -921,3 +921,18 @@ pub fn oauth_return_path_accepts_only_same_site_paths_test() {
   let path = "/w/ws/doc?invite=abc"
   assert provider.safe_return(path) == path
 }
+
+/// Fixed bytes from the existing kid.payload.HMAC format, independent of
+/// the signer used to create new sessions.
+pub fn signing_wire_compatibility_test() {
+  let assert Ok(ring) =
+    json.parse(
+      "{\"kid\":\"fixture\",\"key\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\"}",
+      signing.key_decoder(),
+    )
+  let token =
+    "fixture.aGVsbG8g5LiW55WM.V_H_P7VXijcObv2lDD19kY6SmOYNjPvssLN7CkrWxmA"
+  assert signing.sign(ring, "hello 世界") == token
+  assert signing.verify(ring, token) == Ok("hello 世界")
+  assert signing.verify(ring, token <> "=") == Error(Nil)
+}

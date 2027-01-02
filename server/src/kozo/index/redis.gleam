@@ -1,4 +1,4 @@
-//// A minimal RESP2 client over OTP `gen_tcp` / `ssl` (`kozo_redis_ffi`):
+//// `redis_resp` commands and handshake over Kozo's native and Workers transports:
 //// no Hex package, no C, so the single-file `beamc` binary carries it.  It
 //// speaks to Redis, Valkey, Dragonfly and Upstash Redis (`rediss://`).
 ////
