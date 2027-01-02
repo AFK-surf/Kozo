@@ -515,17 +515,42 @@ fn set_refs(
   next: List(#(String, String)),
 ) -> Result(Transaction, Problem) {
   let keep = sets.from_list(next)
-  let tx =
-    list.fold(old, tx, fn(work, ref) {
+  use tx <- result.try(
+    list.try_fold(old, tx, fn(work, ref) {
       case sets.contains(keep, ref) {
-        True -> work
-        False ->
-          work
-          |> set(state.asset_reference_key(id, ref.0, ref.1), None)
-          |> set(state.missing_asset_reference_key(id, ref.0, ref.1), None)
+        True -> Ok(work)
+        False -> remove_ref(work, id, ref.0, ref.1)
       }
-    })
+    }),
+  )
   index_refs(tx, id, next, RequireAsset)
+}
+
+fn remove_ref(
+  tx: Transaction,
+  id: String,
+  hash: String,
+  ext: String,
+) -> Result(Transaction, Problem) {
+  let tx =
+    tx
+    |> set(state.asset_reference_key(id, hash, ext), None)
+    |> set(state.missing_asset_reference_key(id, hash, ext), None)
+  let key = state.retained_asset_key(hash, ext)
+  use retained <- result.try(get(tx, key))
+  case retained {
+    None -> Ok(tx)
+    Some(_) -> {
+      use referenced <- result.map(has_rows(
+        tx,
+        state.asset_reference_prefix(hash, ext),
+      ))
+      case referenced {
+        True -> tx
+        False -> set(tx, key, None) |> changed(model.AssetRemoved(hash, ext))
+      }
+    }
+  }
 }
 
 fn set_ref(
@@ -542,7 +567,18 @@ fn set_ref(
       use asset <- result.try(get(tx, state.asset_key(ref.0, ref.1)))
       use asset <- result.try(case asset {
         Some(_) -> Ok(asset)
-        None -> get(tx, state.retained_asset_key(ref.0, ref.1))
+        None -> {
+          // A retained original serves only documents that already reference it,
+          // including a trashed document being restored.
+          use existing <- result.try(get(
+            tx,
+            state.asset_reference_key(id, ref.0, ref.1),
+          ))
+          case existing {
+            Some(_) -> get(tx, state.retained_asset_key(ref.0, ref.1))
+            None -> Ok(None)
+          }
+        }
       })
       case asset, mode {
         Some(_), _ ->
@@ -1366,7 +1402,7 @@ fn import_body_keys(id: String, body: ImportBody) -> List(String) {
       [
         state.missing_asset_reference_key(id, ref.0, ref.1),
         state.asset_key(ref.0, ref.1),
-        state.retained_asset_key(ref.0, ref.1),
+        state.asset_reference_key(id, ref.0, ref.1),
       ]
     })
   ]

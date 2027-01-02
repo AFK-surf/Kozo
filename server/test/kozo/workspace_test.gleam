@@ -508,3 +508,53 @@ pub fn workspace_updates_use_admin_scope_and_notify_listeners_test() {
   let assert Ok(hub.Delivery(event: event.WorkspaceChanged("sync", _, _), ..)) =
     process.receive(inbox, 2000)
 }
+
+pub fn self_removal_recovers_a_lost_publication_reply_test() {
+  let services = support.services()
+  let owner = support.ctx(services, support.sign_in(services, 1, "lin"))
+  let member = support.ctx(services, support.sign_in(services, 2, "kai"))
+  let ws = first(owner)
+  let assert Ok(#(_, invite)) =
+    workspace.create_invite_guarded(
+      owner,
+      ws,
+      model.Member,
+      600,
+      guard(owner, ws, False),
+    )
+  let assert Ok(_) = workspace.accept_invite(member, invite)
+  let leave = guard(member, ws, True)
+  let root = services.storage
+  let interrupted =
+    port.Storage(..root, publish: fn(path, expected, value) {
+      use _ <- result.try(root.publish(path, expected, value))
+      Error(port.OutcomeUnknown("commit reply dropped"))
+    })
+  let writer = context.AuthContext(..member, store: control.new(interrupted))
+  let target = user_id(member)
+  let assert Ok(Nil) =
+    workspace.remove_member_guarded(writer, ws, target, leave)
+  let assert Error(Missing(_)) = workspace.get(member, ws)
+  let assert Ok(_) =
+    workspace.rename_guarded(owner, ws, "Later", guard(owner, ws, False))
+  let before = guard(owner, ws, True)
+  let assert Ok(Nil) =
+    workspace.remove_member_guarded(member, ws, target, leave)
+  let assert Error(Missing(_)) =
+    workspace.remove_member_guarded(
+      member,
+      ws,
+      target,
+      workspace.WriteGuard(..leave, revision: leave.revision + 1),
+    )
+  let assert Error(Missing(_)) =
+    workspace.remove_member_guarded(
+      member,
+      ws,
+      target,
+      workspace.WriteGuard(..leave, operation_id: "other"),
+    )
+  let assert Error(Missing(_)) =
+    workspace.remove_member_guarded(member, ws, user_id(owner), leave)
+  assert guard(owner, ws, True).cursor == before.cursor
+}

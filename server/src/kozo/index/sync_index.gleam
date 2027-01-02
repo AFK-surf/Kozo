@@ -414,15 +414,15 @@ fn change_one(
       apply(work, index.drop_folder_commands(work.id, [at]))
     model.Document, False -> apply(work, index.drop_commands(work.id, [at]))
     model.Document, True -> {
-      use doc <- result.try(read_doc(view, at))
-      apply(work, index.put_commands(work.id, doc))
+      let ws = service.workspace(published.files(view, view.space))
+      case service.get(ws, at) {
+        Ok(doc) -> apply(work, index.put_commands(work.id, doc))
+        Error(service.NotText(_)) ->
+          apply(work, index.drop_commands(work.id, [at]))
+        Error(reason) -> Error(string.inspect(reason))
+      }
     }
   }
-}
-
-fn read_doc(view: View, at: String) -> Result(service.Doc, String) {
-  let ws = service.workspace(published.files(view, view.space))
-  service.get(ws, at) |> result.map_error(string.inspect)
 }
 
 fn storage_result(value: Result(a, problem.Problem)) -> Result(a, String) {

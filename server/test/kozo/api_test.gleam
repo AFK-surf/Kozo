@@ -1283,6 +1283,11 @@ fn mcp_signed_uploads() {
     |> sim.string_body("four")
     |> router.handle(limited)
   assert over_limit.status == 413
+  let interrupted =
+    sim.request(http.Put, url)
+    |> http_request.set_body(fn(_) { Error(Nil) })
+    |> router.handle(limited)
+  assert interrupted.status == 400
   assert put(url, <<>>).0 == 200
   let #(_, doc) = call(api, api.reader, http.Get, "/doc?path=my-title.md", [])
   assert field(doc, ["doc", "content"]) == "# My Title\n"

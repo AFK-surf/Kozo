@@ -578,3 +578,21 @@ pub fn s3_publication_probe_detects_ignored_conditions_test() {
   assert s3_loopback.keys(lb.server) == []
   s3_loopback.stop(lb.server)
 }
+
+@external(erlang, "kozo_s3_loopback", "part_sizes")
+fn part_sizes(server: s3_loopback.Server) -> List(Int)
+
+pub fn uneven_writes_send_only_complete_parts_before_commit_test() {
+  let #(lb, s) = fresh("p")
+  let assert Ok(h) = s.open_temp_write("uploads")
+  let large = bit_array.concat(list.map(support.seq(1, 5), pattern))
+  let assert Ok(Nil) = h.write(<<"prefix">>)
+  let assert Ok(Nil) = h.write(large)
+  let assert Ok(Nil) = h.write(pattern(6))
+  let parts = part_sizes(lb.server)
+  let assert Ok(Nil) = h.commit("asset.bin")
+  let actual = s.read_all("asset.bin")
+  s3_loopback.stop(lb.server)
+  assert parts == [small_part, small_part, small_part]
+  assert actual == Ok(<<"prefix":utf8, large:bits, pattern(6):bits>>)
+}

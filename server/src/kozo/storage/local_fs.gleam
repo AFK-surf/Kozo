@@ -16,7 +16,7 @@ pub fn open(root: String) -> Result(Storage, StorageError) {
   }
 }
 
-/// Share the maintenance lock for snapshots. Collect and restore take it
+/// Share the maintenance lock for snapshots. Offline commands take it
 /// exclusively. Ordinary storage operations use their own locks.
 @external(erlang, "kozo_localfs_ffi", "with_maintenance")
 pub fn with_maintenance(

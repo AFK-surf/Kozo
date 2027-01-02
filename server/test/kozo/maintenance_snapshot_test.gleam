@@ -196,3 +196,15 @@ fn local_config(source: String) -> config.Config {
 
 @external(erlang, "kozo_storage_test_ffi", "private_directory")
 fn private_directory(path: String) -> String
+
+pub fn offline_backup_excludes_a_running_snapshot_test() {
+  let #(parent, cfg, _, _) = signed_in_source()
+  let destination = parent <> "/offline"
+  let backup = fn() { cli.run(cfg, ["backup", destination, "--offline"]) }
+  let result = local_fs.with_maintenance(parent <> "/source", False, backup)
+  let assert Error("another Kozo maintenance command is running") = result
+  let assert Ok(directory) = local_fs.open(parent)
+  assert directory.stat("offline") == Error(port.NotFound)
+  let assert Ok(_) = backup()
+  let assert Ok(_) = cli.run(cfg, ["verify-backup", destination])
+}

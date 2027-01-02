@@ -136,7 +136,7 @@ fn respond(host: HostRequest, out: Reply) -> Nil {
     transport.Bytes(tree) -> reply(host, out.status, out.headers, tree)
     transport.Pieces(size:, read:) -> {
       use _ <- result.try(stream_reply(host, out.status, out.headers))
-      use _ <- result.try(pieces(host, 0, size, read))
+      use _ <- result.try(pieces(0, size, read, send(host, _)))
       finish(host)
     }
     transport.Events(subscribe:, last_event_id:, keepalive_ms:, expires_at_ms:) -> {
@@ -149,20 +149,18 @@ fn respond(host: HostRequest, out: Reply) -> Nil {
 }
 
 /// The file from `offset`; a failed read or a client that left ends it short.
-fn pieces(
-  host: HostRequest,
+@internal
+pub fn pieces(
   offset: Int,
   size: Int,
   read: fn(Int, Int) -> Result(BitArray, Nil),
+  write: fn(BitArray) -> Result(Nil, Nil),
 ) -> Result(Nil, Nil) {
-  case offset < size {
+  let length = int.min(piece_bytes, size - offset)
+  use _ <- result.try(transport.send_piece(read, offset, length, write))
+  case offset + length < size {
+    True -> pieces(offset + length, size, read, write)
     False -> Ok(Nil)
-    True -> {
-      let length = int.min(piece_bytes, size - offset)
-      use bytes <- result.try(read(offset, length))
-      use _ <- result.try(send(host, bytes))
-      pieces(host, offset + length, size, read)
-    }
   }
 }
 
@@ -181,11 +179,7 @@ fn events(
   expires_at_ms: Int,
 ) -> Nil {
   let inbox = process.new_subject()
-  subscribe(
-    process.self(),
-    fn(d) { process.send(inbox, Deliver(d)) },
-    seen,
-  )
+  subscribe(process.self(), fn(d) { process.send(inbox, Deliver(d)) }, seen)
   process.send(inbox, Tick)
   event_loop(host, inbox, keepalive_ms, expires_at_ms)
 }

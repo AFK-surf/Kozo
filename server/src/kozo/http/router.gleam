@@ -1151,11 +1151,11 @@ fn query(req: request.Request(body)) -> List(#(String, String)) {
   request.get_query(req) |> result.unwrap([])
 }
 
-/// The body read whole as text: 413 over `max` bytes (or unreadable), 400
-/// when it is not UTF-8.
+/// Read the body as text. Only a size violation warrants 413.
 fn string_body(req: In, max: Int, next: fn(String) -> Reply) -> Reply {
   case transport.read_all(req.body, max) {
-    Error(transport.Unreadable) -> text(413, "Content too large")
+    Error(transport.TooLarge) -> text(413, "Content too large")
+    Error(transport.Unreadable) -> text(400, "Could not read request body")
     Ok(bytes) ->
       case bit_array.to_string(bytes) {
         Ok(body) -> next(body)

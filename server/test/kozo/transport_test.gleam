@@ -191,17 +191,17 @@ pub fn empty_download_checks_the_reader_without_sending_data_test() {
     Ok(<<>>)
   }
   let send = fn(_) { panic as "an empty download has no data chunk" }
-  assert mist_adapter.send_piece(read, 0, 0, send) == Ok(Nil)
+  assert transport.send_piece(read, 0, 0, send) == Ok(Nil)
 
   let denied = fn(_, _) { Error(Nil) }
-  assert mist_adapter.send_piece(denied, 0, 0, send) == Error(Nil)
+  assert transport.send_piece(denied, 0, 0, send) == Error(Nil)
 }
 
 pub fn download_piece_requires_the_requested_byte_count_test() {
   let send = fn(_) { panic as "an incomplete read has no data chunk" }
   list.each([<<>>, <<1>>, <<1, 2, 3>>], fn(bytes) {
     let read = fn(_, _) { Ok(bytes) }
-    assert mist_adapter.send_piece(read, 0, 2, send) == Error(Nil)
+    assert transport.send_piece(read, 0, 2, send) == Error(Nil)
   })
 }
 
@@ -290,7 +290,7 @@ pub fn read_all_limit_test() {
   }
   assert transport.read_all(reader([<<1, 2>>, <<3>>]), 3) == Ok(<<1, 2, 3>>)
   assert transport.read_all(reader([<<1, 2>>, <<3>>]), 2)
-    == Error(transport.Unreadable)
+    == Error(transport.TooLarge)
   assert transport.read_all(fn(_) { Error(Nil) }, 10)
     == Error(transport.Unreadable)
   let _ = response.new(200) |> response.set_body(bytes_tree.new())

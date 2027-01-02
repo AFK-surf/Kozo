@@ -335,3 +335,19 @@ pub fn an_upload_is_hashed_and_sniffed_piece_by_piece_test() {
   asset.cancel(upload)
   assert mem_storage.temps(tree) == 0
 }
+
+pub fn empty_published_asset_has_no_suffix_range_test() {
+  let #(_, storage) = mem_storage.new()
+  let assert Ok(_) = storage.write_atomic("empty", <<>>)
+  let reply =
+    asset.serve_published(
+      storage,
+      "empty",
+      stage.digest(<<>>),
+      "png",
+      Some("bytes=-1"),
+      None,
+    )
+  assert reply.status == 416
+  assert header(reply, "content-range") == Ok("bytes */0")
+}

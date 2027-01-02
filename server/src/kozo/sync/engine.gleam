@@ -218,6 +218,32 @@ pub fn status(
   }
 }
 
+/// A leave receipt can outlive membership. Confirm the caller's own accepted
+/// operation and its commit without returning workspace contents.
+pub fn confirm_leave(
+  view: View,
+  actor: Actor,
+  query: Query,
+) -> Result(Nil, Problem) {
+  use _ <- result.try(state.not_terminated(view))
+  use _ <- result.try(validate(query))
+  use found <- result.try(lookup(view, actor, query))
+  let missing = problem.Missing("no such workspace")
+  case found {
+    model.Found(model.Receipt(decision: model.Accepted(_), cursor: at, ..)) -> {
+      use published <- result.try(state.checked_view(view, at))
+      case
+        published.commit.receipt_link == Some(receipt_key(actor, query.key)),
+        account.membership(published.commit.workspace, actor.user_id)
+      {
+        True, Error(_) -> Ok(Nil)
+        _, _ -> Error(missing)
+      }
+    }
+    _ -> Error(missing)
+  }
+}
+
 fn terminal_receipt(
   view: View,
   actor: Actor,

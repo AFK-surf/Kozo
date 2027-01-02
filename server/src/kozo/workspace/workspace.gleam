@@ -563,7 +563,7 @@ pub fn remove_member_guarded(
     True -> model.Member
     False -> model.Admin
   }
-  use _ <- result.map(
+  let result =
     change(
       ctx,
       ws_id,
@@ -592,8 +592,25 @@ pub fn remove_member_guarded(
         #(ws, Nil)
       },
       fn(_, _) { Ok(Nil) },
-    ),
-  )
+    )
+  // A retry can lose membership before resolve, during an uncertain publish,
+  // or during replay. Only a matching self-removal may confirm success.
+  use _ <- result.map(case result {
+    Error(Missing(_) as missing) if target_id == user.id -> {
+      use actor <- result.try(context.sync_actor(ctx))
+      use _ <- result.try(actor.revalidate())
+      let confirmed = {
+        use current <- result.try(state.require_view(
+          control.storage(ctx.store),
+          ws_id,
+        ))
+        use query <- result.try(query_for(request, current))
+        engine.confirm_leave(current, actor, query)
+      }
+      result.replace_error(confirmed, missing)
+    }
+    other -> other
+  })
   control.audit(
     ctx.store,
     tokens.event("member.remove", user.id, [
