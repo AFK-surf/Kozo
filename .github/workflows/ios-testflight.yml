@@ -3,7 +3,8 @@ name: ios-testflight
 # Kozo for iPhone and iPad to TestFlight, by hand only: scripts/build-ios-app.sh --sdk iphoneos builds the device app,
 # scripts/ios-testflight.sh checks the App Store profile, signs it in a keychain of its own, packs Kozo.ipa, checks App
 # Store Connect first (scripts/ios-testflight-asc.sh: the app's bundle id, a build number not used yet), uploads it and,
-# once processed, adds it to the beta group Internal Testers.
+# once processed, adds it to the beta group Internal Testers; while that is an external group, each build is submitted to
+# Beta App Review too, and its testers have it once Apple approves.
 #
 # The organization's, shared by its iOS apps (this repository needs access to them): secrets IOS_DISTRIBUTION_P12_B64 and
 # ASC_PRIVATE_KEY_B64, variables IOS_SIGNING_SHA1, ASC_KEY_ID and ASC_ISSUER_ID (read from the environment's secrets
