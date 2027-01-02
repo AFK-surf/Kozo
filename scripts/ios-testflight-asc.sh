@@ -138,6 +138,10 @@ def distribute(version, build):
         fail(f"{len(groups)} beta groups are named {group!r} in app {APP}: which one is not clear")
     if groups[0].get("attributes", {}).get("isInternalGroup") is not True:
         fail(f"beta group {group!r} is not an internal group: an external one needs Beta App Review")
+    # (App Store Connect refuses, with a 422, to add a build to an internal group that gets every build)
+    if groups[0]["attributes"].get("hasAccessToAllBuilds") is True:
+        print(f"build {build} of {version} is processed and in {group!r} (the group gets every build)")
+        return
     # (a build processed a moment ago may still be unknown to the group's endpoint: 404 asked again, a while)
     tries = int(os.environ.get("IOS_TESTFLIGHT_ADD_TRIES", "10"))
     for attempt in range(tries):

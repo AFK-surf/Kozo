@@ -129,7 +129,7 @@ def check(files):
         need(not re.search(r"fetch-beamc\.sh[ \t]+--simulation\b", text),
              f"{name}: use the shared pinned beamc release")
     # TestFlight uploads run by hand alone (never a pull request or a branch push), from AFK-surf/Kozo alone, in its
-    # `ios-testflight` environment (the signing secrets'), one at a time and never cancelled midway.
+    # `ios-testflight` environment (the profile's and the certificate's password), one at a time and never cancelled midway.
     # release.yml android's caches (Gradle, the pinned NDK): a tag saves nothing another tag reads and an unread cache
     # expires after 7 days, so android-caches.yml, on every push to main and by hand, from AFK-surf/Kozo alone, in one
     # job of its own, looks them up, fills one found missing, saves it and keeps the newest; release.yml restores the
@@ -201,9 +201,9 @@ def check(files):
     need(re.findall(r"^  ([\w-]+):\s*$", tf.split("\njobs:\n", 1)[-1], re.M) == ["testflight"],
          f"{TESTFLIGHT} must have the single job `testflight`")
     need("    if: github.repository == 'AFK-surf/Kozo' && github.ref == 'refs/heads/main'\n" in tf,
-         f"{TESTFLIGHT}: only AFK-surf/Kozo's main uploads (forks and other branches never reach the signing secrets)")
+         f"{TESTFLIGHT}: only AFK-surf/Kozo's main uploads")
     need(re.findall(r"^    environment: *(\S+)", tf, re.M) == ["ios-testflight"],
-         f"{TESTFLIGHT}: its secrets are the `ios-testflight` environment's")
+         f"{TESTFLIGHT}: runs in the `ios-testflight` environment")
     need("cancel-in-progress: false" in tf, f"{TESTFLIGHT}: never cancel an upload in progress")
     need(re.findall(r"^    runs-on: *(\S+)", tf, re.M) == ["macos-latest"], f"{TESTFLIGHT}: runs on macos-latest")
     need("scripts/ios-testflight.sh" in tf, f"{TESTFLIGHT}: uploads with scripts/ios-testflight.sh")
