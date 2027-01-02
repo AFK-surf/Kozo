@@ -1159,7 +1159,7 @@ fn apply_command(
           ext,
           media.mime,
           media.size,
-          stage.payload_path(sha256, ext),
+          stage.payload_path(sha256, media.ext),
           media.width,
           media.height,
         )

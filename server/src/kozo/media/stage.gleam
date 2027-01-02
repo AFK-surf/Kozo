@@ -7,12 +7,14 @@ import gleam/crypto
 import gleam/dynamic/decode
 import gleam/int
 import gleam/json
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import kozo/auth/problem.{type Problem}
 import kozo/http/transport.{type Reader}
 import kozo/media/asset
+import kozo/media/sniff
 import kozo/storage/port.{type Storage, type StorageError, type WriteHandle}
 
 pub const part_bytes = 1_048_576
@@ -88,9 +90,19 @@ pub fn make(
 }
 
 /// Shared bytes are addressed only by verified hash and detected extension.
+/// A record's own extension is the one its documents name, and may differ.
 /// Authorizing object reads and workspace publication are engine operations.
 pub fn payload_path(hash: String, ext: String) -> String {
   directory <> "/" <> asset.path_of(hash, ext)
+}
+
+/// Whether `at` holds the bytes of a record with this hash and extension:
+/// under its own extension, or under the one detected from the bytes.
+pub fn is_payload(at: String, hash: String, ext: String) -> Bool {
+  at == payload_path(hash, ext)
+  || list.any(sniff.kinds, fn(kind) {
+    at == payload_path(hash, sniff.ext(kind))
+  })
 }
 
 pub fn start(
@@ -267,6 +279,8 @@ fn feed_asset(
 
 /// Called by transaction preparation after verifying this upload's intent
 /// against the affected documents. Guessing a hash proves no ownership.
+/// Documents name a file by the extension it came with (`.jpeg`, a WebP saved
+/// as `.jpg`). The answer describes the bytes under their detected extension.
 pub fn resolve_asset(
   scope: Scope,
   id: String,
@@ -275,11 +289,18 @@ pub fn resolve_asset(
 ) -> Result(asset.Asset, Error) {
   use current <- result.try(status(scope, id))
   case current.plan.kind, current.plan.sha256, current.seal {
-    Asset, found, Some(Seal(Some(found_ext)))
-      if found == hash && found_ext == ext
-    -> {
+    Asset, found, Some(Seal(Some(found_ext))) if found == hash -> {
+      use _ <- result.try(case asset.supported_extension(ext) {
+        True -> Ok(Nil)
+        False -> Error(Conflict)
+      })
       use media <- result.try(
-        asset.describe_at(scope.storage, payload_path(hash, ext), hash, ext)
+        asset.describe_at(
+          scope.storage,
+          payload_path(hash, found_ext),
+          hash,
+          found_ext,
+        )
         |> result.map_error(Media),
       )
       case media.size == current.plan.size {

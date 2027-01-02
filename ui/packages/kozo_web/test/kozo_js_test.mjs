@@ -881,6 +881,39 @@ function workerOf(fetched = (path) => network(path), windows = async () => []) {
     [false, 'missing_asset', false, 'missing_asset', false, 'clipboard_unavailable']);
 }
 
+// A network that is there and answers nothing ends the transfer, so the workspace can try again.
+{
+  const idb = new FakeIndexedDB();
+  const silent = (_path, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(init.signal.reason), { once: true });
+  });
+  // Answers the start of the body and then nothing.
+  const halfway = async (_path, init) => new Response(new ReadableStream({
+    start(out) {
+      out.enqueue(new Uint8Array([35]));
+      init.signal.addEventListener('abort', () => out.error(init.signal.reason), { once: true });
+    },
+  }));
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const hash = createHash('sha256').update(bytes).digest('hex');
+  for (const [label, fetched] of [['silent', silent], ['half-open', halfway]]) {
+    const p = pageOf({ idb, fetched, script: src.replace('readWait = 60_000', 'readWait = 50').replace('partWait = 300_000', 'partWait = 50') });
+    await p.ask('keep_session', { key: 'https%3A%2F%2Fkozo.example', value: '{"user":{"id":"usr_1"}}' });
+    const generation = (await p.ask('unlock', { owner: lin })).generation;
+    const scope = { owner: lin, ws: 'ws_1', server_ws: 'ws_1', generation };
+    idb.data.get('chunks').set(`blob-part:${'0'.padStart(12, '0')}`, { key: `blob-part:${'0'.padStart(12, '0')}`, bytes: new Blob([bytes]) });
+    const key = JSON.stringify([lin, 'ws_1', hash, 'png']);
+    idb.data.get('objects').set(key, { key, hash, ext: 'png', size: bytes.length, mime: 'image/png', kind: 'asset', blob: 'blob-part' });
+    const sent = await p.ask('asset_send', { ...scope, upload_id: 'a'.repeat(32), sha256: hash, ext: 'png', offset: 0, length: bytes.length });
+    const body = await p.ask('body_fetch', { ...scope, url: '/api/v1/workspaces/ws_1/sync/content/x/' + hash, sha256: hash, size: 4 });
+    const other = 'b'.repeat(64);
+    const asset = await p.ask('asset_stage', { ...scope, remote: {
+      url: `/api/v1/workspaces/ws_1/assets/${other}.png?epoch=e1&seq=2&commit_id=c2`, sha256: other, ext: 'png', size: 4 } });
+    check(`a ${label} network ends an upload, a document and an original as offline`,
+      [sent, body, asset].map((a) => [a.ok, a.error]), [[false, 'offline'], [false, 'offline'], [false, 'offline']]);
+  }
+}
+
 if (failed) process.exit(1);
 console.log('kozo.js, sw.js: all passed');
 process.exit(0);

@@ -115,10 +115,10 @@ fn referenced_media(text : String) -> Array[String] {
 }
 
 fn Sync::prepare_media(self : Sync, r : WorkspaceReplica, e : Entry, intent : SyncIntent) -> Option[(String, String)] {
-  if (intent.kind != "doc.write" && intent.kind != "doc.create") || e.media.length() == 0 {
-    return Some(("", ""))
-  }
+  if intent.kind != "doc.write" && intent.kind != "doc.create" { return Some(("", "")) }
   let references = referenced_media(intent.text)
+  if references.length() == 0 { return Some(("", "")) }
+  self.adopt_local_media(e, references)
   let commands : Array[String] = []
   let dependencies : Array[String] = []
   for index in 0..<e.media.length() {
@@ -149,6 +149,29 @@ fn Sync::prepare_media(self : Sync, r : WorkspaceReplica, e : Entry, intent : Sy
     dependencies.push("[\"op\",\{q(id)}]")
   }
   Some((commands.join(""), dependencies.join(",")))
+}
+
+///| A pasted, restored or imported link can name an original that only this device has, or one the workspace has
+///| removed since. It is published with the document, like one attached to it.
+fn Sync::adopt_local_media(self : Sync, e : Entry, references : Array[String]) -> Unit {
+  let mut published : Option[Array[String]] = None
+  for src in references {
+    let mut at = -1
+    for i in 0..<e.media.length() { if e.media[i].src() == src { at = i } }
+    if at >= 0 && !e.media[at].published { continue }
+    let original = match self.exact_asset_entry(e.ws, src) { Some(found) => found; None => continue }
+    let meta = match original.asset_meta { Some(a) => a; None => continue }
+    if !meta.available || meta.state is ReplicaAssetState::Published { continue }
+    let kept = match published { Some(value) => value; None => referenced_media(e.base_body) }
+    published = Some(kept)
+    if kept.contains(src) { continue }
+    let name = base_of(src)
+    let asset = ReplicaAsset::{
+      hash: asset_hash(src), ext: name.slice(65, name.length()), size: meta.size, upload_id: "", sealed: false, published: false,
+    }
+    if at >= 0 { e.media[at] = asset } else { e.media.push(asset) }
+    self.touch(e)
+  }
 }
 
 fn Sync::begin_media(self : Sync, r : WorkspaceReplica, e : Entry, intent : SyncIntent, asset : ReplicaAsset) -> Unit {
@@ -196,6 +219,10 @@ fn Sync::upload_reply(self : Sync, ws : String, id : Int, status : Int, body : S
     r.retry_at = 0L
     return
   }
+  if status == 409 && upload_id_spent(message) {
+    self.renew_upload(r, transfer, entry)
+    return
+  }
   let a = transfer.asset
   let offset = v.get_i64("next_offset").unwrap_or(-1L)
   if status < 200 || status >= 300 || s(v, "upload_id") != a.upload_id || s(v, "sha256") != a.hash ||
@@ -235,6 +262,59 @@ fn Sync::upload_reply(self : Sync, ws : String, id : Int, status : Int, body : S
   let args = self.scope_args(ws) + ",\"server_ws\":\{q(r.server_id)},\"upload_id\":\{q(a.upload_id)},\"sha256\":\{q(a.hash)}," +
   "\"ext\":\{q(a.ext)},\"offset\":\{offset},\"length\":\{length}"
   self.host("asset_send", args, SyncHostWait::UploadPart(ws, request))
+}
+
+///| These refusals are about the upload's ID alone (server ops.stage_failure): the same original goes again under a new one.
+fn upload_id_spent(message : String) -> Bool {
+  message == "The upload expired. Start a new upload with a new ID." ||
+  message == "This upload position already holds different bytes." || message == "The original is missing upload parts."
+}
+
+fn Sync::renew_upload(self : Sync, r : WorkspaceReplica, transfer : ReplicaUpload, entry : Option[Entry]) -> Unit {
+  match (transfer.target, entry) {
+    (UploadTarget::Archive(id), _) =>
+    match r.imports.get(id) {
+      Some(pending) => {
+        let upload_id = self.next_uuid().replace("-", "")
+        if upload_id.length() == 32 {
+          pending.upload_id = upload_id
+          pending.changed = true
+        } else { r.retry_at = self.now + pause_ms }
+      }
+      None => ()
+    }
+    (_, Some(e)) => {
+      for i in 0..<e.media.length() {
+        if e.media[i].upload_id == transfer.asset.upload_id {
+          e.media[i] = ReplicaAsset::{ ..e.media[i], upload_id: "", sealed: false }
+        }
+      }
+      self.touch(e)
+    }
+    _ => ()
+  }
+}
+
+///| The host could not read the original it was to send. Sending again cannot help, and the network had no part in it.
+fn local_original_error(error : String) -> Bool {
+  error == "missing_asset" || error == "missing_chunk" || error == "missing_original" || error == "short_part" ||
+  error == "invalid_stage" || error == "invalid part" || error == "invalid_part" ||
+  error == "private_archive" || error == "backup_upload_forbidden"
+}
+
+fn Sync::upload_unreadable(self : Sync, ws : String, id : Int) -> Unit {
+  let r = match self.replicas.get(ws) { Some(r) => r; None => return }
+  let transfer = match r.upload {
+    Some(value) if value.request == id && r.flight == id => value
+    _ => return
+  }
+  r.flight = 0
+  r.upload = None
+  let entry = match transfer.target {
+    UploadTarget::Document(object, _, _) => self.find_object(ws, object)
+    _ => None
+  }
+  self.stage_blocked(r, transfer.target, entry, "The original file on this device is missing or cannot be read.")
 }
 
 fn Sync::stage_blocked(self : Sync, r : WorkspaceReplica, target : UploadTarget, entry : Option[Entry], reason : String) -> Unit {

@@ -14,6 +14,31 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
   const archiveKey = D.importKey;
   const options = { useWebWorkers: false, useCompressionStream: true };
   const lock = (access, c) => D.authorize(access, c);
+  // A network that is there and moves nothing is none: stop, so the workspace can try again. `alive` starts the wait anew.
+  const moving = async (signal, wait, work) => {
+    const stop = new AbortController();
+    const cancel = () => stop.abort(signal.reason);
+    let late;
+    const alive = () => {
+      clearTimeout(late);
+      late = setTimeout(() => stop.abort(fail('offline')), wait);
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    if (signal.aborted) cancel();
+    alive();
+    try {
+      return await work(stop.signal, alive);
+    } finally {
+      clearTimeout(late);
+      signal.removeEventListener('abort', cancel);
+    }
+  };
+  const readWait = 60_000;
+  // One whole part: fetch does not say how much of it has gone.
+  const partWait = 300_000;
+  const watched = (stream, alive) => stream.pipeThrough(new TransformStream({
+    transform(bytes, out) { alive(); out.enqueue(bytes); },
+  }));
   const scoped = (op) => (c) => {
     if (!c.ws) throw fail('locked');
     return withScope(c, op);
@@ -293,7 +318,8 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
       archives.delete(progress.key);
       return next;
     });
-  const download = async (c, source, signal) => {
+  const download = (c, source, signal) => moving(signal, readWait, (signal, alive) => receive(c, source, signal, alive));
+  const receive = async (c, source, signal, alive) => {
     const { size, sha256, ext } = source;
     if (!extensionOK(ext)) throw fail('invalid_source');
     const path = resourcePath(c, source);
@@ -308,6 +334,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     if (progress.offset > size || (progress.offset < size && progress.offset % blockSize !== 0)) throw fail('invalid_download_offset');
     const hasher = window.sha256.create();
     for (let i = 0; i * blockSize < progress.offset; i++) {
+      alive();
       signal.throwIfAborted();
       const stored = await D.block(progress.blob, i);
       hasher.update(new Uint8Array(await stored.arrayBuffer()));
@@ -351,6 +378,7 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
         }
         await response.body.pipeTo(new WritableStream({
           async write(bytes) {
+            alive();
             if (bytes.length > end + 1 - offset) throw fail('length_mismatch');
             await writer.write(bytes);
             offset += bytes.length;
@@ -396,10 +424,12 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     const bytes = await D.block(original.blob, offset / blockSize);
     if (bytes.size !== length) throw fail('invalid_stage');
     const path = '/api/v1/workspaces/' + D.encode(server_ws) + '/stages/' + upload_id + '/parts/' + offset;
-    const response = await guardedFetch(c, path, {
-      method: 'PUT', signal, body: bytes, headers: { 'content-type': 'application/octet-stream' },
+    return moving(signal, partWait, async (signal) => {
+      const response = await guardedFetch(c, path, {
+        method: 'PUT', signal, body: bytes, headers: { 'content-type': 'application/octet-stream' },
+      });
+      return { status: response.status, body: await response.text() };
     });
-    return { status: response.status, body: await response.text() };
   });
   const utf8 = () => new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   const readBody = async (c, signal, stream, size, sha256) => {
@@ -420,10 +450,10 @@ globalThis.kozoFiles = ({ grant, verify, withScope, guardedFetch, worker }) => {
     chunks.push(decoder.decode());
     return chunks.join('');
   };
-  const bodyFetch = scoped(async (c, signal) => {
+  const bodyFetch = scoped((c, signal) => moving(signal, readWait, async (signal, alive) => {
     const response = await remoteResponse(c, resourcePath(c, c), signal);
-    return { text: await readBody(c, signal, response.body, c.size, c.sha256) };
-  });
+    return { text: await readBody(c, signal, watched(response.body, alive), c.size, c.sha256) };
+  }));
   const textRead = scoped(async (c, signal) => {
     const { file, kind } = selected(c);
     if (kind !== 'markdown') throw fail('invalid_source');
