@@ -10,7 +10,7 @@
 //// cannot be replayed, forged across browsers, or delivered to another
 //// provider's callback.
 
-import gleam/crypto
+import crypto_kit
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
@@ -134,7 +134,7 @@ pub fn check_state(
   case
     p == provider_id,
     e > id.now_ms(),
-    nonce != "" && crypto.secure_compare(<<n:utf8>>, <<nonce:utf8>>)
+    nonce != "" && crypto_kit.ct_equal_string(n, nonce)
   {
     False, _, _ -> Error("this sign-in was started with another provider")
     _, False, _ -> Error("the sign-in took too long; try again")

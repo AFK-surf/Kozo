@@ -2,6 +2,7 @@
 //// The archive, media, document bodies and the manifest live in Storage.
 //// Control-plane readers see one manifest item or one document at a time.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/dict.{type Dict}
@@ -193,8 +194,7 @@ fn prepare_mode(
         authorize(plan.audience)
         |> result.map_error(fn(error) { Stage(stage.Denied(error)) }),
       )
-      let sha256 =
-        bit_array.base16_encode(crypto.digest(prep.hasher)) |> string.lowercase
+      let sha256 = crypto_kit.hex_encode(crypto.digest(prep.hasher))
       let manifest =
         Manifest(
           Reference(upload_id, key, sha256),
@@ -320,8 +320,7 @@ pub fn fold(
       },
     ),
   )
-  let actual =
-    bit_array.base16_encode(crypto.digest(hasher)) |> string.lowercase
+  let actual = crypto_kit.hex_encode(crypto.digest(hasher))
   case count == manifest.count && actual == manifest.reference.sha256 {
     True -> Ok(result)
     False -> Error(problem.Unavailable("import manifest digest mismatch"))

@@ -1,8 +1,8 @@
 //// Discovery records reserve a token permanently. The published workspace
 //// determines the active target. Legacy revocations remain readable.
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/json
 import gleam/list
@@ -83,9 +83,9 @@ pub fn sync_token(
   nonce: String,
 ) -> String {
   let claim = creation_claim(workspace_id, actor_id, target, op_id, nonce)
-  let mac = crypto.hmac(<<claim:utf8>>, crypto.Sha256, <<namespace:utf8>>)
+  let mac = crypto_kit.hmac_sha256(<<namespace:utf8>>, <<claim:utf8>>)
   let assert Ok(bytes) = bit_array.slice(mac, 0, 24)
-  bit_array.base64_url_encode(bytes, False)
+  crypto_kit.base64url_encode(bytes)
 }
 
 pub fn reserve_sync(

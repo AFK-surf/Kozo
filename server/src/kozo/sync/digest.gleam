@@ -3,6 +3,7 @@
 //// inserted between JSON tokens. The two batch identity fields are stored
 //// separately from this immutable digest.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/int
 import gleam/list
@@ -242,7 +243,7 @@ fn escape(
         13 -> add_escape(bytes, rest, start, index, <<"\\r">>, acc)
         9 -> add_escape(bytes, rest, start, index, <<"\\t">>, acc)
         control if control < 32 -> {
-          let hex = bit_array.base16_encode(<<control:8>>) |> string.lowercase
+          let hex = crypto_kit.hex_encode(<<control:8>>)
           add_escape(bytes, rest, start, index, <<"\\u00", hex:utf8>>, acc)
         }
         _ -> escape(bytes, rest, start, index + 1, acc)

@@ -1002,3 +1002,11 @@ pub fn rebuilding_skips_docs_above_the_current_text_limit_test() {
   assert path("small.md") == Ok(redis.Bulk("small.md"))
   assert sync_index.query(idx, pinned, fn() { Ok(Nil) }) == Ok(Nil)
 }
+
+/// A workspace purge can return more keys than the handshake parser accepts.
+pub fn large_redis_array_test() {
+  let entries = string.repeat("$1\r\nx\r\n", 16_385)
+  let assert #(Ok(redis.Array(items)), "+OK\r\n") =
+    parse(<<"*16385\r\n", entries:utf8, "+OK\r\n">>)
+  assert list.length(items) == 16_385
+}

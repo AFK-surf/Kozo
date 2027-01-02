@@ -666,7 +666,7 @@ try_lock(Dir, Mode) ->
     end.
 
 version(Data) ->
-    {version, binary:encode_hex(crypto:hash(sha256, Data), lowercase)}.
+    {version, crypto_kit:sha256_hex(Data)}.
 
 read_record(Path) ->
     case file:read_link_info(Path) of
@@ -763,7 +763,9 @@ test_connection(Root) ->
 
 %% ------------------------------------------------------------ helpers
 
-random_hex() -> binary_to_list(binary:encode_hex(crypto:strong_rand_bytes(8), lowercase)).
+random_hex() ->
+    {ok, Hex} = crypto_kit:random_hex(8),
+    binary_to_list(Hex).
 
 err(enoent) -> not_found;
 err(enotdir) -> not_found;

@@ -1,7 +1,7 @@
 //// Read document bytes and prepare Markdown for synchronized publication.
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -99,9 +99,7 @@ fn replace_once(hay: String, old: String, new: String) -> Result(String, Nil)
 fn utf8_prefix(bytes: BitArray) -> String
 
 pub fn rev_of(bytes: BitArray) -> String {
-  crypto.hash(crypto.Sha256, bytes)
-  |> bit_array.base16_encode
-  |> string.lowercase
+  crypto_kit.sha256_hex(bytes)
 }
 
 fn io(outcome: Result(a, StorageError)) -> Result(a, DocError) {

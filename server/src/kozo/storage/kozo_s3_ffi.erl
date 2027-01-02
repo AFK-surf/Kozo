@@ -5,9 +5,7 @@
 %% request is already signed: the headers, `host` included, are sent as
 %% given and the URL's path and query are sent as encoded.
 -module(kozo_s3_ffi).
--export([request/5, now_seconds/0]).
-
-now_seconds() -> erlang:system_time(second).
+-export([request/5]).
 
 -define(PROFILE, kozo_s3).
 

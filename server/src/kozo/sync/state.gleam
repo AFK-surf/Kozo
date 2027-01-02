@@ -1,5 +1,6 @@
 //// A read view captures one complete, already published commit.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
@@ -293,7 +294,7 @@ fn check_members(view: View, expected: Int) -> Result(Nil, Problem) {
 }
 
 pub fn segment(value: String) -> String {
-  bit_array.from_string(value) |> bit_array.base16_encode |> string.lowercase
+  bit_array.from_string(value) |> crypto_kit.hex_encode
 }
 
 pub fn object_key(id: String) -> String {

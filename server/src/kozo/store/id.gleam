@@ -1,13 +1,14 @@
 //// Identifiers, secrets and clocks shared by the control plane.
 
-import gleam/bit_array
-import gleam/crypto
+import crypto_kit
 import gleam/string
+import utc_time
 
 /// `<prefix>_<26 Crockford base32 chars>`: 48-bit millisecond time, then 80
 /// random bits, so ids sort by creation time (ULID layout).
 pub fn new(prefix: String) -> String {
-  let bits = <<now_ms():48, crypto.strong_random_bytes(10):bits>>
+  let assert Ok(random) = crypto_kit.random_bytes(10)
+  let bits = <<now_ms():48, random:bits>>
   prefix <> "_" <> crockford(bits, "")
 }
 
@@ -25,23 +26,24 @@ fn digit(v: Int) -> String {
 
 /// A bearer secret: `<prefix>_` followed by 256 random bits, base64url.
 pub fn secret(prefix: String) -> String {
-  prefix
-  <> "_"
-  <> bit_array.base64_url_encode(crypto.strong_random_bytes(32), False)
+  let assert Ok(token) = crypto_kit.random_url_token(32)
+  prefix <> "_" <> token
 }
 
 pub fn sha256_hex(text: String) -> String {
-  crypto.hash(crypto.Sha256, bit_array.from_string(text))
-  |> bit_array.base16_encode
-  |> string.lowercase
+  crypto_kit.sha256_hex(<<text:utf8>>)
 }
 
-@external(erlang, "kozo_id_ffi", "now_ms")
-pub fn now_ms() -> Int
+pub fn now_ms() -> Int {
+  utc_time.now_ms()
+}
 
 /// A clock for durations, never for timestamps.
-@external(erlang, "kozo_id_ffi", "monotonic_ms")
-pub fn monotonic_ms() -> Int
+pub fn monotonic_ms() -> Int {
+  utc_time.monotonic_ms()
+}
 
-@external(erlang, "kozo_id_ffi", "random_hex")
-pub fn random_hex(bytes: Int) -> String
+pub fn random_hex(bytes: Int) -> String {
+  let assert Ok(hex) = crypto_kit.random_hex(bytes)
+  hex
+}

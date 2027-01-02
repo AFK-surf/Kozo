@@ -9,10 +9,12 @@ import gleam/http/response
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/string
 import kozo/events/event
 import kozo/events/hub.{type Delivery}
 import kozo/http/transport.{type Reply, type Subscribe}
+import sse as wire
 
 /// A comment line: keeps proxies from closing an idle stream, and tells the
 /// server when the client has gone.
@@ -22,31 +24,30 @@ pub const default_keepalive_ms = 15_000
 
 /// One event as it goes over the wire.
 pub fn frame(delivery: Delivery) -> String {
-  "id: "
-  <> delivery.id
-  <> "\nevent: "
-  <> event.name(delivery.event)
-  // JSON has no raw line break, so the payload is always one data line.
-  <> "\ndata: "
-  <> json.to_string(event.to_json(delivery.event))
-  <> "\n\n"
+  let frame =
+    wire.format_event(wire.Event(
+      id: Some(delivery.id),
+      event: Some(event.name(delivery.event)),
+      data: json.to_string(event.to_json(delivery.event)),
+      retry_ms: None,
+    ))
+  // The shared formatter emits event before id. Kozo's wire contract is id first.
+  let assert Ok(#(name, rest)) = string.split_once(frame, "\n")
+  let assert Ok(#(id, data)) = string.split_once(rest, "\n")
+  id <> "\n" <> name <> "\n" <> data
 }
 
 /// The id the client says it saw last: the `Last-Event-ID` header a browser
 /// sends when it reconnects, or a `last_event_id` query parameter.
 pub fn last_event_id(req: Request(body)) -> Option(String) {
-  let from_query =
-    request.get_query(req)
-    |> option.from_result
-    |> option.unwrap([])
-    |> list.key_find("last_event_id")
-  case request.get_header(req, "last-event-id"), from_query {
-    Ok(id), _ | _, Ok(id) ->
-      case string.trim(id) {
-        "" -> None
-        id -> Some(id)
-      }
-    _, _ -> None
+  let value =
+    request.get_header(req, "last-event-id")
+    |> result.lazy_or(fn() {
+      request.get_query(req) |> result.try(list.key_find(_, "last_event_id"))
+    })
+  case value {
+    Ok(id) -> wire.last_event_id([#("last-event-id", id)])
+    Error(_) -> None
   }
 }
 

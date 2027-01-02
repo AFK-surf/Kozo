@@ -336,10 +336,12 @@ handshake(Settings, Send, Recv) ->
 
 await(_Recv, 0, _Buf) -> ok;
 await(Recv, N, Buf) ->
-    case parse(Buf) of
-        {ok, {redis_error, Why}, _} -> {error, Why};
-        {ok, _, Rest} -> await(Recv, N - 1, Rest);
-        {more, _} ->
+    %% AUTH and SELECT have small, fixed-shape replies.
+    case redis_resp_ffi:parse(Buf) of
+        {ok, {{redis_error, Why}, _}} -> {error, Why};
+        {ok, {_, Rest}} -> await(Recv, N - 1, Rest);
+        {error, protocol_error} -> {error, protocol_error};
+        {error, incomplete} ->
             case Recv(?CONNECT_TIMEOUT) of
                 {ok, Data} -> await(Recv, N, <<Buf/binary, Data/binary>>);
                 E -> E
@@ -349,13 +351,13 @@ await(Recv, N, Buf) ->
 %% --- RESP2 ---------------------------------------------------------------------
 
 encode(Args) ->
-    [<<"*">>, integer_to_binary(length(Args)), <<"\r\n">>
-     | [bulk(A) || A <- Args]].
+    redis_resp_ffi:encode([arg(A) || A <- Args]).
 
-bulk(A) when is_integer(A) -> bulk(integer_to_binary(A));
-bulk(A) when is_binary(A) ->
-    [<<"$">>, integer_to_binary(byte_size(A)), <<"\r\n">>, A, <<"\r\n">>].
+arg(N) when is_integer(N) -> integer_to_binary(N);
+arg(B) when is_binary(B) -> B.
 
+%% Search replies can exceed redis_resp's 4 MiB frame limit. Purge reads
+%% entire workspace sets, which can exceed its 16,384-item array limit.
 %% One reply from the front of Bin: {ok, Reply, Rest}, or {more, Need} where
 %% Need is a size the buffer must at least reach before the reply can be
 %% complete.  Replies are the Gleam type `redis.Reply`.

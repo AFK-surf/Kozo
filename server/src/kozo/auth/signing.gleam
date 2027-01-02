@@ -5,8 +5,8 @@
 //// on every replica.
 ////
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/json
 import gleam/option.{None, Some}
@@ -34,7 +34,8 @@ pub fn load_or_create(c: Control) -> Result(Keyring, StorageError) {
         case found {
           Some(key) -> Ok(#(control.Keep, key))
           None -> {
-            let key = Keyring(id.random_hex(8), crypto.strong_random_bytes(32))
+            let assert Ok(bytes) = crypto_kit.random_bytes(32)
+            let key = Keyring(id.random_hex(8), bytes)
             Ok(#(control.Put(key), key))
           }
         }
@@ -77,20 +78,19 @@ pub fn kid(ring: Keyring) -> String {
 
 /// `<kid>.<payload>.<mac>`, base64url without padding.
 pub fn sign(ring: Keyring, payload: String) -> String {
-  let body = ring.kid <> "." <> b64(<<payload:utf8>>)
-  body <> "." <> b64(crypto.hmac(<<body:utf8>>, crypto.Sha256, ring.key))
+  let body = ring.kid <> "." <> crypto_kit.base64url_encode(<<payload:utf8>>)
+  body <> "." <> mac(ring, body)
 }
 
 /// The payload of a token this instance signed.
 pub fn verify(ring: Keyring, token: String) -> Result(String, Nil) {
   case string.split(token, ".") {
-    [kid, payload, mac] if kid == ring.kid -> {
+    [kid, payload, provided] if kid == ring.kid -> {
       let body = kid <> "." <> payload
-      let expected = b64(crypto.hmac(<<body:utf8>>, crypto.Sha256, ring.key))
-      case crypto.secure_compare(<<expected:utf8>>, <<mac:utf8>>) {
+      case crypto_kit.ct_equal_string(mac(ring, body), provided) {
         False -> Error(Nil)
         True ->
-          bit_array.base64_url_decode(payload)
+          crypto_kit.base64url_decode(payload)
           |> result.try(bit_array.to_string)
       }
     }
@@ -98,6 +98,6 @@ pub fn verify(ring: Keyring, token: String) -> Result(String, Nil) {
   }
 }
 
-fn b64(bits: BitArray) -> String {
-  bit_array.base64_url_encode(bits, False)
+fn mac(ring: Keyring, body: String) -> String {
+  crypto_kit.hmac_sha256(ring.key, <<body:utf8>>) |> crypto_kit.base64url_encode
 }

@@ -5,8 +5,8 @@
 //// provider is configured.  The file is read at every attempt (no cache),
 //// so every replica sees the same password and an operator may edit it.
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/json
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -42,8 +42,7 @@ pub fn enable(
       use _ <- result.map(case found {
         Ok(_) -> Ok(Nil)
         Error(Nil) -> {
-          let new =
-            crypto.strong_random_bytes(18) |> bit_array.base64_url_encode(False)
+          let assert Ok(new) = crypto_kit.random_url_token(18)
           use _ <- result.map(storage.write_atomic(path, <<new:utf8, "\n">>))
           // Replicas starting together may each write one: sign-ins read
           // the file, so the last writer's password is the one everywhere.
@@ -85,9 +84,7 @@ pub fn check(p: Password, given: String) -> Result(Bool, StorageError) {
     FromEnv(v) -> Ok(v)
     FromStorage(s) -> read(s) |> result.map(result.unwrap(_, ""))
   })
-  expected != ""
-  && given != ""
-  && crypto.secure_compare(<<expected:utf8>>, <<given:utf8>>)
+  expected != "" && given != "" && crypto_kit.ct_equal_string(expected, given)
 }
 
 /// The one account the password signs in.

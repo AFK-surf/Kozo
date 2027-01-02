@@ -1,6 +1,7 @@
 //// Content-addressed media: `assets/<sha256[0..2]>/<sha256>.<ext>`, written
 //// once, never changed, served by byte range from a published root.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
@@ -241,8 +242,7 @@ pub fn finish_checked(
     _, Ok(kind) -> {
       let hash =
         crypto.digest(upload.hasher)
-        |> bit_array.base16_encode
-        |> string.lowercase
+        |> crypto_kit.hex_encode
       let found = asset(hash, kind, upload.size, upload.head)
       case check(found) {
         Error(e) -> failed(e)

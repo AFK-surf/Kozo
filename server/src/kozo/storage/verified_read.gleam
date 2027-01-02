@@ -1,10 +1,10 @@
 //// Bounded exact-length reads for hashing existing stored files.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
 import gleam/result
-import gleam/string
 import kozo/storage/port.{type Storage, type StorageError}
 
 /// Match the media part size for one bounded storage read. R2 can return
@@ -47,10 +47,7 @@ fn read_from(
     True -> {
       use final <- result.try(storage.stat(at))
       case initial == final {
-        True ->
-          Ok(
-            crypto.digest(hasher) |> bit_array.base16_encode |> string.lowercase,
-          )
+        True -> Ok(crypto.digest(hasher) |> crypto_kit.hex_encode)
         False -> Error(port.IoError("file changed during read: " <> at))
       }
     }

@@ -1,5 +1,6 @@
 //// Verified Markdown stored directly in the index or in immutable chunks.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/int
@@ -75,8 +76,7 @@ fn put_chunks(
   use #(hasher, edits) <- result.try(
     write_chunks(storage, size, read, 0, hasher, []),
   )
-  let actual =
-    crypto.digest(hasher) |> bit_array.base16_encode |> string.lowercase
+  let actual = crypto.digest(hasher) |> crypto_kit.hex_encode
   case actual == digest {
     True -> tree.update(storage, tree.empty, edits)
     False -> Error(problem.Conflict("staged body digest differs"))

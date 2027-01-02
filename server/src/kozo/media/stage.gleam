@@ -2,6 +2,7 @@
 //// Upload metadata and part positions are created once. A successful seal
 //// identifies verified bytes, while the engine alone publishes references.
 
+import crypto_kit
 import gleam/bit_array
 import gleam/crypto
 import gleam/dynamic/decode
@@ -577,7 +578,7 @@ fn assemble_original(
     })
   {
     Ok(hasher) -> {
-      case hex(crypto.digest(hasher)) == plan.sha256 {
+      case crypto_kit.hex_encode(crypto.digest(hasher)) == plan.sha256 {
         False -> {
           handle.abort()
           Error(HashMismatch)
@@ -745,11 +746,7 @@ fn corrupt(reason: String) -> Result(a, Error) {
 }
 
 pub fn digest(bytes: BitArray) -> String {
-  crypto.hash(crypto.Sha256, bytes) |> hex
-}
-
-fn hex(bytes: BitArray) -> String {
-  bit_array.base16_encode(bytes) |> string.lowercase
+  crypto_kit.sha256_hex(bytes)
 }
 
 /// Derived manifest records and transformed Markdown stay with the source.
