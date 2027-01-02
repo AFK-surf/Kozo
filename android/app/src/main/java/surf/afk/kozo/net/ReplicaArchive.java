@@ -66,10 +66,8 @@ public final class ReplicaArchive {
                 originals.add(input);
             }
             try (ZipFile zip = new ZipFile(input.temporary(), StandardCharsets.UTF_8)) {
-                ZipEntry header = zip.getEntry(BACKUP_HEADER);
-                if (header != null && !restore) throw new IOException("backup_restore_required");
                 if (restore) privateZips.add(input.original());
-                boolean identified = header != null;
+                boolean requiresRestore = false;
                 int maxEntries = restore ? MAX_RESTORE_ENTRIES : MAX_IMPORT_ENTRIES;
                 if (zip.size() > maxEntries) throw new IOException("too_many_archive_entries");
                 long maxBytes = Math.min(byteLimit, restore ? MAX_RESTORE_BYTES : MAX_IMPORT_BYTES);
@@ -83,7 +81,17 @@ public final class ReplicaArchive {
                     }
                     if (size > maxBytes - declared) throw new IOException("archive_too_large");
                     declared += size;
+                    if (!restore && !requiresRestore) {
+                        String name = entry.getName();
+                        int slash = name.indexOf('/');
+                        String root = Normalizer.normalize(slash < 0 ? name : name.substring(0, slash),
+                                Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
+                        requiresRestore = root.equals("kozo-backup") || root.equals(".trash");
+                    }
                 }
+                if (requiresRestore) throw new IOException("backup_restore_required");
+                ZipEntry header = restore ? zip.getEntry(BACKUP_HEADER) : null;
+                boolean identified = header != null;
                 long remaining = maxBytes;
                 if (identified) {
                     if (header.getSize() < 0 || header.getSize() > MAX_MANIFEST_BYTES) throw new IOException("invalid_backup");

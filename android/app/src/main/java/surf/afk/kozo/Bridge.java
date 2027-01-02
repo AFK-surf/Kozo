@@ -324,6 +324,10 @@ public final class Bridge {
             SaveActivity.start(app, name, type, source, done);
         }
 
+        @Override public void clearClipboardImages() {
+            ClipboardImageProvider.clear(flushPool);
+        }
+
         @Override public void copyImage(String name, String type, KozoCore.Source source, Consumer<Boolean> done) {
             ClipboardImageProvider.copy(app, name, type, source, done);
         }

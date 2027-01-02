@@ -174,6 +174,15 @@ static NSString *part_path(NSString *folder, NSString *prefix, unsigned long lon
   return [folder stringByAppendingPathComponent:[NSString stringWithFormat:@"%@-%llu", prefix, number]];
 }
 
+static NSString *entry_name(unzFile archive, unz_file_info64 *info) {
+  if (!info->size_filename || info->size_filename > UINT16_MAX) fail(@"unsupported_archive_entry");
+  NSMutableData *bytes = [NSMutableData dataWithLength:info->size_filename + 1];
+  require_zip(unzGetCurrentFileInfo64(archive, info, bytes.mutableBytes, (uLong)bytes.length, NULL, 0, NULL, 0));
+  NSString *path = [[NSString alloc] initWithBytes:bytes.bytes length:info->size_filename encoding:NSUTF8StringEncoding];
+  if (!path) fail(@"unsupported_archive_entry");
+  return path;
+}
+
 static BOOL media_directory(NSString *path) {
   NSString *lower = path.lowercaseString;
   return [lower isEqualToString:@"assets"] || [lower hasPrefix:@"assets/"];
@@ -439,19 +448,30 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
       if (global.number_entry > entryLimit) fail(@"too_many_archive_entries");
       unsigned long long maxBytes = MIN(byteLimit, restore ? kMaxRestoreBytes : kMaxArchiveBytes);
       unsigned long long declared = 0, visited = 0;
+      BOOL requiresRestore = NO;
       int code = unzGoToFirstFile(archive);
       while (code == UNZ_OK) {
         [self require:q];
         if (++visited > entryLimit) fail(@"too_many_archive_entries");
         unz_file_info64 info = {0};
         require_zip(unzGetCurrentFileInfo64(archive, &info, NULL, 0, NULL, 0, NULL, 0));
+        if (!restore) {
+          @autoreleasepool {
+            NSString *path = entry_name(archive, &info);
+            if ([path hasSuffix:@"/"] && info.uncompressed_size) fail(@"invalid_archive_size");
+            NSRange slash = [path rangeOfString:@"/"];
+            NSString *root = slash.location == NSNotFound ? path : [path substringToIndex:slash.location];
+            root = root.precomposedStringWithCompatibilityMapping.lowercaseString;
+            if ([root isEqualToString:@"kozo-backup"] || [root isEqualToString:@".trash"]) requiresRestore = YES;
+          }
+        }
         if (info.uncompressed_size > maxBytes - declared) fail(@"archive_too_large");
         declared += info.uncompressed_size;
         code = unzGoToNextFile(archive);
       }
       if (code != UNZ_END_OF_LIST_OF_FILE) fail(@"invalid_archive");
-      BOOL identified = unzLocateFile(archive, backup_header.UTF8String, 1) == UNZ_OK;
-      if (identified && !restore) fail(@"backup_restore_required");
+      if (requiresRestore) fail(@"backup_restore_required");
+      BOOL identified = restore && unzLocateFile(archive, backup_header.UTF8String, 1) == UNZ_OK;
       if (identified) {
         unz_file_info64 header = {0};
         require_zip(unzGetCurrentFileInfo64(archive, &header, NULL, 0, NULL, 0, NULL, 0));
@@ -478,15 +498,12 @@ static NSString *object_id(NSString *op, NSString *kind, NSString *path) {
           [self require:q];
           unz_file_info64 info = {0};
           require_zip(unzGetCurrentFileInfo64(archive, &info, NULL, 0, NULL, 0, NULL, 0));
-          if (!info.size_filename || info.size_filename > UINT16_MAX || (info.flag & 1) || info.disk_num_start ||
-              info.uncompressed_size > LLONG_MAX) fail(@"unsupported_archive_entry");
-          NSMutableData *nameBytes = [NSMutableData dataWithLength:info.size_filename + 1];
-          require_zip(unzGetCurrentFileInfo64(archive, &info, nameBytes.mutableBytes, (uLong)nameBytes.length, NULL, 0, NULL, 0));
-          NSString *path = [[NSString alloc] initWithBytes:nameBytes.bytes length:info.size_filename encoding:NSUTF8StringEncoding];
+          if ((info.flag & 1) || info.disk_num_start || info.uncompressed_size > LLONG_MAX) fail(@"unsupported_archive_entry");
+          NSString *path = entry_name(archive, &info);
           BOOL directory = [path hasSuffix:@"/"];
           if (directory) path = [path substringToIndex:path.length - 1];
           unsigned mode = (unsigned)((info.external_fa >> 16) & S_IFMT);
-          if (!path || (mode && mode != (directory ? S_IFDIR : S_IFREG))) fail(@"unsupported_archive_entry");
+          if (mode && mode != (directory ? S_IFDIR : S_IFREG)) fail(@"unsupported_archive_entry");
           path_entry(path, directory, entries, files, dirs);
           NSDictionary *row = nil;
           if (directory) {

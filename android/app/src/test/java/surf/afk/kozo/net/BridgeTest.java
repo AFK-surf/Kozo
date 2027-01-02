@@ -239,6 +239,12 @@ public final class BridgeTest {
         volatile String lastPickWs = "", lastPickImportWs = "";
         volatile String origin = "", token = "", cookies = "", loginUrl = "", savedName = "", copiedType = "";
         volatile byte[] saved, copied;
+        ClipboardImageCache clipboard;
+
+        @Override public void clearClipboardImages() {
+            copied = null;
+            if (clipboard != null) clipboard.clear(Runnable::run);
+        }
 
         @Override public void wake() { wakes.incrementAndGet(); }
         @Override public void keepOrigin(String o) { origin = o; }
@@ -582,6 +588,126 @@ public final class BridgeTest {
         return bytes.toByteArray();
     }
 
+    private static void clipboardImages() {
+        test("clipboard: failed open and interrupted copy leave no partial files", () -> {
+            java.io.File root = java.nio.file.Files.createTempDirectory("kozo-copy").toFile();
+            try {
+                ClipboardImageCache cache = new ClipboardImageCache(root);
+                java.io.File good = cache.write("png", generated(3));
+                for (boolean failOpen : new boolean[]{true, false}) {
+                    try {
+                        cache.write("png", new KozoCore.Source() {
+                            @Override public long length() { return 2; }
+                            @Override public InputStream open() throws IOException {
+                                if (failOpen) throw new IOException("open");
+                                return new InputStream() {
+                                    int reads;
+                                    @Override public int read() throws IOException {
+                                        if (reads++ == 0) return 1;
+                                        throw new IOException("read");
+                                    }
+                                };
+                            }
+                        });
+                        throw new AssertionError("failed copy reported success");
+                    } catch (IOException expected) {
+                        check(expected.getMessage().equals(failOpen ? "open" : "read"), expected.toString());
+                    }
+                    check(Arrays.equals(good.getParentFile().list(), new String[]{good.getName()}),
+                            "partial image left after " + (failOpen ? "open" : "read"));
+                }
+            } finally {
+                remove(root);
+            }
+        });
+        test("clipboard: revoke URIs before background cleanup and allow a fresh copy afterwards", () -> {
+            java.io.File root = java.nio.file.Files.createTempDirectory("kozo-revoke").toFile();
+            try {
+                ClipboardImageCache cache = new ClipboardImageCache(root);
+                java.io.File old = cache.write("png", generated(3));
+                check(cache.resolve(old.getName()).equals(old), "copy is available");
+                List<Runnable> queued = new ArrayList<>();
+                cache.clear(queued::add);
+                check(old.exists() && !cache.available(old), "must revoke before deleting");
+                try {
+                    cache.resolve(old.getName());
+                    throw new AssertionError("revoked URI resolved");
+                } catch (java.io.FileNotFoundException expected) {
+                    check(expected.getMessage().equals("missing"), "valid token revoked");
+                }
+                queued.get(0).run();
+                check(!old.exists() && cache.write("png", generated(4)).length() == 4, "new session");
+            } finally {
+                remove(root);
+            }
+        });
+        test("clipboard: lock, account change and clearing a session remove only clipboard files", () -> {
+            java.io.File root = java.nio.file.Files.createTempDirectory("kozo-clipboard").toFile();
+            FakePlatform p = new FakePlatform();
+            String origin = "https://kozo.example";
+            KozoCore core = new KozoCore(p, origin, "", "");
+            try {
+                core.setStore(arg -> Json.object("ok", true));
+                core.setReplicaRoot(root);
+                String key = Paths.encode(origin);
+                String owner = key + "/local";
+                ClipboardImageCache cache = p.clipboard = new ClipboardImageCache(root);
+                java.io.File other = java.io.File.createTempFile("other", ".png", root);
+                for (String ws : List.of("ws_1", "")) {
+                    core.tell("kozo.store", Json.object("op", "unlock", "owner", owner));
+                    core.drainStore();
+                    java.io.File image = cache.write("png", generated(3));
+                    core.tell("kozo.store", Json.object("op", "lock", "owner", owner, "ws", ws));
+                    core.drainStore();
+                    check(!image.exists(), "clipboard survived lock " + ws);
+                }
+                java.io.File image = cache.write("png", generated(3));
+                core.tell("kozo.store", Json.object("op", "keep_session", "key", key,
+                        "value", Json.object("ended", false)));
+                core.drainStore();
+                check(image.exists(), "ordinary session update preserves clipboard");
+                core.signedIn(Collections.emptyList());
+                core.drainStore();
+                check(!image.exists(), "clipboard survived sign-in");
+                for (String value : List.of("", Json.object("leaving", true), Json.object("ended", true))) {
+                    image = cache.write("png", generated(3));
+                    core.tell("kozo.store", Json.object("op", "keep_session", "key", key, "value", value));
+                    core.drainStore();
+                    check(!image.exists(), "clipboard survived session clear " + value);
+                }
+                check(other.exists(), "unrelated cache deleted");
+            } finally {
+                core.close();
+                remove(root);
+            }
+        });
+    }
+
+    private static void archiveRestoreRequired() {
+        for (String path : List.of(".trash/gone.md", "kozo-backup/records/1.json", ".TRASH/",
+                "Ｋozo-backup/", "kozo-backup/other", "kozo-backup/manifest.json")) {
+            test("replica: preflight before the first entry for " + path, () -> {
+                java.io.File root = java.nio.file.Files.createTempDirectory("kozo-preflight").toFile();
+                try {
+                    ReplicaAccess access = new ReplicaAccess();
+                    String origin = "https://kozo.example";
+                    access.verified(origin, "usr_1");
+                    ReplicaFiles files = new ReplicaFiles(root, null, access);
+                    Map<String, Object> q = new java.util.LinkedHashMap<>(Map.of("owner", LIN, "ws", "ws_1",
+                            "generation", access.unlock(origin, LIN, ""), "op", "zip_stage"));
+                    byte[] zip = archiveBytes(new String[]{"first.bin", path}, 2, 0);
+                    Object result = tryArchive(files, q, zip, false);
+                    check(Json.str(result, "error").equals("backup_restore_required"), result.toString());
+                    java.io.File originals = files.original(new ReplicaFiles.Scope(q), "", "").getParentFile();
+                    check(Arrays.equals(originals.list(), new String[]{"archives"}) &&
+                            new java.io.File(originals, "archives").list().length == 0, "no staged data remains");
+                } finally {
+                    remove(root);
+                }
+            });
+        }
+    }
+
     private static void archiveExpandedLimit() {
         test("replica: cumulative expanded ZIP limit rolls back the entire stage", () -> {
             java.io.File root = java.nio.file.Files.createTempDirectory("kozo-archive-bytes").toFile();
@@ -879,6 +1005,8 @@ public final class BridgeTest {
         stores();
         replicaFiles();
         archiveLimits();
+        clipboardImages();
+        archiveRestoreRequired();
         archiveExpandedLimit();
 
         try (Stub stub = new Stub()) {
@@ -999,14 +1127,18 @@ public final class BridgeTest {
                 check(p.loginUrl.startsWith(stub.origin), "same-site paths only");
                 core.signedIn(Collections.singletonList(new String[] {"kozo_access", "a0", "/"}));
                 check(await(core, "signed_in").contains("\"host\":\"signed_in\"") && p.cookies.contains("kozo_access"), "cookies kept");
+                p.copied = new byte[]{1};
                 core.tell("kozo.server", "https://other.example");
+                check(p.copied == null, "server switch clears clipboard images");
                 check(p.origin.equals("https://other.example") && p.cookies.isEmpty(), "another server, nothing of the first");
                 core.tell("kozo.server", stub.origin);
                 core.tell("kozo.request", Json.object("id", 3L, "method", "POST", "path", "/auth/password", "body", "{\"password\":\"paper and ink\"}", "save", false));
                 await(core, "\"id\":3");
                 check(p.cookies.contains("kozo_refresh"), "cookies of the password sign-in kept");
+                p.copied = new byte[]{1};
                 core.tell("kozo.request", Json.object("id", 4L, "method", "POST", "path", "/auth/logout", "body", "", "save", false));
                 await(core, "\"id\":4");
+                check(p.copied == null, "logout clears clipboard images");
                 check(p.cookies.isEmpty() && p.token.isEmpty(), "nothing left after signing out: " + p.cookies);
                 core.close();
             });
