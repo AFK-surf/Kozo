@@ -214,6 +214,15 @@ class H(BaseHTTPRequestHandler):
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == "/v1/apps/1234567890":
             return self.send(200, {"data": {"id": "1234567890", "attributes": {"bundleId": "surf.afk.kozo"}}})
+        if u.path == "/v1/apps/555":  # (nothing filled in for Beta App Review)
+            return self.send(200, {"data": {"id": "555", "attributes": {"bundleId": "surf.afk.kozo"}}})
+        if u.path in ("/v1/apps/1234567890/betaAppReviewDetail", "/v1/apps/555/betaAppReviewDetail"):
+            full = "555" not in u.path
+            return self.send(200, {"data": {"attributes": {"contactFirstName": "Lin", "demoAccountRequired": False, **(
+                {"contactLastName": "Wu", "contactPhone": "+1", "contactEmail": "lin@example.com"} if full else {})}}})
+        if u.path in ("/v1/apps/1234567890/betaAppLocalizations", "/v1/apps/555/betaAppLocalizations"):
+            return self.send(200, {"data": [{"attributes": {"locale": "en-US", "description": "Notes", "feedbackEmail":
+                None if "555" in u.path else "lin@example.com"}}]})
         if u.path == "/v1/apps/999":
             return self.send(200, {"data": {"id": "999", "attributes": {"bundleId": "surf.afk.other"}}})
         if u.path == "/v1/builds":
@@ -226,7 +235,7 @@ class H(BaseHTTPRequestHandler):
             return self.send(200, {"data": []})
         if u.path == "/v1/apps/1234567890/betaGroups" and any(k.startswith("filter") for k in q):
             return self.send(400, {"errors": [{"code": "PARAMETER_ERROR.ILLEGAL"}]})  # (as App Store Connect)
-        if u.path == "/v1/betaGroups" and q.get("filter[app]") == "1234567890":
+        if u.path == "/v1/betaGroups" and q.get("filter[app]") in ("1234567890", "555"):
             name = q.get("filter[name]")
             groups = {"Internal Testers": [("g1", True)], "Public": [("g2", False)], "Twins": [("g3", True), ("g4", True)],
                       "Everyone": [("g5", True)]}
@@ -249,6 +258,13 @@ class H(BaseHTTPRequestHandler):
             state["added"] += [d["id"] for d in body["data"]]
             open(log, "w").write(json.dumps(state))
             return self.send(204, {})
+        if self.path == "/v1/betaGroups/g2/relationships/builds":
+            state["external"] = [d["id"] for d in body["data"]]
+            return self.send(204, {})
+        if self.path == "/v1/betaAppReviewSubmissions":
+            asked = body["data"]["relationships"]["build"]["data"]
+            ready = asked["type"] == "builds" and [asked["id"]] == state.get("external")
+            return self.send(201 if ready else 422, {"data": {}})
         if self.path == "/v1/betaGroups/g5/relationships/builds":
             return self.send(422, {"errors": [{"code": "ENTITY_UNPROCESSABLE", "detail": "Cannot add internal group to a build."}]})
         if self.path == "/uploaded":  # (the fake altool says what it uploaded)
@@ -285,11 +301,16 @@ IOS_ASC_APP_ID=999 asc "asc: preflight refuses an app of another bundle id" fail
 asc "asc: preflight refuses a build number uploaded already" fail "uploaded already" preflight 2026.12.2 20260001
 IOS_TESTFLIGHT_GROUP=Nobody asc "asc: preflight refuses a beta group that is not there" fail "no beta group 'Nobody'" \
   preflight 2026.12.2 20261299
+IOS_TESTFLIGHT_GROUP=Public asc "asc: preflight takes an external group whose test information is filled in" 0 "is new" \
+  preflight 2026.12.2 20261299
+IOS_ASC_APP_ID=555 IOS_TESTFLIGHT_GROUP=Public asc "asc: preflight names what Beta App Review lacks" fail \
+  "missing: contactLastName, contactPhone, contactEmail, feedbackEmail (en-US)" preflight 2026.12.2 20261299
+IOS_ASC_APP_ID=555 asc "asc: preflight asks an internal group for none of it" 0 "is new" preflight 2026.12.2 20261299
 IOS_TESTFLIGHT_WAIT=0 IOS_TESTFLIGHT_GROUP=Nobody asc "asc: preflight needs no beta group for an upload alone" 0 "is new" \
   preflight 2026.12.2 20261299
 IOS_TESTFLIGHT_GROUP=Nobody asc "asc: distribute refuses a beta group that is not there" fail "no beta group 'Nobody'" \
   distribute 2026.12.2 20260001
-IOS_TESTFLIGHT_GROUP=Public asc "asc: distribute refuses an external group (Beta App Review)" fail "not an internal group" \
+IOS_TESTFLIGHT_GROUP=Public asc "asc: distribute submits an external group's build to Beta App Review" 0 "submitted to Beta App Review" \
   distribute 2026.12.2 20260001
 IOS_TESTFLIGHT_GROUP=Twins asc "asc: distribute refuses a group name that is not one group's" fail "2 beta groups" \
   distribute 2026.12.2 20260001

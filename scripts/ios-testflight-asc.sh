@@ -3,10 +3,12 @@
 #
 #   scripts/ios-testflight-asc.sh preflight VERSION BUILD   the app IOS_ASC_APP_ID exists, its bundle id is IOS_BUNDLE_ID,
 #                                                          build BUILD of VERSION is not uploaded yet and, unless
-#                                                          IOS_TESTFLIGHT_WAIT=0, the beta group is there
+#                                                          IOS_TESTFLIGHT_WAIT=0, the beta group is there (and,
+#                                                          for an external one, what Beta App Review asks for)
 #   scripts/ios-testflight-asc.sh distribute VERSION BUILD  waits (up to IOS_TESTFLIGHT_WAIT_MINUTES, default 30) until
 #                                                          App Store Connect has processed that build, then adds it to
-#                                                          the beta group IOS_TESTFLIGHT_GROUP (default Internal Testers)
+#                                                          the beta group IOS_TESTFLIGHT_GROUP (default Internal Testers) and,
+#                                                          when that is an external group, submits it to Beta App Review
 #   scripts/ios-testflight-asc.sh token                    the JWT alone (scripts' own tests)
 #
 # Needs ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY_B64 (the .p8 key, base64), IOS_ASC_APP_ID and IOS_BUNDLE_ID;
@@ -113,9 +115,33 @@ def beta_group():
         fail(f"no beta group {name!r} in app {APP}")
     if len(groups) != 1:
         fail(f"{len(groups)} beta groups are named {name!r} in app {APP}: which one is not clear")
-    if groups[0]["attributes"].get("isInternalGroup") is not True:
-        fail(f"beta group {name!r} is not an internal group: an external one needs Beta App Review")
     return groups[0]
+
+
+def external(group):
+    return group["attributes"].get("isInternalGroup") is not True
+
+
+def review_information():
+    """What Beta App Review asks for, filled in by hand in App Store Connect: the names of what is missing, no values."""
+    st, got = api("GET", f"/v1/apps/{APP}/betaAppReviewDetail")
+    if st != 200:
+        fail(f"the Beta App Review information of app {APP}: HTTP {st} {got}")
+    review = (got.get("data") or {}).get("attributes", {})
+    wanted = ["contactFirstName", "contactLastName", "contactPhone", "contactEmail"]
+    if review.get("demoAccountRequired"):
+        wanted += ["demoAccountName", "demoAccountPassword"]
+    missing = [k for k in wanted if not review.get(k)]
+    st, got = api("GET", f"/v1/apps/{APP}/betaAppLocalizations", {"limit": "200"})
+    if st != 200:
+        fail(f"the test information of app {APP}: HTTP {st} {got}")
+    texts = got.get("data", [])
+    missing += [f"{k} ({t['attributes'].get('locale')})" for t in texts for k in ("description", "feedbackEmail")
+                if not t["attributes"].get(k)]
+    if not texts:
+        missing += ["description", "feedbackEmail"]
+    if missing:
+        fail(f"an external beta group needs TestFlight's test information; missing: {', '.join(missing)}")
 
 
 def preflight(version, build):
@@ -128,7 +154,9 @@ def preflight(version, build):
     if builds(version, build):
         fail(f"build {build} of {version} is uploaded already: set another KOZO_IOS_BUILD")
     if os.environ.get("IOS_TESTFLIGHT_WAIT", "1") == "1":
-        beta_group()  # (the one distribute adds it to: known before the upload, not after)
+        # (what distribute needs is known before the upload, not after)
+        if external(beta_group()):
+            review_information()
     print(f"preflight: app {APP} is {BUNDLE}; build {build} of {version} is new")
 
 
@@ -165,6 +193,13 @@ def distribute(version, build):
         time.sleep(poll * (attempt + 1))
     if st not in (200, 201, 204):
         fail(f"adding build {build} to {name!r}: HTTP {st} {got}")
+    if external(group):
+        st, got = api("POST", "/v1/betaAppReviewSubmissions", body={"data": {
+            "type": "betaAppReviewSubmissions", "relationships": {"build": {"data": {"type": "builds", "id": build_id}}}}})
+        if st != 201:
+            fail(f"build {build} is in {name!r} but not submitted to Beta App Review: HTTP {st} {got}")
+        print(f"build {build} of {version} is in {name!r} and submitted to Beta App Review: its testers have it once approved")
+        return
     print(f"build {build} of {version} is processed and in {name!r}")
 
 
