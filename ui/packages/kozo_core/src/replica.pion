@@ -1692,13 +1692,19 @@ fn Sync::settle_withdrawn(self : Sync, e : Entry, batch : SyncBatch) -> Bool {
     if !asset.published { asset.sealed = false }
   }
   e.stuck = batch.reason
-  while e.pending.length() > 1 {
-    let (refused, later) = (e.pending[0], e.pending[1])
-    if later.kind != "doc.write" || later.generation != refused.generation || later.members_rev != refused.members_rev ||
-    later.share_rev != refused.share_rev || later.content_rev != refused.content_rev { break }
+  // Words entered after a move come forward too: the refused ones would hold the move and every later edit.
+  let mut at = 1
+  while at < e.pending.length() {
+    let (refused, later) = (e.pending[0], e.pending[at])
+    if (later.kind != "doc.write" && later.kind != "move") || later.generation != refused.generation ||
+    later.members_rev != refused.members_rev || later.share_rev != refused.share_rev { break }
+    if later.kind == "move" { at += 1; continue }
+    if later.content_rev != refused.content_rev { break }
     if later.text != refused.text { e.stuck = "" }
-    e.pending[1] = SyncIntent::{ ..later, kind: refused.kind, args: if refused.kind == "doc.create" { "" } else { later.args } }
-    arr_remove(e.pending, 0)
+    e.pending[0] = if at == 1 {
+      SyncIntent::{ ..later, kind: refused.kind, args: if refused.kind == "doc.create" { "" } else { later.args } }
+    } else { SyncIntent::{ ..refused, text: later.text } }
+    arr_remove(e.pending, at)
   }
   e.due = e.due || e.stuck == ""
   self.touch(e)

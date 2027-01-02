@@ -1554,6 +1554,18 @@ test "words entered while a refused edit was away replace it at once" {
   assert(f.doc.pending[0].text == "later words\n" && f.doc.local_body == "later words\n")
 }
 
+test "a refused edit with a move behind it takes the words entered after the move" {
+  let f = refused_fixture("refused words\n")
+  f.engine.queue_intent(f.r, f.doc, "move", "")
+  f.doc.local_body = "later words\n"
+  f.engine.queue_text(f.r, f.doc)
+  assert(f.doc.pending.length() == 3)
+  f.engine.replica_answer(f.r, SyncRpc::Push, 413, "")
+  f.withdrawn()
+  assert(f.doc.stuck == "" && f.doc.due && f.doc.pending.length() == 2)
+  assert(f.doc.pending[0].kind == "doc.write" && f.doc.pending[0].text == "later words\n" && f.doc.pending[1].kind == "move")
+}
+
 test "a refused move is undone with a recovery copy and stops nothing else" {
   let f = refused_fixture("old\n", kind="move")
   f.engine.replica_answer(f.r, SyncRpc::Push, 400, "{\"message\":\"invalid name\"}")
