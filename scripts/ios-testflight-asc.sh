@@ -138,9 +138,8 @@ def distribute(version, build):
         fail(f"{len(groups)} beta groups are named {group!r} in app {APP}: which one is not clear")
     if groups[0].get("attributes", {}).get("isInternalGroup") is not True:
         fail(f"beta group {group!r} is not an internal group: an external one needs Beta App Review")
-    def automatic(attributes):
-        return attributes.get("isInternalGroup") is True and attributes.get("hasAccessToAllBuilds") is True
-    if automatic(groups[0]["attributes"]):
+    # (App Store Connect refuses, with a 422, to add a build to an internal group that gets every build)
+    if groups[0]["attributes"].get("hasAccessToAllBuilds") is True:
         print(f"build {build} of {version} is processed and in {group!r} (the group gets every build)")
         return
     # (a build processed a moment ago may still be unknown to the group's endpoint: 404 asked again, a while)
@@ -152,11 +151,6 @@ def distribute(version, build):
             break
         print(f"build {build} not known to {group!r} yet (404): again", flush=True)
         time.sleep(poll * (attempt + 1))
-    if st == 422:
-        # App Store Connect refuses to add a build to a group that gets every build: fine when the group says so now.
-        now, seen = api("GET", f"/v1/betaGroups/{groups[0]['id']}")
-        if now == 200 and automatic(seen.get("data", {}).get("attributes", {})):
-            st = 204
     if st not in (200, 201, 204):
         fail(f"adding build {build} to {group!r}: HTTP {st} {got}")
     print(f"build {build} of {version} is processed and in {group!r}")

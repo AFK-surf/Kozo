@@ -10,9 +10,12 @@ name: ios-testflight
 # where the organization's are not shared). The `ios-testflight` environment's own: secrets IOS_APP_PROFILE_B64 and
 # IOS_DISTRIBUTION_P12_PASSWORD, variables IOS_TEAM_ID, IOS_ASC_APP_ID and IOS_BUNDLE_ID (default surf.afk.kozo).
 #
-# A release, not CI: never on pull requests or branch pushes, AFK-surf/Kozo's main alone (no other branch's code reaches
-# the signing secrets), one at a time and never cancelled midway (an upload half done), checked by
-# scripts/ci-policy/kozo_rules.py and the org gate instead of the 3-minute Pion profile.
+# The environment admits main alone, so no other branch's code reaches its secrets. The organization's secrets are not
+# behind it: a workflow on any branch of this repository can read them (a fork's pull request cannot).
+#
+# A release, not CI: never on pull requests or branch pushes, AFK-surf/Kozo's main alone, one at a time and never cancelled
+# midway (an upload half done), checked by scripts/ci-policy/kozo_rules.py and the org gate instead of the 3-minute Pion
+# profile.
 
 on:
   workflow_dispatch:
